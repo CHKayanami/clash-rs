@@ -3,6 +3,7 @@ use arc_swap::ArcSwap;
 #[cfg(test)]
 use crate::proxy::utils::provider_helper::MemberUrls;
 use super::{
+    OutboundSnapshots,
     dependencies::{validate, validate_plain},
     utils::proxy_groups_dag_sort,
 };
@@ -265,17 +266,13 @@ impl OutboundManager {
         self.proxy_providers.clone()
     }
 
-    pub(crate) fn registry_snapshot(&self) -> Arc<HashMap<String, OutboundNode>> {
-        self.registry.load_full()
-    }
-
-    pub(crate) fn capture_provider_snapshots(
-        &self,
-    ) -> HashMap<usize, Arc<Vec<OutboundNode>>> {
-        self.proxy_providers
-            .values()
-            .map(|provider| (provider_identity(provider), provider.proxies()))
-            .collect()
+    pub(crate) fn capture_outbound_snapshots(&self) -> OutboundSnapshots {
+        OutboundSnapshots {
+            registry: self.registry.load_full(),
+            providers: self.proxy_providers.values()
+                .map(|provider| (provider_identity(provider), provider.proxies()))
+                .collect(),
+        }
     }
 
     pub(crate) fn invalidate_stale_provider_caches(&self) {
@@ -287,7 +284,10 @@ impl OutboundManager {
                 group.invalidate_stale_provider_caches();
             }
         }
-        self.proxy_manager.prune_dead_targets();
+    }
+
+    pub(crate) fn prune_health_states(&self, capture: impl FnOnce() -> OutboundSnapshots) {
+        self.proxy_manager.prune_health_states(capture);
     }
 
     pub fn collect_provider_route_changes(&self) -> Vec<RouteChange> {
@@ -327,8 +327,8 @@ impl OutboundManager {
         &self,
         root_targets: &[String],
     ) -> (HashSet<usize>, Vec<OutboundNode>) {
-        let registry = self.registry.load_full();
-        let provider_snapshots = self.capture_provider_snapshots();
+        let OutboundSnapshots { registry, providers: provider_snapshots } =
+            self.capture_outbound_snapshots();
 
         let mut seen = HashSet::new();
         let mut all_protocols = Vec::new();
@@ -1253,6 +1253,38 @@ mod tests {
         OutboundShadowsocks, OutboundGroupUrlTest,
     };
     use crate::proxy::utils::test_utils::noop::NoopResolver;
+
+    #[tokio::test]
+    async fn prune_health_states_uses_current_registry_and_provider_snapshots() {
+        use crate::proxy::mocks::MockDummyProxyProvider;
+
+        let proxy_manager = ProxyManager::new(Arc::new(NoopResolver), None);
+        let old = OutboundNode::protocol(Arc::new(direct::Handler::new("old")));
+        let new = OutboundNode::protocol(Arc::new(direct::Handler::new("new")));
+        let static_node = OutboundNode::protocol(Arc::new(direct::Handler::new("static")));
+        let snapshots = Arc::new(ArcSwap::from_pointee(vec![old.clone()]));
+        let mut provider = MockDummyProxyProvider::new();
+        provider.expect_proxies().returning({
+            let snapshots = snapshots.clone();
+            move || snapshots.load_full()
+        });
+        let provider: ArcProxyProvider = Arc::new(provider);
+        let manager = OutboundManager::new_for_test_with_providers(
+            HashMap::from([(static_node.name().to_owned(), static_node)]),
+            HashMap::from([("provider".to_owned(), provider)]),
+            proxy_manager.clone(),
+        );
+
+        for name in ["old", "new", "static"] {
+            proxy_manager.report_alive(name, false, None).await;
+        }
+        snapshots.store(Arc::new(vec![new]));
+        manager.prune_health_states(|| manager.capture_outbound_snapshots());
+
+        assert!(proxy_manager.alive(old.name()));
+        assert!(!proxy_manager.alive("new"));
+        assert!(!proxy_manager.alive("static"));
+    }
 
     #[test]
     fn test_drop_clears_registry_while_readers_keep_their_snapshot() {

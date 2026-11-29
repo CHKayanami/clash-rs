@@ -170,7 +170,9 @@ impl HealthCheck {
         lazy: bool,
         proxy_manager: ProxyManager,
     ) -> Self {
-        proxy_manager.register_probe_url(&url);
+        if !url.is_empty() {
+            proxy_manager.register_probe_url(&url);
+        }
         Self {
             url,
             interval,

@@ -26,7 +26,7 @@ use crate::{
     app::{
         dispatcher::Dispatcher,
         dns::ThreadSafeDNSResolver,
-        outbound::manager::OutboundManager,
+        outbound::{OutboundSnapshots, manager::OutboundManager},
         router::Router,
     },
     config::{def::RunMode, internal::proxy::PROXY_GLOBAL},
@@ -259,6 +259,21 @@ impl IdleTrackerCache {
         self.provider_ids.contains(&id)
     }
 
+    fn rebuild_and_prune_health_states<'a>(
+        &mut self,
+        outbound_manager: &OutboundManager,
+        mode_changes: &RouteChange,
+        waits: &mut SourceWaitSet,
+        current_route: impl FnOnce() -> (&'a [String], RunMode),
+    ) {
+        outbound_manager.prune_health_states(|| {
+            let snapshots = self.rebuild_topology(outbound_manager, mode_changes, waits);
+            let (roots, mode) = current_route();
+            self.apply_reachability(roots, mode);
+            snapshots
+        });
+    }
+
     /// Rebuilds the cached fixed-snapshot topology and updates `waits` before
     /// computing initial group selections so notifications cannot be lost
     /// across startup or provider refreshes. Groups whose input provider
@@ -268,7 +283,7 @@ impl IdleTrackerCache {
         outbound_manager: &OutboundManager,
         mode_changes: &RouteChange,
         waits: &mut SourceWaitSet,
-    ) {
+    ) -> OutboundSnapshots {
         outbound_manager.invalidate_stale_provider_caches();
 
         // Register provider and mode watchers before capturing snapshots so
@@ -278,8 +293,8 @@ impl IdleTrackerCache {
         pre_sources.push(mode_changes.clone());
         waits.ensure(pre_sources);
 
-        let registry = outbound_manager.registry_snapshot();
-        let provider_snapshots = outbound_manager.capture_provider_snapshots();
+        let snapshots = outbound_manager.capture_outbound_snapshots();
+        let OutboundSnapshots { registry, providers: provider_snapshots } = &snapshots;
 
         let mut new_protocols: HashMap<usize, OutboundNode> = HashMap::new();
         let mut record_protocol = |node: &OutboundNode| {
@@ -322,7 +337,7 @@ impl IdleTrackerCache {
                 continue;
             };
             let group_id = node.identity();
-            let input_snapshots = group.input_snapshots_from(&provider_snapshots);
+            let input_snapshots = group.input_snapshots_from(provider_snapshots);
 
             let entry = match old_groups.remove(&group_id) {
                 Some(mut prev)
@@ -411,7 +426,7 @@ impl IdleTrackerCache {
             }
         }
 
-        self.registry = registry;
+        self.registry = registry.clone();
         self.protocols = new_protocols;
         self.extra_protocols = extra_protocols;
         self.active_protocols.retain(|id| {
@@ -420,6 +435,7 @@ impl IdleTrackerCache {
         self.groups = groups;
         self.source_to_groups = source_to_groups;
         self.provider_ids = provider_ids;
+        snapshots
     }
 
     fn apply_reachability(&mut self, root_targets: &[String], mode: RunMode) {
@@ -609,13 +625,16 @@ pub(crate) async fn run_reference_tracker(
     let cached_roots =
         CachedRoots::build(&router, dns_resolver.referenced_outbounds());
     let mode_changes = dispatcher.mode_changes();
+    let current_route = || {
+        let mode = dispatcher.get_mode();
+        (cached_roots.for_mode(mode), mode)
+    };
 
     let mut waits = SourceWaitSet::default();
     let mut cache = IdleTrackerCache::default();
-    cache.rebuild_topology(&outbound_manager, &mode_changes, &mut waits);
-
-    let initial_mode = dispatcher.get_mode();
-    cache.apply_reachability(cached_roots.for_mode(initial_mode), initial_mode);
+    cache.rebuild_and_prune_health_states(
+        &outbound_manager, &mode_changes, &mut waits, current_route,
+    );
 
     let mut fallback_tick = interval(MODE_FALLBACK_POLL_INTERVAL);
     fallback_tick.tick().await;
@@ -623,7 +642,7 @@ pub(crate) async fn run_reference_tracker(
 
     loop {
         fired_sources.clear();
-        tokio::select! {
+        let maintenance_tick = tokio::select! {
             _ = cancel.cancelled() => break,
             _ = waits.wait_any(&mut fired_sources) => {
                 // Coalesce burst notifications (e.g. batch healthchecks) before
@@ -637,23 +656,29 @@ pub(crate) async fn run_reference_tracker(
                     }
                 }
                 waits.drain_ready(&mut fired_sources).await;
+                false
             }
             _ = fallback_tick.tick() => {
                 waits.drain_ready(&mut fired_sources).await;
+                true
             }
-        }
+        };
 
         let structure_changed = fired_sources
             .iter()
             .any(|id| cache.is_provider_source(*id));
-        let mode = dispatcher.get_mode();
-        let roots = cached_roots.for_mode(mode);
-
         if structure_changed {
-            cache.rebuild_topology(&outbound_manager, &mode_changes, &mut waits);
-            cache.apply_reachability(roots, mode);
+            cache.rebuild_and_prune_health_states(
+                &outbound_manager, &mode_changes, &mut waits, current_route,
+            );
         } else {
+            let (roots, mode) = current_route();
             cache.handle_incremental_changes(&fired_sources, roots, mode);
+            if maintenance_tick {
+                outbound_manager.prune_health_states(|| {
+                    outbound_manager.capture_outbound_snapshots()
+                });
+            }
         }
     }
 }
@@ -690,6 +715,38 @@ mod tests {
             keep_flag.store(keep, Ordering::SeqCst);
         });
         OutboundNode::protocol(Arc::new(mock))
+    }
+
+    #[tokio::test]
+    async fn topology_rebuild_and_health_prune_share_the_provider_snapshot() {
+        use crate::app::remote_content_manager::providers::proxy_provider::ArcProxyProvider;
+
+        let live = make_tracked_leaf("live", Arc::new(AtomicBool::new(false)));
+        let nodes = Arc::new(vec![live]);
+        let mut provider = MockDummyProxyProvider::new();
+        provider.expect_proxies().once().returning(move || nodes.clone());
+        provider.expect_route_changes().returning(|| None);
+        let provider: ArcProxyProvider = Arc::new(provider);
+
+        let proxy_manager = ProxyManager::new(Arc::new(NoopResolver), None);
+        proxy_manager.report_alive("live", false, None).await;
+        proxy_manager.report_alive("retired", false, None).await;
+        let manager = OutboundManager::new_for_test_with_providers(
+            HashMap::new(),
+            HashMap::from([("provider".to_owned(), provider)]),
+            proxy_manager.clone(),
+        );
+
+        let mut cache = IdleTrackerCache::default();
+        cache.rebuild_and_prune_health_states(
+            &manager,
+            &RouteChange::default(),
+            &mut SourceWaitSet::default(),
+            || (&[], RunMode::Rule),
+        );
+
+        assert!(!proxy_manager.alive("live"));
+        assert!(proxy_manager.alive("retired"));
     }
 
     #[tokio::test]

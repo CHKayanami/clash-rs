@@ -2,7 +2,7 @@ use crate::proxy::RouteChange;
 use std::pin::pin;
 use super::dns::ThreadSafeDNSResolver;
 use crate::{
-    app::net::get_default_outbound_interface,
+    app::{net::get_default_outbound_interface, outbound::OutboundSnapshots},
     common::{
         errors::{IntoIoResultExt as _, new_io_error},
         timed_future::TimedFuture,
@@ -20,14 +20,13 @@ use futures::{FutureExt, StreamExt, stream};
 use http_body_util::Empty;
 use hyper::Request;
 use hyper_util::rt::TokioIo;
-use moka::sync::Cache;
 use parking_lot::{
     Mutex as SyncMutex, MutexGuard as SyncMutexGuard, RwLock as SyncRwLock,
 };
 use serde::Serialize;
 use std::{
     array::from_fn,
-    collections::{HashMap, VecDeque, hash_map::Entry},
+    collections::{HashMap, HashSet, VecDeque, hash_map::Entry},
     hash::{DefaultHasher, Hash, Hasher},
     io,
     sync::{
@@ -45,9 +44,7 @@ use tokio::{
 use tracing::{debug, instrument, trace, warn};
 
 pub const DEFAULT_URL_TEST_CONCURRENCY: usize = 10;
-const MAX_EPHEMERAL_TARGET_STATES: u64 = 256;
-const EPHEMERAL_TARGET_STATE_TTL: Duration = Duration::from_secs(300);
-const TARGET_STATE_LOCK_STRIPES: usize = 64;
+const PROBE_COMMIT_LOCK_STRIPES: usize = 64;
 
 pub mod healthcheck;
 pub mod providers;
@@ -196,6 +193,20 @@ impl ProxyState {
     }
 }
 
+struct NamedProxyState {
+    state: Arc<ProxyState>,
+    touched_epoch: AtomicU64,
+}
+
+impl NamedProxyState {
+    fn touch(&self, epoch: u64) -> Arc<ProxyState> {
+        if self.touched_epoch.load(Ordering::Relaxed) < epoch {
+            self.touched_epoch.fetch_max(epoch, Ordering::Relaxed);
+        }
+        self.state.clone()
+    }
+}
+
 struct TargetProxyState {
     owner: WeakOutboundNode,
     state: Arc<ProxyState>,
@@ -233,10 +244,14 @@ struct FlightBucket {
     active: Vec<u64>,
 }
 
-type ProbeFlightMap = SyncMutex<HashMap<ProbeTargetKey, FlightBucket>>;
+#[derive(Default)]
+struct ProbeFlights {
+    next_generation: u64,
+    buckets: HashMap<ProbeTargetKey, FlightBucket>,
+}
 
 struct ProbeFlightGuard {
-    flights: Arc<ProbeFlightMap>,
+    flights: Arc<SyncMutex<ProbeFlights>>,
     key: ProbeTargetKey,
     generation: u64,
     finished: bool,
@@ -253,8 +268,8 @@ impl ProbeFlightGuard {
             return false;
         }
         self.finished = true;
-        let mut map = self.flights.lock();
-        let Some(bucket) = map.get_mut(&self.key) else {
+        let mut flights = self.flights.lock();
+        let Some(bucket) = flights.buckets.get_mut(&self.key) else {
             return false;
         };
         if let Some(pos) = bucket.active.iter().position(|&g| g == self.generation) {
@@ -265,7 +280,7 @@ impl ProbeFlightGuard {
             bucket.committed_gen = self.generation;
         }
         if bucket.active.is_empty() {
-            map.remove(&self.key);
+            flights.buckets.remove(&self.key);
         }
         is_current
     }
@@ -275,15 +290,15 @@ impl Drop for ProbeFlightGuard {
     fn drop(&mut self) {
         if !self.finished {
             self.finished = true;
-            let mut map = self.flights.lock();
-            if let Some(bucket) = map.get_mut(&self.key) {
+            let mut flights = self.flights.lock();
+            if let Some(bucket) = flights.buckets.get_mut(&self.key) {
                 if let Some(pos) =
                     bucket.active.iter().position(|&g| g == self.generation)
                 {
                     bucket.active.swap_remove(pos);
                 }
                 if bucket.active.is_empty() {
-                    map.remove(&self.key);
+                    flights.buckets.remove(&self.key);
                 }
             }
         }
@@ -303,27 +318,17 @@ impl Drop for AbortTaskOnDrop {
 pub struct ProxyManager {
     /// Aggregated state keyed by proxy display name, retained for API
     /// reporting and name-based manual overrides/tests.
-    proxy_state: Arc<DashMap<String, Arc<ProxyState>>>,
+    proxy_state: Arc<DashMap<Arc<str>, NamedProxyState>>,
+    name_prune_epoch: Arc<AtomicU64>,
     /// Probe URLs referenced by configured healthchecks or routing groups.
-    /// Only configured (or subscribed) targets are retained persistently in
-    /// `target_state`.
+    /// Probes may create target entries only for configured URLs.
     configured_urls: Arc<DashSet<String>>,
     /// Per-instance and per-probe-URL state used by routing groups so distinct
     /// providers with same-named nodes or groups probing different URLs never
     /// cross-contaminate selection decisions.
     target_state: Arc<DashMap<ProbeTargetKey, Arc<TargetProxyState>>>,
-    /// Bounded, expiring state for ad-hoc/manual probe URLs so arbitrary API
-    /// latency checks cannot grow memory unboundedly on long-lived nodes.
-    ephemeral_target_state: Cache<ProbeTargetKey, Arc<TargetProxyState>>,
-    /// Per-key striped locks serializing creation and ephemeral->persistent
-    /// promotion so reads, probe writes, and subscriptions always converge on
-    /// the exact same `TargetProxyState` instance without dropping history.
-    target_state_locks: Arc<[SyncMutex<()>; TARGET_STATE_LOCK_STRIPES]>,
-    /// Key-scoped striped locks serializing `(node_identity, url)` probe result
-    /// commits across both target state and name-aggregated dashboard state,
-    /// preserving commit order even if an ephemeral target entry is evicted and
-    /// recreated between concurrent probe completions.
-    probe_commit_locks: Arc<[SyncMutex<()>; TARGET_STATE_LOCK_STRIPES]>,
+    /// Serializes probe generation checks and state updates for the same key.
+    probe_commit_locks: Arc<[SyncMutex<()>; PROBE_COMMIT_LOCK_STRIPES]>,
     dns_resolver: ThreadSafeDNSResolver,
     /// Runtime-wide concurrency budget shared across all concurrent probe batches.
     probe_semaphore: Arc<Semaphore>,
@@ -331,8 +336,7 @@ pub struct ProxyManager {
     /// probes targeting different URLs or distinct proxy instances never
     /// suppress one another, while stale probes for the same `(node, url)`
     /// cannot overwrite newer committed results.
-    probe_flights: Arc<ProbeFlightMap>,
-    next_probe_gen: Arc<AtomicU64>,
+    probe_flights: Arc<SyncMutex<ProbeFlights>>,
     /// Firewall Mark for url test
     fw_mark: Option<u32>,
 }
@@ -355,42 +359,22 @@ impl ProxyManager {
         fw_mark: Option<u32>,
         max_concurrency: usize,
     ) -> Self {
-        let ephemeral_target_state = Cache::builder()
-            .max_capacity(MAX_EPHEMERAL_TARGET_STATES)
-            .time_to_idle(EPHEMERAL_TARGET_STATE_TTL)
-            .build();
         Self {
             dns_resolver,
             proxy_state: Arc::new(DashMap::new()),
+            name_prune_epoch: Arc::new(AtomicU64::new(0)),
             configured_urls: Arc::new(DashSet::new()),
             target_state: Arc::new(DashMap::new()),
-            ephemeral_target_state,
-            target_state_locks: Arc::new(from_fn(|_| SyncMutex::new(()))),
             probe_commit_locks: Arc::new(from_fn(|_| SyncMutex::new(()))),
             probe_semaphore: Arc::new(Semaphore::new(max_concurrency.max(1))),
-            probe_flights: Arc::new(SyncMutex::new(HashMap::new())),
-            next_probe_gen: Arc::new(AtomicU64::new(0)),
+            probe_flights: Arc::new(SyncMutex::new(ProbeFlights::default())),
             fw_mark,
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_ephemeral_limits(
-        mut self,
-        max_capacity: u64,
-        ttl: Duration,
-    ) -> Self {
-        self.ephemeral_target_state = Cache::builder()
-            .max_capacity(max_capacity)
-            .time_to_idle(ttl)
-            .build();
-        self
-    }
-
     pub(crate) fn register_probe_url(&self, url: &str) {
-        if !url.is_empty() {
-            self.configured_urls.insert(url.to_owned());
-        }
+        // Group options can explicitly select the empty URL as a state key.
+        self.configured_urls.insert(url.to_owned());
     }
 
     /// Handy wrapper of `url_test` that checks multiple proxies with bounded
@@ -499,17 +483,21 @@ impl ProxyManager {
     }
 
     fn begin_probe(&self, node_identity: usize, url: &str) -> ProbeFlightGuard {
-        let generation = self.next_probe_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let key = (node_identity, url.to_owned());
-        {
-            let mut map = self.probe_flights.lock();
-            map.entry(key.clone())
+        let generation = {
+            let mut flights = self.probe_flights.lock();
+            // Assign the generation at registration so a newer probe cannot
+            // finish and remove the bucket before this probe is registered.
+            flights.next_generation += 1;
+            let generation = flights.next_generation;
+            flights.buckets.entry(key.clone())
                 .and_modify(|bucket| bucket.active.push(generation))
                 .or_insert_with(|| FlightBucket {
                     committed_gen: 0,
                     active: vec![generation],
                 });
-        }
+            generation
+        };
         ProbeFlightGuard {
             flights: Arc::clone(&self.probe_flights),
             key,
@@ -518,17 +506,72 @@ impl ProxyManager {
         }
     }
 
-    pub(crate) fn prune_dead_targets(&self) {
-        self.target_state
-            .retain(|_, entry| entry.owner.upgrade().is_some());
-        self.ephemeral_target_state.run_pending_tasks();
+    /// Capture membership without holding any state-map locks. A probe or
+    /// subscription that acquires a name state since capture began can be
+    /// using a newer provider snapshot, so defer removal to the next sweep.
+    pub(crate) fn prune_health_states(&self, capture: impl FnOnce() -> OutboundSnapshots) {
+        let epoch = self.name_prune_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        let retired_names: Vec<_> = {
+            let OutboundSnapshots { registry, providers } = capture();
+            let live_names: HashSet<&str> = registry.keys().map(String::as_str)
+                .chain(providers.values().flat_map(|nodes| {
+                    nodes.iter().map(OutboundNode::name)
+                }))
+                .collect();
+
+            self.proxy_state.iter()
+                .filter(|state| {
+                    state.touched_epoch.load(Ordering::Relaxed) < epoch
+                        && !live_names.contains(state.key().as_ref())
+                })
+                .map(|state| state.key().clone())
+                .collect()
+        };
+        let mut removed_name = false;
+        for name in retired_names {
+            removed_name |= self.proxy_state
+                .remove_if(name.as_ref(), |_, state| {
+                    state.touched_epoch.load(Ordering::Relaxed) < epoch
+                })
+                .is_some();
+        }
+        if removed_name
+            && self.proxy_state.capacity()
+                > self.proxy_state.len().max(32).saturating_mul(2)
+        {
+            self.proxy_state.shrink_to_fit();
+        }
+
+        let mut removed_target = false;
+        self.target_state.retain(|_, entry| {
+            let alive = entry.owner.upgrade().is_some();
+            removed_target |= !alive;
+            alive
+        });
+        if removed_target
+            && self.target_state.capacity()
+                > self.target_state.len().max(32).saturating_mul(2)
+        {
+            self.target_state.shrink_to_fit();
+        }
     }
 
-    fn lock_target_key(&self, key: &ProbeTargetKey) -> SyncMutexGuard<'_, ()> {
-        let mut hasher = DefaultHasher::new();
-        key.hash(&mut hasher);
-        let stripe = (hasher.finish() as usize) % TARGET_STATE_LOCK_STRIPES;
-        self.target_state_locks[stripe].lock()
+    fn name_state(&self, name: &str) -> Option<Arc<ProxyState>> {
+        self.proxy_state.get(name).map(|entry| entry.state.clone())
+    }
+
+    fn get_or_create_name_state(&self, name: &str) -> Arc<ProxyState> {
+        // Stamp the entry while holding its shard guard so it cannot be
+        // removed between this acquisition and the epoch update.
+        if let Some(entry) = self.proxy_state.get(name) {
+            return entry.touch(self.name_prune_epoch.load(Ordering::SeqCst));
+        }
+        let entry = self.proxy_state.entry(Arc::from(name))
+            .or_insert_with(|| NamedProxyState {
+                state: Arc::new(ProxyState::new()),
+                touched_epoch: AtomicU64::new(0),
+            });
+        entry.touch(self.name_prune_epoch.load(Ordering::SeqCst))
     }
 
     fn lock_probe_commit(
@@ -539,7 +582,7 @@ impl ProxyManager {
         let mut hasher = DefaultHasher::new();
         node_identity.hash(&mut hasher);
         url.hash(&mut hasher);
-        let stripe = (hasher.finish() as usize) % TARGET_STATE_LOCK_STRIPES;
+        let stripe = (hasher.finish() as usize) % PROBE_COMMIT_LOCK_STRIPES;
         self.probe_commit_locks[stripe].lock()
     }
 
@@ -548,75 +591,43 @@ impl ProxyManager {
         node: &OutboundNode,
         url: &str,
     ) -> Option<Arc<TargetProxyState>> {
-        let key = (node.identity(), url.to_owned());
-        if let Some(entry) = self.target_state.get(&key) {
-            return Some(entry.value().clone());
-        }
-        if let Some(entry) = self.ephemeral_target_state.get(&key) {
-            return Some(entry);
-        }
-        // Promotion always inserts into `target_state` before invalidating
-        // `ephemeral_target_state`, so a single re-check closes the handoff
-        // gap for lock-free readers.
         self.target_state
-            .get(&key)
+            .get(&(node.identity(), url.to_owned()))
             .map(|entry| entry.value().clone())
     }
 
-    fn get_or_create_target_state(
+    fn get_or_insert_target_state(
         &self,
         node: &OutboundNode,
-        url: &str,
-        pin: bool,
+        key: ProbeTargetKey,
     ) -> Arc<TargetProxyState> {
-        let key = (node.identity(), url.to_owned());
-        if let Some(entry) = self.target_state.get(&key) {
-            return entry.value().clone();
-        }
-        // Fast path for already-present ad-hoc entries: safe even under
-        // concurrent promotion because promotion moves the same `Arc` into
-        // `target_state` before invalidating the ephemeral entry.
-        if !pin
-            && !self.configured_urls.contains(url)
-            && let Some(entry) = self.ephemeral_target_state.get(&key)
-        {
-            return entry;
-        }
-
-        let _guard = self.lock_target_key(&key);
-        if let Some(entry) = self.target_state.get(&key) {
-            return entry.value().clone();
-        }
-
-        if pin || self.configured_urls.contains(url) {
-            let entry = self.ephemeral_target_state.get(&key).unwrap_or_else(|| {
-                Arc::new(TargetProxyState {
-                    owner: node.downgrade(),
-                    state: Arc::new(ProxyState::new()),
-                })
-            });
-            // Publish into `target_state` BEFORE removing from the ephemeral
-            // cache so concurrent readers and writers always observe the same
-            // `TargetProxyState` without losing prior samples.
-            self.target_state.insert(key.clone(), entry.clone());
-            self.ephemeral_target_state.invalidate(&key);
-            entry
-        } else {
-            self.ephemeral_target_state.get_with(key, || {
+        self.target_state
+            .entry(key)
+            .or_insert_with(|| {
                 Arc::new(TargetProxyState {
                     owner: node.downgrade(),
                     state: Arc::new(ProxyState::new()),
                 })
             })
-        }
+            .value()
+            .clone()
     }
 
-    /// Returns a direct health handle for `(node, url)`.
-    ///
-    /// When `url` is `Some`, this pins the entry in `target_state` so cached
-    /// group handles cannot be silently evicted from the ephemeral cache.
-    /// Callers must only pass configured group/provider probe URLs, never
-    /// ad-hoc user-supplied URLs.
+    fn target_state_for_probe(
+        &self,
+        node: &OutboundNode,
+        url: &str,
+    ) -> Option<Arc<TargetProxyState>> {
+        let key = (node.identity(), url.to_owned());
+        if let Some(entry) = self.target_state.get(&key) {
+            return Some(entry.value().clone());
+        }
+        self.configured_urls
+            .contains(url)
+            .then(|| self.get_or_insert_target_state(node, key))
+    }
+
+    /// Returns a direct health handle for a configured group/provider URL.
     pub(crate) fn health_handle_for(
         &self,
         node: &OutboundNode,
@@ -624,20 +635,10 @@ impl ProxyManager {
     ) -> ProxyHealthHandle {
         let state = match url {
             Some(url) => self
-                .get_or_create_target_state(node, url, true)
+                .get_or_insert_target_state(node, (node.identity(), url.to_owned()))
                 .state
                 .clone(),
-            None => self
-                .proxy_state
-                .get(node.name())
-                .map(|entry| entry.value().clone())
-                .unwrap_or_else(|| {
-                    self.proxy_state
-                        .entry(node.name().to_owned())
-                        .or_insert_with(|| Arc::new(ProxyState::new()))
-                        .value()
-                        .clone()
-                }),
+            None => self.get_or_create_name_state(node.name()),
         };
         ProxyHealthHandle { state }
     }
@@ -661,13 +662,10 @@ impl ProxyManager {
         (alive_changed, delay_changed)
     }
 
-    fn apply_state_update(
+    fn notify_state_update(
         state: &ProxyState,
-        alive: bool,
-        history: Option<DelayHistory>,
+        (alive_changed, delay_changed): (bool, bool),
     ) {
-        let (alive_changed, delay_changed) =
-            Self::update_proxy_state_locked(state, alive, history);
         if alive_changed || delay_changed {
             state.bump_dependents();
         }
@@ -704,8 +702,7 @@ impl ProxyManager {
     }
 
     pub(crate) fn route_changes(&self, name: &str, delay: bool) -> RouteChange {
-        let state = self.proxy_state.entry(name.to_owned())
-            .or_insert_with(|| Arc::new(ProxyState::new()));
+        let state = self.get_or_create_name_state(name);
         if delay { state.delay_changes.clone() } else { state.alive_changes.clone() }
     }
 
@@ -718,7 +715,7 @@ impl ProxyManager {
         let Some(url) = url else {
             return self.route_changes(node.name(), delay);
         };
-        let entry = self.get_or_create_target_state(node, url, true);
+        let entry = self.get_or_insert_target_state(node, (node.identity(), url.to_owned()));
         if delay {
             entry.state.delay_changes.clone()
         } else {
@@ -727,8 +724,7 @@ impl ProxyManager {
     }
 
     pub fn alive(&self, name: &str) -> bool {
-        self.proxy_state
-            .get(name)
+        self.name_state(name)
             .map(|x| x.alive.load(Ordering::Relaxed))
             .unwrap_or(true) // if not found, assume it's alive
     }
@@ -746,8 +742,7 @@ impl ProxyManager {
         &self,
         name: &str,
     ) -> (bool, Option<Duration>) {
-        self.proxy_state
-            .get(name)
+        self.name_state(name)
             .map_or((true, None), |state| Self::read_alive_and_last_delay(&state))
     }
 
@@ -771,11 +766,9 @@ impl ProxyManager {
         alive: bool,
         history: Option<DelayHistory>,
     ) {
-        let entry = self
-            .proxy_state
-            .entry(name.to_owned())
-            .or_insert_with(|| Arc::new(ProxyState::new()));
-        Self::apply_state_update(entry.value(), alive, history);
+        let state = self.get_or_create_name_state(name);
+        let changes = Self::update_proxy_state_locked(&state, alive, history);
+        Self::notify_state_update(&state, changes);
     }
 
     async fn report_probe_result(
@@ -786,72 +779,29 @@ impl ProxyManager {
         alive: bool,
         history: Option<DelayHistory>,
     ) {
-        // Serialize commits by `(node_identity, url)` key so target state and
-        // name-aggregated dashboard state always commit in the same generation
-        // order, even if an ephemeral target cache entry is evicted and
-        // recreated between concurrent probe completions.
-        let (
-            target_entry,
-            name_entry,
-            target_alive_changed,
-            target_delay_changed,
-            name_alive_changed,
-            name_delay_changed,
-        ) = {
+        let (target_update, name_state, name_changes) = {
             let _commit_guard = self.lock_probe_commit(node.identity(), url);
             if let Some(guard) = flight.as_mut()
                 && !guard.finish_and_check_current()
             {
                 return;
             }
-            let target_entry = self.get_or_create_target_state(node, url, false);
-            let name_entry = self
-                .proxy_state
-                .get(node.name())
-                .map(|entry| entry.value().clone())
-                .unwrap_or_else(|| {
-                    self.proxy_state
-                        .entry(node.name().to_owned())
-                        .or_insert_with(|| Arc::new(ProxyState::new()))
-                        .value()
-                        .clone()
-                });
-            let (target_alive_changed, target_delay_changed) =
-                Self::update_proxy_state_locked(
-                    &target_entry.state,
-                    alive,
-                    history.clone(),
+            let name_state = self.get_or_create_name_state(node.name());
+            let target_update = self.target_state_for_probe(node, url).map(|entry| {
+                let changes = Self::update_proxy_state_locked(
+                    &entry.state, alive, history.clone(),
                 );
-            let (name_alive_changed, name_delay_changed) =
-                Self::update_proxy_state_locked(&name_entry, alive, history);
-            (
-                target_entry,
-                name_entry,
-                target_alive_changed,
-                target_delay_changed,
-                name_alive_changed,
-                name_delay_changed,
-            )
+                (entry, changes)
+            });
+            let name_changes =
+                Self::update_proxy_state_locked(&name_state, alive, history);
+            (target_update, name_state, name_changes)
         };
 
-        if target_alive_changed || target_delay_changed {
-            target_entry.state.bump_dependents();
+        if let Some((entry, changes)) = target_update {
+            Self::notify_state_update(&entry.state, changes);
         }
-        if name_alive_changed || name_delay_changed {
-            name_entry.bump_dependents();
-        }
-        if target_alive_changed {
-            target_entry.state.alive_changes.notify();
-        }
-        if target_alive_changed || target_delay_changed {
-            target_entry.state.delay_changes.notify();
-        }
-        if name_alive_changed {
-            name_entry.alive_changes.notify();
-        }
-        if name_alive_changed || name_delay_changed {
-            name_entry.delay_changes.notify();
-        }
+        Self::notify_state_update(&name_state, name_changes);
     }
 
     #[cfg(test)]
@@ -873,8 +823,7 @@ impl ProxyManager {
     }
 
     pub async fn delay_history(&self, name: &str) -> Vec<DelayHistory> {
-        self.proxy_state
-            .get(name)
+        self.name_state(name)
             .map(|x| x.delay_history.read().clone().into())
             .unwrap_or_default()
     }
@@ -886,7 +835,7 @@ impl ProxyManager {
 
     /// Packet loss fraction and average RTT in milliseconds from one snapshot.
     pub fn delay_metrics(&self, name: &str) -> Option<(f64, f64)> {
-        let state = self.proxy_state.get(name)?;
+        let state = self.name_state(name)?;
         Self::read_delay_metrics(&state)
     }
 
@@ -1708,16 +1657,19 @@ impl ProxyManager {
 
 #[cfg(test)]
 mod tests {
-    use crate::proxy::{OutboundNode, AnyStream};
+    use super::{DelayHistory, OutboundSnapshots, ProxyManager};
+    use crate::proxy::{OutboundNode, AnyStream, utils::test_utils::noop::NoopResolver};
     use crate::{
         app::{dns::MockClashResolver, remote_content_manager},
         config::internal::proxy::PROXY_DIRECT,
         proxy::{ProxyStream, direct, mocks::MockDummyOutboundHandler},
         tests::initialize,
     };
+    use chrono::Utc;
+    use dashmap::DashMap;
     use futures::TryFutureExt;
     use httpmock::{Method::GET, MockServer};
-    use std::{net::Ipv4Addr, sync::Arc, time::Duration};
+    use std::{collections::HashMap, net::Ipv4Addr, sync::Arc, time::Duration};
 
     #[tokio::test]
     async fn test_proxy_manager_alive() {
@@ -2224,6 +2176,7 @@ mod tests {
         }
         let node = OutboundNode::protocol(Arc::new(mock));
         let url = "http://example.com/generate_204";
+        manager.register_probe_url(url);
 
         let mgr1 = manager.clone();
         let node1 = node.clone();
@@ -2273,231 +2226,155 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn adhoc_probe_urls_are_bounded_and_expire_without_evicting_configured_targets() {
-        use crate::proxy::utils::test_utils::noop::NoopResolver;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
-
-        let manager = remote_content_manager::ProxyManager::new(
-            Arc::new(NoopResolver),
-            None,
-        )
-        .with_ephemeral_limits(4, Duration::from_millis(80));
-
+    async fn adhoc_probes_only_update_the_name_state() {
+        let manager = ProxyManager::new(Arc::new(NoopResolver), None);
         let mut mock = MockDummyOutboundHandler::new();
-        mock.expect_name().return_const("long-lived".to_owned());
-        mock.expect_connect_stream().returning(|sess, _| {
-            if sess.destination.host().starts_with("fail-") {
-                return Err(std::io::Error::other("simulated probe failure"));
-            }
-            let (client, mut server) = duplex(1024);
-            tokio::spawn(async move {
-                let mut buf = [0u8; 512];
-                let _ = server.read(&mut buf).await;
-                let _ = server
-                    .write_all(
-                        b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    )
-                    .await;
-                let _ = server.shutdown().await;
-            });
-            Ok(AnyStream::new(client))
-        });
+        mock.expect_name().return_const("adhoc-node".to_owned());
         let node = OutboundNode::protocol(Arc::new(mock));
-
         let configured_url = "http://configured.example/generate_204";
         manager.register_probe_url(configured_url);
-        manager
-            .url_test(node.clone(), configured_url, Some(Duration::from_secs(2)))
-            .await
-            .unwrap();
-        assert_eq!(manager.target_state.len(), 1);
 
-        // Flood 20 distinct ad-hoc URLs (both succeeding and failing).
-        for i in 0..20 {
-            let url = if i % 2 == 0 {
-                format!("http://adhoc-{i}.example/generate_204")
-            } else {
-                format!("http://fail-{i}.example/generate_204")
-            };
-            let _ = manager
-                .url_test(node.clone(), &url, Some(Duration::from_secs(2)))
-                .await;
+        manager.report_probe_result(&node, configured_url, None, true, None).await;
+        for i in 0..300 {
+            let url = format!("http://adhoc.example/generate_204?probe={i}");
+            manager.report_probe_result(&node, &url, None, false, Some(DelayHistory {
+                time: Utc::now(),
+                delay: Duration::ZERO,
+            })).await;
+            assert!(manager.get_target_state(&node, &url).is_none());
         }
-        manager.prune_dead_targets();
 
-        assert_eq!(
-            manager.target_state.len(),
-            1,
-            "ad-hoc request URLs must not accumulate in persistent target_state"
-        );
-        assert!(
-            manager.ephemeral_target_state.entry_count() <= 4,
-            "ephemeral ad-hoc URL cache must remain bounded by max_capacity, got {}",
-            manager.ephemeral_target_state.entry_count()
-        );
-        let (alive, delay) =
-            manager.alive_and_last_delay_for(&node, Some(configured_url));
-        assert!(alive);
-        assert!(delay.is_some());
-
-        // After TTL elapses, ad-hoc URL entries expire while configured target remains.
-        tokio::time::sleep(Duration::from_millis(120)).await;
-        manager.prune_dead_targets();
-        assert_eq!(
-            manager.ephemeral_target_state.entry_count(),
-            0,
-            "expired ad-hoc URL entries must be reclaimed"
-        );
+        assert!(!manager.alive(node.name()));
+        assert_eq!(manager.delay_history(node.name()).await.len(), 10);
         assert_eq!(manager.target_state.len(), 1);
-        let (alive, delay) =
-            manager.alive_and_last_delay_for(&node, Some(configured_url));
-        assert!(alive);
-        assert!(delay.is_some());
+        assert!(manager.alive_for(&node, Some(configured_url)));
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn concurrent_promotion_and_probing_share_single_state_without_losing_history() {
-        use super::DelayHistory;
-        use crate::proxy::utils::test_utils::noop::NoopResolver;
-        use chrono::Utc;
-        use tokio::sync::Barrier;
-
-        let manager = remote_content_manager::ProxyManager::new(
-            Arc::new(NoopResolver),
-            None,
-        );
+    #[tokio::test]
+    async fn explicitly_configured_empty_url_records_the_failed_probe() {
+        let manager = ProxyManager::new(Arc::new(NoopResolver), None);
         let mut mock = MockDummyOutboundHandler::new();
-        mock.expect_name().return_const("promote-race".to_owned());
+        mock.expect_name().return_const("empty-url-node".to_owned());
         let node = OutboundNode::protocol(Arc::new(mock));
+        manager.register_probe_url("");
 
-        for iter in 0..32 {
-            let url = format!("http://promote-{iter}.example/generate_204");
-            let initial_delay = Duration::from_millis(42);
-            // Seed an ephemeral entry with a known sample (alive=false, 42ms)
-            // so any accidental replacement with an empty ProxyState (alive=true,
-            // delay=None) is immediately detected.
-            manager
-                .report_probe_result(
-                    &node,
-                    &url,
-                    None,
-                    false,
-                    Some(DelayHistory {
-                        time: Utc::now(),
-                        delay: initial_delay,
-                    }),
-                )
-                .await;
-            assert!(
-                manager
-                    .target_state
-                    .get(&(node.identity(), url.clone()))
-                    .is_none()
-            );
+        assert!(manager.url_test(node.clone(), "", None).await.is_err());
+        assert!(!manager.alive_for(&node, Some("")));
+    }
 
-            let barrier = Arc::new(Barrier::new(16));
-            let mut promoters = Vec::new();
-            let mut writers = Vec::new();
-            let mut readers = Vec::new();
+    #[tokio::test]
+    async fn probes_update_a_subscribed_target_without_registering_its_url() {
+        let manager = ProxyManager::new(Arc::new(NoopResolver), None);
+        let mut mock = MockDummyOutboundHandler::new();
+        mock.expect_name().return_const("subscribed-node".to_owned());
+        let node = OutboundNode::protocol(Arc::new(mock));
+        let url = "http://subscribed.example/generate_204";
+        let handle = manager.health_handle_for(&node, Some(url));
+        let changes = handle.route_changes(false);
+        let delay = Duration::from_millis(42);
 
-            for _ in 0..8 {
-                let manager = manager.clone();
-                let node = node.clone();
-                let url = url.clone();
-                let barrier = barrier.clone();
-                promoters.push(tokio::spawn(async move {
-                    barrier.wait().await;
-                    manager
-                        .route_changes_for(&node, Some(&url), true)
-                        .identity()
-                }));
-            }
+        manager.report_probe_result(&node, url, None, false, Some(DelayHistory {
+            time: Utc::now(),
+            delay,
+        })).await;
 
-            for _ in 0..4 {
-                let manager = manager.clone();
-                let node = node.clone();
-                let url = url.clone();
-                let barrier = barrier.clone();
-                writers.push(tokio::spawn(async move {
-                    barrier.wait().await;
-                    let entry = manager.get_or_create_target_state(&node, &url, false);
-                    Arc::as_ptr(&entry) as usize
-                }));
-            }
+        assert_eq!(handle.alive_and_last_delay(), (false, Some(delay)));
+        assert_eq!(
+            manager.route_changes_for(&node, Some(url), false).identity(),
+            changes.identity(),
+        );
+        assert!(!manager.configured_urls.contains(url));
+    }
 
-            for _ in 0..4 {
-                let manager = manager.clone();
-                let node = node.clone();
-                let url = url.clone();
-                let barrier = barrier.clone();
-                readers.push(tokio::spawn(async move {
-                    barrier.wait().await;
-                    manager.alive_and_last_delay_for(&node, Some(&url))
-                }));
-            }
-
-            let mut change_ids = Vec::with_capacity(8);
-            for task in promoters {
-                change_ids.push(task.await.unwrap());
-            }
-            let first_change_id = change_ids[0];
-            assert!(
-                change_ids.iter().all(|&id| id == first_change_id),
-                "all concurrent promotions must return the same RouteChange object"
-            );
-
-            let persistent_entry = manager
-                .target_state
-                .get(&(node.identity(), url.clone()))
-                .expect("promoted target must exist in persistent target_state")
-                .value()
-                .clone();
-            let persistent_ptr = Arc::as_ptr(&persistent_entry) as usize;
-            assert_eq!(
-                persistent_entry.state.delay_changes.identity(),
-                first_change_id
-            );
-
-            for task in writers {
-                assert_eq!(
-                    task.await.unwrap(),
-                    persistent_ptr,
-                    "concurrent probe writes must share the exact same TargetProxyState"
-                );
-            }
-
-            for task in readers {
-                assert_eq!(
-                    task.await.unwrap(),
-                    (false, Some(initial_delay)),
-                    "concurrent readers must never observe a missing or reset state during promotion"
-                );
-            }
-
-            assert_eq!(
-                manager.alive_and_last_delay_for(&node, Some(&url)),
-                (false, Some(initial_delay)),
-                "promoted persistent state must preserve pre-existing alive status and delay history"
-            );
-            assert!(
-                manager
-                    .ephemeral_target_state
-                    .get(&(node.identity(), url))
-                    .is_none(),
-                "ephemeral entry must be invalidated after promotion"
-            );
+    fn health_state_snapshots(nodes: Vec<OutboundNode>) -> OutboundSnapshots {
+        OutboundSnapshots {
+            registry: Arc::new(HashMap::new()),
+            providers: HashMap::from([(0, Arc::new(nodes))]),
         }
+    }
 
-        // Verify warm ephemeral hits bypass the striped lock completely:
-        // holding the stripe mutex on the same thread would deadlock if the
-        // non-pinned fast path attempted to acquire it.
-        let warm_url = "http://warm-ephemeral.example/generate_204";
-        let initial = manager.get_or_create_target_state(&node, warm_url, false);
-        let stripe_guard =
-            manager.lock_target_key(&(node.identity(), warm_url.to_owned()));
-        let fast_hit = manager.get_or_create_target_state(&node, warm_url, false);
-        drop(stripe_guard);
-        assert!(Arc::ptr_eq(&initial, &fast_hit));
+    #[test]
+    fn health_state_pruning_keeps_capacity_when_nothing_is_removed() {
+        let mut manager = ProxyManager::new(Arc::new(NoopResolver), None);
+        manager.proxy_state = Arc::new(DashMap::with_capacity(256));
+        manager.target_state = Arc::new(DashMap::with_capacity(256));
+        let name_capacity = manager.proxy_state.capacity();
+        let target_capacity = manager.target_state.capacity();
+        assert!(name_capacity > 64 && target_capacity > 64);
+
+        manager.prune_health_states(|| health_state_snapshots(Vec::new()));
+
+        assert_eq!(manager.proxy_state.capacity(), name_capacity);
+        assert_eq!(manager.target_state.capacity(), target_capacity);
+    }
+
+    #[tokio::test]
+    async fn health_state_pruning_preserves_live_names_and_removes_retired_nodes() {
+        let manager = ProxyManager::new(Arc::new(NoopResolver), None);
+        let make_node = |name: String| {
+            let mut mock = MockDummyOutboundHandler::new();
+            mock.expect_name().return_const(name);
+            OutboundNode::protocol(Arc::new(mock))
+        };
+        let current = make_node("shared-name".to_owned());
+        let previous = make_node(current.name().to_owned());
+        let url = "http://configured.example/generate_204";
+        manager.register_probe_url(url);
+
+        let changes = manager.route_changes_for(&previous, None, false);
+        manager.report_probe_result(&previous, url, None, false, None).await;
+        drop(previous);
+        for i in 0..200 {
+            let retired = make_node(format!("retired-{i}"));
+            manager.report_probe_result(&retired, url, None, true, None).await;
+        }
+        assert!(manager.target_state.capacity() > 64);
+        manager.prune_health_states(|| health_state_snapshots(vec![current.clone()]));
+        assert!(manager.target_state.is_empty());
+        assert!(manager.target_state.capacity() <= 64);
+        assert_eq!(manager.proxy_state.len(), 1);
+        assert!(manager.proxy_state.capacity() <= 64);
+        assert!(!manager.alive(current.name()));
+        assert_eq!(
+            manager.route_changes_for(&current, None, false).identity(),
+            changes.identity(),
+        );
+
+        let late_probe = current.clone();
+        drop(current);
+        manager.prune_health_states(|| health_state_snapshots(Vec::new()));
+        manager.report_probe_result(&late_probe, url, None, false, None).await;
+        drop(late_probe);
+        manager.prune_health_states(|| health_state_snapshots(Vec::new()));
+        assert!(manager.proxy_state.is_empty());
+        assert!(manager.target_state.is_empty());
+    }
+
+    #[test]
+    fn prune_health_states_preserves_a_subscription_acquired_during_snapshot_capture() {
+        let manager = ProxyManager::new(Arc::new(NoopResolver), None);
+        let mut mock = MockDummyOutboundHandler::new();
+        mock.expect_name().return_const("returning-node".to_owned());
+        let node = OutboundNode::protocol(Arc::new(mock));
+        let changes = manager.route_changes_for(&node, None, false);
+
+        manager.prune_health_states(|| {
+            // The provider snapshot may omit a node just acquired by a group.
+            assert!(manager.alive(node.name()));
+            assert_eq!(
+                manager.route_changes_for(&node, None, false).identity(),
+                changes.identity(),
+            );
+            health_state_snapshots(Vec::new())
+        });
+        assert_eq!(manager.proxy_state.len(), 1);
+        assert_eq!(
+            manager.route_changes_for(&node, None, false).identity(),
+            changes.identity(),
+        );
+
+        manager.prune_health_states(|| health_state_snapshots(Vec::new()));
+        assert!(manager.proxy_state.is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2575,28 +2452,25 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn ephemeral_eviction_between_concurrent_commits_preserves_dashboard_order() {
+    async fn concurrent_adhoc_probes_preserve_dashboard_order() {
         use super::DelayHistory;
         use crate::proxy::utils::test_utils::noop::NoopResolver;
         use chrono::Utc;
         use tokio::sync::Barrier;
 
-        // Capacity 1 forces frequent eviction & recreation of ephemeral entries.
         let manager = remote_content_manager::ProxyManager::new(
             Arc::new(NoopResolver),
             None,
-        )
-        .with_ephemeral_limits(1, Duration::from_secs(60));
+        );
         let mut mock = MockDummyOutboundHandler::new();
-        mock.expect_name().return_const("evict-order-node".to_owned());
+        mock.expect_name().return_const("adhoc-order-node".to_owned());
         let node = OutboundNode::protocol(Arc::new(mock));
 
         for iter in 0..32 {
             let url = format!("http://adhoc-order-{iter}.example/generate_204");
-            let other_url = format!("http://adhoc-evict-{iter}.example/generate_204");
             let older_flight = manager.begin_probe(node.identity(), &url);
             let newer_flight = manager.begin_probe(node.identity(), &url);
-            let barrier = Arc::new(Barrier::new(3));
+            let barrier = Arc::new(Barrier::new(2));
 
             let m1 = manager.clone();
             let n1 = node.clone();
@@ -2636,23 +2510,13 @@ mod tests {
                 .await;
             });
 
-            let m3 = manager.clone();
-            let n3 = node.clone();
-            let b3 = barrier.clone();
-            let evictor = tokio::spawn(async move {
-                b3.wait().await;
-                let _ = m3.get_or_create_target_state(&n3, &other_url, false);
-                m3.ephemeral_target_state.run_pending_tasks();
-            });
-
             t1.await.unwrap();
             t2.await.unwrap();
-            evictor.await.unwrap();
 
             assert_eq!(
                 manager.alive_and_last_delay(node.name()),
                 (true, Some(Duration::from_millis(15))),
-                "evicting and recreating ephemeral target state must not let older probe overwrite dashboard state"
+                "an older ad-hoc probe must not overwrite the newer dashboard state"
             );
         }
     }
