@@ -333,6 +333,8 @@ pub trait OutboundHandler: Sync + Send + Unpin + DialWithConnector + Debug {
 
 }
 pub use outbound::{OutboundNode, WeakOutboundNode};
+#[cfg(all(target_os = "linux", feature = "ebpf"))]
+pub(crate) use outbound::PreparedOutbound;
 
 pub trait DialWithConnector {
     fn dialer_dependency(&self) -> Option<OutboundNode> { None }

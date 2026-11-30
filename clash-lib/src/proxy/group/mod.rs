@@ -32,13 +32,11 @@ pub trait GroupHandler: Send + Sync + Unpin + Debug {
         &self,
         sess: &Session,
         excluded: &HashSet<String>,
-    ) -> impl Future<Output = io::Result<Option<OutboundNode>>> + Send;
+    ) -> io::Result<Option<OutboundNode>>;
 
     fn route_changes(&self, sources: &mut Vec<RouteChange>) { let _ = sources; }
 
-    fn attempts(&self, _sess: &Session) -> impl Future<Output = u32> + Send {
-        async { 1 }
-    }
+    fn attempts(&self, _sess: &Session) -> u32 { 1 }
 
     fn retry_delay(&self, _attempt: u32) -> Duration {
         Duration::ZERO
@@ -46,9 +44,7 @@ pub trait GroupHandler: Send + Sync + Unpin + Debug {
 
     fn record_result(
         &self, _sess: &Session, _proxy: &str, _elapsed: Duration, _success: bool,
-    ) -> impl Future<Output = ()> + Send {
-        async {}
-    }
+    ) {}
 }
 
 /// API inspection is independent of the connection execution contract.

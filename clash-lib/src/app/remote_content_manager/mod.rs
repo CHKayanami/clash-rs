@@ -26,6 +26,7 @@ use parking_lot::{
 use serde::Serialize;
 use std::{
     array::from_fn,
+    borrow::Borrow,
     collections::{HashMap, HashSet, VecDeque, hash_map::Entry},
     hash::{DefaultHasher, Hash, Hasher},
     io,
@@ -238,6 +239,38 @@ impl ProxyHealthHandle {
 }
 
 type ProbeTargetKey = (usize, String);
+
+// DashMap uses Borrow for lookups. Hash the borrowed tuple just like the
+// stored (node identity, URL) key, without allocating an owned URL.
+trait ProbeTarget {
+    fn parts(&self) -> (usize, &str);
+}
+
+impl<T: AsRef<str>> ProbeTarget for (usize, T) {
+    fn parts(&self) -> (usize, &str) {
+        (self.0, self.1.as_ref())
+    }
+}
+
+impl Hash for dyn ProbeTarget + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.parts().hash(state);
+    }
+}
+
+impl PartialEq for dyn ProbeTarget + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+
+impl Eq for dyn ProbeTarget + '_ {}
+
+impl<'a> Borrow<dyn ProbeTarget + 'a> for ProbeTargetKey {
+    fn borrow(&self) -> &(dyn ProbeTarget + 'a) {
+        self
+    }
+}
 
 struct FlightBucket {
     committed_gen: u64,
@@ -591,8 +624,9 @@ impl ProxyManager {
         node: &OutboundNode,
         url: &str,
     ) -> Option<Arc<TargetProxyState>> {
+        let key = (node.identity(), url);
         self.target_state
-            .get(&(node.identity(), url.to_owned()))
+            .get(&key as &dyn ProbeTarget)
             .map(|entry| entry.value().clone())
     }
 
@@ -618,13 +652,12 @@ impl ProxyManager {
         node: &OutboundNode,
         url: &str,
     ) -> Option<Arc<TargetProxyState>> {
-        let key = (node.identity(), url.to_owned());
-        if let Some(entry) = self.target_state.get(&key) {
-            return Some(entry.value().clone());
+        if let Some(entry) = self.get_target_state(node, url) {
+            return Some(entry);
         }
         self.configured_urls
             .contains(url)
-            .then(|| self.get_or_insert_target_state(node, key))
+            .then(|| self.get_or_insert_target_state(node, (node.identity(), url.to_owned())))
     }
 
     /// Returns a direct health handle for a configured group/provider URL.
@@ -687,8 +720,7 @@ impl ProxyManager {
         (alive, delay)
     }
 
-    fn read_delay_metrics(state: &ProxyState) -> Option<(f64, f64)> {
-        let history = state.delay_history.read();
+    fn delay_metrics_from(history: &VecDeque<DelayHistory>) -> Option<(f64, f64)> {
         if history.is_empty() {
             return None;
         }
@@ -744,20 +776,6 @@ impl ProxyManager {
     ) -> (bool, Option<Duration>) {
         self.name_state(name)
             .map_or((true, None), |state| Self::read_alive_and_last_delay(&state))
-    }
-
-    pub(crate) fn alive_and_last_delay_for(
-        &self,
-        node: &OutboundNode,
-        url: Option<&str>,
-    ) -> (bool, Option<Duration>) {
-        let Some(url) = url else {
-            return self.alive_and_last_delay(node.name());
-        };
-        self.get_target_state(node, url)
-            .map_or((true, None), |entry| {
-                Self::read_alive_and_last_delay(&entry.state)
-            })
     }
 
     pub async fn report_alive(
@@ -822,6 +840,15 @@ impl ProxyManager {
         .await;
     }
 
+    #[cfg(feature = "allocation-tests")]
+    pub(crate) async fn report_probe_delay(
+        &self, node: &OutboundNode, url: &str, delay: Duration,
+    ) {
+        self.report_probe_result(
+            node, url, None, true, Some(DelayHistory { time: Utc::now(), delay }),
+        ).await;
+    }
+
     pub async fn delay_history(&self, name: &str) -> Vec<DelayHistory> {
         self.name_state(name)
             .map(|x| x.delay_history.read().clone().into())
@@ -836,24 +863,35 @@ impl ProxyManager {
     /// Packet loss fraction and average RTT in milliseconds from one snapshot.
     pub fn delay_metrics(&self, name: &str) -> Option<(f64, f64)> {
         let state = self.name_state(name)?;
-        Self::read_delay_metrics(&state)
+        let history = state.delay_history.read();
+        Self::delay_metrics_from(&history)
     }
 
-    pub(crate) fn delay_metrics_for(
+    /// Alive status, last delay, and (packet loss fraction, average RTT in ms)
+    /// from a single health-state read.
+    pub(crate) fn health_metrics_for(
         &self,
         node: &OutboundNode,
         url: Option<&str>,
-    ) -> Option<(f64, f64)> {
-        let Some(url) = url else {
-            return self.delay_metrics(node.name());
+    ) -> (bool, Option<Duration>, Option<(f64, f64)>) {
+        let read_metrics = |state: &ProxyState| {
+            let history = state.delay_history.read();
+            (
+                state.alive.load(Ordering::Relaxed),
+                history.back().map(|sample| sample.delay),
+                Self::delay_metrics_from(&history),
+            )
         };
-        let entry = self.get_target_state(node, url)?;
-        Self::read_delay_metrics(&entry.state)
+        match url {
+            Some(url) => self.get_target_state(node, url)
+                .map(|entry| read_metrics(&entry.state)),
+            None => self.name_state(node.name()).as_deref().map(read_metrics),
+        }.unwrap_or((true, None, None))
     }
 
     /// This method analyzes traffic characteristics using multiple detection
     /// algorithms and applies confidence boosting based on session context.
-    pub async fn analyze_traffic_pattern(
+    pub fn analyze_traffic_pattern(
         &self,
         stats: &TrafficStats,
         sess: &Session,
@@ -1530,13 +1568,13 @@ impl ProxyManager {
     }
 
     /// Based on session characteristics and traffic statistics.
-    pub async fn get_site_tuning(
+    pub fn get_site_tuning(
         &self, sess: &Session, traffic_stats: Option<&TrafficStats>,
     ) -> SiteTuning {
 
         // Attempt intelligent pattern detection if traffic statistics are available
         if let Some(stats) = traffic_stats {
-            let pattern = self.analyze_traffic_pattern(stats, sess).await;
+            let pattern = self.analyze_traffic_pattern(stats, sess);
 
             // Only use pattern-specific tuning if confidence is high enough
             if pattern.confidence > 0.6 {
@@ -2216,7 +2254,7 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert!(results[0].is_ok());
 
-        let (alive, delay) = manager.alive_and_last_delay_for(&node, Some(url));
+        let (alive, delay, _) = manager.health_metrics_for(&node, Some(url));
         assert!(alive);
         assert!(
             delay.is_some(),
@@ -2440,10 +2478,8 @@ mod tests {
 
             // Regardless of thread scheduling, target state and dashboard
             // name-aggregated state must both reflect the newer probe result.
-            assert_eq!(
-                manager.alive_and_last_delay_for(&node, Some(url)),
-                (true, Some(Duration::from_millis(12)))
-            );
+            let (alive, delay, _) = manager.health_metrics_for(&node, Some(url));
+            assert_eq!((alive, delay), (true, Some(Duration::from_millis(12))));
             assert_eq!(
                 manager.alive_and_last_delay(node.name()),
                 (true, Some(Duration::from_millis(12)))

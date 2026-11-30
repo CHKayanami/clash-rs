@@ -845,7 +845,6 @@ mod tests {
             .await;
         let selected = group
             .select(&Session::default(), &HashSet::new())
-            .await
             .unwrap()
             .unwrap();
         assert_eq!(

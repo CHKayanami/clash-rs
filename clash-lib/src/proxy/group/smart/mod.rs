@@ -9,11 +9,12 @@
 //! - [`state`] - Centralized state management
 
 use super::UdpPolicy;
-use std::{cmp::Ordering, collections::HashSet, time::Duration};
+use std::{borrow::Cow, cmp::Ordering, collections::HashSet, time::Duration};
 use super::GroupHandler;
 use std::{io, sync::Arc};
 use tracing::{debug, info};
 use parking_lot::Mutex;
+use tokio::time::{Instant, MissedTickBehavior, interval_at};
 
 use crate::{
     app::remote_content_manager::{
@@ -23,7 +24,8 @@ use crate::{
         HandlerCommonOptions, OutboundNode, OutboundType, RouteChange,
         utils::provider_helper::Providers,
     },
-    session::Session,
+    common::utils::current_timestamp_secs,
+    session::{Session, SocksAddr},
 };
 
 pub mod penalty;
@@ -32,7 +34,7 @@ pub mod stats;
 
 use crate::proxy::group::GroupProxyAPIResponse;
 pub use state::SmartState;
-use stats::SiteStats;
+use stats::{SiteStats, SiteSummary};
 
 #[derive(Default, Clone)]
 pub struct HandlerOptions {
@@ -72,10 +74,12 @@ impl std::fmt::Debug for Handler {
 
 impl Handler {
     #[cfg(feature = "allocation-tests")]
-    pub(crate) fn measurement_fixture(proxy_manager: ProxyManager) -> Self {
+    pub(crate) fn measurement_fixture(
+        proxy_manager: ProxyManager, providers: Vec<ArcProxyProvider>,
+    ) -> Self {
         Self {
             opts: HandlerOptions::default(),
-            providers: Providers::new(Vec::new()),
+            providers: Providers::new(providers),
             proxy_manager,
             smart_state: Arc::new(Mutex::new(SmartState::new())),
         }
@@ -110,7 +114,8 @@ impl Handler {
         if let Some(url) = opts.common_opts.url.as_deref() {
             proxy_manager.register_probe_url(url);
         }
-        let smart_state = SmartState::new_with_imported_data(stored_data);
+        let mut smart_state = SmartState::new_with_imported_data(stored_data);
+        smart_state.cleanup_stale();
 
         let handler = Self {
             opts,
@@ -124,13 +129,19 @@ impl Handler {
         let group_name_clone = group_name;
         let weak_state = Arc::downgrade(&handler.smart_state);
 
+        let period = Duration::from_secs(30);
+        let first_persist = Instant::now() + period;
         tokio::spawn(async move {
-            let mut interval =
-                tokio::time::interval(tokio::time::Duration::from_secs(30));
+            let mut interval = interval_at(first_persist, period);
+            interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
             loop {
                 interval.tick().await;
                 let Some(state) = weak_state.upgrade() else { break; };
-                let data_to_save = { state.lock().export_data() };
+                let data_to_save = {
+                    let mut state = state.lock();
+                    state.cleanup_stale();
+                    state.export_data()
+                };
 
                 cache_store_clone
                     .set_smart_stats(&group_name_clone, data_to_save);
@@ -170,7 +181,7 @@ impl Handler {
     ///
     /// # Returns
     /// Selected proxy handler, or None if no suitable proxy available
-    async fn pick_smart(
+    fn pick_smart(
         &self,
         sess: &Session,
         excluded: Option<&HashSet<String>>,
@@ -182,73 +193,73 @@ impl Handler {
         }
 
         let site = sess.destination.host_cow();
-        let dest_ip = sess.destination.ip().map(|ip| ip.to_string());
-
-        debug!(
-            "{} selecting proxy for site: {}, ip: {:?}",
-            self.name(),
-            site,
-            dest_ip
-        );
-
-        let traffic_stats = {
-            let mut state = self.smart_state.lock();
-            state.cleanup_stale();
-            state.get_traffic_stats(sess)
+        let ip_key = match sess.destination {
+            SocksAddr::Ip(_) => Some(Cow::Borrowed(site.as_ref())),
+            SocksAddr::Domain(..) => {
+                sess.destination.ip().map(|ip| Cow::Owned(ip.to_string()))
+            }
         };
+        debug!("{} selecting proxy for site: {}", self.name(), site);
+
+        let traffic_stats = self.smart_state.lock().get_traffic_stats(sess);
         if traffic_stats.is_some() {
             debug!(
                 "{} using traffic pattern analysis for session {}",
                 self.name(), SmartState::generate_session_id(sess)
             );
         }
-        let site_tuning = self.proxy_manager.get_site_tuning(sess, traffic_stats.as_ref()).await;
-        let histories = {
-            let state = self.smart_state.lock();
-            let summary = |stats: &SiteStats| {
-                (
-                    stats.get_delay_score(),
-                    stats.success_rate(),
-                    stats.get_trend(),
-                    stats.latency_stability(),
-                )
-            };
-            proxies.iter()
-                .enumerate()
-                .filter(|(_, proxy)| {
-                    !excluded.is_some_and(|names| names.contains(proxy.name()))
-                })
-                .map(|(index, proxy)| {
-                    let name = proxy.name();
-                    let site_stats = state.get_site_stats(name, &site).map(summary);
-                    let ip_stats = dest_ip.as_ref()
-                        .and_then(|ip| state.get_site_stats(name, ip))
-                        .map(summary);
-                    let penalty = state.get_penalty(name)
-                        .map_or(0.0, |p| p.value());
-                    (index, proxy.clone(), site_stats, ip_stats, penalty)
-                })
-                .collect::<Vec<_>>()
-        };
+        let site_tuning = self.proxy_manager.get_site_tuning(
+            sess, traffic_stats.as_ref(),
+        );
+        let mut histories = Vec::with_capacity(proxies.len());
+        {
+            let mut state = self.smart_state.lock();
+            let now = current_timestamp_secs();
+            for (index, proxy) in proxies.iter().enumerate() {
+                let name = proxy.name();
+                if excluded.is_some_and(|names| names.contains(name)) {
+                    continue;
+                }
+                let site_stats = state.get_site_stats(name, &site, now).map(SiteStats::summary);
+                let ip_stats = ip_key.as_deref().and_then(|ip| {
+                    if ip == site.as_ref() {
+                        site_stats
+                    } else {
+                        state.get_site_stats(name, ip, now).map(SiteStats::summary)
+                    }
+                });
+                let penalty = state.penalty_score(name, now);
+                histories.push((index, site_stats, ip_stats, penalty));
+            }
+        }
 
-        let mut best: Option<(f64, OutboundNode)> = None;
+        let mut best: Option<(f64, usize)> = None;
         let fallback_url = self.opts.common_opts.url.as_deref();
+        let delay_weight = site_tuning.delay_weight.unwrap_or(1.0);
+        let packet_loss_weight = site_tuning.packet_loss_weight.unwrap_or(1000.0);
+        let rtt_weight = site_tuning.rtt_weight.unwrap_or(1.0);
+        let alive_penalty = site_tuning.alive_penalty.unwrap_or(5000.0);
+        let bandwidth_weight = self.opts.bandwidth_weight.unwrap_or(0.0);
 
-        for (index, proxy, site_stats, ip_stats, penalty_score) in histories {
+        debug!(
+            "{} using tuning weights - delay: {:.2}, loss: {:.1}, rtt: {:.2}, \
+             alive_penalty: {:.1}, bandwidth: {:.2}",
+            self.name(), delay_weight, packet_loss_weight, rtt_weight, alive_penalty,
+            bandwidth_weight
+        );
+
+        for (index, site_stats, ip_stats, penalty_score) in histories {
+            let proxy = &proxies[index];
             let name = proxy.name();
             let probe_url = urls.url_at(index, fallback_url);
 
             // Get basic metrics from proxy manager
-            let (alive, last_delay) = self
-                .proxy_manager
-                .alive_and_last_delay_for(&proxy, probe_url);
+            let (alive, last_delay, metrics) =
+                self.proxy_manager.health_metrics_for(proxy, probe_url);
             let delay = if alive { last_delay } else { None }
                 .map(|d| d.as_millis_f64())
                 .unwrap_or(9999.0);
-            let (packet_loss, rtt) = self
-                .proxy_manager
-                .delay_metrics_for(&proxy, probe_url)
-                .unwrap_or((1.0, 9999.0));
+            let (packet_loss, rtt) = metrics.unwrap_or((1.0, 9999.0));
 
             debug!(
                 "{} proxy {} metrics - delay: {:.1}ms, loss: {:.1}%, rtt: {:.1}ms, \
@@ -261,34 +272,17 @@ impl Handler {
                 alive
             );
 
-            // Use traffic-aware tuning parameters
-            let delay_weight = site_tuning.delay_weight.unwrap_or(1.0);
-            let packet_loss_weight =
-                site_tuning.packet_loss_weight.unwrap_or(1000.0);
-            let rtt_weight = site_tuning.rtt_weight.unwrap_or(1.0);
-            let alive_penalty = site_tuning.alive_penalty.unwrap_or(5000.0);
-            let bandwidth_weight = self.opts.bandwidth_weight.unwrap_or(0.0);
-
-            debug!(
-                "{} using tuning weights - delay: {:.2}, loss: {:.1}, rtt: {:.2}, \
-                 alive_penalty: {:.1}, bandwidth: {:.2}",
-                self.name(),
-                delay_weight,
-                packet_loss_weight,
-                rtt_weight,
-                alive_penalty,
-                bandwidth_weight
-            );
-
-            if let Some((sd, sr, st, stability)) = site_stats {
+            if let Some(SiteSummary { delay_score, success_rate, trend, stability }) =
+                site_stats
+            {
                 debug!(
                     "{} proxy {} site history - avg delay: {:.1}ms, success rate: \
                      {:.1}%, trend: {}, stability: {:.2}",
                     self.name(),
                     name,
-                    sd,
-                    sr * 100.0,
-                    match st {
+                    delay_score,
+                    success_rate * 100.0,
+                    match trend {
                         1 => "improving",
                         -1 => "degrading",
                         _ => "stable",
@@ -297,15 +291,17 @@ impl Handler {
                 );
             }
 
-            if let Some((id, ir, it, stability)) = ip_stats {
+            if let Some(SiteSummary { delay_score, success_rate, trend, stability }) =
+                ip_stats
+            {
                 debug!(
                     "{} proxy {} IP history - avg delay: {:.1}ms, success rate: \
                      {:.1}%, trend: {}, stability: {:.2}",
                     self.name(),
                     name,
-                    id,
-                    ir * 100.0,
-                    match it {
+                    delay_score,
+                    success_rate * 100.0,
+                    match trend {
                         1 => "improving",
                         -1 => "degrading",
                         _ => "stable",
@@ -323,32 +319,32 @@ impl Handler {
 
             // Calculate comprehensive score with trend consideration
             let site_delay = site_stats
-                .map(|(d, r, t, _)| {
-                    let trend_multiplier = match t {
+                .map(|stats| {
+                    let trend_multiplier = match stats.trend {
                         1 => 0.9,  // Improving trend gets 10% bonus
                         -1 => 1.1, // Degrading trend gets 10% penalty
                         _ => 1.0,  // Stable trend no change
                     };
-                    d * (2.0 - r) * trend_multiplier
+                    stats.delay_score * (2.0 - stats.success_rate) * trend_multiplier
                 })
                 .unwrap_or(delay);
 
             let ip_delay = ip_stats
-                .map(|(d, r, t, _)| {
-                    let trend_multiplier = match t {
+                .map(|stats| {
+                    let trend_multiplier = match stats.trend {
                         1 => 0.9,  // Improving trend gets 10% bonus
                         -1 => 1.1, // Degrading trend gets 10% penalty
                         _ => 1.0,  // Stable trend no change
                     };
-                    d * (2.0 - r) * trend_multiplier
+                    stats.delay_score * (2.0 - stats.success_rate) * trend_multiplier
                 })
                 .unwrap_or(delay);
 
             // Calculate stability penalty factor
             let stability_penalty = site_stats
-                .map(|(_, _, _, s)| s * 0.5) // Each point of stability adds 0.5 to score
+                .map(|stats| stats.stability * 0.5) // Each point of stability adds 0.5 to score
                 .unwrap_or(0.0)
-                + ip_stats.map(|(_, _, _, s)| s * 0.5).unwrap_or(0.0);
+                + ip_stats.map(|stats| stats.stability * 0.5).unwrap_or(0.0);
 
             let mut base_score = ((site_delay + ip_delay) / 2.0) * delay_weight
                 + packet_loss * packet_loss_weight
@@ -379,13 +375,14 @@ impl Handler {
             if best.as_ref().is_none_or(|(score, _)| {
                 final_score.partial_cmp(score) == Some(Ordering::Less)
             }) {
-                best = Some((final_score, proxy));
+                best = Some((final_score, index));
             }
         }
 
-        let (_, selected_proxy) = best?;
-        debug!("{} selected proxy: {}", self.name(), selected_proxy.name());
-        Some(selected_proxy)
+        let (_, index) = best?;
+        let selected = &proxies[index];
+        debug!("{} selected proxy: {}", self.name(), selected.name());
+        Some(selected.clone())
     }
 
     /// Calculate optimal retry count based on site history
@@ -394,10 +391,12 @@ impl Handler {
             return max;
         }
 
+        let now = current_timestamp_secs();
         let (total, count) = state.site_stats.values()
             .filter_map(|stats| stats.get(site))
+            .filter(|stats| !stats.is_stale_at(now))
             .fold((0.0, 0usize), |(total, count), stats| {
-                (total + stats.success_rate(), count + 1)
+                (total + stats.summary().success_rate, count + 1)
             });
         let avg_success_rate = if count > 0 { total / count as f64 } else { 0.5 };
 
@@ -422,15 +421,15 @@ impl GroupHandler for Handler {
         if self.opts.udp { UdpPolicy::Enabled } else { UdpPolicy::Disabled }
     }
 
-    async fn select(
+    fn select(
         &self,
         sess: &Session,
         excluded: &HashSet<String>,
     ) -> io::Result<Option<OutboundNode>> {
-        Ok(self.pick_smart(sess, Some(excluded)).await)
+        Ok(self.pick_smart(sess, Some(excluded)))
     }
 
-    async fn attempts(&self, sess: &Session) -> u32 {
+    fn attempts(&self, sess: &Session) -> u32 {
         let mut state = self.smart_state.lock();
         state.start_traffic_tracking(sess);
         state.record_request(sess);
@@ -442,7 +441,7 @@ impl GroupHandler for Handler {
         Duration::from_millis(delay.min(5000))
     }
 
-    async fn record_result(
+    fn record_result(
         &self,
         sess: &Session,
         proxy: &str,
@@ -510,17 +509,17 @@ mod unit_tests {
         };
         let sess = Session::default();
         let mut excluded = HashSet::new();
-        assert_eq!(handler.select(&sess, &excluded).await.unwrap().unwrap().name(), "first-fast");
+        assert_eq!(handler.select(&sess, &excluded).unwrap().unwrap().name(), "first-fast");
         excluded.insert("first-fast".to_owned());
-        assert_eq!(handler.select(&sess, &excluded).await.unwrap().unwrap().name(), "second-fast");
+        assert_eq!(handler.select(&sess, &excluded).unwrap().unwrap().name(), "second-fast");
         excluded.insert("second-fast".to_owned());
-        assert_eq!(handler.select(&sess, &excluded).await.unwrap().unwrap().name(), "slow");
+        assert_eq!(handler.select(&sess, &excluded).unwrap().unwrap().name(), "slow");
         excluded.insert("slow".to_owned());
-        assert!(handler.select(&sess, &excluded).await.unwrap().is_none());
+        assert!(handler.select(&sess, &excluded).unwrap().is_none());
         excluded.clear();
         // Equal infinite scores also preserve provider order.
         handler.opts.bandwidth_weight = Some(f64::INFINITY);
-        assert_eq!(handler.select(&sess, &excluded).await.unwrap().unwrap().name(), "slow");
+        assert_eq!(handler.select(&sess, &excluded).unwrap().unwrap().name(), "slow");
     }
 
     #[tokio::test]
@@ -532,16 +531,19 @@ mod unit_tests {
             smart_state: Arc::new(Mutex::new(SmartState::new())),
         };
         let sess = Session::default();
-        assert_eq!(handler.attempts(&sess).await, 5);
-        handler.record_result(&sess, "healthy", Duration::from_millis(10), true).await;
-        assert_eq!(handler.attempts(&sess).await, 3);
-        handler.record_result(&sess, "broken", Duration::ZERO, false).await;
-        assert_eq!(handler.attempts(&sess).await, 5);
-        let state = handler.smart_state.lock();
+        assert_eq!(handler.attempts(&sess), 5);
+        handler.record_result(&sess, "healthy", Duration::from_millis(10), true);
+        assert_eq!(handler.attempts(&sess), 3);
+        handler.record_result(&sess, "broken", Duration::ZERO, false);
+        assert_eq!(handler.attempts(&sess), 5);
+        let mut state = handler.smart_state.lock();
         let site = sess.destination.host_cow();
-        assert_eq!(state.get_site_stats("healthy", &site).unwrap().success_rate(), 1.0);
-        assert_eq!(state.get_site_stats("broken", &site).unwrap().success_rate(), 0.0);
-        assert!(state.get_penalty("broken").unwrap().value() > 0.0);
+        let now = current_timestamp_secs();
+        let healthy = state.get_site_stats("healthy", &site, now).unwrap();
+        assert_eq!(healthy.summary().success_rate, 1.0);
+        let broken = state.get_site_stats("broken", &site, now).unwrap();
+        assert_eq!(broken.summary().success_rate, 0.0);
+        assert!(state.penalty_score("broken", now) > 0.0);
     }
 
     #[tokio::test]

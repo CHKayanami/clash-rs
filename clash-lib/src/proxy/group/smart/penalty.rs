@@ -3,8 +3,6 @@
 //! This module implements a penalty system that tracks proxy performance
 //! and applies exponential penalties for failures with time-based decay.
 
-use crate::common::utils::current_timestamp_secs;
-
 /// Tracks and manages the penalty score for a proxy
 ///
 /// The penalty system uses exponential growth for failures and exponential
@@ -24,10 +22,10 @@ impl ProxyPenalty {
     /// # Returns
     /// A new penalty tracker with zero penalty
     #[inline]
-    pub fn new() -> Self {
+    pub(super) fn new(now: u64) -> Self {
         Self {
             value: 0.0,
-            last_update_secs: current_timestamp_secs(),
+            last_update_secs: now,
         }
     }
 
@@ -46,9 +44,9 @@ impl ProxyPenalty {
     /// identify and deprioritize problematic proxies. Uses exponential
     /// growth: penalty = (penalty + 1) * 2
     #[inline]
-    pub fn add_penalty(&mut self) {
-        self.value = (self.value + 1.0) * 2.0; // Exponential growth
-        self.last_update_secs = current_timestamp_secs();
+    pub(super) fn add_penalty(&mut self, now: u64) {
+        self.decay_at(now);
+        self.value = (self.value + 1.0) * 2.0;
     }
 
     /// Decay penalty over time when not used
@@ -57,19 +55,17 @@ impl ProxyPenalty {
     /// to recover from temporary issues. The half-life is approximately
     /// 10 seconds, meaning penalty is halved every 10 seconds.
     #[inline]
-    pub fn decay(&mut self) {
-        let now_secs = current_timestamp_secs(); // u64Add commentMore actions
+    pub fn decay_at(&mut self, now_secs: u64) {
         let elapsed_secs = now_secs.saturating_sub(self.last_update_secs) as f64; // u64 -> f64
 
-        // Reset to zero if penalty becomes negligible or too old
-        if self.value < 0.01 || elapsed_secs > 300.0 {
+        if elapsed_secs > 300.0 {
             // 5-minute timeout
             self.value = 0.0;
         } else if elapsed_secs > 0.0 {
             // Exponential decay with half-life of 10 seconds
             self.value *= 0.5f64.powf(elapsed_secs / 10.0);
         }
-        // Update timestamp even if no decay happened, to reflect check time
+        self.clear_negligible();
         self.last_update_secs = now_secs;
     }
 
@@ -79,68 +75,82 @@ impl ProxyPenalty {
     /// proxies. Reduces penalty by 80% to rapidly restore confidence
     /// in recovering proxies.
     #[inline]
-    pub fn reward(&mut self) {
-        self.value *= 0.2; // 80% reduction
-        self.last_update_secs = current_timestamp_secs();
+    pub(super) fn reward(&mut self, now: u64) {
+        self.decay_at(now);
+        self.value *= 0.2;
+        self.clear_negligible();
     }
-}
 
-impl Default for ProxyPenalty {
-    fn default() -> Self {
-        Self::new()
+    fn clear_negligible(&mut self) {
+        if self.value <= 0.01 {
+            self.value = 0.0;
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::common::utils::current_timestamp_secs;
-
     use super::*;
 
     #[test]
     fn test_penalty_creation() {
-        let penalty = ProxyPenalty::new();
+        let penalty = ProxyPenalty::new(100);
         assert_eq!(penalty.value(), 0.0);
     }
 
     #[test]
     fn test_penalty_growth() {
-        let mut penalty = ProxyPenalty::new();
+        let mut penalty = ProxyPenalty::new(100);
 
-        penalty.add_penalty();
+        penalty.add_penalty(100);
         assert_eq!(penalty.value(), 2.0); // (0 + 1) * 2
 
-        penalty.add_penalty();
+        penalty.add_penalty(100);
         assert_eq!(penalty.value(), 6.0); // (2 + 1) * 2
 
-        penalty.add_penalty();
+        penalty.add_penalty(100);
         assert_eq!(penalty.value(), 14.0); // (6 + 1) * 2
     }
 
     #[test]
     fn test_penalty_reward() {
-        let mut penalty: ProxyPenalty = ProxyPenalty::new();
-        penalty.add_penalty(); // value = 2.0
-        penalty.add_penalty(); // value = 6.0
+        let mut penalty: ProxyPenalty = ProxyPenalty::new(100);
+        penalty.add_penalty(100); // value = 2.0
+        penalty.add_penalty(100); // value = 6.0
 
-        penalty.reward();
+        penalty.reward(100);
         assert!((penalty.value() - 1.2).abs() < 1e-6); // 6.0 * 0.2
 
-        penalty.reward();
+        penalty.reward(100);
         assert!((penalty.value() - 0.24).abs() < 1e-6); // 1.2 * 0.2
     }
 
     #[test]
     fn test_penalty_decay() {
-        let mut penalty = ProxyPenalty::new();
-        penalty.add_penalty(); // value = 2.0
+        let mut penalty = ProxyPenalty::new(100);
+        penalty.add_penalty(100); // value = 2.0
 
-        // Simulate time passage by manually setting last_update_secs
-        let now_secs = current_timestamp_secs();
-        penalty.last_update_secs = now_secs.saturating_sub(10);
-        penalty.decay(); // This will update last_update_secs to now_secs
+        penalty.decay_at(110);
 
         // After 10 seconds (one half-life), penalty should be ~1.0
         assert!((penalty.value() - 1.0).abs() < 0.1);
     }
+    #[test]
+    fn updates_decay_old_penalties_before_changing_the_score() {
+        let mut failed = ProxyPenalty::new(100);
+        failed.add_penalty(100);
+        failed.add_penalty(110);
+        assert_eq!(failed.value(), 4.0);
+        failed.add_penalty(411);
+        assert_eq!(failed.value(), 2.0);
+
+        let mut recovered = ProxyPenalty::new(100);
+        recovered.add_penalty(100);
+        recovered.reward(160);
+        assert_eq!(recovered.value(), 0.0);
+        recovered.add_penalty(160);
+        recovered.reward(461);
+        assert_eq!(recovered.value(), 0.0);
+    }
+
 }

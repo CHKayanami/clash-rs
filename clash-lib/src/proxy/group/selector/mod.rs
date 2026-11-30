@@ -240,7 +240,7 @@ impl GroupHandler for Handler {
         if self.opts.udp { UdpPolicy::Selected } else { UdpPolicy::Disabled }
     }
 
-    async fn select(
+    fn select(
         &self,
         sess: &Session,
         excluded: &HashSet<String>,

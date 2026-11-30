@@ -55,12 +55,14 @@ impl GroupHandler for RetryGroup {
     fn udp_policy(&self) -> UdpPolicy { UdpPolicy::Enabled }
 
 
-    async fn select(&self, _sess: &Session, excluded: &HashSet<String>) -> io::Result<Option<OutboundNode>> {
+    fn select(&self, _sess: &Session, excluded: &HashSet<String>) -> io::Result<Option<OutboundNode>> {
         self.selections.fetch_add(1, Ordering::Relaxed);
         Ok(self.members.iter().find(|h| !excluded.contains(h.name())).cloned())
     }
-    async fn attempts(&self, _sess: &Session) -> u32 { 2 }
-    async fn record_result(&self, _sess: &Session, _proxy: &str, _elapsed: Duration, _success: bool) {
+    fn attempts(&self, _sess: &Session) -> u32 { 2 }
+    fn record_result(
+        &self, _sess: &Session, _proxy: &str, _elapsed: Duration, _success: bool,
+    ) {
         self.results.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -109,11 +111,61 @@ async fn nested_retry_finishes_before_parent_reselects() {
         selections: AtomicUsize::new(0), results: AtomicUsize::new(0),
     });
     let sess = Session::default();
-    OutboundNode::group(outer.clone()).connect_stream(&sess, Arc::new(NoopResolver)).await.unwrap();
+    let node = OutboundNode::group(outer.clone());
+    let prepared = node.prepare_stream(&sess).await.unwrap();
+    assert_eq!(prepared.first_outbound().name(), "bad");
+    assert_eq!(bad.calls.load(Ordering::Relaxed), 0);
+    assert_eq!(outer.selections.load(Ordering::Relaxed), 1);
+    assert_eq!(inner.selections.load(Ordering::Relaxed), 1);
+    assert_eq!(inner.results.load(Ordering::Relaxed), 0);
+
+    prepared.connect_stream(Arc::new(NoopResolver)).await.unwrap();
+    assert_eq!(bad.calls.load(Ordering::Relaxed), 1);
+    assert_eq!(good.calls.load(Ordering::Relaxed), 1);
     assert_eq!(outer.selections.load(Ordering::Relaxed), 1);
     assert_eq!(inner.selections.load(Ordering::Relaxed), 2);
     assert_eq!(inner.results.load(Ordering::Relaxed), 2);
     assert_eq!(sess.proxy_chain.snapshot(), vec!["good", "inner", "outer"]);
+}
+
+#[tokio::test]
+async fn prepared_round_robin_connects_without_advancing_the_cursor_again() {
+    use super::loadbalance;
+    use crate::{
+        app::remote_content_manager::ProxyManager,
+        config::internal::proxy::LoadBalanceStrategy,
+    };
+
+    let a = Arc::new(Leaf { name: "a", fail: false, calls: AtomicUsize::new(0) });
+    let b = Arc::new(Leaf { name: "b", fail: false, calls: AtomicUsize::new(0) });
+    let members = Arc::new(vec![
+        OutboundNode::protocol(a.clone()), OutboundNode::protocol(b.clone()),
+    ]);
+    let mut provider = MockDummyProxyProvider::new();
+    provider.expect_proxies().returning(move || members.clone());
+    let resolver = Arc::new(NoopResolver);
+    let node = OutboundNode::group(Arc::new(loadbalance::Handler::new(
+        loadbalance::HandlerOptions {
+            name: "round-robin".into(),
+            strategy: LoadBalanceStrategy::RoundRobin,
+            ..Default::default()
+        },
+        vec![Arc::new(provider)],
+        ProxyManager::new(resolver.clone(), None),
+    )));
+    let sess = Session::default();
+
+    for expected in ["a", "b"] {
+        let prepared = node.prepare_stream(&sess).await.unwrap();
+        assert_eq!(prepared.first_outbound().name(), expected);
+        prepared.connect_stream(resolver.clone()).await.unwrap();
+    }
+    assert_eq!(a.calls.load(Ordering::Relaxed), 1);
+    assert_eq!(b.calls.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        sess.proxy_chain.snapshot(),
+        vec!["a", "round-robin", "b", "round-robin"],
+    );
 }
 
 #[tokio::test]

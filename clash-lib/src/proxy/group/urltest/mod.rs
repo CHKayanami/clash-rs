@@ -107,6 +107,10 @@ impl Handler {
         self.fastest(false, true)
     }
 
+    pub(crate) fn peek_selected(&self) -> Option<OutboundNode> {
+        self.fastest(false, false)
+    }
+
     /// Read-only inspection of the current effective proxy without mutating
     /// sticky tolerance state.
     pub(crate) fn peek_selected_from(
@@ -477,7 +481,7 @@ impl GroupHandler for Handler {
         if self.opts.udp { UdpPolicy::Enabled } else { UdpPolicy::Selected }
     }
 
-    async fn select(
+    fn select(
         &self,
         sess: &Session,
         excluded: &HashSet<String>,
@@ -493,7 +497,7 @@ impl GroupProxyAPIResponse for Handler {
     }
 
     async fn get_active_proxy(&self) -> Option<OutboundNode> {
-        self.fastest(false, false)
+        self.peek_selected()
     }
 
     fn get_latency_test_url(&self) -> Option<String> {

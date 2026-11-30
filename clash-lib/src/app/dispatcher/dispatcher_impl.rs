@@ -10,13 +10,15 @@ use crate::{
         internal::proxy::{PROXY_DIRECT, PROXY_GLOBAL},
     },
     proxy::{
-        AnyStream, OutboundType, RouteChange,
+        AnyStream, RouteChange, reject::is_reject_error,
     },
     session::{Session, SocksAddr},
 };
 #[cfg(all(target_os = "linux", feature = "ebpf"))]
 use crate::{
-    app::router::Rule, common::domain::has_valid_domain_labels, proxy::OutboundNode,
+    app::router::Rule,
+    common::domain::has_valid_domain_labels,
+    proxy::PreparedOutbound,
     session::Type,
 };
 #[cfg(all(target_os = "linux", feature = "ebpf"))]
@@ -263,18 +265,10 @@ impl Dispatcher {
 
                 let handler = self.outbound_manager.get_outbound_or_direct(outbound_name);
                 #[cfg(all(target_os = "linux", feature = "ebpf"))]
-                let effective_proto = outbound_type_with_offload(
-                    self.route_offload.as_ref(),
-                    &self.router,
-                    &sess,
-                    if is_real_ip { orig_dest.ip() } else { None },
-                    mode,
-                    rule,
-                    &handler,
-                )
-                .await;
-                #[cfg(not(all(target_os = "linux", feature = "ebpf")))]
-                let effective_proto = handler.selected_outbound_type().await;
+                let offload = RouteOffloadObservation::capture(
+                    self.route_offload.as_ref(), &self.router, &sess,
+                    if is_real_ip { orig_dest.ip() } else { None }, mode, rule,
+                );
 
                 // If override_destination is not requested and original destination was a real IP,
                 // restore original destination for outbound connection
@@ -284,16 +278,23 @@ impl Dispatcher {
 
                 debug!("dispatching {} to {}[{}]", sess, outbound_name, mode);
 
-                if matches!(effective_proto, OutboundType::Reject) {
-                    info!("[TCP Short-Circuit] Reject connection for sess: {}", sess);
-                    return;
-                }
-
-                let rhs = match handler
-                    .connect_stream(&sess, self.resolver.clone())
-                    .instrument(info_span!("connect_stream", outbound_name = outbound_name,))
-                    .await
-                {
+                let connect = async {
+                    let prepared = handler.prepare_stream(&sess).await;
+                    #[cfg(all(target_os = "linux", feature = "ebpf"))]
+                    if let Some(offload) = offload {
+                        offload.emit(handler.name(), prepared.as_ref().ok());
+                    }
+                    let prepared = prepared?;
+                    debug!(
+                        outbound = prepared.first_outbound().name(),
+                        "selected initial TCP outbound",
+                    );
+                    prepared.connect_stream(self.resolver.clone()).await
+                };
+                let result = connect
+                    .instrument(info_span!("connect_stream", outbound_name))
+                    .await;
+                let rhs = match result {
                     Ok(rhs) => rhs,
                     Err(err) => {
                         if is_reject_error(&err) {
@@ -417,58 +418,62 @@ pub(super) fn decode_mode(raw: u8) -> RunMode {
 }
 
 #[cfg(all(target_os = "linux", feature = "ebpf"))]
-pub(super) async fn outbound_type_with_offload(
-    route_offload: Option<&RouteOffloadSlot>,
-    router: &ArcRouter,
-    sess: &Session,
-    orig_ip: Option<IpAddr>,
-    mode: RunMode,
-    rule: Option<&Rule>,
-    handler: &OutboundNode,
-) -> OutboundType {
-    let (Some(slot), Some(ip)) = (route_offload, orig_ip) else {
-        return handler.selected_outbound_type().await;
-    };
-    if sess.typ != Type::Ebpf || mode != RunMode::Rule {
-        return handler.selected_outbound_type().await;
-    }
-    let Some(observer) = slot.load_full() else {
-        return handler.selected_outbound_type().await;
-    };
-    let effective_proto = handler.effective_outbound_type().await;
-
-    // Extract routing domain before `sess.destination` is restored to `orig_dest`.
-    let domain = sess.destination.domain().filter(|d| has_valid_domain_labels(d));
-    let rule_offloadable = router.is_match_offloadable(sess, rule, domain.is_some());
-    if domain.is_none()
-        && !rule_offloadable
-        && effective_proto == OutboundType::Direct
-    {
-        return effective_proto;
-    }
-
-    let action = if rule_offloadable && effective_proto == OutboundType::Direct {
-        RouteOffloadAction::Direct
-    } else {
-        RouteOffloadAction::Proxy
-    };
-    observer.on_route(RouteOffloadEvent {
-        ip: ip.to_canonical(),
-        domain: domain.map(Arc::from),
-        outbound: Arc::from(handler.name()),
-        action,
-        rule_offloadable,
-    });
-    effective_proto
+pub(super) struct RouteOffloadObservation {
+    observer: Arc<dyn RouteOffloadObserver>,
+    ip: IpAddr,
+    domain: Option<Arc<str>>,
+    rule_offloadable: bool,
 }
 
-/// `proxy/reject/mod.rs` signals a rejected connection with
-/// `io::Error::other("REJECT")`. Type-based short-circuits catch direct rejects,
-/// but nested groups can still return this error from stream or datagram
-/// connections. Keep configured rejections out of connection failure logs.
-pub(super) fn is_reject_error(err: &std::io::Error) -> bool {
-    err.kind() == std::io::ErrorKind::Other
-        && err.get_ref().is_some_and(|e| e.to_string() == "REJECT")
+#[cfg(all(target_os = "linux", feature = "ebpf"))]
+impl RouteOffloadObservation {
+    pub(super) fn capture(
+        route_offload: Option<&RouteOffloadSlot>,
+        router: &ArcRouter,
+        sess: &Session,
+        orig_ip: Option<IpAddr>,
+        mode: RunMode,
+        rule: Option<&Rule>,
+    ) -> Option<Self> {
+        if sess.typ != Type::Ebpf || mode != RunMode::Rule {
+            return None;
+        }
+        let ip = orig_ip?.to_canonical();
+        let observer = route_offload?.load().as_deref().cloned()?;
+
+        // Preserve the routing domain before the session is prepared for dialing.
+        let domain = sess.destination.domain()
+            .filter(|domain| has_valid_domain_labels(domain));
+        let rule_offloadable =
+            router.is_match_offloadable(sess, rule, domain.is_some());
+        Some(Self { observer, ip, domain: domain.map(Arc::from), rule_offloadable })
+    }
+
+    pub(super) fn emit(
+        self, outbound: &str, prepared: Option<&PreparedOutbound<'_>>,
+    ) {
+        let stable_direct = prepared.is_some_and(PreparedOutbound::is_stable_direct);
+        // A failed or pinned selection must veto a shared IP even if the
+        // global outbound can currently select DIRECT.
+        let rule_offloadable = self.rule_offloadable
+            && prepared.is_some_and(|route| !route.has_pinned_route());
+        if self.domain.is_none() && !rule_offloadable && stable_direct {
+            return;
+        }
+
+        let action = if rule_offloadable && stable_direct {
+            RouteOffloadAction::Direct
+        } else {
+            RouteOffloadAction::Proxy
+        };
+        self.observer.on_route(RouteOffloadEvent {
+            ip: self.ip,
+            domain: self.domain,
+            outbound: Arc::from(outbound),
+            action,
+            rule_offloadable,
+        });
+    }
 }
 
 pub(super) fn apply_sniffed_domain(
@@ -592,7 +597,7 @@ mod route_offload_tests {
         },
         config::internal::rule::RuleType,
         proxy::{
-            OutboundNode,
+            OutboundNode, OutboundType,
             direct::Handler as DirectHandler,
             ebpf::offloader::{RoutingAction, evaluate_dns_offload},
             group::selector::{self, SelectorControl},
@@ -663,10 +668,9 @@ mod route_offload_tests {
         );
 
         let outer_node = OutboundNode::group(outer);
-        assert_eq!(outer_node.effective_outbound_type().await, OutboundType::Direct);
+        assert_eq!(outer_node.effective_outbound_type(), OutboundType::Direct);
         inner.select("REJECT").unwrap();
-        assert_eq!(outer_node.effective_outbound_type().await, OutboundType::Reject);
-        assert_eq!(outer_node.selected_outbound_type().await, OutboundType::Selector);
+        assert_eq!(outer_node.effective_outbound_type(), OutboundType::Reject);
         inner.select("DIRECT").unwrap();
 
         let mut handlers = HashMap::new();
@@ -713,26 +717,6 @@ mod route_offload_tests {
         );
 
         assert!(dispatcher.route_offload.is_none());
-        let mut sess = Session {
-            typ: Type::Ebpf,
-            destination: SocksAddr::Domain("group.example".into(), 443),
-            ..Default::default()
-        };
-        inner.select("REJECT").unwrap();
-        let (outbound, rule) = dispatcher.router.match_route(&mut sess).await;
-        let handler = dispatcher.outbound_manager.get_outbound_or_direct(outbound);
-        let proto = outbound_type_with_offload(
-            dispatcher.route_offload.as_ref(),
-            &dispatcher.router,
-            &sess,
-            Some("1.1.1.1".parse().unwrap()),
-            RunMode::Rule,
-            rule,
-            &handler,
-        )
-        .await;
-        assert_eq!(proto, OutboundType::Selector);
-        inner.select("DIRECT").unwrap();
 
         let dispatcher = dispatcher.with_route_offload();
         let observer = Arc::new(RecordingObserver::new());
@@ -761,7 +745,7 @@ mod route_offload_tests {
     }
 
     #[tokio::test]
-    async fn ebpf_tcp_dispatch_reports_on_route_decision_and_vetoes_reject() {
+    async fn ebpf_tcp_dispatch_vetoes_failed_selection_and_observes_dial_failure() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let live_addr = listener.local_addr().unwrap();
         let accept_task = tokio::spawn(async move {
@@ -774,12 +758,27 @@ mod route_offload_tests {
         drop(closed_listener);
 
         let reject_ip: IpAddr = "203.0.113.50".parse().unwrap();
+        let empty_ip: IpAddr = "203.0.113.51".parse().unwrap();
+
+        let direct = OutboundNode::protocol(Arc::new(DirectHandler::new("DIRECT")));
+        let members = Arc::new(vec![direct.clone()]);
+        let mut provider = MockDummyProxyProvider::new();
+        // One read during construction and one per routed TCP connection.
+        provider.expect_proxies().times(3).returning(move || members.clone());
+        provider.expect_touch().times(2).return_const(());
+        let auto = selector::Handler::new(
+            selector::HandlerOptions { name: "AUTO".into(), ..Default::default() },
+            vec![Arc::new(provider)], None,
+        ).await;
 
         let mut handlers = HashMap::new();
-        handlers.insert(
-            "DIRECT".to_string(),
-            OutboundNode::protocol(Arc::new(DirectHandler::new("DIRECT"))),
-        );
+        handlers.insert("DIRECT".into(), direct);
+        handlers.insert("AUTO".into(), OutboundNode::group(Arc::new(auto)));
+        let empty = selector::Handler::new(
+            selector::HandlerOptions { name: "EMPTY".into(), ..Default::default() },
+            vec![test_provider(Vec::new())], None,
+        ).await;
+        handlers.insert("EMPTY".into(), OutboundNode::group(Arc::new(empty)));
         handlers.insert(
             "REJECT".to_string(),
             OutboundNode::protocol(Arc::new(RejectHandler::new("REJECT"))),
@@ -804,7 +803,12 @@ mod route_offload_tests {
                 vec![
                     RuleType::IpCidr {
                         ipnet: format!("{}/32", live_addr.ip()).parse().unwrap(),
-                        target: "DIRECT".to_string(),
+                        target: "AUTO".to_string(),
+                        no_resolve: false,
+                    },
+                    RuleType::IpCidr {
+                        ipnet: format!("{empty_ip}/32").parse().unwrap(),
+                        target: "EMPTY".to_string(),
                         no_resolve: false,
                     },
                     RuleType::Match {
@@ -893,15 +897,119 @@ mod route_offload_tests {
         .await
         .expect("reject short-circuit should return promptly");
 
+        let (empty_left, empty_right) = duplex(64);
+        drop(empty_right);
+        let sess_empty = Session {
+            network: Network::Tcp,
+            typ: Type::Ebpf,
+            source: "127.0.0.1:40004".parse().unwrap(),
+            destination: SocksAddr::Ip(SocketAddr::new(empty_ip, 443)),
+            ..Default::default()
+        };
+        timeout(
+            Duration::from_secs(5),
+            dispatcher.dispatch_stream(sess_empty, AnyStream::Dynamic(Box::new(empty_left))),
+        )
+        .await
+        .expect("failed preparation should return promptly");
+
         let events = observer.events.lock();
-        assert_eq!(events.len(), 3);
+        assert_eq!(events.len(), 4);
         assert_eq!(events[0].ip, live_addr.ip());
+        assert_eq!(events[0].outbound.as_ref(), "AUTO");
         assert_eq!(events[0].action, RouteOffloadAction::Direct);
         assert_eq!(events[1].ip, dead_addr.ip());
         assert_eq!(events[1].action, RouteOffloadAction::Direct);
         assert_eq!(events[2].ip, reject_ip);
         assert_eq!(events[2].domain.as_deref(), Some("reject.example"));
         assert_eq!(events[2].action, RouteOffloadAction::Proxy);
+        assert_eq!(events[3].ip, empty_ip);
+        assert_eq!(events[3].outbound.as_ref(), "EMPTY");
+        assert_eq!(events[3].action, RouteOffloadAction::Proxy);
+        assert!(!events[3].rule_offloadable);
+    }
+
+    #[tokio::test]
+    async fn dynamic_preparation_emits_proxy_veto() {
+        use crate::{
+            app::remote_content_manager::ProxyManager,
+            config::internal::proxy::LoadBalanceStrategy,
+            proxy::group::loadbalance,
+        };
+
+        let direct = OutboundNode::protocol(Arc::new(DirectHandler::new("DIRECT")));
+        let reject = OutboundNode::protocol(Arc::new(RejectHandler::new("REJECT")));
+        let balance = OutboundNode::group(Arc::new(loadbalance::Handler::new(
+            loadbalance::HandlerOptions {
+                name: "BALANCE".into(),
+                strategy: LoadBalanceStrategy::RoundRobin,
+                ..Default::default()
+            },
+            vec![test_provider(vec![direct, reject])],
+            ProxyManager::new(Arc::new(MockClashResolver::new()), None),
+        )));
+        let outer = OutboundNode::group(Arc::new(selector::Handler::new(
+            selector::HandlerOptions { name: "AUTO".into(), ..Default::default() },
+            vec![test_provider(vec![balance])], None,
+        ).await));
+        let observer = Arc::new(RecordingObserver::new());
+        let observe = |outbound, prepared| RouteOffloadObservation {
+            observer: observer.clone(),
+            ip: "203.0.113.50".parse().unwrap(),
+            domain: Some(Arc::from("group.example")),
+            rule_offloadable: true,
+        }.emit(outbound, prepared);
+        let sess = Session { network: Network::Udp, ..Default::default() };
+
+        let prepared = outer.prepare_datagram(&sess).unwrap();
+        assert_eq!(prepared.first_outbound().proto(), OutboundType::Direct);
+        observe(outer.name(), Some(&prepared));
+
+        let next = outer.prepare_datagram(&sess).unwrap();
+        assert_eq!(next.first_outbound().proto(), OutboundType::Reject);
+
+        let events = observer.events.lock();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].outbound.as_ref(), "AUTO");
+        assert_eq!(events[0].action, RouteOffloadAction::Proxy);
+    }
+
+    #[tokio::test]
+    async fn dashboard_selection_and_pinned_routes_do_not_enable_offload() {
+        use crate::proxy::{group::outbound_tests::RetryGroup, utils::dialer_route};
+
+        let direct = OutboundNode::protocol(Arc::new(DirectHandler::new("DIRECT")));
+        let dynamic = Arc::new(RetryGroup::new("DYNAMIC", vec![direct.clone()]));
+        let group = OutboundNode::group(dynamic);
+        assert_eq!(
+            group.as_group().unwrap().get_active_proxy().await.unwrap().proto(),
+            OutboundType::Direct,
+        );
+        assert_eq!(group.effective_outbound_type(), OutboundType::Smart);
+
+        let stable = OutboundNode::group(Arc::new(selector::Handler::new(
+            selector::HandlerOptions { name: "STABLE".into(), ..Default::default() },
+            vec![test_provider(vec![direct])], None,
+        ).await));
+        let observer = Arc::new(RecordingObserver::new());
+        let sess = Session::default();
+        assert_eq!(stable.effective_outbound_type(), OutboundType::Direct);
+
+        dialer_route::association(true, async {
+            let prepared = stable.prepare_stream(&sess).await.unwrap();
+            assert_eq!(prepared.first_outbound().proto(), OutboundType::Direct);
+            RouteOffloadObservation {
+                observer: observer.clone(),
+                ip: "203.0.113.50".parse().unwrap(),
+                domain: None,
+                rule_offloadable: true,
+            }.emit(stable.name(), Some(&prepared));
+        }).await;
+
+        let events = observer.events.lock();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].action, RouteOffloadAction::Proxy);
+        assert!(!events[0].rule_offloadable);
     }
 
     #[tokio::test]
@@ -979,17 +1087,12 @@ mod route_offload_tests {
         };
         let (outbound, rule) = dispatcher.router.match_route(&mut sess_match).await;
         let handler = dispatcher.outbound_manager.get_outbound_or_direct(outbound);
-        let proto = outbound_type_with_offload(
-            dispatcher.route_offload.as_ref(),
-            &dispatcher.router,
-            &sess_match,
-            Some(ip_match),
-            RunMode::Rule,
-            rule,
-            &handler,
-        )
-        .await;
-        assert_eq!(proto, OutboundType::Reject);
+        let offload = RouteOffloadObservation::capture(
+            dispatcher.route_offload.as_ref(), &dispatcher.router, &sess_match,
+            Some(ip_match), RunMode::Rule, rule,
+        ).unwrap();
+        let prepared = handler.prepare_stream(&sess_match).await.unwrap();
+        offload.emit(handler.name(), Some(&prepared));
 
         // 2. Pure-IP hitting context-sensitive DST-PORT,8443,REJECT -> veto.
         let ip_port_rej: IpAddr = "198.51.100.12".parse().unwrap();
@@ -1000,17 +1103,12 @@ mod route_offload_tests {
         };
         let (outbound, rule) = dispatcher.router.match_route(&mut sess_port_rej).await;
         let handler = dispatcher.outbound_manager.get_outbound_or_direct(outbound);
-        let proto = outbound_type_with_offload(
-            dispatcher.route_offload.as_ref(),
-            &dispatcher.router,
-            &sess_port_rej,
-            Some(ip_port_rej),
-            RunMode::Rule,
-            rule,
-            &handler,
-        )
-        .await;
-        assert_eq!(proto, OutboundType::Reject);
+        let offload = RouteOffloadObservation::capture(
+            dispatcher.route_offload.as_ref(), &dispatcher.router, &sess_port_rej,
+            Some(ip_port_rej), RunMode::Rule, rule,
+        ).unwrap();
+        let prepared = handler.prepare_stream(&sess_port_rej).await.unwrap();
+        offload.emit(handler.name(), Some(&prepared));
 
         // 3. Pure-IP hitting context-sensitive DST-PORT,8444,DIRECT -> ignored (neither offload nor veto).
         let ip_port_direct: IpAddr = "198.51.100.13".parse().unwrap();
@@ -1021,17 +1119,12 @@ mod route_offload_tests {
         };
         let (outbound, rule) = dispatcher.router.match_route(&mut sess_port_direct).await;
         let handler = dispatcher.outbound_manager.get_outbound_or_direct(outbound);
-        let proto = outbound_type_with_offload(
-            dispatcher.route_offload.as_ref(),
-            &dispatcher.router,
-            &sess_port_direct,
-            Some(ip_port_direct),
-            RunMode::Rule,
-            rule,
-            &handler,
-        )
-        .await;
-        assert_eq!(proto, OutboundType::Direct);
+        let offload = RouteOffloadObservation::capture(
+            dispatcher.route_offload.as_ref(), &dispatcher.router, &sess_port_direct,
+            Some(ip_port_direct), RunMode::Rule, rule,
+        ).unwrap();
+        let prepared = handler.prepare_stream(&sess_port_direct).await.unwrap();
+        offload.emit(handler.name(), Some(&prepared));
 
         let events = observer.events.lock();
         assert_eq!(events.len(), 2);

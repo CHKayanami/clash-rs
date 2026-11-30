@@ -13,7 +13,14 @@ use crate::{
 use erased_serde::Serialize;
 use super::utils::dialer_route;
 use futures::future::BoxFuture;
-use std::{collections::{HashMap, HashSet}, future::Future, io, sync::Arc, time::Instant};
+use tokio::time::sleep;
+use std::{
+    collections::{HashMap, HashSet},
+    future::Future,
+    io,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 pub(crate) trait DatagramConnector: Sync {
     type Datagram: Send;
@@ -136,17 +143,8 @@ impl OutboundNode {
     pub fn proto(&self) -> OutboundType {
         match self { Self::Protocol(handler) => handler.proto(), Self::Group(group) => group.proto() }
     }
-    pub(crate) async fn selected_outbound_type(&self) -> OutboundType {
-        if let Some(group) = self.as_group()
-            && let Some(active) = group.get_active_proxy().await
-        {
-            return active.proto();
-        }
-        self.proto()
-    }
-
     #[cfg(all(target_os = "linux", feature = "ebpf"))]
-    pub(crate) async fn effective_outbound_type(&self) -> OutboundType {
+    pub(crate) fn effective_outbound_type(&self) -> OutboundType {
         let mut node = self.clone();
         let mut visited = [0usize; 64];
         for depth in 0..64 {
@@ -157,10 +155,15 @@ impl OutboundNode {
             visited[depth] = id;
             match &node {
                 Self::Protocol(handler) => return handler.proto(),
-                Self::Group(group) => match group.get_active_proxy().await {
-                    Some(selected) => node = selected,
-                    None => return group.proto(),
-                },
+                Self::Group(group) => {
+                    if !group.stable_selection() {
+                        return group.proto();
+                    }
+                    match group.peek_stable_selected() {
+                        Some(selected) => node = selected,
+                        None => return group.proto(),
+                    }
+                }
             }
         }
         node.proto()
@@ -218,13 +221,43 @@ impl OutboundNode {
         }
         false
     }
+    pub(crate) async fn prepare_stream<'a>(
+        &'a self, sess: &'a Session,
+    ) -> io::Result<PreparedOutbound<'a>> {
+        let route = match self {
+            Self::Protocol(handler) => PreparedRoute::Protocol(handler),
+            Self::Group(group) => {
+                let mut execution = GroupExecution::new(group, sess, false);
+                execution.select_next(sess).await?;
+                PreparedRoute::Group(execution, Some(Instant::now()))
+            }
+        };
+        Ok(PreparedOutbound { sess, route })
+    }
+
+    pub(crate) fn prepare_datagram<'a>(
+        &'a self, sess: &'a Session,
+    ) -> io::Result<PreparedOutbound<'a>> {
+        let route = match self {
+            Self::Protocol(handler) => PreparedRoute::Protocol(handler),
+            Self::Group(group) => {
+                let mut execution = GroupExecution::new(group, sess, true);
+                execution.select_single(sess)?;
+                PreparedRoute::Group(execution, None)
+            }
+        };
+        Ok(PreparedOutbound { sess, route })
+    }
+
     pub fn connect_stream<'a>(
         &'a self, sess: &'a Session, resolver: ThreadSafeDNSResolver,
     ) -> impl Future<Output = io::Result<AnyStream>> + Send + 'a {
         async move {
             match self {
                 Self::Protocol(handler) => handler.connect_stream(sess, resolver).await,
-                Self::Group(group) => execute(group, sess, false, StreamOperation { resolver }).await,
+                Self::Group(group) => {
+                    execute(group, sess, StreamOperation { resolver }).await
+                }
             }
         }
     }
@@ -232,7 +265,19 @@ impl OutboundNode {
     pub fn connect_datagram<'a>(
         &'a self, sess: &'a Session, resolver: ThreadSafeDNSResolver,
     ) -> impl Future<Output = io::Result<AnyOutboundDatagram>> + Send + 'a {
-        self.connect_datagram_using(sess, resolver, &PhysicalDatagramConnector)
+        async move {
+            match self {
+                Self::Protocol(handler) => handler.connect_datagram(sess, resolver).await,
+                Self::Group(group) => {
+                    let mut execution = GroupExecution::new(group, sess, true);
+                    execution.select_single(sess)?;
+                    let operation = DatagramOperation {
+                        connector: &PhysicalDatagramConnector, resolver,
+                    };
+                    execution.execute_single(sess, &operation).await
+                }
+            }
+        }
     }
 
     pub(crate) fn execute_protocol<'a, O: ProtocolOperation + 'a>(
@@ -241,18 +286,7 @@ impl OutboundNode {
         async move {
             match self {
                 Self::Protocol(handler) => operation.execute(handler, sess).await,
-                Self::Group(group) => execute(group, sess, false, operation).await,
-            }
-        }
-    }
-
-    pub(crate) fn connect_datagram_using<'a, C: DatagramConnector>(
-        &'a self, sess: &'a Session, resolver: ThreadSafeDNSResolver, connector: &'a C,
-    ) -> impl Future<Output = io::Result<C::Datagram>> + Send + 'a {
-        async move {
-            match self {
-                Self::Protocol(handler) => connector.connect(handler, sess, resolver).await,
-                Self::Group(group) => execute(group, sess, true, DatagramOperation { connector, resolver }).await,
+                Self::Group(group) => execute(group, sess, operation).await,
             }
         }
     }
@@ -278,16 +312,23 @@ struct Frame<'a> {
     attempts: u32,
     limit: u32,
     selected: Option<OutboundNode>,
-    started: Instant,
+    started: Option<Instant>,
 }
 
 impl<'a> Frame<'a> {
-    fn new(policy: Policy<'a>, sess: &'a Session, single_attempt: bool)
-        -> impl Future<Output = Self> + Send + 'a
-    {
-        async move {
-            let limit = if single_attempt { 1 } else { policy.group().attempts(sess).await.max(1) };
-            Self { policy, excluded: HashSet::new(), attempts: 0, limit, selected: None, started: Instant::now() }
+    fn new(policy: Policy<'a>, sess: &Session, single_attempt: bool) -> Self {
+        let limit = if single_attempt {
+            1
+        } else {
+            policy.group().attempts(sess).max(1)
+        };
+        Self {
+            policy,
+            excluded: HashSet::new(),
+            attempts: 0,
+            limit,
+            selected: None,
+            started: None,
         }
     }
 }
@@ -309,92 +350,259 @@ impl<'a> Frames<'a> {
     fn pop(&mut self) {
         if self.nested.is_empty() { self.root.take(); } else { self.nested.pop(); }
     }
-    fn is_empty(&self) -> bool { self.root.is_none() }
+}
+
+/// Owns the first selection and the state required to retry it. Holding a
+/// prepared outbound does not open a stream or a datagram association.
+pub(crate) struct PreparedOutbound<'a> {
+    sess: &'a Session,
+    route: PreparedRoute<'a>,
+}
+
+enum PreparedRoute<'a> {
+    Protocol(&'a ProtocolOutbound),
+    Group(GroupExecution<'a>, Option<Instant>),
+}
+
+impl<'a> PreparedOutbound<'a> {
+    pub(crate) fn first_outbound(&self) -> &ProtocolOutbound {
+        match &self.route {
+            PreparedRoute::Protocol(handler) => handler,
+            PreparedRoute::Group(execution, _) => execution.leaf(),
+        }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "ebpf"))]
+    pub(crate) fn is_stable_direct(&self) -> bool {
+        if self.first_outbound().proto() != OutboundType::Direct
+            || self.has_pinned_route()
+        {
+            return false;
+        }
+        match &self.route {
+            PreparedRoute::Protocol(_) => true,
+            PreparedRoute::Group(execution, _) => {
+                // Read the path already chosen for this attempt.
+                execution.frames.iter().all(|frame| {
+                    frame.policy.group().stable_selection()
+                })
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "ebpf"))]
+    pub(crate) fn has_pinned_route(&self) -> bool {
+        match &self.route {
+            PreparedRoute::Protocol(_) => false,
+            PreparedRoute::Group(execution, _) => execution.route.is_some(),
+        }
+    }
+
+    pub(crate) async fn connect_stream(
+        mut self, resolver: ThreadSafeDNSResolver,
+    ) -> io::Result<AnyStream> {
+        match &mut self.route {
+            PreparedRoute::Protocol(handler) => {
+                handler.connect_stream(self.sess, resolver).await
+            }
+            PreparedRoute::Group(execution, ready_at) => {
+                // Caller work between prepare and connect is outside attempt timing.
+                let pause = ready_at.expect("prepared stream timing").elapsed();
+                let frames = &mut execution.frames;
+                for frame in frames.root.iter_mut().chain(&mut frames.nested) {
+                    if let Some(started) = &mut frame.started {
+                        *started += pause;
+                    }
+                }
+                execution.execute(self.sess, &StreamOperation { resolver }).await
+            }
+        }
+    }
+
+    /// A selected REJECT completes the attempt without entering the connector.
+    pub(crate) async fn connect_datagram_using<C: DatagramConnector>(
+        mut self, resolver: ThreadSafeDNSResolver, connector: &C,
+    ) -> io::Result<Option<C::Datagram>> {
+        if matches!(self.first_outbound(), ProtocolOutbound::Reject(_)) {
+            if let PreparedRoute::Group(execution, _) = &mut self.route {
+                execution.complete_single(self.sess, false);
+            }
+            return Ok(None);
+        }
+        match &mut self.route {
+            PreparedRoute::Protocol(handler) => {
+                connector.connect(handler, self.sess, resolver).await
+            }
+            PreparedRoute::Group(execution, _) => {
+                execution.execute_single(
+                    self.sess, &DatagramOperation { connector, resolver },
+                ).await
+            }
+        }.map(Some)
+    }
+}
+
+struct GroupExecution<'a> {
+    frames: Frames<'a>,
+    route: Option<Arc<dialer_route::Route>>,
+    single_attempt: bool,
+}
+
+impl<'a> GroupExecution<'a> {
+    fn new(root: &'a ProxyGroup, sess: &Session, single_attempt: bool) -> Self {
+        // Retain the association once; derived TCP connections share its UDP route.
+        let route = dialer_route::retain();
+        let root_frame = Frame::new(Policy::Root(root), sess, single_attempt);
+        let frames = Frames::new(root_frame);
+        Self { frames, route, single_attempt }
+    }
+
+    fn leaf(&self) -> &ProtocolOutbound {
+        self.frames.nested.last().or(self.frames.root.as_ref())
+            .and_then(|frame| frame.selected.as_ref())
+            .and_then(OutboundNode::as_protocol)
+            .expect("prepared protocol leaf")
+    }
+
+    fn select_path(&mut self, sess: &Session) -> io::Result<()> {
+        loop {
+            let frame = self.frames.last_mut().expect("group frame");
+            frame.attempts += 1;
+            let group = frame.policy.group();
+            let pinned = self.route.as_ref().and_then(|route| {
+                route.selected(group.identity())
+            });
+            let selection = match pinned {
+                Some(node) => Ok(Some(node)),
+                None => group.select(sess, &frame.excluded),
+            };
+            let node = match selection {
+                Ok(Some(node)) => node,
+                Ok(None) => {
+                    frame.attempts = frame.limit;
+                    return Err(io::Error::other(format!(
+                        "no proxy available for {}", group.name(),
+                    )));
+                }
+                Err(err) => {
+                    frame.attempts = frame.limit;
+                    return Err(err);
+                }
+            };
+            if let Some(route) = &self.route {
+                route.remember(group.identity(), &node);
+            }
+            if frame.limit > 1 {
+                frame.excluded.insert(node.name().to_owned());
+            }
+            frame.started = (!self.single_attempt).then(Instant::now);
+            let Some(nested_group) = node.as_group() else {
+                frame.selected = Some(node);
+                return Ok(());
+            };
+            frame.selected = Some(node.clone());
+            let name = nested_group.name();
+            if self.frames.len() >= 64
+                || self.frames.iter().any(|frame| frame.policy.group().name() == name)
+            {
+                return Err(io::Error::other(format!(
+                    "cyclic or too deep proxy group: {name}",
+                )));
+            }
+            let nested = Frame::new(Policy::Nested(node), sess, self.single_attempt);
+            self.frames.push(nested);
+        }
+    }
+
+    async fn select_next(&mut self, sess: &Session) -> io::Result<()> {
+        while let Err(err) = self.select_path(sess) {
+            let Some(delay) = self.complete_attempt(sess, false) else {
+                return Err(err);
+            };
+            drop(err);
+            wait_retry(delay).await;
+        }
+        Ok(())
+    }
+
+    fn select_single(&mut self, sess: &Session) -> io::Result<()> {
+        self.select_path(sess).inspect_err(|_| self.complete_single(sess, false))
+    }
+
+    /// Unwind completed groups. Leave the first group that can retry on top.
+    fn complete_attempt(
+        &mut self, sess: &Session, success: bool,
+    ) -> Option<Duration> {
+        while let Some(frame) = self.frames.last_mut() {
+            let group = frame.policy.group();
+            if let (Some(selected), Some(started)) =
+                (frame.selected.take(), frame.started.take())
+            {
+                group.record_result(
+                    sess, selected.name(), started.elapsed(), success,
+                );
+            }
+
+            if success {
+                sess.push_chain(group.name());
+            } else {
+                if let Some(route) = &self.route {
+                    route.forget(group.identity());
+                }
+                if frame.attempts < frame.limit {
+                    return Some(group.retry_delay(frame.attempts));
+                }
+            }
+            self.frames.pop();
+        }
+        None
+    }
+
+    async fn execute<O: ProtocolOperation>(
+        &mut self, sess: &Session, operation: &O,
+    ) -> io::Result<O::Output> {
+        loop {
+            let delay = {
+                let result = operation.execute(self.leaf(), sess).await;
+                match self.complete_attempt(sess, result.is_ok()) {
+                    Some(delay) => delay,
+                    None => return result,
+                }
+            };
+            wait_retry(delay).await;
+            self.select_next(sess).await?;
+        }
+    }
+
+    async fn execute_single<O: ProtocolOperation>(
+        &mut self, sess: &Session, operation: &O,
+    ) -> io::Result<O::Output> {
+        let result = operation.execute(self.leaf(), sess).await;
+        self.complete_single(sess, result.is_ok());
+        result
+    }
+
+    fn complete_single(&mut self, sess: &Session, success: bool) {
+        debug_assert!(self.single_attempt);
+        let retry = self.complete_attempt(sess, success);
+        debug_assert!(retry.is_none());
+    }
+}
+
+async fn wait_retry(delay: Duration) {
+    if !delay.is_zero() {
+        Box::pin(sleep(delay)).await;
+    }
 }
 
 fn execute<'a, O: ProtocolOperation + 'a>(
-    root: &'a ProxyGroup, sess: &'a Session, single_attempt: bool, operation: O,
+    root: &'a ProxyGroup, sess: &'a Session, operation: O,
 ) -> impl Future<Output = io::Result<O::Output>> + Send + 'a {
     async move {
-        // Retain the association once; derived TCP connections share its UDP route.
-        let route = dialer_route::retain();
-        let mut frames = Frames::new(Frame::new(Policy::Root(root), sess, single_attempt).await);
-        loop {
-            let frame = frames.last_mut().expect("root frame");
-            frame.attempts += 1;
-            let group = frame.policy.group();
-            let result = {
-                let selection = match route.as_ref().and_then(|route| route.selected(group.identity())) {
-                    Some(node) => Ok(Some(node)),
-                    None => group.select(sess, &frame.excluded).await,
-                };
-                match selection {
-                    Ok(Some(handler)) => {
-                        if let Some(route) = &route {
-                            route.remember(frame.policy.group().identity(), &handler);
-                        }
-                        if frame.limit > 1 {
-                            frame.excluded.insert(handler.name().to_owned());
-                        }
-                        frame.started = Instant::now();
-                        if let Some(group) = handler.as_group() {
-                            frame.selected = Some(handler.clone());
-                            if frames.len() >= 64 || frames.iter().any(|f| f.policy.group().name() == group.name()) {
-                                Err(io::Error::other(format!("cyclic or too deep proxy group: {}", group.name())))
-                            } else {
-                                let nested = Frame::new(Policy::Nested(handler), sess, single_attempt).await;
-                                frames.push(nested);
-                                continue;
-                            }
-                        } else {
-                            frame.selected = Some(handler);
-                            let handler = frame.selected.as_ref().expect("selected leaf")
-                                .as_protocol().expect("protocol leaf");
-                            operation.execute(handler, sess).await
-                        }
-                    }
-                    Ok(None) => {
-                        frame.attempts = frame.limit;
-                        Err(io::Error::other(format!(
-                            "no proxy available for {}", frame.policy.group().name()
-                        )))
-                    }
-                    Err(err) => {
-                        frame.attempts = frame.limit;
-                        Err(err)
-                    }
-                }
-            };
-            loop {
-                let frame = frames.last_mut().expect("root frame");
-                if let Some(selected) = frame.selected.as_ref() {
-                    if !single_attempt {
-                        frame.policy.group().record_result(
-                            sess, selected.name(), frame.started.elapsed(), result.is_ok(),
-                        ).await;
-                    }
-                }
-                frame.selected = None;
-                if result.is_err() {
-                    if let Some(route) = &route { route.forget(frame.policy.group().identity()); }
-                }
-                if result.is_ok() {
-                    sess.push_chain(frame.policy.group().name());
-                } else if frame.attempts < frame.limit {
-                    let delay = frame.policy.group().retry_delay(frame.attempts);
-                    drop(result);
-                    if !delay.is_zero() {
-                        // Only failed connections with a delay allocate a timer.
-                        Box::pin(tokio::time::sleep(delay)).await;
-                    }
-                    break;
-                }
-                frames.pop();
-                if frames.is_empty() { return result; }
-                // Propagate the complete child outcome to its parent's policy.
-                // Parents retry only after the child's retry budget is exhausted.
-            }
-        }
+        // Keep the group state in one place when the caller dials immediately.
+        let mut execution = GroupExecution::new(root, sess, false);
+        execution.select_next(sess).await?;
+        execution.execute(sess, &operation).await
     }
 }
 
@@ -402,20 +610,19 @@ fn execute<'a, O: ProtocolOperation + 'a>(
 impl OutboundNode {
     pub(crate) fn executor_layout(
         group: &ProxyGroup, sess: &Session, resolver: ThreadSafeDNSResolver,
-    ) -> [(&'static str, usize); 10] {
-        use std::{mem::{size_of, size_of_val}, time::Duration};
+    ) -> [(&'static str, usize); 8] {
+        use std::mem::{size_of, size_of_val};
         let node = OutboundNode::Group(group.clone());
+        let stream = StreamOperation { resolver: resolver.clone() };
         [
             ("executor policy", size_of::<Policy<'_>>()),
             ("executor frame", size_of::<Frame<'_>>()),
             ("executor frames", size_of::<Frames<'_>>()),
             ("executor connection result", size_of::<io::Result<AnyStream>>()),
-            ("root frame initialization", size_of_val(&Frame::new(Policy::Root(group), sess, false))),
-            ("nested frame initialization", size_of_val(&Frame::new(Policy::Nested(OutboundNode::Group(group.clone())), sess, false))),
-            ("group executor TCP", size_of_val(&execute(group, sess, false, StreamOperation { resolver: resolver.clone() }))),
-            ("group executor UDP", size_of_val(&execute(group, sess, true, DatagramOperation { connector: &PhysicalDatagramConnector, resolver: resolver.clone() }))),
+            ("group preparation future", size_of_val(&node.prepare_stream(sess))),
+            ("group executor TCP", size_of_val(&execute(group, sess, stream))),
             ("node TCP connect", size_of_val(&node.connect_stream(sess, resolver.clone()))),
-            ("retry sleep", size_of_val(&tokio::time::sleep(Duration::ZERO))),
+            ("retry sleep", size_of_val(&sleep(Duration::ZERO))),
         ]
     }
 }

@@ -1,6 +1,6 @@
 use crate::proxy::datagram::batch::DatagramBatch;
 use crate::{common::io::datagram_relay::{relay, RelayContext},
-    proxy::{AnyOutboundDatagram, OutboundDatagram}};
+    proxy::{AnyOutboundDatagram, OutboundDatagram, OutboundType}};
 use tracing::warn;
 use crate::app::dns::ClashResolver;
 use futures::{Sink, Stream};
@@ -455,6 +455,8 @@ fn test_provider(handler: OutboundNode) -> Arc<MockDummyProxyProvider> {
 
 #[tokio::test]
 async fn selector_reject_is_detected_before_connecting() {
+    use crate::proxy::utils::dialer_route;
+
     let reject = OutboundNode::protocol(Arc::new(RejectHandler::new("REJECT")));
     let selector = OutboundNode::group(Arc::new(selector::Handler::new(
         selector::HandlerOptions { name: "reject-group".into(), ..Default::default() },
@@ -462,8 +464,78 @@ async fn selector_reject_is_detected_before_connecting() {
         None,
     ).await));
     assert_eq!(selector.proto(), OutboundType::Selector);
-    assert_eq!(selector.selected_outbound_type().await, OutboundType::Reject);
-    assert_eq!(reject.selected_outbound_type().await, OutboundType::Reject);
+    let sess = Session::default();
+    let dispatcher = test_dispatcher(OutboundType::Direct).await;
+    dispatcher.udp_association_semaphore.close();
+    let (replies, _reply_rx) = replies::channel(1);
+    let (ctx, _closed_rx) = dispatcher.udp_dispatch_context(
+        &sess, replies.into(), #[cfg(feature = "tun")] None,
+    );
+    let connector = UdpConnectContext { pool: &ctx.associations, rule: None };
+    dialer_route::association(true, async {
+        let prepared = selector.prepare_datagram(&sess).unwrap();
+        assert_eq!(prepared.first_outbound().proto(), OutboundType::Reject);
+        assert_eq!(prepared.first_outbound().identity(), reject.identity());
+        let route = dialer_route::retain().unwrap();
+        assert!(route.selected(selector.identity()).is_some());
+
+        let result = prepared
+            .connect_datagram_using(ctx.resolver.clone(), &connector)
+            .await;
+        assert!(matches!(result, Ok(None)));
+        assert!(route.selected(selector.identity()).is_none());
+    }).await;
+}
+
+#[cfg(all(target_os = "linux", feature = "ebpf"))]
+#[tokio::test]
+async fn ebpf_udp_failed_preparation_emits_proxy_veto() {
+    use crate::{
+        app::dispatcher::{RouteOffloadAction, RouteOffloadEvent, RouteOffloadObserver},
+        config::internal::rule::RuleType,
+    };
+    use parking_lot::Mutex;
+
+    #[derive(Default)]
+    struct RecordingObserver(Mutex<Vec<RouteOffloadEvent>>);
+    impl RouteOffloadObserver for RecordingObserver {
+        fn on_route(&self, event: RouteOffloadEvent) {
+            self.0.lock().push(event);
+        }
+        fn on_mode_change(&self, _: RunMode) {}
+    }
+
+    let empty = OutboundNode::group(Arc::new(selector::Handler::new(
+        selector::HandlerOptions { name: "empty".into(), ..Default::default() },
+        Vec::new(), None,
+    ).await));
+    let mut dispatcher = Arc::into_inner(
+        test_dispatcher_with_leaf(OutboundType::Direct, empty).await,
+    ).unwrap().with_route_offload();
+    dispatcher.router = Arc::new(Router::new(
+        vec![RuleType::Match { target: PROXY_DIRECT.into() }],
+        HashMap::new(), dispatcher.resolver.clone(), None, None, None, None, None,
+        String::new(),
+    ).await.unwrap());
+    dispatcher.set_mode(RunMode::Rule);
+    let observer = Arc::new(RecordingObserver::default());
+    dispatcher.register_route_offload_observer(observer.clone());
+    let sess = Session {
+        network: Network::Udp,
+        typ: Type::Ebpf,
+        destination: "203.0.113.51:443".parse().unwrap(),
+        ..Default::default()
+    };
+    let (replies, _reply_rx) = replies::channel(1);
+    let (ctx, _closed_rx) = dispatcher.udp_dispatch_context(
+        &sess, replies.into(), #[cfg(feature = "tun")] None,
+    );
+    assert!(establish_outbound_session(sess, false, &ctx).await.is_none());
+    let events = observer.0.lock();
+    let [event] = events.as_slice() else { panic!("expected one route observation") };
+    assert_eq!(event.outbound.as_ref(), "empty");
+    assert_eq!(event.action, RouteOffloadAction::Proxy);
+    assert!(!event.rule_offloadable);
 }
 
 pub(super) async fn test_dispatcher(proto: OutboundType) -> Arc<Dispatcher> {

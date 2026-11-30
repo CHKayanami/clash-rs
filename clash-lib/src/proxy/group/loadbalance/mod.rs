@@ -112,7 +112,7 @@ impl GroupHandler for Handler {
         if self.opts.udp { UdpPolicy::Enabled } else { UdpPolicy::Disabled }
     }
 
-    async fn select(
+    fn select(
         &self,
         sess: &Session,
         excluded: &HashSet<String>,
@@ -127,13 +127,7 @@ impl GroupProxyAPIResponse for Handler {
         Handler::get_proxies(self, false).to_vec()
     }
 
-    /// A load balancer has no single active member — the strategy picks per
-    /// connection — so there is nothing honest to report here.
-    ///
-    /// Note this also opts the group out of the dispatcher's group-aware UDP
-    /// NAT re-keying and REJECT short-circuit (`dispatcher_impl.rs`), which key
-    /// off the active proxy. Rejected traffic still fails at `connect_*`; it
-    /// just is not short-circuited before the channel is set up.
+    /// The active member is chosen per connection.
     async fn get_active_proxy(&self) -> Option<OutboundNode> {
         None
     }

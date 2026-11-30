@@ -12,9 +12,9 @@ use crate::{
     config::internal::proxy::LoadBalanceStrategy,
     proxy::{
         AnyStream, OutboundHandler, OutboundNode, direct::{self, datagram::OutboundDatagramImpl, native::NativeDatagram}, socks, selector, loadbalance, reject,
-        group::{GroupHandler, fallback, urltest, smart}, utils::DialerProxyConnector,
+        group::{GroupHandler, smart}, utils::DialerProxyConnector,
     },
-    session::Session,
+    session::{Session, SocksAddr},
     app::sniffer::{Sniffer, SnifferConfig},
     app::dispatcher::{Manager as StatisticsManager, TrackerInfo, TrafficTracker},
     app::dispatcher::udp::replies,
@@ -92,55 +92,53 @@ pub async fn measure_dispatch_futures(start: impl Fn(), finish: impl Fn(&str, us
     let registry = Arc::new(ArcSwap::from_pointee(HashMap::new()));
     let dialer = DialerProxyConnector::new("direct".to_owned(), &registry);
     let excluded = HashSet::new();
-    let round_robin = loadbalance::Handler::new(
-        loadbalance::HandlerOptions {
-            name: "round-robin".to_owned(), strategy: LoadBalanceStrategy::RoundRobin,
-            ..Default::default()
-        }, Vec::new(), ProxyManager::new(resolver.clone(), None),
-    );
-
-    let manager = ProxyManager::new(resolver.clone(), None);
-    let fallback = fallback::Handler::new(Default::default(), Vec::new(), manager.clone());
-    let urltest = urltest::Handler::new(Default::default(), 0, Vec::new(), manager.clone());
-    let smart = smart::Handler::measurement_fixture(manager);
-    macro_rules! measure_group {
-        ($name:literal, $handler:expr) => {{
-            let handler = $handler;
-            measurement.measure(concat!($name, " select"), || handler.select(&sess, &excluded), 0);
-            measurement.measure(concat!($name, " attempts"), || handler.attempts(&sess), 0);
-            measurement.measure(concat!($name, " record_result"), || handler.record_result(&sess, "member", Duration::ZERO, true), 0);
-        }};
-    }
-    for (name, bytes) in OutboundNode::executor_layout(group.as_group().unwrap(), &sess, resolver.clone()) {
+    for (name, bytes) in OutboundNode::executor_layout(
+        group.as_group().unwrap(), &sess, resolver.clone(),
+    ) {
         (measurement.start)();
         (measurement.finish)(name, bytes, Some(0));
     }
-    measurement.measure("boxed retry sleep", || Box::pin(tokio::time::sleep(Duration::ZERO)), 1);
-    measure_group!("Group enum", group.as_group().unwrap());
-    // Measure concrete handlers as well as the unified group enum.
-    if let crate::proxy::group::ProxyGroup::Selector(handler) = group.as_group().unwrap() {
-        measure_group!("Selector", handler.as_ref());
-    }
-    measure_group!("Fallback", &fallback);
-    measure_group!("URLTest", &urltest);
-    measure_group!("LoadBalance", &round_robin);
-    measure_group!("Smart", &smart);
 
-    // Warm provider snapshot initialization before isolating the boxing cost.
-    assert!(smart.select(&sess, &excluded).await.unwrap().is_none());
-    let future = smart.select(&sess, &excluded);
-    let bytes = size_of_val(&future);
+    let manager = ProxyManager::new(resolver.clone(), None);
+    let slow = OutboundNode::protocol(Arc::new(direct::Handler::new("slow")));
+    let fast = OutboundNode::protocol(Arc::new(direct::Handler::new("fast")));
+    let probe_url = "http://probe.example.test/";
+    manager.register_probe_url(probe_url);
+    let smart_session = Session {
+        destination: SocksAddr::Domain("site.example.test".into(), 443),
+        ..Default::default()
+    };
+    let provider = Arc::new(PlainProvider::new(
+        "smart-probes".into(), vec![slow.clone(), fast.clone()],
+        HealthCheck::new(vec![], probe_url.into(), 0, true, manager.clone()),
+    ).unwrap());
+    let smart = smart::Handler::measurement_fixture(manager.clone(), vec![provider]);
+    for (node, delay) in [(&slow, 100), (&fast, 10)] {
+        let delay = Duration::from_millis(delay);
+        manager.report_probe_delay(node, probe_url, delay).await;
+        smart.record_result(&smart_session, node.name(), delay, true);
+    }
+    assert!(smart.select(&smart_session, &excluded).unwrap().unwrap().ptr_eq(&fast));
     (measurement.start)();
-    let result = future.await;
-    let allocations = (measurement.finish)("Smart concrete selection execution", bytes, None);
-    assert!(result.unwrap().is_none());
+    let health = manager.health_metrics_for(&fast, Some(probe_url));
+    (measurement.finish)("borrowed probe health lookup", size_of_val(&health), Some(0));
+    assert_eq!(health, (true, Some(Duration::from_millis(10)), Some((0.0, 10.0))));
+
+    (measurement.start)();
+    let result = smart.select(&smart_session, &excluded);
+    let allocations = (measurement.finish)(
+        "Smart concrete selection execution", size_of_val(&result), None,
+    );
+    assert!(result.unwrap().unwrap().ptr_eq(&fast));
+
     let smart_group = OutboundNode::group(Arc::new(smart));
-    let future = smart_group.as_group().unwrap().select(&sess, &excluded);
-    let bytes = size_of_val(&future);
+    let smart_group = smart_group.as_group().unwrap();
     (measurement.start)();
-    let result = future.await;
-    (measurement.finish)("Smart enum selection execution", bytes, Some(allocations + 1));
-    assert!(result.unwrap().is_none());
+    let result = smart_group.select(&smart_session, &excluded);
+    (measurement.finish)(
+        "Smart enum selection execution", size_of_val(&result), Some(allocations),
+    );
+    assert!(result.unwrap().unwrap().ptr_eq(&fast));
 
     #[cfg(feature = "shadowsocks")]
     {
@@ -187,8 +185,6 @@ pub async fn measure_dispatch_futures(start: impl Fn(), finish: impl Fn(&str, us
     measurement.measure("protocol enum", || protocol.connect_stream(&sess, resolver.clone()), 0);
     measurement.measure("protocol UDP enum", || protocol.connect_datagram(&sess, resolver.clone()), 0);
     measurement.measure("group enum", || group.connect_stream(&sess, resolver.clone()), 0);
-    measurement.measure("group selection", || group.as_group().unwrap().select(&sess, &excluded), 0);
-    measurement.measure("round robin selection", || round_robin.select(&sess, &excluded), 0);
     measurement.measure("dialer recursion boundary", || dialer.connect_stream(
         resolver.clone(), "127.0.0.1", 9, false, None,
         #[cfg(target_os = "linux")] None,
@@ -209,13 +205,8 @@ pub async fn measure_dispatch_futures(start: impl Fn(), finish: impl Fn(&str, us
     );
     // ArcSwap initializes its thread-local read slots on the first load.
     // Warm the actual selection path before counting steady-state execution.
-    let initialization = selected.as_group().unwrap().select(&sess, &excluded);
-    let bytes = size_of_val(&initialization);
-    (measurement.start)();
-    let result = initialization.await;
-    (measurement.finish)("group selection initialization", bytes, None);
-    assert!(result.unwrap().is_some());
-    assert!(balanced.select(&sess, &excluded).await.unwrap().is_some());
+    assert!(selected.as_group().unwrap().select(&sess, &excluded).unwrap().is_some());
+    assert!(balanced.select(&sess, &excluded).unwrap().is_some());
     let baseline = rejected.connect_stream(&sess, resolver.clone());
     let bytes = size_of_val(&baseline);
     (measurement.start)();
@@ -228,11 +219,9 @@ pub async fn measure_dispatch_futures(start: impl Fn(), finish: impl Fn(&str, us
     let result = future.await;
     (measurement.finish)("single-group execution", bytes, Some(allocations));
     assert!(result.is_err());
-    let future = balanced.select(&sess, &excluded);
-    let bytes = size_of_val(&future);
     (measurement.start)();
-    let result = future.await;
-    (measurement.finish)("round robin execution", bytes, Some(0));
+    let result = balanced.select(&sess, &excluded);
+    (measurement.finish)("round robin execution", size_of_val(&result), Some(0));
     assert!(result.unwrap().unwrap().ptr_eq(&rejected));
 
     let manager = StatisticsManager::new();
@@ -244,8 +233,19 @@ pub async fn measure_dispatch_futures(start: impl Fn(), finish: impl Fn(&str, us
         allow_quic: Arc::new(AtomicBool::new(true)),
         capacity: Arc::new(Semaphore::new(1)),
     });
-    let tracker = Arc::new(TrackerInfo::new(&sess, None));
-    let context = UdpConnectContext { pool: &pool, tracker: &tracker };
-    measurement.measure("pooled UDP enum", || group.connect_datagram_using(&sess, resolver.clone(), &context), 0);
+    let context = UdpConnectContext { pool: &pool, rule: None };
+    let prepared = protocol.prepare_datagram(&sess).unwrap();
+    measurement.measure(
+        "pooled UDP enum",
+        || prepared.connect_datagram_using(resolver.clone(), &context),
+        0,
+    );
+    let prepared = selected.prepare_datagram(&sess).unwrap();
+    let future = prepared.connect_datagram_using(resolver, &context);
+    let bytes = size_of_val(&future);
+    (measurement.start)();
+    let result = future.await;
+    (measurement.finish)("prepared UDP reject", bytes, Some(0));
+    assert!(matches!(result, Ok(None)));
 
 }

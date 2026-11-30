@@ -522,6 +522,7 @@ impl UdpRoutes {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proxy::OutboundType;
     use bytes::Bytes;
     use tokio::net::UdpSocket;
     use super::super::{tests::test_dispatcher, replies};

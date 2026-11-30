@@ -9,9 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{
-    app::remote_content_manager::TrafficStats, common::utils::current_timestamp_secs,
-};
+use crate::app::remote_content_manager::TrafficStats;
 use serde::{Deserialize, Serialize};
 
 /// Unified site statistics and preference tracking
@@ -20,42 +18,68 @@ use serde::{Deserialize, Serialize};
 /// utilizing traffic statistics from session data when available.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SiteStats {
-    /// History of connection delays (milliseconds) - Public for bincode
-    /// serialization
-    pub delay_history: Vec<f64>,
-    /// Track connection success/failure history - Public for bincode
-    /// serialization
-    pub success_history: Vec<bool>,
+    /// History of successful connection delays in milliseconds.
+    delay_history: Vec<f64>,
+    /// History of connection outcomes.
+    success_history: Vec<bool>,
     /// Last time this site was accessed (Unix timestamp seconds)
     last_attempt_secs: u64,
+    // Rebuilt from the persisted histories when SmartState imports its cache.
+    #[serde(skip)]
+    summary: SiteSummary,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct SiteSummary {
+    pub delay_score: f64,
+    pub success_rate: f64,
+    pub trend: i8,
+    pub stability: f64,
+}
+
+impl Default for SiteSummary {
+    fn default() -> Self {
+        Self { delay_score: 9999.0, success_rate: 0.0, trend: 0, stability: 0.0 }
+    }
 }
 
 const MAX_HISTORY_SIZE: usize = 10;
 
 impl SiteStats {
     /// Create a new SiteStats instance
-    pub fn new() -> Self {
+    pub(super) fn new(now: u64) -> Self {
         Self {
             delay_history: Vec::with_capacity(MAX_HISTORY_SIZE),
             success_history: Vec::with_capacity(MAX_HISTORY_SIZE),
-            last_attempt_secs: current_timestamp_secs(),
+            last_attempt_secs: now,
+            summary: SiteSummary::default(),
         }
     }
 
-    /// Calculate success rate for this site
-    pub fn success_rate(&self) -> f64 {
-        if self.success_history.is_empty() {
-            return 0.0;
-        }
-        let success_count = self.success_history.iter().filter(|&&x| x).count();
-        // Use integer arithmetic to avoid floating-point precision issues
-        (success_count as f64) / (self.success_history.len() as f64)
+    pub(super) fn summary(&self) -> SiteSummary {
+        self.summary
+    }
+
+    pub(super) fn rebuild_summary(&mut self) {
+        let success_rate = if self.success_history.is_empty() {
+            0.0
+        } else {
+            let count = self.success_history.iter().filter(|&&success| success).count();
+            count as f64 / self.success_history.len() as f64
+        };
+        self.summary = SiteSummary {
+            delay_score: self.calculate_delay_score(success_rate),
+            success_rate,
+            trend: self.calculate_trend(),
+            stability: self.calculate_stability(),
+        };
     }
 
     /// Add a new connection result with optional session data
     ///
     /// Enhanced to utilize traffic statistics from session when available
-    pub fn add_result(&mut self, delay: f64, success: bool) {
+    pub(super) fn add_result(&mut self, delay: f64, success: bool, now: u64) {
+        self.reset_if_stale(now);
         // Update delay history (only for successful connections)
         if success {
             if self.delay_history.len() >= MAX_HISTORY_SIZE {
@@ -70,36 +94,35 @@ impl SiteStats {
         }
         self.success_history.push(success);
 
-        self.last_attempt_secs = current_timestamp_secs();
+        self.last_attempt_secs = now;
+        self.rebuild_summary();
     }
 
     /// Check if stats are stale and should be cleaned up
-    pub fn is_stale(&self) -> bool {
-        let now_secs = current_timestamp_secs();
+    pub fn is_stale_at(&self, now_secs: u64) -> bool {
         // Use saturating_sub for u64 subtraction
         now_secs.saturating_sub(self.last_attempt_secs) > 300 // 5 minutes
     }
 
-    /// Calculate weighted delay score considering recent history and success
-    /// rate
-    pub fn get_delay_score(&self) -> f64 {
+    pub(super) fn reset_if_stale(&mut self, now: u64) {
+        if self.is_stale_at(now) {
+            self.delay_history.clear();
+            self.success_history.clear();
+            self.last_attempt_secs = now;
+            self.summary = SiteSummary::default();
+        }
+    }
+
+    fn calculate_delay_score(&self, success_rate: f64) -> f64 {
         if self.delay_history.is_empty() {
             return 9999.0;
         }
 
         let mut sum = 0.0;
         let mut weight_sum = 0.0;
-        let now_secs = current_timestamp_secs();
-
-        // Calculate age based on last_attempt_secs and current time
-        let age_secs = now_secs.saturating_sub(self.last_attempt_secs) as f64; // u64 -> f64
-
-        for delay in self.delay_history.iter() {
-            // Use the calculated age for time weighting
-            let time_weight = (-0.1 * age_secs).exp();
-            let delay_weight = (-0.001 * *delay).exp(); // Dereference delay, remove redundant cast. Higher delays get less weight
-            let weight = time_weight * delay_weight;
-
+        // The history shares one timestamp. Its time weight cancels in the mean.
+        for &delay in &self.delay_history {
+            let weight = (-0.001 * delay).exp();
             sum += delay * weight;
             weight_sum += weight;
         }
@@ -110,14 +133,12 @@ impl SiteStats {
             9999.0
         };
 
-        // Adjust based on success rate
-        let success_rate = self.success_rate();
         avg_delay * (2.0 - success_rate) // Higher success rate reduces effective delay
     }
 
     /// Get recent performance trend
     /// Calculate trend using linear regression for more accurate prediction
-    pub fn get_trend(&self) -> i8 {
+    fn calculate_trend(&self) -> i8 {
         if self.delay_history.len() < 3 {
             return 0; // Not enough data
         }
@@ -150,7 +171,7 @@ impl SiteStats {
     }
 
     /// Calculate standard deviation of latency for stability metric
-    pub fn latency_stability(&self) -> f64 {
+    fn calculate_stability(&self) -> f64 {
         if self.delay_history.is_empty() {
             return 0.0;
         }
@@ -165,12 +186,6 @@ impl SiteStats {
             / self.delay_history.len() as f64;
 
         variance.sqrt()
-    }
-}
-
-impl Default for SiteStats {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -292,6 +307,9 @@ impl TrafficStatsCollector {
         let start_time = self.connection_start.get(session_id)?;
         let (uploaded, downloaded) = self.session_bytes.get(session_id)?;
         let connection_duration = start_time.elapsed();
+        if connection_duration >= Duration::from_secs(300) {
+            return None;
+        }
 
         // Calculate average throughput
         let total_bytes = uploaded + downloaded;
@@ -364,47 +382,71 @@ impl Default for TrafficStatsCollector {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::common::utils::current_timestamp_secs;
+
+    #[test]
+    fn stale_site_reset_reuses_history_capacity() {
+        let now = current_timestamp_secs();
+        let mut stats = SiteStats::new(now);
+        stats.add_result(20.0, true, now);
+        stats.delay_history.reserve(32);
+        stats.success_history.reserve(128);
+        let delay_capacity = stats.delay_history.capacity();
+        let success_capacity = stats.success_history.capacity();
+        let now = stats.last_attempt_secs + 301;
+
+        stats.reset_if_stale(now);
+
+        assert!(stats.delay_history.is_empty());
+        assert!(stats.success_history.is_empty());
+        assert_eq!(stats.delay_history.capacity(), delay_capacity);
+        assert_eq!(stats.success_history.capacity(), success_capacity);
+        assert_eq!(stats.last_attempt_secs, now);
+    }
 
     #[test]
     fn test_site_stats_success_rate() {
-        let mut stats = SiteStats::new();
+        let now = current_timestamp_secs();
+        let mut stats = SiteStats::new(now);
 
-        stats.add_result(100.0, true);
-        stats.add_result(150.0, true);
-        stats.add_result(200.0, false);
+        stats.add_result(100.0, true, now);
+        stats.add_result(150.0, true, now);
+        stats.add_result(200.0, false, now);
 
-        assert_eq!(stats.success_rate(), 2.0 / 3.0);
-        assert!(stats.get_delay_score() > 0.0);
+        assert_eq!(stats.summary().success_rate, 2.0 / 3.0);
+        assert!(stats.summary().delay_score > 0.0);
     }
 
     #[test]
     fn test_site_stats_delay_score() {
-        let mut stats = SiteStats::new();
+        let now = current_timestamp_secs();
+        let mut stats = SiteStats::new(now);
 
-        stats.add_result(100.0, true);
-        stats.add_result(200.0, true);
-        stats.add_result(300.0, false); // Should not affect delay average
+        stats.add_result(100.0, true, now);
+        stats.add_result(200.0, true, now);
+        stats.add_result(300.0, false, now); // Should not affect delay average
 
         // Delay score should be calculated from successful connections only
-        let score = stats.get_delay_score();
+        let score = stats.summary().delay_score;
         assert!(score > 0.0);
         assert!(score < 9999.0); // Should not be the default high value
     }
 
     #[test]
     fn test_site_stats_trend() {
-        let mut stats = SiteStats::new();
+        let now = current_timestamp_secs();
+        let mut stats = SiteStats::new(now);
 
         // Add older failures (not added to delay history)
-        stats.add_result(100.0, false);
-        stats.add_result(100.0, false);
+        stats.add_result(100.0, false, now);
+        stats.add_result(100.0, false, now);
 
         // Add recent successes with decreasing delays
-        stats.add_result(150.0, true); // high delay
-        stats.add_result(120.0, true); // medium delay
-        stats.add_result(100.0, true); // low delay
+        stats.add_result(150.0, true, now); // high delay
+        stats.add_result(120.0, true, now); // medium delay
+        stats.add_result(100.0, true, now); // low delay
 
-        assert_eq!(stats.get_trend(), 1); // Improving
+        assert_eq!(stats.summary().trend, 1); // Improving
     }
 
     #[test]

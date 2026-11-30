@@ -407,11 +407,11 @@ impl OutboundManager {
     }
 
     #[cfg(all(target_os = "linux", feature = "ebpf"))]
-    pub(crate) async fn direct_outbound_names(&self) -> HashSet<Arc<str>> {
+    pub(crate) fn direct_outbound_names(&self) -> HashSet<Arc<str>> {
         let registry = self.registry.load_full();
         let mut direct_outbounds = HashSet::new();
         for (name, node) in registry.iter() {
-            if node.effective_outbound_type().await == OutboundType::Direct {
+            if node.effective_outbound_type() == OutboundType::Direct {
                 direct_outbounds.insert(Arc::from(name.as_str()));
             }
         }

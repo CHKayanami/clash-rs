@@ -138,6 +138,13 @@ impl ProxyGroup {
             _ => None,
         }
     }
+    #[cfg(all(target_os = "linux", feature = "ebpf"))]
+    pub(crate) fn peek_stable_selected(&self) -> Option<OutboundNode> {
+        match self {
+            Self::UrlTest(group) => group.peek_selected(),
+            _ => self.select_cached(),
+        }
+    }
     pub(crate) fn stable_selection(&self) -> bool {
         matches!(self, Self::Selector(_) | Self::UrlTest(_) | Self::Fallback(_))
     }
@@ -183,23 +190,22 @@ impl ProxyGroup {
     pub fn udp_policy(&self) -> UdpPolicy { dispatch!(self, h, GroupHandler::udp_policy(h.as_ref())) }
     pub fn retry_delay(&self, attempt: u32) -> Duration { dispatch!(self, h, GroupHandler::retry_delay(h.as_ref(), attempt)) }
 
-    pub async fn select(&self, sess: &Session, excluded: &HashSet<String>) -> io::Result<Option<OutboundNode>> {
-        match self {
-            Self::Selector(h) => h.select(sess, excluded).await,
-            Self::Fallback(h) => h.select(sess, excluded).await,
-            Self::UrlTest(h) => h.select(sess, excluded).await,
-            Self::LoadBalance(h) => h.select(sess, excluded).await,
-            // Keep the large Smart state out of every group's selection future.
-            Self::Smart(h) => Box::pin(h.select(sess, excluded)).await,
-            #[cfg(test)]
-            Self::Retry(h) => h.select(sess, excluded).await,
-        }
+    pub fn select(
+        &self, sess: &Session, excluded: &HashSet<String>,
+    ) -> io::Result<Option<OutboundNode>> {
+        dispatch!(self, h, GroupHandler::select(h.as_ref(), sess, excluded))
     }
-    pub async fn attempts(&self, sess: &Session) -> u32 {
-        dispatch!(self, h, GroupHandler::attempts(h.as_ref(), sess).await)
+    pub fn attempts(&self, sess: &Session) -> u32 {
+        dispatch!(self, h, GroupHandler::attempts(h.as_ref(), sess))
     }
-    pub async fn record_result(&self, sess: &Session, proxy: &str, elapsed: Duration, success: bool) {
-        dispatch!(self, h, GroupHandler::record_result(h.as_ref(), sess, proxy, elapsed, success).await)
+    pub fn record_result(
+        &self, sess: &Session, proxy: &str, elapsed: Duration, success: bool,
+    ) {
+        dispatch!(
+            self, h, GroupHandler::record_result(
+                h.as_ref(), sess, proxy, elapsed, success,
+            )
+        )
     }
     pub async fn get_proxies(&self) -> Vec<OutboundNode> {
         dispatch!(self, h, GroupProxyAPIResponse::get_proxies(h.as_ref()).await)

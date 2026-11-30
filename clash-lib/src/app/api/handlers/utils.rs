@@ -276,7 +276,7 @@ mod tests {
         .await
         .unwrap();
 
-        let (alive, delay) = pm.alive_and_last_delay_for(&node, Some(provider_url));
+        let (alive, delay, _) = pm.health_metrics_for(&node, Some(provider_url));
         assert!(alive);
         assert!(
             delay.is_some(),

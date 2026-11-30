@@ -34,7 +34,10 @@ use parking_lot::Mutex;
 use tokio::{sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, mpsc, oneshot}};
 
 use crate::{
-    app::{dns::ThreadSafeDNSResolver, dispatcher::{Manager, TrackGuard, TrackerInfo}},
+    app::{
+        dns::ThreadSafeDNSResolver, dispatcher::{Manager, TrackGuard, TrackerInfo},
+        router::Rule,
+    },
     session::{Session, SocksAddr, Type, generate_session_id},
 };
 use crate::common::io::datagram_relay::relay;
@@ -367,7 +370,7 @@ pub(crate) mod tests;
 
 pub(crate) struct UdpConnectContext<'a> {
     pub pool: &'a Arc<UdpAssociationPool>,
-    pub tracker: &'a Arc<TrackerInfo>,
+    pub rule: Option<&'a Rule>,
 }
 
 impl DatagramConnector for UdpConnectContext<'_> {
@@ -376,6 +379,7 @@ impl DatagramConnector for UdpConnectContext<'_> {
     fn connect<'a>(&'a self, handler: &'a ProtocolOutbound, sess: &'a Session,
         resolver: ThreadSafeDNSResolver,
     ) -> BoxFuture<'a, io::Result<UdpFlow>> {
-        self.pool.connect(handler, sess, resolver, self.tracker.clone())
+        let tracker = Arc::new(TrackerInfo::new(sess, self.rule));
+        self.pool.connect(handler, sess, resolver, tracker)
     }
 }

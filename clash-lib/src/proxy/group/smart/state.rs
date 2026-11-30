@@ -6,7 +6,10 @@
 
 use std::collections::HashMap;
 
-use crate::{app::remote_content_manager::TrafficStats, session::Session};
+use crate::{
+    app::remote_content_manager::TrafficStats, common::utils::current_timestamp_secs,
+    session::Session,
+};
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -57,7 +60,12 @@ impl SmartState {
     /// # Returns
     /// New SmartState instance initialized from data or defaults
     pub fn new_with_imported_data(data: Option<SmartStateData>) -> Self {
-        if let Some(imported_data) = data {
+        if let Some(mut imported_data) = data {
+            for sites in imported_data.site_stats.values_mut() {
+                for stats in sites.values_mut() {
+                    stats.rebuild_summary();
+                }
+            }
             Self {
                 penalty: imported_data.penalty,
                 site_stats: imported_data.site_stats,
@@ -68,46 +76,24 @@ impl SmartState {
         }
     }
 
-    /// Get or create penalty tracker for a proxy
-    ///
-    /// # Arguments
-    /// * `proxy_name` - Name of the proxy
-    ///
-    /// # Returns
-    /// Mutable reference to the proxy's penalty tracker
-    pub fn get_penalty_mut(&mut self, proxy_name: &str) -> &mut ProxyPenalty {
-        self.penalty.entry(proxy_name.to_string()).or_default()
+    pub fn penalty_score(&mut self, proxy_name: &str, now: u64) -> f64 {
+        self.penalty.get_mut(proxy_name).map_or(0.0, |penalty| {
+            penalty.decay_at(now);
+            penalty.value()
+        })
     }
 
-    /// Get penalty tracker for a proxy (read-only)
-    ///
-    /// # Arguments
-    /// * `proxy_name` - Name of the proxy
-    ///
-    /// # Returns
-    /// Reference to the proxy's penalty tracker, or None if not found
-    pub fn get_penalty(&self, proxy_name: &str) -> Option<&ProxyPenalty> {
-        self.penalty.get(proxy_name)
-    }
-
-    /// Get or create site statistics for a proxy-site combination
-    ///
-    /// # Arguments
-    /// * `proxy_name` - Name of the proxy
-    /// * `site` - Site identifier (hostname or IP)
-    ///
-    /// # Returns
-    /// Mutable reference to the site statistics
-    pub fn get_site_stats_mut(
+    fn get_site_stats_mut(
         &mut self,
         proxy_name: &str,
         site: &str,
+        now: u64,
     ) -> &mut SiteStats {
         self.site_stats
             .entry(proxy_name.to_string())
             .or_default()
             .entry(site.to_string())
-            .or_default()
+            .or_insert_with(|| SiteStats::new(now))
     }
 
     /// Get site statistics for a proxy-site combination (read-only)
@@ -122,10 +108,12 @@ impl SmartState {
         &self,
         proxy_name: &str,
         site: &str,
+        now: u64,
     ) -> Option<&SiteStats> {
         self.site_stats
             .get(proxy_name)
             .and_then(|sites| sites.get(site))
+            .filter(|stats| !stats.is_stale_at(now))
     }
 
     /// Record a connection result for penalty and statistics tracking
@@ -144,22 +132,23 @@ impl SmartState {
         delay: f64,
         success: bool,
     ) {
-        // Update penalty
-        let penalty = self.get_penalty_mut(proxy_name);
+        let now = current_timestamp_secs();
+        let penalty = self.penalty.entry(proxy_name.to_owned())
+            .or_insert_with(|| ProxyPenalty::new(now));
         if success {
-            penalty.reward();
+            penalty.reward(now);
         } else {
-            penalty.add_penalty();
+            penalty.add_penalty(now);
         }
 
         // Update site statistics
-        let site_stats = self.get_site_stats_mut(proxy_name, site);
-        site_stats.add_result(delay, success);
+        let site_stats = self.get_site_stats_mut(proxy_name, site, now);
+        site_stats.add_result(delay, success, now);
 
         // Update IP statistics if available
         if let Some(ip) = dest_ip {
-            let ip_stats = self.get_site_stats_mut(proxy_name, ip);
-            ip_stats.add_result(delay, success);
+            let ip_stats = self.get_site_stats_mut(proxy_name, ip, now);
+            ip_stats.add_result(delay, success, now);
         }
     }
 
@@ -226,9 +215,10 @@ impl SmartState {
     /// Removes outdated statistics, preferences, and other data
     /// that is no longer relevant or useful.
     pub fn cleanup_stale(&mut self) {
+        let now = current_timestamp_secs();
         // Clean up stale site statistics and remove empty proxy entries
         self.site_stats.retain(|_proxy, sites| {
-            sites.retain(|_, site_stat| !site_stat.is_stale());
+            sites.retain(|_, site_stat| !site_stat.is_stale_at(now));
             !sites.is_empty() // Remove proxy entry if no sites left
         });
 
@@ -236,10 +226,9 @@ impl SmartState {
         self.traffic_collector.cleanup_old_sessions();
 
         // Clean up penalties: decay and remove negligible ones
-        let negligible_threshold = 0.01;
         self.penalty.retain(|_, penalty| {
-            penalty.decay();
-            penalty.value() > negligible_threshold
+            penalty.decay_at(now);
+            penalty.value() > 0.0
         });
     }
 
@@ -270,14 +259,43 @@ mod tests {
     }
 
     #[test]
+    fn expired_site_history_is_hidden_between_background_sweeps() {
+        let mut state = SmartState::new();
+        let now = current_timestamp_secs();
+        state.record_connection_result("proxy", "example.com", None, 20.0, true);
+
+        assert!(state.get_site_stats("proxy", "example.com", now).is_some());
+        assert!(state.get_site_stats("proxy", "example.com", now + 302).is_none());
+        assert!(state.site_stats["proxy"].contains_key("example.com"));
+    }
+
+    #[test]
+    fn imported_history_rebuilds_runtime_summary() {
+        let data = r#"{"penalty":{},"site_stats":{"proxy":{"example.com":{
+            "delay_history":[120.0,110.0,100.0],
+            "success_history":[true,true,true,false],
+            "last_attempt_secs":100
+        }}}}"#;
+        let state = SmartState::new_with_imported_data(Some(
+            serde_json::from_str(data).unwrap(),
+        ));
+        let summary = state.get_site_stats("proxy", "example.com", 100)
+            .unwrap().summary();
+        assert_eq!(summary.success_rate, 0.75);
+        assert_eq!(summary.trend, 1);
+        assert!(summary.delay_score > 100.0);
+        assert!(summary.stability > 0.0);
+        let exported = serde_json::to_value(state.export_data()).unwrap();
+        assert_eq!(exported, serde_json::from_str::<serde_json::Value>(data).unwrap());
+    }
+
+    #[test]
     fn test_penalty_tracking() {
         let mut state = SmartState::new();
 
         // Record a failure
         state.record_connection_result("proxy1", "example.com", None, 1000.0, false);
 
-        let penalty = state.get_penalty("proxy1");
-        assert!(penalty.is_some());
-        assert!(penalty.unwrap().value() > 0.0);
+        assert!(state.penalty_score("proxy1", current_timestamp_secs()) > 0.0);
     }
 }

@@ -39,14 +39,17 @@ use crate::{
     app::{dns::ThreadSafeDNSResolver, outbound::manager::ThreadSafeOutboundManager,
         router::ArcRouter, sniffer::ArcSniffer},
     config::{def::RunMode, internal::proxy::{PROXY_DIRECT, PROXY_GLOBAL}},
-    proxy::{AnyInboundDatagram, OutboundType, datagram::UdpPacket},
+    proxy::{AnyInboundDatagram, datagram::UdpPacket, reject::is_reject_error},
     session::{Session, SocksAddr},
 };
-use super::{Dispatcher, TrackerInfo};
-use super::dispatcher_impl::{decode_mode, is_reject_error, reverse_lookup};
+use super::Dispatcher;
+use super::dispatcher_impl::{decode_mode, reverse_lookup};
 #[cfg(all(target_os = "linux", feature = "ebpf"))]
-use super::dispatcher_impl::{RouteOffloadSlot, outbound_type_with_offload};
-use association::{AssociationConfig, FlowClosed, ReplyActivity, UdpAssociationPool, UdpFlow, UdpConnectContext};
+use super::dispatcher_impl::{RouteOffloadObservation, RouteOffloadSlot};
+use association::{
+    AssociationConfig, FlowClosed, ReplyActivity, UdpAssociationPool,
+    UdpConnectContext, UdpFlow,
+};
 #[cfg(feature = "tun")]
 use crate::{app::net::get_default_outbound_interface, session::Type};
 
@@ -431,41 +434,34 @@ async fn establish_outbound_session(
 
     let handler = ctx.outbound_manager.get_outbound_or_direct(outbound_name);
     #[cfg(all(target_os = "linux", feature = "ebpf"))]
-    let effective_proto = outbound_type_with_offload(
-        ctx.route_offload.as_ref(),
-        &ctx.router,
-        &sess,
-        if is_real_ip { orig_dst_ip } else { None },
-        mode,
-        rule,
-        &handler,
-    )
-    .await;
-    #[cfg(not(all(target_os = "linux", feature = "ebpf")))]
-    let effective_proto = handler.selected_outbound_type().await;
+    let offload = RouteOffloadObservation::capture(
+        ctx.route_offload.as_ref(), &ctx.router, &sess,
+        if is_real_ip { orig_dst_ip } else { None }, mode, rule,
+    );
 
     if !override_dest && is_real_ip {
         sess.destination = orig_inbound_dst.clone();
     }
 
-    if matches!(effective_proto, OutboundType::Reject) {
-        info!(
-            "[UDP Short-Circuit] Drop packet immediately for sess: {}",
-            sess
+    let flow = match async {
+        let prepared = handler.prepare_datagram(&sess);
+        #[cfg(all(target_os = "linux", feature = "ebpf"))]
+        if let Some(offload) = offload {
+            offload.emit(handler.name(), prepared.as_ref().ok());
+        }
+        let prepared = prepared?;
+        debug!(
+            outbound = prepared.first_outbound().name(),
+            "building {} outbound datagram connecting to {}", sess, sess.destination,
         );
-        return None;
-    }
-
-    debug!(
-        "building {} outbound datagram connecting to {}",
-        sess, sess.destination
-    );
-    let tracker_info = Arc::new(TrackerInfo::new(&sess, rule));
-    let flow = match handler
-        .connect_datagram_using(&sess, ctx.resolver.clone(), &UdpConnectContext { pool: &ctx.associations, tracker: &tracker_info })
-        .await
-    {
-        Ok(v) => v,
+        let connector = UdpConnectContext { pool: &ctx.associations, rule };
+        prepared.connect_datagram_using(ctx.resolver.clone(), &connector).await
+    }.await {
+        Ok(Some(flow)) => flow,
+        Ok(None) => {
+            info!("[UDP Short-Circuit] Drop packet immediately for sess: {}", sess);
+            return None;
+        }
         Err(err) => {
             if is_reject_error(&err) {
                 info!(
