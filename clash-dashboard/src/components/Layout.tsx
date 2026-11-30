@@ -8,28 +8,32 @@ import {
 } from 'lucide-react';
 import logoUrl from '../assets/logo.png';
 import { ThemeToggle } from './ThemeToggle';
+import { LanguageToggle } from './LanguageToggle';
+import { useI18n } from '../hooks/useI18n';
+import type { TranslationKey } from '../i18n/translate';
 
 interface NavItem {
   to: string;
-  label: string;
+  labelKey: TranslationKey;
   icon: LucideIcon;
   end?: boolean;
 }
 
 const baseNavItems: NavItem[] = [
-  { to: '/', label: 'Overview', icon: LayoutDashboard, end: true },
-  { to: '/flows', label: 'Flows', icon: GitBranch },
-  { to: '/connections', label: 'Connections', icon: Activity },
-  { to: '/proxies', label: 'Proxies', icon: Shield },
-  { to: '/rules', label: 'Rules', icon: Filter },
-  { to: '/dns', label: 'DNS', icon: Server },
-  { to: '/logs', label: 'Logs', icon: Terminal },
-  { to: '/settings', label: 'Settings', icon: SlidersHorizontal },
+  { to: '/', labelKey: 'nav.overview', icon: LayoutDashboard, end: true },
+  { to: '/flows', labelKey: 'nav.flows', icon: GitBranch },
+  { to: '/connections', labelKey: 'nav.connections', icon: Activity },
+  { to: '/proxies', labelKey: 'nav.proxies', icon: Shield },
+  { to: '/rules', labelKey: 'nav.rules', icon: Filter },
+  { to: '/dns', labelKey: 'nav.dns', icon: Server },
+  { to: '/logs', labelKey: 'nav.logs', icon: Terminal },
+  { to: '/settings', labelKey: 'nav.settings', icon: SlidersHorizontal },
 ];
 
-const ebpfNavItem: NavItem = { to: '/ebpf', label: 'eBPF', icon: Cpu };
+const ebpfNavItem: NavItem = { to: '/ebpf', labelKey: 'nav.ebpf', icon: Cpu };
 
 export function Layout() {
+  const { t } = useI18n();
   const { data: version, error } = useQuery({
     queryKey: ['version'],
     queryFn: getVersion,
@@ -63,26 +67,31 @@ export function Layout() {
 
           {/* Nav */}
           <nav className="flex items-center gap-0.5 flex-1 overflow-x-auto">
-            {navItems.map(({ to, label, icon: Icon, end }) => (
-              <NavLink
-                key={to}
-                to={to}
-                end={end}
-                aria-label={label}
-                title={label}
-                className={({ isActive }) =>
-                  `flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[13px] font-medium whitespace-nowrap transition-all flex-shrink-0 ${
-                    isActive
-                      ? 'nav-pill-glass text-[#0071e3]'
-                      : 'nav-inactive'
-                  }`
-                }
-              >
-                <Icon size={14} />
-                <span className="hidden sm:inline">{label}</span>
-              </NavLink>
-            ))}
+            {navItems.map(({ to, labelKey, icon: Icon, end }) => {
+              const label = t(labelKey);
+              return (
+                <NavLink
+                  key={to}
+                  to={to}
+                  end={end}
+                  aria-label={label}
+                  title={label}
+                  className={({ isActive }) =>
+                    `flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[13px] font-medium whitespace-nowrap transition-all flex-shrink-0 ${
+                      isActive
+                        ? 'nav-pill-glass text-[#0071e3]'
+                        : 'nav-inactive'
+                    }`
+                  }
+                >
+                  <Icon size={14} />
+                  <span className="hidden sm:inline">{label}</span>
+                </NavLink>
+              );
+            })}
           </nav>
+
+          <LanguageToggle />
 
           <ThemeToggle />
 
@@ -98,7 +107,7 @@ export function Layout() {
               )}
             </div>
             <span className="text-[13px] font-medium hidden sm:inline" style={{ color: 'var(--color-text-secondary)' }}>
-              {isConnected ? `v${version?.version}` : 'Offline'}
+              {isConnected ? `v${version?.version}` : t('nav.offline')}
             </span>
           </div>
         </div>

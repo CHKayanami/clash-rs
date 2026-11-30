@@ -6,6 +6,7 @@ import {
 } from '../lib/api';
 import { RefreshCw, ChevronDown, ChevronUp, Check, Activity } from 'lucide-react';
 import type { Proxy, ProxyProvider } from '../lib/api';
+import { useI18n } from '../hooks/useI18n';
 
 const TEST_URL = 'http://www.gstatic.com/generate_204';
 const TEST_TIMEOUT = 5000;
@@ -43,6 +44,7 @@ function getLastDelay(history: Proxy['history']): number | undefined {
 }
 
 export function Proxies() {
+  const { t, dateLocale } = useI18n();
   const queryClient = useQueryClient();
   const [testingGroups, setTestingGroups] = useState<Set<string>>(new Set());
   const [testingProviders, setTestingProviders] = useState<Set<string>>(new Set());
@@ -204,32 +206,41 @@ export function Proxies() {
   if (isLoading) {
     return (
       <div className="p-6">
-        <div className="text-[15px]" style={{ color: 'var(--color-text-secondary)' }}>Loading proxies...</div>
+        <div className="text-[15px]" style={{ color: 'var(--color-text-secondary)' }}>{t('proxies.loading')}</div>
       </div>
     );
   }
 
+  const modeLabel =
+    mode === 'direct'
+      ? t('overview.mode.direct')
+      : mode === 'global'
+        ? t('overview.mode.global')
+        : mode === 'rule'
+          ? t('overview.mode.rule')
+          : mode;
+
   return (
     <div className="p-6 space-y-6">
       <div className="flex items-center gap-3">
-        <h1 className="text-2xl font-bold tracking-tight" style={{ color: 'var(--color-text-primary)' }}>Proxies</h1>
+        <h1 className="text-2xl font-bold tracking-tight" style={{ color: 'var(--color-text-primary)' }}>{t('proxies.title')}</h1>
         <span
-          className="text-[11px] font-semibold px-2.5 py-1 rounded-full capitalize"
+          className="text-[11px] font-semibold px-2.5 py-1 rounded-full"
           style={{
             background: mode === 'rule' ? 'rgba(0,113,227,0.1)' : mode === 'global' ? 'rgba(52,199,89,0.1)' : 'var(--color-fill-medium)',
             color: mode === 'rule' ? '#0071e3' : mode === 'global' ? '#34c759' : 'var(--color-text-secondary)',
           }}
         >
-          {mode}
+          {modeLabel}
         </span>
       </div>
 
       {mode === 'direct' ? (
         <div className="liquid-glass-card rounded-2xl p-10 flex flex-col items-center gap-3 text-center">
           <div className="text-4xl">⚡️</div>
-          <div className="text-[17px] font-semibold" style={{ color: 'var(--color-text-primary)' }}>Direct Mode</div>
+          <div className="text-[17px] font-semibold" style={{ color: 'var(--color-text-primary)' }}>{t('proxies.directModeTitle')}</div>
           <div className="text-[13px] max-w-xs" style={{ color: 'var(--color-text-secondary)' }}>
-            All traffic goes directly to its destination. No proxy groups to configure.
+            {t('proxies.directModeDesc')}
           </div>
         </div>
       ) : (
@@ -290,7 +301,7 @@ export function Proxies() {
                           className="text-[11px] font-mono flex-shrink-0"
                           style={{ color: groupLatencyColor }}
                         >
-                          {groupLatency === 0 ? 'Timeout' : `${groupLatency}ms`}
+                          {groupLatency === 0 ? t('common.timeout') : `${groupLatency}ms`}
                         </span>
                       )}
                     </div>
@@ -305,7 +316,7 @@ export function Proxies() {
                         }}
                       >
                         <RefreshCw size={12} className={isTesting ? 'animate-spin' : ''} />
-                        {isTesting ? 'Testing…' : 'Test'}
+                        {isTesting ? t('common.testing') : t('common.test')}
                       </button>
                       {isExpanded
                         ? <ChevronUp size={16} style={{ color: 'var(--color-text-secondary)' }} />
@@ -322,7 +333,7 @@ export function Proxies() {
                     >
                       {!isSelector && (
                         <p className="text-[11px] mb-3 px-0.5" style={{ color: 'var(--color-text-tertiary)' }}>
-                          Auto-selected by latency — click to force override
+                          {t('proxies.autoSelectedByLatencyHint')}
                         </p>
                       )}
                       <div className="grid grid-cols-3 sm:grid-cols-4 gap-2">
@@ -364,7 +375,7 @@ export function Proxies() {
                                   className="text-[11px] font-mono"
                                   style={{ color: isSelected ? 'rgba(255,255,255,0.8)' : latencyColor }}
                                 >
-                                  {latency === undefined ? '—' : latency === 0 ? 'Timeout' : `${latency}ms`}
+                                  {latency === undefined ? '—' : latency === 0 ? t('common.timeout') : `${latency}ms`}
                                 </span>
                               </div>
                             </button>
@@ -387,12 +398,13 @@ export function Proxies() {
             className="text-[11px] font-semibold uppercase tracking-[0.06em] px-1"
             style={{ color: 'var(--color-text-secondary)' }}
           >
-            Providers
+            {t('proxies.providersTitle')}
           </div>
           {providers.map((provider) => {
             const isExpanded = expandedProviders.has(provider.name);
             const isTesting = testingProviders.has(provider.name);
             const isUpdating = updatingProviders.has(provider.name);
+            const proxyCount = provider.proxies?.length ?? 0;
 
             return (
               <div
@@ -431,11 +443,11 @@ export function Proxies() {
                           className="text-[11px] font-semibold px-2 py-0.5 rounded-full flex-shrink-0"
                           style={{ background: 'var(--color-fill-subtle)', color: 'var(--color-text-tertiary)' }}
                         >
-                          {provider.proxies?.length ?? 0} proxies
+                          {t(proxyCount === 1 ? 'proxies.proxyCountOne' : 'proxies.proxyCountMany', { count: proxyCount })}
                         </span>
                         {provider.updatedAt && (
                           <span className="text-[11px] truncate" style={{ color: 'var(--color-text-tertiary)' }}>
-                            {new Date(provider.updatedAt).toLocaleTimeString()}
+                            {new Date(provider.updatedAt).toLocaleTimeString(dateLocale)}
                           </span>
                         )}
                       </div>
@@ -447,7 +459,7 @@ export function Proxies() {
                           style={{ background: 'var(--color-fill-subtle)', color: 'var(--color-text-secondary)' }}
                         >
                           <Activity size={12} className={isTesting ? 'animate-pulse' : ''} />
-                          {isTesting ? 'Testing…' : 'Test'}
+                          {isTesting ? t('common.testing') : t('common.test')}
                         </button>
                         <button
                           onClick={(e) => { e.stopPropagation(); runUpdate(provider); }}
@@ -456,7 +468,7 @@ export function Proxies() {
                           style={{ background: 'var(--color-fill-subtle)', color: 'var(--color-text-secondary)' }}
                         >
                           <RefreshCw size={12} className={isUpdating ? 'animate-spin' : ''} />
-                          {isUpdating ? 'Updating…' : 'Update'}
+                          {isUpdating ? t('common.updating') : t('common.update')}
                         </button>
                         {isExpanded
                           ? <ChevronUp size={16} style={{ color: 'var(--color-text-secondary)' }} />
@@ -492,7 +504,7 @@ export function Proxies() {
                                     className="text-[11px] font-mono"
                                     style={{ color: latencyColor }}
                                   >
-                                    {latency === undefined ? '—' : latency === 0 ? 'Timeout' : `${latency}ms`}
+                                    {latency === undefined ? '—' : latency === 0 ? t('common.timeout') : `${latency}ms`}
                                   </span>
                                 </div>
                               </div>

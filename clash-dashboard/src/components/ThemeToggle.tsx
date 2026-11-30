@@ -1,25 +1,29 @@
 import { Monitor, Sun, Moon } from 'lucide-react';
 import { useTheme, type Theme } from '../hooks/useTheme';
+import { useI18n } from '../hooks/useI18n';
+import type { TranslationKey } from '../i18n/translate';
 
-const OPTIONS: { value: Theme; icon: React.ReactNode; label: string }[] = [
-  { value: 'system', icon: <Monitor size={13} />, label: 'System' },
-  { value: 'light',  icon: <Sun size={13} />,     label: 'Light'  },
-  { value: 'dark',   icon: <Moon size={13} />,    label: 'Dark'   },
+const OPTIONS: { value: Theme; icon: React.ReactNode; labelKey: TranslationKey }[] = [
+  { value: 'system', icon: <Monitor size={13} />, labelKey: 'theme.system' },
+  { value: 'light',  icon: <Sun size={13} />,     labelKey: 'theme.light'  },
+  { value: 'dark',   icon: <Moon size={13} />,    labelKey: 'theme.dark'   },
 ];
 
 export function ThemeToggle() {
   const { theme, setTheme } = useTheme();
+  const { t } = useI18n();
 
   return (
     <div
       role="group"
-      aria-label="Theme"
+      aria-label={t('theme.label')}
       className="flex items-center rounded-full p-0.5 flex-shrink-0"
       style={{ background: 'var(--color-fill-medium)' }}
-      title="Toggle theme"
+      title={t('theme.toggle')}
     >
-      {OPTIONS.map(({ value, icon, label }) => {
+      {OPTIONS.map(({ value, icon, labelKey }) => {
         const active = theme === value;
+        const label = t(labelKey);
         return (
           <button
             key={value}

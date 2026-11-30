@@ -3,6 +3,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { getProxyProviders, updateProxyProvider, healthcheckProvider, getRuleProviders, updateRuleProvider, getRuleProviderRules, matchRuleProvider } from '../lib/api';
 import { RefreshCw, Activity, ChevronDown, ChevronUp, Search } from 'lucide-react';
 import type { ProxyProvider, Proxy, RuleProvider } from '../lib/api';
+import { useI18n } from '../hooks/useI18n';
 
 function getLastDelay(history: Proxy['history']): number | undefined {
   if (!history || history.length === 0) return undefined;
@@ -17,6 +18,7 @@ function getLatencyColor(delay: number | undefined): string {
 }
 
 export function Providers() {
+  const { t, dateLocale } = useI18n();
   const queryClient = useQueryClient();
   const [testingProviders, setTestingProviders] = useState<Set<string>>(new Set());
   const [updatingProviders, setUpdatingProviders] = useState<Set<string>>(new Set());
@@ -142,10 +144,10 @@ export function Providers() {
             <Search size={13} style={{ color: 'var(--color-text-tertiary)', flexShrink: 0 }} />
             <input
               type="text"
-              aria-label={`Rule match target for ${name}`}
+              aria-label={t('rules.matchTargetAria', { name })}
               value={matchInput}
               onChange={(e) => setMatchInput(e.target.value)}
-              placeholder={behaviorLower === 'ipcidr' ? 'Test IP (e.g. 8.8.8.8)' : 'Test domain or IP'}
+              placeholder={behaviorLower === 'ipcidr' ? t('rules.matchPlaceholderIp') : t('rules.matchPlaceholderAny')}
               className="flex-1 bg-transparent outline-none text-[13px]"
               style={{ color: 'var(--color-text-primary)' }}
             />
@@ -156,7 +158,7 @@ export function Providers() {
             className="px-3 py-2 rounded-xl text-[12px] font-medium disabled:opacity-40 transition-colors"
             style={{ background: 'rgba(0,113,227,0.1)', color: '#0071e3' }}
           >
-            Test
+            {t('common.test')}
           </button>
           {matchTarget !== null && (
             <div className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-[12px] font-semibold flex-shrink-0"
@@ -167,7 +169,7 @@ export function Providers() {
                 : { background: 'rgba(255,59,48,0.1)', color: '#ff3b30' }
               }
             >
-              {matchLoading ? '…' : matchError ? '⚠ Error' : matchData?.match ? `✓ Match` : '✗ No match'}
+              {matchLoading ? '…' : matchError ? t('rules.matchError') : matchData?.match ? t('rules.matchHit') : t('rules.matchMiss')}
               {matchData?.match && matchData?.rule && (
                 <span className="font-mono font-normal text-[10px] px-1.5 py-0.5 rounded-md ml-1"
                   style={{ background: 'rgba(52,199,89,0.15)' }}>
@@ -181,11 +183,11 @@ export function Providers() {
         {/* Rule list — only for classical */}
         {canShowRules && (
           isLoading ? (
-            <div className="text-[13px] py-1" style={{ color: 'var(--color-text-tertiary)' }}>Loading rules…</div>
+            <div className="text-[13px] py-1" style={{ color: 'var(--color-text-tertiary)' }}>{t('rules.loadingProviderRules')}</div>
           ) : isError ? (
-            <div className="text-[13px] py-1" style={{ color: '#ff3b30' }}>Failed to load rules.</div>
+            <div className="text-[13px] py-1" style={{ color: '#ff3b30' }}>{t('rules.loadProviderRulesError')}</div>
           ) : rules.length === 0 ? (
-            <div className="text-[13px] py-1 italic" style={{ color: 'var(--color-text-tertiary)' }}>No rules loaded</div>
+            <div className="text-[13px] py-1 italic" style={{ color: 'var(--color-text-tertiary)' }}>{t('rules.noRulesLoaded')}</div>
           ) : (
             <div className="max-h-64 overflow-y-auto space-y-1 pr-1">
               {rules.map((rule, i) => {
@@ -209,7 +211,7 @@ export function Providers() {
               })}
               {rules.length >= 500 && (
                 <div className="text-[11px] text-center pt-1" style={{ color: 'var(--color-text-tertiary)' }}>
-                  Showing first 500 rules
+                  {t('rules.showingFirst500')}
                 </div>
               )}
             </div>
@@ -219,7 +221,7 @@ export function Providers() {
         {/* Info message for non-classical */}
         {!canShowRules && (
           <div className="text-[12px] italic" style={{ color: 'var(--color-text-tertiary)' }}>
-            Rule entries are not enumerable for {behavior} providers — use the tester above.
+            {t('rules.nonEnumerableHint', { behavior: behavior ?? '' })}
           </div>
         )}
       </div>
@@ -230,18 +232,20 @@ export function Providers() {
   return (
     <div className="p-6 space-y-4">
       <div className="flex items-center justify-between">
-        <h1 className="text-2xl font-bold tracking-tight" style={{ color: 'var(--color-text-primary)' }}>Providers</h1>
-        <span className="text-[13px]" style={{ color: 'var(--color-text-tertiary)' }}>{providers.length} provider{providers.length !== 1 ? 's' : ''}</span>
+        <h1 className="text-2xl font-bold tracking-tight" style={{ color: 'var(--color-text-primary)' }}>{t('proxies.providersTitle')}</h1>
+        <span className="text-[13px]" style={{ color: 'var(--color-text-tertiary)' }}>
+          {t(providers.length === 1 ? 'proxies.providerCountOne' : 'proxies.providerCountMany', { count: providers.length })}
+        </span>
       </div>
 
       {isLoading ? (
-        <div className="text-[15px]" style={{ color: 'var(--color-text-secondary)' }}>Loading providers…</div>
+        <div className="text-[15px]" style={{ color: 'var(--color-text-secondary)' }}>{t('rules.loadingProviders')}</div>
       ) : providers.length === 0 ? (
         <div className="liquid-glass-card rounded-2xl p-10 flex flex-col items-center gap-3 text-center">
           <div className="text-4xl">📦</div>
-          <div className="text-[17px] font-semibold" style={{ color: 'var(--color-text-primary)' }}>No External Providers</div>
+          <div className="text-[17px] font-semibold" style={{ color: 'var(--color-text-primary)' }}>{t('proxies.noExternalProvidersTitle')}</div>
           <div className="text-[13px] max-w-xs" style={{ color: 'var(--color-text-secondary)' }}>
-            Add proxy providers to your config to see them here.
+            {t('proxies.noProvidersDesc')}
           </div>
         </div>
       ) : (
@@ -281,11 +285,11 @@ export function Providers() {
                           className="text-[11px] px-2 py-0.5 rounded-full flex-shrink-0"
                           style={{ background: 'var(--color-fill-subtle)', color: 'var(--color-text-tertiary)' }}
                         >
-                          {proxyCount} {proxyCount === 1 ? 'proxy' : 'proxies'}
+                          {t(proxyCount === 1 ? 'proxies.proxyCountOne' : 'proxies.proxyCountMany', { count: proxyCount })}
                         </span>
                         {provider.updatedAt && (
                           <span className="text-[11px] truncate hidden sm:inline" style={{ color: 'var(--color-text-tertiary)' }}>
-                            Updated {new Date(provider.updatedAt).toLocaleTimeString()}
+                            {t('proxies.updatedAtPlain', { time: new Date(provider.updatedAt).toLocaleTimeString(dateLocale) })}
                           </span>
                         )}
                       </div>
@@ -297,7 +301,7 @@ export function Providers() {
                           style={{ background: 'rgba(52,199,89,0.1)', color: '#34c759' }}
                         >
                           <Activity size={12} className={isTesting ? 'animate-pulse' : ''} />
-                          {isTesting ? 'Testing…' : 'Test All'}
+                          {isTesting ? t('common.testing') : t('common.testAll')}
                         </button>
                         <button
                           onClick={(e) => { e.stopPropagation(); runUpdate(provider); }}
@@ -306,7 +310,7 @@ export function Providers() {
                           style={{ background: 'rgba(0,113,227,0.1)', color: '#0071e3' }}
                         >
                           <RefreshCw size={12} className={isUpdating ? 'animate-spin' : ''} />
-                          {isUpdating ? 'Updating…' : 'Update'}
+                          {isUpdating ? t('common.updating') : t('common.update')}
                         </button>
                         {isExpanded
                           ? <ChevronUp size={16} style={{ color: 'var(--color-text-secondary)' }} />
@@ -340,7 +344,7 @@ export function Providers() {
                                     style={{ background: latencyColor }}
                                   />
                                   <span className="text-[11px] font-mono" style={{ color: latencyColor }}>
-                                    {latency === undefined ? '—' : latency === 0 ? 'Timeout' : `${latency}ms`}
+                                    {latency === undefined ? '—' : latency === 0 ? t('common.timeout') : `${latency}ms`}
                                   </span>
                                 </div>
                               </div>
@@ -359,18 +363,20 @@ export function Providers() {
 
       {/* Rule Providers Section */}
       <div className="flex items-center justify-between pt-4">
-        <h2 className="text-xl font-semibold tracking-tight" style={{ color: 'var(--color-text-primary)' }}>Rule Providers</h2>
-        <span className="text-[13px]" style={{ color: 'var(--color-text-tertiary)' }}>{ruleProviders.length} provider{ruleProviders.length !== 1 ? 's' : ''}</span>
+        <h2 className="text-xl font-semibold tracking-tight" style={{ color: 'var(--color-text-primary)' }}>{t('rules.providersTitle')}</h2>
+        <span className="text-[13px]" style={{ color: 'var(--color-text-tertiary)' }}>
+          {t(ruleProviders.length === 1 ? 'proxies.providerCountOne' : 'proxies.providerCountMany', { count: ruleProviders.length })}
+        </span>
       </div>
 
       {ruleIsLoading ? (
-        <div className="text-[15px]" style={{ color: 'var(--color-text-secondary)' }}>Loading rule providers…</div>
+        <div className="text-[15px]" style={{ color: 'var(--color-text-secondary)' }}>{t('rules.loadingProviders')}</div>
       ) : ruleProviders.length === 0 ? (
         <div className="liquid-glass-card rounded-2xl p-10 flex flex-col items-center gap-3 text-center">
           <div className="text-4xl">📋</div>
-          <div className="text-[17px] font-semibold" style={{ color: 'var(--color-text-primary)' }}>No Rule Providers</div>
+          <div className="text-[17px] font-semibold" style={{ color: 'var(--color-text-primary)' }}>{t('rules.noProvidersTitle')}</div>
           <div className="text-[13px] max-w-xs" style={{ color: 'var(--color-text-secondary)' }}>
-            Add rule providers to your config to see them here.
+            {t('rules.noProvidersDesc')}
           </div>
         </div>
       ) : (
@@ -418,12 +424,12 @@ export function Providers() {
                             className="text-[11px] px-2 py-0.5 rounded-full flex-shrink-0"
                             style={{ background: 'var(--color-fill-subtle)', color: 'var(--color-text-tertiary)' }}
                           >
-                            {provider.ruleCount} rule{provider.ruleCount !== 1 ? 's' : ''}
+                            {t(provider.ruleCount === 1 ? 'rules.ruleCountOne' : 'rules.ruleCountMany', { count: provider.ruleCount })}
                           </span>
                         )}
                         {provider.updatedAt && (
                           <span className="text-[11px] truncate hidden sm:inline" style={{ color: 'var(--color-text-tertiary)' }}>
-                            Updated {new Date(provider.updatedAt).toLocaleTimeString()}
+                            {t('proxies.updatedAtPlain', { time: new Date(provider.updatedAt).toLocaleTimeString(dateLocale) })}
                           </span>
                         )}
                       </div>
@@ -435,7 +441,7 @@ export function Providers() {
                           style={{ background: 'rgba(0,113,227,0.1)', color: '#0071e3' }}
                         >
                           <RefreshCw size={12} className={isUpdating ? 'animate-spin' : ''} />
-                          {isUpdating ? 'Updating…' : 'Update'}
+                          {isUpdating ? t('common.updating') : t('common.update')}
                         </button>
                         {isExpanded
                           ? <ChevronUp size={16} style={{ color: 'var(--color-text-secondary)' }} />

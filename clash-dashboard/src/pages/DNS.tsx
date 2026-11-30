@@ -18,6 +18,8 @@ import {
   Server,
 } from 'lucide-react';
 import { ConfirmDialog } from '../components/ui/confirm-dialog';
+import { useI18n } from '../hooks/useI18n';
+import type { TranslateFn } from '../i18n/translate';
 
 const DNS_TYPES = ['A', 'AAAA', 'CNAME', 'MX', 'TXT', 'NS', 'SOA'];
 
@@ -53,7 +55,7 @@ function getTypeBadgeStyle(typeNumOrStr: number | string): {
   };
 }
 
-function getUpstreamTypeBadge(type?: string): {
+function getUpstreamTypeBadge(type: string | undefined, t: TranslateFn): {
   background: string;
   color: string;
   label: string;
@@ -63,19 +65,19 @@ function getUpstreamTypeBadge(type?: string): {
       return {
         background: 'rgba(255,45,85,0.12)',
         color: '#ff2d55',
-        label: 'FakeIP',
+        label: t('dns.upstreamType.fakeip'),
       };
     case 'remote':
       return {
         background: 'rgba(0,113,227,0.12)',
         color: '#0071e3',
-        label: 'Remote',
+        label: t('dns.upstreamType.remote'),
       };
     case 'local':
       return {
         background: 'rgba(52,199,89,0.12)',
         color: '#34c759',
-        label: 'Local',
+        label: t('dns.upstreamType.local'),
       };
     default:
       return {
@@ -87,6 +89,7 @@ function getUpstreamTypeBadge(type?: string): {
 }
 
 export function DNS() {
+  const { t } = useI18n();
   // DNS Lookup state
   const [hostname, setHostname] = useState('');
   const [type, setType] = useState('A');
@@ -134,7 +137,7 @@ export function DNS() {
       const res = await queryDNS(normalizedHostname, type);
       setResult(res);
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Query failed');
+      setError(e instanceof Error ? e.message : t('dns.lookup.failedFallback'));
     } finally {
       setLoading(false);
     }
@@ -146,11 +149,11 @@ export function DNS() {
     const p = (overridePattern !== undefined ? overridePattern : wildcard).trim();
 
     if (!targetUpstream) {
-      setCacheError('查询条件必须指定上游');
+      setCacheError(t('dns.cache.errSelectUpstream'));
       return;
     }
     if (!p) {
-      setCacheError('请输入域名通配符进行查询');
+      setCacheError(t('dns.cache.errEnterWildcard'));
       return;
     }
 
@@ -161,7 +164,7 @@ export function DNS() {
       const res = await getDnsCache(targetUpstream, p);
       setCacheResult(res.upstream);
     } catch (e) {
-      setCacheError(e instanceof Error ? e.message : '查询 DNS 缓存失败');
+      setCacheError(e instanceof Error ? e.message : t('dns.cache.errQueryFailed'));
     } finally {
       setCacheLoading(false);
     }
@@ -170,7 +173,7 @@ export function DNS() {
   // Cache Delete handlers
   function requestDeleteCache(specificDomain?: string) {
     if (!selectedUpstream) {
-      setCacheError('必须指定上游才能删除缓存');
+      setCacheError(t('dns.cache.errSelectUpstreamDelete'));
       return;
     }
     const p = specificDomain || wildcard.trim() || '*';
@@ -191,13 +194,13 @@ export function DNS() {
     setCacheSuccessMsg(null);
     try {
       const res = await deleteDnsCache(upstream, pattern);
-      setCacheSuccessMsg(`成功从上游 "${upstream}" 中删除 ${res.deleted} 条缓存记录`);
+      setCacheSuccessMsg(t('dns.cache.deletedSuccess', { upstream, deleted: res.deleted }));
       setDeleteConfirmTarget(null);
       // Refresh cache
       const updated = await getDnsCache(upstream, wildcard.trim() || '*');
       setCacheResult(updated.upstream);
     } catch (e) {
-      setCacheError(e instanceof Error ? e.message : '删除 DNS 缓存失败');
+      setCacheError(e instanceof Error ? e.message : t('dns.cache.errDeleteFailed'));
     } finally {
       setIsDeleting(false);
     }
@@ -216,13 +219,13 @@ export function DNS() {
               style={{ color: 'var(--color-text-primary)' }}
             >
               <Database size={20} className="text-[#0071e3]" />
-              DNS 缓存管理
+              {t('dns.cache.title')}
             </h2>
             <p
               className="text-[13px] mt-0.5"
               style={{ color: 'var(--color-text-secondary)' }}
             >
-              按指定上游与域名通配符检索 DNS 缓存条数并清理（传统 DNS 区分默认上游与 FakeIP，DNS2 按 upstream tag 区分）
+              {t('dns.cache.subtitle')}
             </p>
           </div>
 
@@ -238,7 +241,7 @@ export function DNS() {
               }}
             >
               <Trash2 size={14} />
-              {isDeleting ? '正在清理…' : `删除当前上游匹配缓存 (${cacheResult.count})`}
+              {isDeleting ? t('dns.cache.clearing') : t('dns.cache.deleteMatching', { count: cacheResult.count })}
             </button>
           )}
         </div>
@@ -249,13 +252,13 @@ export function DNS() {
           <div className="space-y-1.5">
             <div className="flex items-center gap-1.5 text-[13px] font-medium" style={{ color: 'var(--color-text-primary)' }}>
               <Server size={15} className="text-[#0071e3]" />
-              <span>选择上游 (必选)</span>
+              <span>{t('dns.cache.selectUpstream')}</span>
             </div>
 
             {upstreams.length > 0 ? (
               <div className="flex flex-wrap gap-2">
                 {upstreams.map((u) => {
-                  const badge = getUpstreamTypeBadge(u.type);
+                  const badge = getUpstreamTypeBadge(u.type, t);
                   const isSelected = selectedUpstream === u.tag;
 
                   return (
@@ -289,7 +292,7 @@ export function DNS() {
               </div>
             ) : (
               <div className="text-[12px]" style={{ color: 'var(--color-text-tertiary)' }}>
-                正在加载可用上游列表…
+                {t('dns.cache.loadingUpstreams')}
               </div>
             )}
           </div>
@@ -304,7 +307,7 @@ export function DNS() {
               />
               <input
                 type="text"
-                placeholder="域名通配符 (例如 *.google.com, *baidu*, 或 * 查询全部)"
+                placeholder={t('dns.cache.wildcardPlaceholder')}
                 value={wildcard}
                 onChange={(e) => setWildcard(e.target.value)}
                 onKeyDown={(e) => {
@@ -332,12 +335,12 @@ export function DNS() {
               {cacheLoading ? (
                 <>
                   <RefreshCw size={15} className="animate-spin" />
-                  查询中…
+                  {t('dns.cache.querying')}
                 </>
               ) : (
                 <>
                   <Search size={15} />
-                  查询缓存
+                  {t('dns.cache.queryBtn')}
                 </>
               )}
             </button>
@@ -345,7 +348,7 @@ export function DNS() {
 
           {/* Row 3: Quick Chips */}
           <div className="flex flex-wrap items-center gap-1.5 text-[12px] pt-0.5">
-            <span style={{ color: 'var(--color-text-tertiary)' }}>常用通配符:</span>
+            <span style={{ color: 'var(--color-text-tertiary)' }}>{t('dns.cache.quickWildcards')}</span>
             {QUICK_WILDCARDS.map((w) => (
               <button
                 key={w}
@@ -408,7 +411,7 @@ export function DNS() {
             >
               <div className="flex items-center gap-3">
                 <span className="text-[13px]" style={{ color: 'var(--color-text-secondary)' }}>
-                  当前检索上游:
+                  {t('dns.cache.currentUpstream')}
                 </span>
                 <span className="font-mono font-bold text-[14px]" style={{ color: 'var(--color-text-primary)' }}>
                   {cacheResult.name}
@@ -416,19 +419,19 @@ export function DNS() {
                 {cacheResult.type && (
                   <span
                     className="text-[10px] font-bold px-2 py-0.5 rounded-full uppercase"
-                    style={getUpstreamTypeBadge(cacheResult.type)}
+                    style={getUpstreamTypeBadge(cacheResult.type, t)}
                   >
-                    {cacheResult.type}
+                    {getUpstreamTypeBadge(cacheResult.type, t).label}
                   </span>
                 )}
                 <span className="text-[12px] font-mono px-2 py-0.5 rounded bg-[var(--color-fill-medium)] text-[var(--color-text-secondary)]">
-                  通配符: {wildcard.trim() || '*'}
+                  {t('dns.cache.wildcardLabel', { pattern: wildcard.trim() || '*' })}
                 </span>
               </div>
 
               <div className="flex items-center gap-2">
                 <span className="text-[13px]" style={{ color: 'var(--color-text-secondary)' }}>
-                  缓存条数:
+                  {t('dns.cache.countLabel')}
                 </span>
                 <span
                   className="font-mono text-[13px] font-bold px-3 py-0.5 rounded-full"
@@ -443,7 +446,7 @@ export function DNS() {
                         : 'var(--color-text-tertiary)',
                   }}
                 >
-                  {cacheResult.count} 条缓存
+                  {t(cacheResult.count === 1 ? 'dns.cache.countValueOne' : 'dns.cache.countValueMany', { count: cacheResult.count })}
                 </span>
               </div>
             </div>
@@ -462,8 +465,8 @@ export function DNS() {
                     background: 'var(--color-fill-subtle)',
                   }}
                 >
-                  <span>缓存条目明细</span>
-                  <span>操作</span>
+                  <span>{t('dns.cache.entriesHeader')}</span>
+                  <span>{t('dns.cache.actionsHeader')}</span>
                 </div>
 
                 <div className="divide-y divide-[var(--color-separator)]">
@@ -487,7 +490,7 @@ export function DNS() {
                         </span>
                         {item.is_stale && (
                           <span className="text-[10px] px-1.5 py-0.5 rounded font-medium bg-[rgba(255,149,0,0.12)] text-[#ff9500]">
-                            Stale
+                            {t('dns.cache.stale')}
                           </span>
                         )}
                       </div>
@@ -505,7 +508,7 @@ export function DNS() {
                           onClick={() => requestDeleteCache(item.domain)}
                           disabled={isDeleting}
                           className="p-1 rounded text-[#ff3b30] hover:bg-[rgba(255,59,48,0.1)] transition-colors cursor-pointer disabled:opacity-50"
-                          title={`删除 ${item.domain} 的缓存`}
+                          title={t('dns.cache.deleteDomainTitle', { domain: item.domain })}
                         >
                           <Trash2 size={14} />
                         </button>
@@ -522,7 +525,7 @@ export function DNS() {
                       color: 'var(--color-text-secondary)',
                     }}
                   >
-                    已展示前 50 条匹配明细（该上游实际共匹配 {cacheResult.count} 条记录）。如需查看更具体的条目，请指定更精确的域名通配符。
+                    {t('dns.cache.truncatedHint', { count: cacheResult.count })}
                   </div>
                 )}
               </div>
@@ -542,13 +545,13 @@ export function DNS() {
                   className="text-[14px] font-medium"
                   style={{ color: 'var(--color-text-primary)' }}
                 >
-                  上游 "{cacheResult.name}" 中未查到匹配 "{wildcard.trim() || '*'}" 的缓存记录
+                  {t('dns.cache.emptyTitle', { upstream: cacheResult.name, pattern: wildcard.trim() || '*' })}
                 </div>
                 <div
                   className="text-[12px] mt-1"
                   style={{ color: 'var(--color-text-secondary)' }}
                 >
-                  请尝试更改通配符规则或切换其他上游重试
+                  {t('dns.cache.emptyDesc')}
                 </div>
               </div>
             )}
@@ -566,13 +569,13 @@ export function DNS() {
             className="text-xl font-bold tracking-tight"
             style={{ color: 'var(--color-text-primary)' }}
           >
-            DNS Lookup
+            {t('dns.lookup.title')}
           </h2>
           <p
             className="text-[13px] mt-0.5"
             style={{ color: 'var(--color-text-secondary)' }}
           >
-            实时解析域名并返回 DNS 应答记录
+            {t('dns.lookup.subtitle')}
           </p>
         </div>
 
@@ -586,7 +589,7 @@ export function DNS() {
             />
             <input
               type="text"
-              placeholder="Hostname (e.g. example.com)"
+              placeholder={t('dns.lookup.placeholder')}
               value={hostname}
               onChange={(e) => setHostname(e.target.value)}
               onKeyDown={(e) => {
@@ -625,7 +628,7 @@ export function DNS() {
             className="flex items-center gap-1.5 px-4 py-2.5 rounded-xl text-[15px] font-medium transition-colors disabled:opacity-50 cursor-pointer"
             style={{ background: '#0071e3', color: 'white' }}
           >
-            {loading ? 'Querying…' : 'Query'}
+            {loading ? t('dns.lookup.querying') : t('dns.lookup.queryBtn')}
           </button>
         </div>
 
@@ -642,7 +645,7 @@ export function DNS() {
               className="text-[13px] font-semibold mb-0.5"
               style={{ color: '#ff3b30' }}
             >
-              Query failed
+              {t('dns.lookup.failedTitle')}
             </div>
             <div className="text-[13px]" style={{ color: '#ff3b30' }}>
               {error}
@@ -659,7 +662,7 @@ export function DNS() {
                   className="text-[11px] font-semibold uppercase tracking-[0.06em] mb-2 px-1"
                   style={{ color: 'var(--color-text-secondary)' }}
                 >
-                  Answer
+                  {t('dns.lookup.answer')}
                 </div>
                 <div
                   className="liquid-glass-card rounded-xl overflow-hidden"
@@ -716,7 +719,7 @@ export function DNS() {
                   color: '#ff9500',
                 }}
               >
-                No answer records returned.
+                {t('dns.lookup.noAnswer')}
               </div>
             )}
 
@@ -729,9 +732,13 @@ export function DNS() {
                 boxShadow: '0 1px 3px rgba(0,0,0,0.06)',
               }}
             >
-              Status: {result.Status} · TC: {String(result.TC)} · RD:{' '}
-              {String(result.RD)} · RA: {String(result.RA)} · AD:{' '}
-              {String(result.AD)}
+              {t('dns.lookup.statusBar', {
+                status: result.Status,
+                tc: String(result.TC),
+                rd: String(result.RD),
+                ra: String(result.RA),
+                ad: String(result.AD),
+              })}
             </div>
           </div>
         )}
@@ -744,12 +751,12 @@ export function DNS() {
         onConfirm={() => void handleConfirmDeleteCache()}
         title={
           deleteConfirmTarget?.isSpecificDomain
-            ? '确认删除域名缓存'
-            : '确认清理匹配缓存'
+            ? t('dns.confirm.deleteDomainTitle')
+            : t('dns.confirm.clearMatchingTitle')
         }
-        description="此操作将从目标 DNS 上游缓存中移除该条目或匹配规则下的解析记录，此操作无法恢复。"
-        confirmText="确认删除"
-        cancelText="取消"
+        description={t('dns.confirm.description')}
+        confirmText={t('dns.confirm.confirmBtn')}
+        cancelText={t('common.cancel')}
         variant="destructive"
         icon="none"
         isLoading={isDeleting}
@@ -764,7 +771,7 @@ export function DNS() {
           >
             <div className="flex items-center justify-between gap-4">
               <span className="shrink-0" style={{ color: 'var(--color-text-secondary)' }}>
-                目标上游
+                {t('dns.confirm.targetUpstream')}
               </span>
               <span
                 className="font-mono font-medium text-[12px] px-2 py-0.5 rounded-md truncate max-w-[220px]"
@@ -780,7 +787,7 @@ export function DNS() {
 
             <div className="flex items-center justify-between gap-4">
               <span className="shrink-0" style={{ color: 'var(--color-text-secondary)' }}>
-                {deleteConfirmTarget.isSpecificDomain ? '域名' : '匹配通配符'}
+                {deleteConfirmTarget.isSpecificDomain ? t('dns.confirm.domainLabel') : t('dns.confirm.wildcardLabel')}
               </span>
               <span
                 className="font-mono font-semibold text-[12px] px-2 py-0.5 rounded-md truncate max-w-[220px]"
@@ -801,9 +808,11 @@ export function DNS() {
                 className="flex items-center justify-between pt-2 border-t"
                 style={{ borderColor: 'var(--color-separator)' }}
               >
-                <span style={{ color: 'var(--color-text-secondary)' }}>当前匹配总数</span>
+                <span style={{ color: 'var(--color-text-secondary)' }}>{t('dns.confirm.matchedTotal')}</span>
                 <span className="font-semibold text-[#ff3b30] text-[12px]">
-                  共 {deleteConfirmTarget.count} 条记录
+                  {t(deleteConfirmTarget.count === 1 ? 'dns.confirm.matchedCountOne' : 'dns.confirm.matchedCountMany', {
+                    count: deleteConfirmTarget.count,
+                  })}
                 </span>
               </div>
             )}

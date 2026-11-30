@@ -4,6 +4,7 @@ import { closeAllConnections, closeConnection, getWsUrl } from '../lib/api';
 import { useWebSocket } from '../hooks/useWebSocket';
 import { X, Trash2, Search, ArrowUp, ArrowDown, Activity } from 'lucide-react';
 import type { ConnectionsData, Connection } from '../lib/api';
+import { useI18n } from '../hooks/useI18n';
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes}B`;
@@ -30,6 +31,7 @@ function IconBadge({ bg, children }: { bg: string; children: React.ReactNode }) 
 }
 
 export function Connections() {
+  const { t } = useI18n();
   const [search, setSearch] = useState('');
   const wsUrl = getWsUrl('/ws/connections?interval=2');
   const [lastMessage, setLastMessage] = useState<ConnectionsData | null>(null);
@@ -57,14 +59,14 @@ export function Connections() {
     <div className="p-6 space-y-4">
       {/* Header */}
       <div className="flex items-center justify-between">
-        <h1 className="text-2xl font-bold tracking-tight" style={{ color: 'var(--color-text-primary)' }}>Connections</h1>
+        <h1 className="text-2xl font-bold tracking-tight" style={{ color: 'var(--color-text-primary)' }}>{t('connections.title')}</h1>
         <button
           onClick={() => closeAllMutation.mutate()}
           className="flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[12px] font-medium transition-colors"
           style={{ background: 'rgba(255,59,48,0.1)', color: '#ff3b30' }}
         >
           <Trash2 size={13} />
-          Close All
+          {t('connections.closeAll')}
         </button>
       </div>
 
@@ -73,31 +75,34 @@ export function Connections() {
         className="text-[11px] font-semibold uppercase tracking-[0.06em] px-1"
         style={{ color: 'var(--color-text-secondary)' }}
       >
-        Summary
+        {t('connections.summary')}
       </div>
       <div className="liquid-glass-card rounded-xl overflow-hidden" style={{ boxShadow: '0 1px 3px rgba(0,0,0,0.08)' }}>
         {[
           {
+            id: 'active',
             icon: <Activity size={14} className="text-white" />,
             bg: '#0071e3',
-            label: 'Active Connections',
+            label: t('connections.activeConnections'),
             value: String(connections.length),
           },
           {
+            id: 'upload',
             icon: <ArrowUp size={14} className="text-white" />,
             bg: '#34c759',
-            label: 'Total Upload',
+            label: t('connections.totalUpload'),
             value: formatBytes(uploadTotal),
           },
           {
+            id: 'download',
             icon: <ArrowDown size={14} className="text-white" />,
             bg: '#ff9500',
-            label: 'Total Download',
+            label: t('connections.totalDownload'),
             value: formatBytes(downloadTotal),
           },
         ].map((row, idx, arr) => (
           <div
-            key={row.label}
+            key={row.id}
             className="flex items-center gap-3 px-4"
             style={{
               minHeight: 52,
@@ -116,8 +121,8 @@ export function Connections() {
         <Search size={15} className="absolute left-3.5 top-1/2 -translate-y-1/2" style={{ color: 'var(--color-text-tertiary)' }} />
         <input
           type="text"
-          aria-label="Filter connections by host, source IP, rule, or chain"
-          placeholder="Filter by host, source IP, rule, chain…"
+          aria-label={t('connections.searchAria')}
+          placeholder={t('connections.searchPlaceholder')}
           value={search}
           onChange={(e) => setSearch(e.target.value)}
           className="w-full pl-10 pr-4 py-2.5 rounded-xl text-[15px] focus:outline-none transition-shadow"
@@ -135,14 +140,14 @@ export function Connections() {
         <table className="table-fixed w-full text-sm">
           <thead>
             <tr style={{ borderBottom: '1px solid var(--color-separator)' }}>
-              <th className="text-left px-4 py-3 text-[11px] font-semibold uppercase tracking-[0.06em] w-52" style={{ color: 'var(--color-text-secondary)' }}>Host</th>
-              <th className="text-left px-4 py-3 text-[11px] font-semibold uppercase tracking-[0.06em] w-36" style={{ color: 'var(--color-text-secondary)' }}>Source</th>
-              <th className="text-left px-4 py-3 text-[11px] font-semibold uppercase tracking-[0.06em] w-24" style={{ color: 'var(--color-text-secondary)' }}>Network</th>
-              <th className="text-left px-4 py-3 text-[11px] font-semibold uppercase tracking-[0.06em] w-32" style={{ color: 'var(--color-text-secondary)' }}>Rule</th>
-              <th className="text-left px-4 py-3 text-[11px] font-semibold uppercase tracking-[0.06em] w-36" style={{ color: 'var(--color-text-secondary)' }}>Chain</th>
-              <th className="text-right px-4 py-3 text-[11px] font-semibold uppercase tracking-[0.06em] w-20" style={{ color: 'var(--color-text-secondary)' }}>Upload</th>
-              <th className="text-right px-4 py-3 text-[11px] font-semibold uppercase tracking-[0.06em] w-20" style={{ color: 'var(--color-text-secondary)' }}>Download</th>
-              <th className="text-right px-4 py-3 text-[11px] font-semibold uppercase tracking-[0.06em] w-24" style={{ color: 'var(--color-text-secondary)' }}>Duration</th>
+              <th className="text-left px-4 py-3 text-[11px] font-semibold uppercase tracking-[0.06em] w-52" style={{ color: 'var(--color-text-secondary)' }}>{t('connections.col.host')}</th>
+              <th className="text-left px-4 py-3 text-[11px] font-semibold uppercase tracking-[0.06em] w-36" style={{ color: 'var(--color-text-secondary)' }}>{t('connections.col.source')}</th>
+              <th className="text-left px-4 py-3 text-[11px] font-semibold uppercase tracking-[0.06em] w-24" style={{ color: 'var(--color-text-secondary)' }}>{t('connections.col.network')}</th>
+              <th className="text-left px-4 py-3 text-[11px] font-semibold uppercase tracking-[0.06em] w-32" style={{ color: 'var(--color-text-secondary)' }}>{t('connections.col.rule')}</th>
+              <th className="text-left px-4 py-3 text-[11px] font-semibold uppercase tracking-[0.06em] w-36" style={{ color: 'var(--color-text-secondary)' }}>{t('connections.col.chain')}</th>
+              <th className="text-right px-4 py-3 text-[11px] font-semibold uppercase tracking-[0.06em] w-20" style={{ color: 'var(--color-text-secondary)' }}>{t('connections.col.upload')}</th>
+              <th className="text-right px-4 py-3 text-[11px] font-semibold uppercase tracking-[0.06em] w-20" style={{ color: 'var(--color-text-secondary)' }}>{t('connections.col.download')}</th>
+              <th className="text-right px-4 py-3 text-[11px] font-semibold uppercase tracking-[0.06em] w-24" style={{ color: 'var(--color-text-secondary)' }}>{t('connections.col.duration')}</th>
               <th className="px-4 py-3 w-10"></th>
             </tr>
           </thead>
@@ -150,7 +155,7 @@ export function Connections() {
             {filtered.length === 0 ? (
               <tr>
                 <td colSpan={9} className="text-center py-10 text-[15px]" style={{ color: 'var(--color-text-tertiary)' }}>
-                  No active connections
+                  {t('connections.empty')}
                 </td>
               </tr>
             ) : (
@@ -193,7 +198,7 @@ export function Connections() {
                     <td className="px-4 py-3">
                       <button
                         onClick={() => closeOneMutation.mutate(conn.id)}
-                        aria-label={`Close connection to ${conn.metadata.host || conn.id}`}
+                        aria-label={t('connections.closeAria', { target: conn.metadata.host || conn.id })}
                         className="p-1 rounded-lg opacity-0 group-hover:opacity-100 transition-opacity"
                         style={{ color: '#ff3b30' }}
                       >

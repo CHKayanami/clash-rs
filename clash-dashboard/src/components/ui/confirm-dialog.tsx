@@ -2,6 +2,7 @@ import * as React from 'react';
 import { useEffect } from 'react';
 import { AlertTriangle, Trash2, X, Loader2 } from 'lucide-react';
 import { cn } from '@/lib/utils';
+import { useI18n } from '@/hooks/useI18n';
 
 export interface ConfirmDialogProps {
   open: boolean;
@@ -24,12 +25,15 @@ export function ConfirmDialog({
   title,
   description,
   children,
-  confirmText = '确定',
-  cancelText = '取消',
+  confirmText,
+  cancelText,
   variant = 'destructive',
   icon = 'none',
   isLoading = false,
 }: ConfirmDialogProps) {
+  const { t } = useI18n();
+  const resolvedConfirmText = confirmText ?? t('common.confirm');
+  const resolvedCancelText = cancelText ?? t('common.cancel');
   useEffect(() => {
     if (!open) return;
 
@@ -84,7 +88,7 @@ export function ConfirmDialog({
           onClick={onClose}
           disabled={isLoading}
           className="absolute top-4 right-4 p-1.5 rounded-full text-[#8e8e93] hover:text-[#1d1d1f] hover:bg-black/5 dark:hover:bg-white/10 transition-colors disabled:opacity-40 cursor-pointer"
-          aria-label="关闭"
+          aria-label={t('common.close')}
         >
           <X size={18} />
         </button>
@@ -147,7 +151,7 @@ export function ConfirmDialog({
               color: 'var(--color-text-primary)',
             }}
           >
-            {cancelText}
+            {resolvedCancelText}
           </button>
 
           <button
@@ -162,7 +166,7 @@ export function ConfirmDialog({
             )}
           >
             {isLoading && <Loader2 size={16} className="animate-spin" />}
-            <span>{isLoading ? '正在处理…' : confirmText}</span>
+            <span>{isLoading ? t('common.processing') : resolvedConfirmText}</span>
           </button>
         </div>
       </div>

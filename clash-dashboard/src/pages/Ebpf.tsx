@@ -18,6 +18,8 @@ import {
   ShieldAlert,
   ShieldCheck,
 } from 'lucide-react';
+import { useI18n } from '../hooks/useI18n';
+import type { TranslateFn } from '../i18n/translate';
 
 interface StatusBadgeMeta {
   label: string;
@@ -25,82 +27,83 @@ interface StatusBadgeMeta {
   color: string;
 }
 
-function getOffloadStatusBadge(status: string): StatusBadgeMeta {
+function getOffloadStatusBadge(status: string, t: TranslateFn): StatusBadgeMeta {
   switch (status) {
     case 'applied':
       return {
-        label: 'Applied (Kernel Direct)',
+        label: t('ebpf.status.applied'),
         background: 'rgba(52,199,89,0.12)',
         color: '#34c759',
       };
     case 'static_bypass':
       return {
-        label: 'Static Bypass',
+        label: t('ebpf.status.staticBypass'),
         background: 'rgba(0,113,227,0.12)',
         color: '#0071e3',
       };
     case 'pending_sync':
       return {
-        label: 'Pending Sync',
+        label: t('ebpf.status.pendingSync'),
         background: 'rgba(255,149,0,0.12)',
         color: '#ff9500',
       };
     case 'paused_global':
       return {
-        label: 'Paused (Global Mode)',
+        label: t('ebpf.status.pausedGlobal'),
         background: 'rgba(255,149,0,0.12)',
         color: '#ff9500',
       };
     case 'vetoed':
       return {
-        label: 'Vetoed (Shared Proxy IP)',
+        label: t('ebpf.status.vetoed'),
         background: 'rgba(255,59,48,0.12)',
         color: '#ff3b30',
       };
     case 'proxy':
     case 'static_proxy':
       return {
-        label: status === 'static_proxy' ? 'Static Proxy' : 'Proxy',
+        label: status === 'static_proxy' ? t('ebpf.status.staticProxy') : t('ebpf.status.proxy'),
         background: 'rgba(175,82,222,0.12)',
         color: '#af52de',
       };
     case 'reserved':
       return {
-        label: 'Reserved IP',
+        label: t('ebpf.status.reserved'),
         background: 'var(--color-fill-medium)',
         color: 'var(--color-text-secondary)',
       };
     case 'fake_ip':
       return {
-        label: 'Fake-IP',
+        label: t('ebpf.status.fakeIp'),
         background: 'rgba(255,45,85,0.12)',
         color: '#ff2d55',
       };
     default:
       return {
-        label: 'Not Tracked',
+        label: t('ebpf.status.notTracked'),
         background: 'var(--color-fill-medium)',
         color: 'var(--color-text-secondary)',
       };
   }
 }
 
-function getActionBadge(action: string): StatusBadgeMeta {
+function getActionBadge(action: string, t: TranslateFn): StatusBadgeMeta {
   if (action === 'direct') {
     return {
-      label: 'DIRECT',
+      label: t('ebpf.action.direct'),
       background: 'rgba(52,199,89,0.12)',
       color: '#34c759',
     };
   }
   return {
-    label: 'PROXY',
+    label: t('ebpf.action.proxy'),
     background: 'rgba(255,149,0,0.12)',
     color: '#ff9500',
   };
 }
 
-function BoolPill({ value, trueLabel = 'Yes', falseLabel = 'No' }: { value: boolean; trueLabel?: string; falseLabel?: string }) {
+function BoolPill({ value, trueLabel, falseLabel }: { value: boolean; trueLabel?: string; falseLabel?: string }) {
+  const { t } = useI18n();
   return (
     <span
       className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium"
@@ -110,12 +113,13 @@ function BoolPill({ value, trueLabel = 'Yes', falseLabel = 'No' }: { value: bool
           : { background: 'var(--color-fill-medium)', color: 'var(--color-text-secondary)' }
       }
     >
-      {value ? trueLabel : falseLabel}
+      {value ? (trueLabel ?? t('common.yes')) : (falseLabel ?? t('common.no'))}
     </span>
   );
 }
 
 export function Ebpf() {
+  const { t, dateLocale } = useI18n();
   const {
     data: status,
     isLoading: statusLoading,
@@ -172,7 +176,7 @@ export function Ebpf() {
     } catch (e) {
       if (seq !== domainSeqRef.current) return;
       setDomainResult(null);
-      setDomainError(e instanceof Error ? e.message : 'Domain lookup failed');
+      setDomainError(e instanceof Error ? e.message : t('ebpf.domain.error'));
     } finally {
       if (seq === domainSeqRef.current) {
         setDomainLoading(false);
@@ -193,7 +197,7 @@ export function Ebpf() {
     } catch (e) {
       if (seq !== ipSeqRef.current) return;
       setIpResult(null);
-      setIpError(e instanceof Error ? e.message : 'IP lookup failed');
+      setIpError(e instanceof Error ? e.message : t('ebpf.ip.error'));
     } finally {
       if (seq === ipSeqRef.current) {
         setIpLoading(false);
@@ -233,10 +237,10 @@ export function Ebpf() {
             </div>
             <div>
               <h1 className="text-[17px] font-semibold" style={{ color: 'var(--color-text-primary)' }}>
-                eBPF Direct Offload
+                {t('ebpf.title')}
               </h1>
               <p className="text-[12px]" style={{ color: 'var(--color-text-secondary)' }}>
-                Inspect domain owners and kernel dynamic bypass status
+                {t('ebpf.subtitle')}
               </p>
             </div>
           </div>
@@ -252,7 +256,7 @@ export function Ebpf() {
                       : { background: 'var(--color-fill-medium)', color: 'var(--color-text-secondary)' }
                   }
                 >
-                  {status.enabled ? 'eBPF Enabled' : 'eBPF Disabled'}
+                  {status.enabled ? t('ebpf.enabled') : t('ebpf.disabled')}
                 </span>
                 {status.enabled && (
                   <span
@@ -263,7 +267,7 @@ export function Ebpf() {
                         : { background: 'rgba(255,149,0,0.12)', color: '#ff9500' }
                     }
                   >
-                    {status.auto_direct_offload ? 'Auto Offload On' : 'Auto Offload Off'}
+                    {status.auto_direct_offload ? t('ebpf.autoOffloadOn') : t('ebpf.autoOffloadOff')}
                   </span>
                 )}
                 {status.active_mode && (
@@ -271,7 +275,7 @@ export function Ebpf() {
                     className="px-2.5 py-1 rounded-full text-[12px] font-medium uppercase"
                     style={{ background: 'var(--color-fill-medium)', color: 'var(--color-text-primary)' }}
                   >
-                    Mode: {status.active_mode}
+                    {t('ebpf.modeLabel', { mode: status.active_mode })}
                   </span>
                 )}
               </>
@@ -287,7 +291,7 @@ export function Ebpf() {
               }}
             >
               <RefreshCw size={13} className={manualRefreshing || statusFetching ? 'animate-spin' : ''} />
-              {manualRefreshing || statusFetching ? 'Refreshing…' : 'Refresh'}
+              {manualRefreshing || statusFetching ? t('common.refreshing') : t('common.refresh')}
             </button>
           </div>
         </div>
@@ -298,7 +302,7 @@ export function Ebpf() {
             style={{ background: 'rgba(255,59,48,0.1)', color: '#ff3b30' }}
           >
             <AlertCircle size={15} />
-            <span>{statusError instanceof Error ? statusError.message : 'Failed to load eBPF status'}</span>
+            <span>{statusError instanceof Error ? statusError.message : t('ebpf.statusLoadError')}</span>
           </div>
         )}
 
@@ -308,7 +312,7 @@ export function Ebpf() {
             style={{ background: 'var(--color-fill-subtle)', color: 'var(--color-text-secondary)' }}
           >
             <ShieldAlert size={16} />
-            <span>eBPF datapath is currently disabled on this instance.</span>
+            <span>{t('ebpf.banner.disabled')}</span>
           </div>
         )}
 
@@ -319,7 +323,9 @@ export function Ebpf() {
           >
             <AlertCircle size={16} />
             <span>
-              Auto direct offload is disabled (<code>ebpf.auto-direct-offload: false</code>). Enable it to track and inspect dynamic direct bypasses.
+              {t('ebpf.banner.autoOffloadDisabledPrefix')}
+              <code>ebpf.auto-direct-offload: false</code>
+              {t('ebpf.banner.autoOffloadDisabledSuffix')}
             </span>
           </div>
         )}
@@ -330,7 +336,7 @@ export function Ebpf() {
             style={{ background: 'rgba(255,149,0,0.1)', color: '#ff9500' }}
           >
             <AlertCircle size={16} />
-            <span>eBPF offloader is initializing or unavailable.</span>
+            <span>{t('ebpf.banner.notReady')}</span>
           </div>
         )}
 
@@ -338,56 +344,56 @@ export function Ebpf() {
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 pt-1">
             <div className="rounded-xl p-3.5" style={{ background: 'var(--color-fill-subtle)' }}>
               <div className="text-[11px] font-medium" style={{ color: 'var(--color-text-secondary)' }}>
-                Domains
+                {t('ebpf.stats.domains')}
               </div>
               <div className="mt-1 text-[18px] font-semibold tabular-nums" style={{ color: 'var(--color-text-primary)' }}>
-                {counts.domain_owners.toLocaleString()}
+                {counts.domain_owners.toLocaleString(dateLocale)}
                 <span className="text-[12px] font-normal ml-1" style={{ color: 'var(--color-text-secondary)' }}>
-                  / {counts.max_domain_owners.toLocaleString()}
+                  / {counts.max_domain_owners.toLocaleString(dateLocale)}
                 </span>
               </div>
             </div>
 
             <div className="rounded-xl p-3.5" style={{ background: 'var(--color-fill-subtle)' }}>
               <div className="text-[11px] font-medium" style={{ color: 'var(--color-text-secondary)' }}>
-                Direct IP Owners
+                {t('ebpf.stats.directIpOwners')}
               </div>
               <div className="mt-1 text-[18px] font-semibold tabular-nums" style={{ color: 'var(--color-text-primary)' }}>
-                {counts.direct_ip_owners.toLocaleString()}
+                {counts.direct_ip_owners.toLocaleString(dateLocale)}
                 <span className="text-[12px] font-normal ml-1" style={{ color: 'var(--color-text-secondary)' }}>
-                  / {counts.max_direct_ip_owners.toLocaleString()}
+                  / {counts.max_direct_ip_owners.toLocaleString(dateLocale)}
                 </span>
               </div>
             </div>
 
             <div className="rounded-xl p-3.5" style={{ background: 'var(--color-fill-subtle)' }}>
               <div className="text-[11px] font-medium" style={{ color: 'var(--color-text-secondary)' }}>
-                Tracked IPs (v4 / v6)
+                {t('ebpf.stats.trackedIps')}
               </div>
               <div className="mt-1 text-[18px] font-semibold tabular-nums" style={{ color: 'var(--color-text-primary)' }}>
-                {counts.tracked_v4.toLocaleString()}
+                {counts.tracked_v4.toLocaleString(dateLocale)}
                 <span className="text-[13px] font-normal mx-1" style={{ color: 'var(--color-text-secondary)' }}>
                   /
                 </span>
-                {counts.tracked_v6.toLocaleString()}
+                {counts.tracked_v6.toLocaleString(dateLocale)}
               </div>
               <div className="text-[11px] tabular-nums" style={{ color: 'var(--color-text-secondary)' }}>
-                Limit: {counts.max_v4_ips.toLocaleString()} each
+                {t('ebpf.stats.limitEach', { limit: counts.max_v4_ips.toLocaleString(dateLocale) })}
               </div>
             </div>
 
             <div className="rounded-xl p-3.5" style={{ background: 'var(--color-fill-subtle)' }}>
               <div className="text-[11px] font-medium" style={{ color: 'var(--color-text-secondary)' }}>
-                Kernel Applied / Desired
+                {t('ebpf.stats.kernelAppliedDesired')}
               </div>
               <div className="mt-1 text-[18px] font-semibold tabular-nums" style={{ color: '#34c759' }}>
-                {counts.applied.toLocaleString()}
+                {counts.applied.toLocaleString(dateLocale)}
                 <span className="text-[13px] font-normal mx-1" style={{ color: 'var(--color-text-secondary)' }}>
-                  / {counts.desired.toLocaleString()}
+                  / {counts.desired.toLocaleString(dateLocale)}
                 </span>
               </div>
               <div className="text-[11px] tabular-nums" style={{ color: counts.dirty > 0 ? '#ff9500' : 'var(--color-text-secondary)' }}>
-                Dirty pending: {counts.dirty.toLocaleString()}
+                {t('ebpf.stats.dirtyPending', { dirty: counts.dirty.toLocaleString(dateLocale) })}
               </div>
             </div>
           </div>
@@ -399,10 +405,10 @@ export function Ebpf() {
         <div className="flex items-center gap-2">
           <Globe size={16} style={{ color: '#0071e3' }} />
           <h2 className="text-[15px] font-semibold" style={{ color: 'var(--color-text-primary)' }}>
-            Domain Owner Lookup
+            {t('ebpf.domain.title')}
           </h2>
           <span className="text-[12px]" style={{ color: 'var(--color-text-secondary)' }}>
-            Exact match in domain_owners
+            {t('ebpf.domain.subtitle')}
           </span>
         </div>
 
@@ -417,7 +423,7 @@ export function Ebpf() {
               type="text"
               value={domainInput}
               onChange={(e) => setDomainInput(e.target.value)}
-              placeholder="Enter exact domain, e.g. example.com"
+              placeholder={t('ebpf.domain.placeholder')}
               disabled={!canQuery || domainLoading}
               className="w-full pl-9 pr-3 py-2 rounded-xl text-[13px] outline-none transition-all disabled:opacity-50"
               style={{
@@ -433,7 +439,7 @@ export function Ebpf() {
             className="px-4 py-2 rounded-xl text-[13px] font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-50"
             style={{ background: '#0071e3' }}
           >
-            {domainLoading ? 'Querying...' : 'Query Domain'}
+            {domainLoading ? t('ebpf.domain.querying') : t('ebpf.domain.queryBtn')}
           </button>
         </form>
 
@@ -452,7 +458,10 @@ export function Ebpf() {
             className="px-4 py-3 rounded-xl text-[13px]"
             style={{ background: 'var(--color-fill-subtle)', color: 'var(--color-text-secondary)' }}
           >
-            Domain <span className="font-mono font-medium" style={{ color: 'var(--color-text-primary)' }}>{domainResult.normalized}</span> is not in <code>domain_owners</code>.
+            {t('ebpf.domain.notFoundPrefix')}
+            <span className="font-mono font-medium" style={{ color: 'var(--color-text-primary)' }}>{domainResult.normalized}</span>
+            {t('ebpf.domain.notFoundSuffix')}
+            <code>domain_owners</code>.
           </div>
         )}
 
@@ -463,32 +472,32 @@ export function Ebpf() {
               style={{ background: 'var(--color-fill-subtle)' }}
             >
               <div>
-                <span className="text-[11px] block" style={{ color: 'var(--color-text-secondary)' }}>Domain</span>
+                <span className="text-[11px] block" style={{ color: 'var(--color-text-secondary)' }}>{t('ebpf.domain.fieldDomain')}</span>
                 <span className="font-mono font-semibold" style={{ color: 'var(--color-text-primary)' }}>
                   {domainResult.normalized}
                 </span>
               </div>
               <div>
-                <span className="text-[11px] block" style={{ color: 'var(--color-text-secondary)' }}>Action</span>
+                <span className="text-[11px] block" style={{ color: 'var(--color-text-secondary)' }}>{t('ebpf.domain.fieldAction')}</span>
                 <span
                   className="inline-flex px-2 py-0.5 rounded-full text-[11px] font-semibold"
-                  style={getActionBadge(domainResult.owner.action)}
+                  style={getActionBadge(domainResult.owner.action, t)}
                 >
-                  {getActionBadge(domainResult.owner.action).label}
+                  {getActionBadge(domainResult.owner.action, t).label}
                 </span>
               </div>
               <div>
-                <span className="text-[11px] block" style={{ color: 'var(--color-text-secondary)' }}>Outbound</span>
+                <span className="text-[11px] block" style={{ color: 'var(--color-text-secondary)' }}>{t('ebpf.domain.fieldOutbound')}</span>
                 <span className="font-medium" style={{ color: 'var(--color-text-primary)' }}>
                   {domainResult.owner.outbound ?? '-'}
                 </span>
               </div>
               <div>
-                <span className="text-[11px] block" style={{ color: 'var(--color-text-secondary)' }}>Rule Offloadable</span>
+                <span className="text-[11px] block" style={{ color: 'var(--color-text-secondary)' }}>{t('ebpf.domain.fieldRuleOffloadable')}</span>
                 <BoolPill value={domainResult.owner.rule_offloadable} />
               </div>
               <div>
-                <span className="text-[11px] block" style={{ color: 'var(--color-text-secondary)' }}>Last Seen Seq</span>
+                <span className="text-[11px] block" style={{ color: 'var(--color-text-secondary)' }}>{t('ebpf.domain.fieldLastSeenSeq')}</span>
                 <span className="font-mono tabular-nums" style={{ color: 'var(--color-text-primary)' }}>
                   #{domainResult.owner.last_seen}
                 </span>
@@ -500,24 +509,24 @@ export function Ebpf() {
                 className="px-4 py-3 rounded-xl text-[13px]"
                 style={{ background: 'var(--color-fill-subtle)', color: 'var(--color-text-secondary)' }}
               >
-                No IPs currently associated with this domain owner.
+                {t('ebpf.domain.noIps')}
               </div>
             ) : (
               <div className="overflow-x-auto rounded-xl" style={{ border: '1px solid var(--color-separator)' }}>
                 <table className="w-full text-left border-collapse text-[12px]">
                   <thead>
                     <tr style={{ background: 'var(--color-fill-subtle)', color: 'var(--color-text-secondary)' }}>
-                      <th className="py-2.5 px-3 font-medium">IP Address</th>
-                      <th className="py-2.5 px-3 font-medium">Family</th>
-                      <th className="py-2.5 px-3 font-medium">Counts (Direct / Proxy)</th>
-                      <th className="py-2.5 px-3 font-medium">Desired</th>
-                      <th className="py-2.5 px-3 font-medium">Kernel Applied</th>
-                      <th className="py-2.5 px-3 font-medium">Status</th>
+                      <th className="py-2.5 px-3 font-medium">{t('ebpf.col.ipAddress')}</th>
+                      <th className="py-2.5 px-3 font-medium">{t('ebpf.col.family')}</th>
+                      <th className="py-2.5 px-3 font-medium">{t('ebpf.col.counts')}</th>
+                      <th className="py-2.5 px-3 font-medium">{t('ebpf.col.desired')}</th>
+                      <th className="py-2.5 px-3 font-medium">{t('ebpf.col.kernelApplied')}</th>
+                      <th className="py-2.5 px-3 font-medium">{t('ebpf.col.status')}</th>
                     </tr>
                   </thead>
                   <tbody>
                     {domainResult.owner.ips.map((item) => {
-                      const badge = getOffloadStatusBadge(item.status);
+                      const badge = getOffloadStatusBadge(item.status, t);
                       return (
                         <tr
                           key={item.ip}
@@ -529,7 +538,7 @@ export function Ebpf() {
                               type="button"
                               disabled={!canQuery || ipLoading}
                               onClick={() => handleInspectIpFromDomain(item.ip)}
-                              title="Click to inspect this IP"
+                              title={t('ebpf.domain.inspectIpTitle')}
                               className="font-mono font-medium hover:underline text-left disabled:opacity-50 disabled:cursor-not-allowed disabled:no-underline"
                               style={{ color: '#0071e3' }}
                             >
@@ -550,7 +559,7 @@ export function Ebpf() {
                             <BoolPill value={item.desired} />
                           </td>
                           <td className="py-2.5 px-3">
-                            <BoolPill value={item.applied} trueLabel="Applied" falseLabel="No" />
+                            <BoolPill value={item.applied} trueLabel={t('ebpf.applied')} falseLabel={t('common.no')} />
                           </td>
                           <td className="py-2.5 px-3">
                             <span
@@ -576,10 +585,10 @@ export function Ebpf() {
         <div className="flex items-center gap-2">
           <Network size={16} style={{ color: '#34c759' }} />
           <h2 className="text-[15px] font-semibold" style={{ color: 'var(--color-text-primary)' }}>
-            IP Direct Offload Lookup
+            {t('ebpf.ip.title')}
           </h2>
           <span className="text-[12px]" style={{ color: 'var(--color-text-secondary)' }}>
-            Exact lookup across static rules & dynamic offload state
+            {t('ebpf.ip.subtitle')}
           </span>
         </div>
 
@@ -594,7 +603,7 @@ export function Ebpf() {
               type="text"
               value={ipInput}
               onChange={(e) => setIpInput(e.target.value)}
-              placeholder="Enter IPv4 or IPv6 address, e.g. 1.1.1.1"
+              placeholder={t('ebpf.ip.placeholder')}
               disabled={!canQuery || ipLoading}
               className="w-full pl-9 pr-3 py-2 rounded-xl text-[13px] font-mono outline-none transition-all disabled:opacity-50"
               style={{
@@ -610,7 +619,7 @@ export function Ebpf() {
             className="px-4 py-2 rounded-xl text-[13px] font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-50"
             style={{ background: '#34c759' }}
           >
-            {ipLoading ? 'Querying...' : 'Query IP'}
+            {ipLoading ? t('ebpf.ip.querying') : t('ebpf.ip.queryBtn')}
           </button>
         </form>
 
@@ -625,7 +634,7 @@ export function Ebpf() {
         )}
 
         {ipResult && (() => {
-          const effectiveBadge = getOffloadStatusBadge(ipResult.effective_status);
+          const effectiveBadge = getOffloadStatusBadge(ipResult.effective_status, t);
           const isDirectOffloaded =
             ipResult.effective_status === 'applied' || ipResult.effective_status === 'static_bypass';
           return (
@@ -646,25 +655,25 @@ export function Ebpf() {
               {/* Detail Grid */}
               <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
                 <div className="rounded-xl p-3" style={{ background: 'var(--color-fill-subtle)' }}>
-                  <div className="text-[11px]" style={{ color: 'var(--color-text-secondary)' }}>Static Match</div>
+                  <div className="text-[11px]" style={{ color: 'var(--color-text-secondary)' }}>{t('ebpf.ip.staticMatch')}</div>
                   <div className="mt-1 text-[13px] font-medium font-mono" style={{ color: 'var(--color-text-primary)' }}>
                     {ipResult.static_match}
                   </div>
                 </div>
                 <div className="rounded-xl p-3" style={{ background: 'var(--color-fill-subtle)' }}>
-                  <div className="text-[11px]" style={{ color: 'var(--color-text-secondary)' }}>Desired</div>
+                  <div className="text-[11px]" style={{ color: 'var(--color-text-secondary)' }}>{t('ebpf.ip.desired')}</div>
                   <div className="mt-1"><BoolPill value={ipResult.desired} /></div>
                 </div>
                 <div className="rounded-xl p-3" style={{ background: 'var(--color-fill-subtle)' }}>
-                  <div className="text-[11px]" style={{ color: 'var(--color-text-secondary)' }}>Kernel Applied</div>
-                  <div className="mt-1"><BoolPill value={ipResult.applied} trueLabel="Applied" falseLabel="No" /></div>
+                  <div className="text-[11px]" style={{ color: 'var(--color-text-secondary)' }}>{t('ebpf.ip.kernelApplied')}</div>
+                  <div className="mt-1"><BoolPill value={ipResult.applied} trueLabel={t('ebpf.applied')} falseLabel={t('common.no')} /></div>
                 </div>
                 <div className="rounded-xl p-3" style={{ background: 'var(--color-fill-subtle)' }}>
-                  <div className="text-[11px]" style={{ color: 'var(--color-text-secondary)' }}>Dirty Pending</div>
+                  <div className="text-[11px]" style={{ color: 'var(--color-text-secondary)' }}>{t('ebpf.ip.dirtyPending')}</div>
                   <div className="mt-1"><BoolPill value={ipResult.dirty} /></div>
                 </div>
                 <div className="rounded-xl p-3" style={{ background: 'var(--color-fill-subtle)' }}>
-                  <div className="text-[11px]" style={{ color: 'var(--color-text-secondary)' }}>Counts (Direct / Proxy)</div>
+                  <div className="text-[11px]" style={{ color: 'var(--color-text-secondary)' }}>{t('ebpf.ip.counts')}</div>
                   <div className="mt-1 text-[14px] font-mono font-semibold tabular-nums" style={{ color: 'var(--color-text-primary)' }}>
                     <span style={{ color: '#34c759' }}>{ipResult.counts.direct}</span>
                     {' / '}
@@ -674,7 +683,7 @@ export function Ebpf() {
                   </div>
                 </div>
                 <div className="rounded-xl p-3" style={{ background: 'var(--color-fill-subtle)' }}>
-                  <div className="text-[11px]" style={{ color: 'var(--color-text-secondary)' }}>Domains</div>
+                  <div className="text-[11px]" style={{ color: 'var(--color-text-secondary)' }}>{t('ebpf.ip.domains')}</div>
                   <div className="mt-1 text-[14px] font-mono font-semibold tabular-nums" style={{ color: 'var(--color-text-primary)' }}>
                     {ipResult.domain_owner_count}
                   </div>
@@ -688,22 +697,22 @@ export function Ebpf() {
                   style={{ background: 'var(--color-fill-subtle)' }}
                 >
                   <span className="font-semibold" style={{ color: 'var(--color-text-primary)' }}>
-                    Direct IP Owner Record:
+                    {t('ebpf.ip.directIpOwnerRecord')}
                   </span>
                   <span
                     className="inline-flex px-2 py-0.5 rounded-full text-[11px] font-semibold"
-                    style={getActionBadge(ipResult.direct_ip_owner.action)}
+                    style={getActionBadge(ipResult.direct_ip_owner.action, t)}
                   >
-                    {getActionBadge(ipResult.direct_ip_owner.action).label}
+                    {getActionBadge(ipResult.direct_ip_owner.action, t).label}
                   </span>
                   <span style={{ color: 'var(--color-text-secondary)' }}>
-                    Outbound: <strong style={{ color: 'var(--color-text-primary)' }}>{ipResult.direct_ip_owner.outbound ?? '-'}</strong>
+                    {t('ebpf.ip.outbound')} <strong style={{ color: 'var(--color-text-primary)' }}>{ipResult.direct_ip_owner.outbound ?? '-'}</strong>
                   </span>
                   <span className="flex items-center gap-1.5" style={{ color: 'var(--color-text-secondary)' }}>
-                    Rule Offloadable: <BoolPill value={ipResult.direct_ip_owner.rule_offloadable} />
+                    {t('ebpf.ip.ruleOffloadable')} <BoolPill value={ipResult.direct_ip_owner.rule_offloadable} />
                   </span>
                   <span className="font-mono tabular-nums" style={{ color: 'var(--color-text-secondary)' }}>
-                    Last Seen: #{ipResult.direct_ip_owner.last_seen}
+                    {t('ebpf.ip.lastSeen', { seq: ipResult.direct_ip_owner.last_seen })}
                   </span>
                 </div>
               )}

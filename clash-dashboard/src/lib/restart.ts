@@ -11,10 +11,17 @@ export interface RestartOptions {
   minSpinMs?: number;
 }
 
+export type RestartErrorCode =
+  | 'missing_instance_id'
+  | 'timeout'
+  | 'unauthorized'
+  | 'server_not_back'
+  | 'failed';
+
 export type RestartResult =
   | { status: 'restarted' }
   | { status: 'aborted' }
-  | { status: 'error'; message: string };
+  | { status: 'error'; errorCode: RestartErrorCode; message?: string };
 
 class AbortSignalError extends Error {
   constructor() {
@@ -131,7 +138,7 @@ export async function performRestart(options: RestartOptions): Promise<RestartRe
     try {
       const response = await runWithAbort(triggerRestart, deadline.signal);
       if (typeof response?.instance_id !== 'string' || !response.instance_id) {
-        return { status: 'error', message: 'Restart response is missing the instance ID' };
+        return { status: 'error', errorCode: 'missing_instance_id' };
       }
       previousInstanceId = response.instance_id;
     } catch (err: unknown) {
@@ -139,11 +146,12 @@ export async function performRestart(options: RestartOptions): Promise<RestartRe
         return { status: 'aborted' };
       }
       if (deadline.signal.aborted) {
-        return { status: 'error', message: 'Restart request timed out' };
+        return { status: 'error', errorCode: 'timeout' };
       }
       return {
         status: 'error',
-        message: err instanceof Error ? err.message : 'Failed to restart',
+        errorCode: 'failed',
+        message: err instanceof Error ? err.message : undefined,
       };
     }
 
@@ -173,7 +181,8 @@ export async function performRestart(options: RestartOptions): Promise<RestartRe
         if (getHttpStatus(err) === 401) {
           return {
             status: 'error',
-            message: err instanceof Error ? err.message : 'Unauthorized',
+            errorCode: 'unauthorized',
+            message: err instanceof Error ? err.message : undefined,
           };
         }
       } finally {
@@ -190,7 +199,7 @@ export async function performRestart(options: RestartOptions): Promise<RestartRe
     }
 
     if (!recovered) {
-      return { status: 'error', message: 'Server did not come back in time' };
+      return { status: 'error', errorCode: 'server_not_back' };
     }
 
     const remainingSpin = minSpinMs - (Date.now() - startedAt);

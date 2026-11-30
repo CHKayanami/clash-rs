@@ -4,6 +4,12 @@ import { Activity, ArrowUp, ArrowDown, GitBranch, ChevronUp, ChevronDown, Search
 import { useFlows } from '../hooks/useFlows';
 import type { FlowRecord } from '../hooks/useFlows';
 import type { DefaultLink, DefaultNode, SankeyLinkDatum, SankeyNodeDatum } from '@nivo/sankey';
+import { useI18n } from '../hooks/useI18n';
+import type { TranslateFn } from '../i18n/translate';
+
+const LOCAL_NETWORK_NODE_ID = 'src:__local_network__';
+const UNKNOWN_SRC_NODE_ID = 'src:__unknown__';
+const UNKNOWN_GEO_KEY = '__unknown__';
 
 // ─── Formatting ────────────────────────────────────────────────────────────────
 
@@ -14,15 +20,21 @@ function formatBytes(bytes: number): string {
   return `${(bytes / 1024 / 1024 / 1024).toFixed(2)}GB`;
 }
 
-function formatRelative(iso: string): string {
+function formatRelative(iso: string, t: TranslateFn): string {
   const diffMs = Date.now() - new Date(iso).getTime();
   const s = Math.floor(diffMs / 1000);
-  if (s < 5) return 'just now';
-  if (s < 60) return `${s}s ago`;
+  if (s < 5) return t('flows.time.justNow');
+  if (s < 60) return t('flows.time.secondsAgo', { count: s });
   const m = Math.floor(s / 60);
-  if (m < 60) return `${m}m ago`;
+  if (m < 60) return t('flows.time.minutesAgo', { count: m });
   const h = Math.floor(m / 60);
-  return `${h}h ago`;
+  return t('flows.time.hoursAgo', { count: h });
+}
+
+function formatFlowNodeLabel(nodeId: string, t: TranslateFn): string {
+  if (nodeId === LOCAL_NETWORK_NODE_ID) return t('flows.localNetwork');
+  if (nodeId === UNKNOWN_SRC_NODE_ID) return t('common.unknown');
+  return nodeId.replace(/^(src:|dst:)/, '');
 }
 
 function countryFlag(code: string): string {
@@ -87,11 +99,15 @@ function buildSankeyData(flows: FlowRecord[]): SankeyData {
 
   for (const flow of top15) {
     const dstId = `dst:${flow.dstHost || `port-${flow.dstPort}`}`;
-    const srcIps = flow.srcIps.length > 0 ? flow.srcIps : ['unknown'];
+    const srcIps = flow.srcIps.length > 0 ? flow.srcIps : ['__unknown__'];
     const perIp = 1 / srcIps.length;
 
     for (const ip of srcIps) {
-      const srcId = groupSrcs ? 'src:Local Network' : `src:${ip}`;
+      const srcId = groupSrcs
+        ? LOCAL_NETWORK_NODE_ID
+        : ip === '__unknown__'
+          ? UNKNOWN_SRC_NODE_ID
+          : `src:${ip}`;
       if (!linkAgg.has(srcId)) linkAgg.set(srcId, new Map());
       const dstMap = linkAgg.get(srcId)!;
       const linkKey = `${dstId}|${flow.protocol.toUpperCase()}|${flow.dstPort}`;
@@ -145,6 +161,7 @@ function buildSankeyData(flows: FlowRecord[]): SankeyData {
 // ─── Sankey tooltip ─────────────────────────────────────────────────────────────
 
 function LinkTooltip({ link }: { link: SankeyLinkDatum<FlowNode, FlowLink> }) {
+  const { t } = useI18n();
   return (
     <div
       className="rounded-xl px-3 py-2 text-[13px] space-y-1"
@@ -156,17 +173,17 @@ function LinkTooltip({ link }: { link: SankeyLinkDatum<FlowNode, FlowLink> }) {
       }}
     >
       <div className="font-semibold text-[14px]" style={{ color: 'var(--color-text-primary)' }}>
-        {link.source.id.replace(/^src:/, '')} → {link.target.id.replace(/^dst:/, '')}
+        {formatFlowNodeLabel(link.source.id, t)} → {formatFlowNodeLabel(link.target.id, t)}
       </div>
       <div className="flex gap-3" style={{ color: 'var(--color-text-secondary)' }}>
         <span>↑ {formatBytes(link.uploadTotal)}</span>
         <span>↓ {formatBytes(link.downloadTotal)}</span>
       </div>
       <div className="flex gap-3" style={{ color: 'var(--color-text-secondary)' }}>
-        <span>Conns: {link.connCount}</span>
+        <span>{t('flows.tooltip.conns', { count: link.connCount })}</span>
         <span style={{ color: protocolColor(link.protocol) }}>{link.protocol}</span>
       </div>
-      <div className="text-[12px]" style={{ color: 'var(--color-text-tertiary)' }}>Rule: {link.rule}</div>
+      <div className="text-[12px]" style={{ color: 'var(--color-text-tertiary)' }}>{t('flows.tooltip.rule', { rule: link.rule })}</div>
     </div>
   );
 }
@@ -199,6 +216,7 @@ function SortIcon({ field, active, dir }: { field: SortField; active: SortField;
 // ─── Main page ──────────────────────────────────────────────────────────────────
 
 export function Flows() {
+  const { t } = useI18n();
   const [includeClosed, setIncludeClosed] = useState(true);
   const [search, setSearch] = useState('');
   const [protocolFilter, setProtocolFilter] = useState<string | null>(null);
@@ -251,7 +269,7 @@ export function Flows() {
   const geoRows = useMemo(() => {
     const map = new Map<string, { bytes: number; asns: Set<string> }>();
     for (const f of flows) {
-      const key = f.country ?? f.asn ?? 'Unknown';
+      const key = f.country ?? f.asn ?? UNKNOWN_GEO_KEY;
       const entry = map.get(key) ?? { bytes: 0, asns: new Set() };
       entry.bytes += f.bytesTotal;
       if (f.asn) entry.asns.add(f.asn);
@@ -273,7 +291,7 @@ export function Flows() {
       {/* Header */}
       <div className="flex items-center gap-2">
         <GitBranch size={20} style={{ color: '#0071e3' }} />
-        <h1 className="text-2xl font-bold tracking-tight" style={{ color: 'var(--color-text-primary)' }}>Flows</h1>
+        <h1 className="text-2xl font-bold tracking-tight" style={{ color: 'var(--color-text-primary)' }}>{t('flows.title')}</h1>
       </div>
 
       {/* Controls bar */}
@@ -285,7 +303,7 @@ export function Flows() {
             type="text"
             value={search}
             onChange={e => setSearch(e.target.value)}
-            placeholder="Filter destination…"
+            placeholder={t('flows.searchPlaceholder')}
             className="flex-1 bg-transparent outline-none text-[14px]"
             style={{ color: 'var(--color-text-primary)' }}
           />
@@ -311,7 +329,7 @@ export function Flows() {
 
         {/* Include closed toggle */}
         <label className="flex items-center gap-2 ml-auto cursor-pointer select-none" style={{ color: 'var(--color-text-secondary)', fontSize: 13 }}>
-          <span>Include closed</span>
+          <span>{t('flows.includeClosed')}</span>
           <div
             className="relative w-9 h-5 rounded-full transition-colors"
             style={{ background: includeClosed ? '#0071e3' : '#d1d1d6' }}
@@ -335,7 +353,7 @@ export function Flows() {
         className="text-[11px] font-semibold uppercase tracking-[0.06em] px-1"
         style={{ color: 'var(--color-text-secondary)' }}
       >
-        Summary
+        {t('flows.summary')}
       </div>
       <div
         className="liquid-glass-card rounded-xl overflow-hidden"
@@ -343,26 +361,29 @@ export function Flows() {
       >
         {[
           {
+            id: 'unique-flows',
             icon: <Activity size={14} className="text-white" />,
             bg: '#0071e3',
-            label: 'Unique Flows',
+            label: t('flows.uniqueFlows'),
             value: String(flows.length),
           },
           {
+            id: 'top-destination',
             icon: <ArrowDown size={14} className="text-white" />,
             bg: '#34c759',
-            label: 'Top Destination',
+            label: t('flows.topDestination'),
             value: topDst,
           },
           {
+            id: 'total-bytes',
             icon: <ArrowUp size={14} className="text-white" />,
             bg: '#ff9500',
-            label: 'Total Bytes',
+            label: t('flows.totalBytes'),
             value: formatBytes(totalBytes),
           },
         ].map((row, idx, arr) => (
           <div
-            key={row.label}
+            key={row.id}
             className="flex items-center gap-3 px-4"
             style={{
               minHeight: 52,
@@ -381,7 +402,7 @@ export function Flows() {
         className="text-[11px] font-semibold uppercase tracking-[0.06em] px-1"
         style={{ color: 'var(--color-text-secondary)' }}
       >
-        Flow Map (top 15 destinations)
+        {t('flows.flowMapTitle')}
       </div>
 
       {/* Protocol legend */}
@@ -422,7 +443,7 @@ export function Flows() {
             linkBlendMode="normal"
             enableLinkGradient={true}
             label={(node: Omit<SankeyNodeDatum<FlowNode, FlowLink>, 'color' | 'label'>) =>
-              node.id.replace(/^(src:|dst:)/, '')
+              formatFlowNodeLabel(node.id, t)
             }
             labelPosition="outside"
             labelPadding={12}
@@ -434,7 +455,7 @@ export function Flows() {
         ) : (
           <div className="h-full flex items-center justify-center">
             <span className="text-[15px]" style={{ color: 'var(--color-text-tertiary)' }}>
-              {flows.length === 0 ? 'Waiting for flow data…' : 'Not enough data to render diagram'}
+              {flows.length === 0 ? t('flows.waitingData') : t('flows.notEnoughData')}
             </span>
           </div>
         )}
@@ -445,7 +466,7 @@ export function Flows() {
         className="text-[11px] font-semibold uppercase tracking-[0.06em] px-1"
         style={{ color: 'var(--color-text-secondary)' }}
       >
-        Flow Table (top 50)
+        {t('flows.tableTitle')}
       </div>
       <div
         className="liquid-glass-card rounded-xl overflow-hidden overflow-x-auto"
@@ -454,23 +475,23 @@ export function Flows() {
         <table className="table-fixed w-full text-sm">
           <thead>
             <tr style={{ borderBottom: '1px solid var(--color-separator)' }}>
-              <th className="text-left px-4 py-3 text-[11px] font-semibold uppercase tracking-[0.06em] w-48" style={{ color: 'var(--color-text-secondary)' }}>Destination</th>
-              <th className="text-left px-4 py-3 text-[11px] font-semibold uppercase tracking-[0.06em] w-16" style={{ color: 'var(--color-text-secondary)' }}>Port</th>
-              <th className="text-left px-4 py-3 text-[11px] font-semibold uppercase tracking-[0.06em] w-20" style={{ color: 'var(--color-text-secondary)' }}>Protocol</th>
-              <SortHeader field="connCount" label="Conns" current={sortField} dir={sortDir} onClick={toggleSort} width="w-24" />
-              <SortHeader field="uploadTotal" label="↑ Upload" current={sortField} dir={sortDir} onClick={toggleSort} width="w-24" />
-              <SortHeader field="downloadTotal" label="↓ Download" current={sortField} dir={sortDir} onClick={toggleSort} width="w-24" />
-              <SortHeader field="bytesTotal" label="Total" current={sortField} dir={sortDir} onClick={toggleSort} width="w-24" />
-              <th className="text-left px-4 py-3 text-[11px] font-semibold uppercase tracking-[0.06em] w-20" style={{ color: 'var(--color-text-secondary)' }}>Last Seen</th>
-              <th className="text-left px-4 py-3 text-[11px] font-semibold uppercase tracking-[0.06em] w-32" style={{ color: 'var(--color-text-secondary)' }}>Rule</th>
-              <th className="text-left px-4 py-3 text-[11px] font-semibold uppercase tracking-[0.06em] w-40" style={{ color: 'var(--color-text-secondary)' }}>Proxy Chain</th>
+              <th className="text-left px-4 py-3 text-[11px] font-semibold uppercase tracking-[0.06em] w-48" style={{ color: 'var(--color-text-secondary)' }}>{t('flows.col.destination')}</th>
+              <th className="text-left px-4 py-3 text-[11px] font-semibold uppercase tracking-[0.06em] w-16" style={{ color: 'var(--color-text-secondary)' }}>{t('flows.col.port')}</th>
+              <th className="text-left px-4 py-3 text-[11px] font-semibold uppercase tracking-[0.06em] w-20" style={{ color: 'var(--color-text-secondary)' }}>{t('flows.col.protocol')}</th>
+              <SortHeader field="connCount" label={t('flows.col.conns')} current={sortField} dir={sortDir} onClick={toggleSort} width="w-24" />
+              <SortHeader field="uploadTotal" label={t('flows.col.upload')} current={sortField} dir={sortDir} onClick={toggleSort} width="w-24" />
+              <SortHeader field="downloadTotal" label={t('flows.col.download')} current={sortField} dir={sortDir} onClick={toggleSort} width="w-24" />
+              <SortHeader field="bytesTotal" label={t('flows.col.total')} current={sortField} dir={sortDir} onClick={toggleSort} width="w-24" />
+              <th className="text-left px-4 py-3 text-[11px] font-semibold uppercase tracking-[0.06em] w-20" style={{ color: 'var(--color-text-secondary)' }}>{t('flows.col.lastSeen')}</th>
+              <th className="text-left px-4 py-3 text-[11px] font-semibold uppercase tracking-[0.06em] w-32" style={{ color: 'var(--color-text-secondary)' }}>{t('flows.col.rule')}</th>
+              <th className="text-left px-4 py-3 text-[11px] font-semibold uppercase tracking-[0.06em] w-40" style={{ color: 'var(--color-text-secondary)' }}>{t('flows.col.proxyChain')}</th>
             </tr>
           </thead>
           <tbody>
             {sortedFlows.length === 0 ? (
               <tr>
                 <td colSpan={10} className="text-center py-10 text-[15px]" style={{ color: 'var(--color-text-tertiary)' }}>
-                  No flow data yet
+                  {t('flows.empty')}
                 </td>
               </tr>
             ) : (
@@ -480,7 +501,7 @@ export function Flows() {
                   className="group transition-colors"
                   style={{ borderBottom: '1px solid var(--color-separator-subtle)' }}
                 >
-                  <td className="px-4 py-3" title={flow.srcIps.length > 0 ? `Sources: ${flow.srcIps.join(', ')}` : undefined}>
+                  <td className="px-4 py-3" title={flow.srcIps.length > 0 ? t('flows.sourcesTitle', { sources: flow.srcIps.join(', ') }) : undefined}>
                     <div className="text-[14px] font-medium truncate" style={{ color: 'var(--color-text-primary)' }}>
                       {flow.dstHost || '—'}
                     </div>
@@ -525,7 +546,7 @@ export function Flows() {
                     {formatBytes(flow.bytesTotal)}
                   </td>
                   <td className="px-4 py-3 text-[12px]" style={{ color: 'var(--color-text-tertiary)' }}>
-                    {formatRelative(flow.lastSeen)}
+                    {formatRelative(flow.lastSeen, t)}
                   </td>
                   <td className="px-4 py-3">
                     <div className="text-[12px] truncate" style={{ color: 'var(--color-text-secondary)' }}>{flow.rule}</div>
@@ -550,14 +571,18 @@ export function Flows() {
             className="text-[11px] font-semibold uppercase tracking-[0.06em] px-1"
             style={{ color: 'var(--color-text-secondary)' }}
           >
-            Traffic by Country / ASN
+            {t('flows.geoTitle')}
           </div>
           <div
             className="liquid-glass-card rounded-xl p-4 space-y-2"
             style={{ boxShadow: '0 1px 3px rgba(0,0,0,0.08)' }}
           >
             {geoRows.map(({ key, bytes, pct, isCountry, asn }) => {
-              const label = isCountry ? `${countryFlag(key)} ${key}` : key;
+              const label = isCountry
+                ? `${countryFlag(key)} ${key}`
+                : key === UNKNOWN_GEO_KEY
+                  ? t('common.unknown')
+                  : key;
               return (
                 <div key={key} className="flex items-center gap-3">
                   <div className="w-40 flex-shrink-0">
