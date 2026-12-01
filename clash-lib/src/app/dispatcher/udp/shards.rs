@@ -1,6 +1,11 @@
 use std::{
-    array::from_fn, collections::VecDeque, net::{IpAddr, SocketAddr},
-    sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}},
+    array::from_fn,
+    collections::VecDeque,
+    net::SocketAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     task::{Context, Poll, ready},
 };
 
@@ -11,8 +16,10 @@ use tokio::task::consume_budget;
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{Instrument, Span, debug, warn};
 
-use super::{QueueDrops, UDP_ROUTE_SHARDS, UdpDispatchContext, UdpQueueLimits,
-    association::FlowClosed, routes};
+use super::{
+    QueueDrops, UDP_ROUTE_SHARDS, UdpDispatchContext, UdpQueueLimits,
+    association::FlowClosed, routes, socket_addr_hash,
+};
 use crate::{
     app::sniffer::ArcSniffer,
     proxy::datagram::{UdpPacket, batch::MAX_BATCH_PACKETS},
@@ -213,11 +220,7 @@ impl RouteShards {
 }
 
 fn route_shard(source: SocketAddr) -> usize {
-    let ip = match source.ip() {
-        IpAddr::V4(ip) => u32::from(ip),
-        IpAddr::V6(ip) => ip.segments().iter().fold(0u32, |hash, value| hash.rotate_left(5) ^ u32::from(*value)),
-    };
-    (ip ^ u32::from(source.port())) as usize % UDP_ROUTE_SHARDS
+    socket_addr_hash(source) as usize % UDP_ROUTE_SHARDS
 }
 
 #[cfg(test)]
@@ -317,5 +320,15 @@ mod tests {
         assert_eq!(next(receiver), 7);
         drop(receivers);
         assert_eq!(sender.credits.load(Ordering::Acquire), 3);
+    }
+
+    #[test]
+    fn route_shard_distributes_even_ports_across_all_shards() {
+        let mut counts = [0usize; UDP_ROUTE_SHARDS];
+        for port in (2000..4000).step_by(2) {
+            let shard = route_shard(SocketAddr::from(([192, 0, 2, 10], port)));
+            counts[shard] += 1;
+        }
+        assert!(counts.iter().all(|&c| c > 0), "counts = {counts:?}");
     }
 }

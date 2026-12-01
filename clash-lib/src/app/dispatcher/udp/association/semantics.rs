@@ -9,6 +9,7 @@ pub(super) enum IsolationReason {
     UnresolvedFakeIp,
     UnknownSourcePort,
     ConflictingReplyAlias,
+    PeerCapacityReached,
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]

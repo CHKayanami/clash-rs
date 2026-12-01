@@ -8,13 +8,19 @@ use crate::{
 };
 #[cfg(feature = "tun")]
 use crate::{app::net::subscribe_network_changes, session::Type};
-use std::{pin::Pin as PacketPin, task::Poll};
+use std::{
+    hash::{Hash, Hasher, RandomState},
+    mem::take,
+    pin::Pin as PacketPin,
+    task::Poll,
+};
 use futures::{Stream, future::poll_fn};
 use hashbrown::{Equivalent, HashMap as RouteMap};
-use std::{collections::hash_map::RandomState, hash::{Hash, Hasher}};
 use tokio::sync::{mpsc, watch};
+use tokio::task::consume_budget;
 use tracing::{trace, warn};
 
+#[derive(Clone, Copy)]
 struct SessionLookup<'a> {
     source: SocketAddr,
     destination: &'a SocksAddr,
@@ -42,8 +48,8 @@ struct UdpRoutes {
     has_explicit_timeout: bool,
     timeout_duration: Duration,
     sessions: RouteMap<SessionKey, OutboundSession, RandomState>,
-    connecting_sessions: HashMap<SessionKey, ConnectingSession>,
-    pending_sniff_sessions: HashMap<SessionKey, PendingSniffSession>,
+    connecting_sessions: RouteMap<SessionKey, ConnectingSession, RandomState>,
+    pending_sniff_sessions: RouteMap<SessionKey, PendingSniffSession, RandomState>,
     delay_queue: DelayQueue<UdpQueueEvent>,
     session_established_tx: mpsc::Sender<EstablishOutcome>,
 }
@@ -67,8 +73,10 @@ pub(super) async fn run<S: Stream<Item = UdpPacket> + Unpin>(
         has_explicit_timeout: sess.udp_timeout.is_some(),
         timeout_duration: sess.udp_timeout.unwrap_or_else(|| Duration::from_secs(DEFAULT_UDP_SESSION_TIMEOUT_SECS)),
         sess, ctx, sniffer, allow_quic, session_established_tx,
-        sessions: RouteMap::with_hasher(RandomState::new()), connecting_sessions: HashMap::new(),
-        pending_sniff_sessions: HashMap::new(), delay_queue: DelayQueue::new(),
+        sessions: RouteMap::with_hasher(RandomState::new()),
+        connecting_sessions: RouteMap::with_hasher(RandomState::new()),
+        pending_sniff_sessions: RouteMap::with_hasher(RandomState::new()),
+        delay_queue: DelayQueue::new(),
     };
     loop {
         tokio::select! {
@@ -85,19 +93,25 @@ pub(super) async fn run<S: Stream<Item = UdpPacket> + Unpin>(
             packet = incoming.next() => match packet {
                 Some(packet) => {
                     let started = Instant::now();
-                    routes.packet(packet);
-                    for _ in 1..PACKET_BATCH_LIMIT {
-                        if started.elapsed() >= PACKET_BATCH_TIME { break; }
+                    let mut now = started;
+                    routes.packet(packet, now);
+                    for index in 1..PACKET_BATCH_LIMIT {
+                        if index % 4 == 0 {
+                            now = Instant::now();
+                            if now.saturating_duration_since(started) >= PACKET_BATCH_TIME {
+                                break;
+                            }
+                        }
                         let next = poll_fn(|cx| Poll::Ready(PacketPin::new(&mut incoming).poll_next(cx))).await;
                         match next {
                             Poll::Ready(Some(packet)) => {
-                                routes.packet(packet);
+                                routes.packet(packet, now);
                             },
                             Poll::Ready(None) => return,
                             Poll::Pending => break,
                         }
                     }
-                    tokio::task::consume_budget().await;
+                    consume_budget().await;
                 },
                 None => break,
             },
@@ -137,7 +151,7 @@ impl UdpRoutes {
                     return;
                 }
                 self.delay_queue.remove(&connecting.delay_key);
-                let buffered_packets = std::mem::take(&mut connecting.packets);
+                let buffered_packets = take(&mut connecting.packets);
                 let EstablishedSession {
                     sess_id,
                     dest,
@@ -231,6 +245,7 @@ impl UdpRoutes {
                         key.0, key.1
                     );
                     start_connecting_session(
+                        key,
                         pending.sess,
                         pending.packets,
                         false,
@@ -257,7 +272,7 @@ impl UdpRoutes {
         }
     }
 
-    fn packet(&mut self, mut packet: UdpPacket) {
+    fn packet(&mut self, mut packet: UdpPacket, now: Instant) {
         if let SocksAddr::Ip(addr) = &mut packet.src_addr {
             addr.set_ip(addr.ip().to_canonical());
         }
@@ -284,14 +299,14 @@ impl UdpRoutes {
             return;
         };
 
-        let lookup = SessionLookup {
+        let mut lookup = SessionLookup {
             source: src_addr, destination: &packet.dst_addr,
             user: packet.inbound_user.as_deref().or(self.sess.inbound_user.as_deref()),
         };
 
         // Fast-path: Check if an active session already exists for this exact flow
         if let Some(session) = self.sessions.get_mut(&lookup) {
-            debug!("reusing session #{} sent to remote {}", session.id, session.dest);
+            trace!("reusing session #{} sent to remote {}", session.id, session.dest);
             if session.is_short_flow {
                 session.upload_count += 1;
                 if session.upload_count > 2 {
@@ -303,14 +318,14 @@ impl UdpRoutes {
             } else {
                 self.timeout_duration
             };
-            session.refresh_idle(&mut self.delay_queue, next_timeout);
+            session.refresh_idle(&mut self.delay_queue, next_timeout, now);
             if let Some(returned_packet) = forward_to_remote(
                 &session.flow,
                 packet,
                 session.id,
             ) {
                 packet = returned_packet;
-                let lookup = SessionLookup {
+                lookup = SessionLookup {
                     source: src_addr, destination: &packet.dst_addr,
                     user: packet.inbound_user.as_deref().or(self.sess.inbound_user.as_deref()),
                 };
@@ -321,12 +336,8 @@ impl UdpRoutes {
             }
         }
 
-        let orig_inbound_dst = packet.dst_addr.clone();
-        let user = packet.inbound_user.clone().or_else(|| self.sess.inbound_user.clone());
-        let session_key = (src_addr, orig_inbound_dst.clone(), user);
-
         // If this flow is currently establishing an outbound session, buffer the packet
-        if let Some(buf) = self.connecting_sessions.get_mut(&session_key) {
+        if let Some(buf) = self.connecting_sessions.get_mut(&lookup) {
             if buf.packets.len() < MAX_CONNECTING_PACKETS {
                 buf.packets.push(packet);
             } else {
@@ -336,77 +347,44 @@ impl UdpRoutes {
         }
 
         // Check if this flow is currently in the pending sniff buffer
-        if let Some(pending) = self.pending_sniff_sessions.get_mut(&session_key) {
-            let dst_sock = packet.dst_addr.clone().try_into_socket_addr();
+        if let Some(pending) = self.pending_sniff_sessions.get_mut(&lookup) {
+            let dst_sock = match packet.dst_addr {
+                SocksAddr::Ip(addr) => Some(addr),
+                SocksAddr::Domain(..) => None,
+            };
             let outcome = if let (Some(s), Some(dst_sock)) = (self.sniffer.as_ref(), dst_sock) {
                 s.sniff_udp_datagram_full(src_addr, dst_sock, &packet.data)
             } else {
                 SniffUdpOutcome::NotMatched
             };
 
-            match outcome {
-                SniffUdpOutcome::Incomplete => {
-                    if pending.packets.len() < MAX_PENDING_SNIFF_PACKETS {
-                        pending.packets.push(packet);
-                        return;
-                    }
-                    // Buffer full, flush with cached session
-                    let pending = self.pending_sniff_sessions.remove(&session_key).unwrap();
-                    self.delay_queue.remove(&pending.delay_key);
-                    let mut packets = pending.packets;
-                    packets.push(packet);
-
-                    start_connecting_session(
-                        pending.sess,
-                        packets,
-                        false,
-                        &self.ctx,
-                        &self.session_established_tx,
-                        self.sessions.len(),
-                        &mut self.connecting_sessions,
-                        &mut self.delay_queue,
-                    );
-                }
-                SniffUdpOutcome::Domain(domain, should_override) => {
-                    let mut pending = self.pending_sniff_sessions.remove(&session_key).unwrap();
-                    self.delay_queue.remove(&pending.delay_key);
-                    let override_dest = apply_sniffed_domain(
-                        &mut pending.sess, domain, should_override,
-                    );
-
-                    let mut packets = pending.packets;
-                    packets.push(packet);
-
-                    start_connecting_session(
-                        pending.sess,
-                        packets,
-                        override_dest,
-                        &self.ctx,
-                        &self.session_established_tx,
-                        self.sessions.len(),
-                        &mut self.connecting_sessions,
-                        &mut self.delay_queue,
-                    );
-                }
-                _ => {
-                    // CompleteNoDomain or NotMatched
-                    let pending = self.pending_sniff_sessions.remove(&session_key).unwrap();
-                    self.delay_queue.remove(&pending.delay_key);
-                    let mut packets = pending.packets;
-                    packets.push(packet);
-
-                    start_connecting_session(
-                        pending.sess,
-                        packets,
-                        false,
-                        &self.ctx,
-                        &self.session_established_tx,
-                        self.sessions.len(),
-                        &mut self.connecting_sessions,
-                        &mut self.delay_queue,
-                    );
-                }
+            let incomplete = matches!(outcome, SniffUdpOutcome::Incomplete);
+            if incomplete && pending.packets.len() < MAX_PENDING_SNIFF_PACKETS {
+                pending.packets.push(packet);
+                return;
             }
+            let (session_key, mut pending) = self.pending_sniff_sessions.remove_entry(&lookup).unwrap();
+            self.delay_queue.remove(&pending.delay_key);
+            let override_dest = match outcome {
+                SniffUdpOutcome::Domain(domain, should_override) => {
+                    apply_sniffed_domain(&mut pending.sess, domain, should_override)
+                }
+                _ => false,
+            };
+            let mut packets = pending.packets;
+            packets.push(packet);
+
+            start_connecting_session(
+                session_key,
+                pending.sess,
+                packets,
+                override_dest,
+                &self.ctx,
+                &self.session_established_tx,
+                self.sessions.len(),
+                &mut self.connecting_sessions,
+                &mut self.delay_queue,
+            );
             return;
         }
 
@@ -414,41 +392,44 @@ impl UdpRoutes {
         // 1. DNS / Fake-IP reverse lookup to resolve destination (Fake-IP > original target)
         let Some(target_dest) = reverse_lookup(
             &self.ctx.resolver,
-            &orig_inbound_dst,
+            &packet.dst_addr,
             self.force_dns_mapping,
         ) else {
-            warn!("failed to resolve UDP destination {}", orig_inbound_dst);
+            warn!("failed to resolve UDP destination {}", packet.dst_addr);
             return;
         };
-        let mapped_domain = if !orig_inbound_dst.is_domain() {
+        let mapped_domain = if !packet.dst_addr.is_domain() {
             target_dest.domain().map(|d| d.to_string())
         } else {
             None
         };
 
-        let mut flow_sess = make_udp_flow_session(
-            &self.sess,
-            src_addr,
-            orig_inbound_dst.clone(),
-            target_dest.clone(),
-            mapped_domain,
-            packet.inbound_user.clone(),
-        );
-
         // 2. Determine if sniffing is needed
         let should_sniff = self.sniffer.as_ref().map_or(false, |s| {
             if target_dest.is_domain() {
                 // Known domain: only sniff if explicitly configured in force-domain
-                s.should_force_sniff(&target_dest) || s.should_force_sniff(&orig_inbound_dst)
+                s.should_force_sniff(&target_dest) || s.should_force_sniff(&packet.dst_addr)
             } else {
                 // Pure IP: follow parse_pure_ip configuration
                 s.parse_pure_ip()
             }
         });
 
+        let user = packet.inbound_user.clone().or_else(|| self.sess.inbound_user.clone());
+        let session_key = (src_addr, packet.dst_addr.clone(), user);
+        let mut flow_sess = make_udp_flow_session(
+            &self.sess,
+            src_addr,
+            packet.dst_addr.clone(),
+            target_dest,
+            mapped_domain,
+            packet.inbound_user.clone(),
+        );
+
         // 3. Fast-path: no sniffing needed (Fake-IP / domain inbound / pure IP with parse_pure_ip=false)
         if !should_sniff {
             start_connecting_session(
+                session_key,
                 flow_sess,
                 vec![packet],
                 false,
@@ -466,7 +447,7 @@ impl UdpRoutes {
         let mut should_buffer = false;
 
         if let Some(ref sniffer) = self.sniffer {
-            let outcome = if let Some(dst_sock) = packet.dst_addr.clone().try_into_socket_addr() {
+            let outcome = if let SocksAddr::Ip(dst_sock) = packet.dst_addr {
                 sniffer.sniff_udp_datagram_full(src_addr, dst_sock, &packet.data)
             } else {
                 match sniffer.sniff_datagram(packet.dst_addr.port(), &packet.data) {
@@ -490,7 +471,7 @@ impl UdpRoutes {
 
         if should_buffer {
             if self.pending_sniff_sessions.len() >= MAX_CONNECTING_SESSIONS { return; }
-            trace!("buffering incomplete QUIC packet for {} -> {}", src_addr, orig_inbound_dst);
+            trace!("buffering incomplete QUIC packet for {} -> {}", src_addr, packet.dst_addr);
             let delay_key = self.delay_queue.insert(
                 UdpQueueEvent::PendingSniff(session_key.clone()),
                 PENDING_SNIFF_TIMEOUT,
@@ -507,6 +488,7 @@ impl UdpRoutes {
         }
 
         start_connecting_session(
+            session_key,
             flow_sess,
             vec![packet],
             override_dest,
@@ -516,7 +498,7 @@ impl UdpRoutes {
             &mut self.connecting_sessions,
             &mut self.delay_queue,
         );
-        }
+    }
 }
 
 #[cfg(test)]
@@ -552,14 +534,18 @@ mod tests {
         let mut routes = UdpRoutes {
             sess: Session::default(), ctx, sniffer: None, allow_quic: dispatcher.allow_quic.clone(),
             force_dns_mapping: false, has_explicit_timeout: false, timeout_duration: Duration::from_secs(60),
-            sessions: RouteMap::with_hasher(RandomState::new()), connecting_sessions: HashMap::new(),
-            pending_sniff_sessions: HashMap::new(), delay_queue: DelayQueue::new(), session_established_tx,
+            sessions: RouteMap::with_hasher(RandomState::new()),
+            connecting_sessions: RouteMap::with_hasher(RandomState::new()),
+            pending_sniff_sessions: RouteMap::with_hasher(RandomState::new()),
+            delay_queue: DelayQueue::new(),
+            session_established_tx,
         };
         // This current-thread test does not yield while delivering the burst:
         // the spawned dial cannot complete until all 32 packets are admitted.
+        let now = Instant::now();
         for index in 0..32u8 {
             routes.packet(UdpPacket::new(Bytes::from(vec![index; 1024]),
-                source.into(), destination.clone()));
+                source.into(), destination.clone()), now);
         }
         assert_eq!(routes.connecting_sessions.len(), 1);
         assert_eq!(routes.connecting_sessions.values().next().unwrap().packets.len(), 32);

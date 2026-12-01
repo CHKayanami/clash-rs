@@ -28,24 +28,44 @@ pub(crate) use shards::UdpRouteIngress;
 #[cfg(test)]
 mod tests;
 
-use std::{collections::HashMap, future::Future, net::SocketAddr, sync::{Arc,
-    atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering}}, time::Duration};
+use std::{
+    future::Future,
+    hash::RandomState,
+    net::{IpAddr, SocketAddr},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 use futures::StreamExt;
+use hashbrown::HashMap as RouteMap;
 use shards::RouteShards;
-use tokio::{sync::mpsc::{self, error::TrySendError}, task::JoinHandle, time::Instant};
+use tokio::{
+    sync::{
+        Semaphore,
+        mpsc::{self, error::TrySendError},
+        oneshot,
+    },
+    task::JoinHandle,
+    time::Instant,
+};
 use tokio_util::time::DelayQueue;
-use tracing::{Instrument, debug, error, info, info_span, warn};
+use tracing::{Instrument, Span, debug, error, info, info_span, warn};
 use crate::{
-    app::{dns::ThreadSafeDNSResolver, outbound::manager::ThreadSafeOutboundManager,
-        router::ArcRouter, sniffer::ArcSniffer},
-    config::{def::RunMode, internal::proxy::{PROXY_DIRECT, PROXY_GLOBAL}},
+    app::{
+        dns::ThreadSafeDNSResolver,
+        outbound::manager::ThreadSafeOutboundManager,
+        router::ArcRouter,
+        sniffer::ArcSniffer,
+    },
     proxy::{AnyInboundDatagram, datagram::UdpPacket, reject::is_reject_error},
-    session::{Session, SocksAddr},
+    session::{ProxyChain, Session, SocksAddr, generate_session_id},
 };
 use super::Dispatcher;
-use super::dispatcher_impl::{decode_mode, reverse_lookup};
+use super::dispatcher_impl::{ResolvedRoute, decode_mode, resolve_route, reverse_lookup};
 #[cfg(all(target_os = "linux", feature = "ebpf"))]
-use super::dispatcher_impl::{RouteOffloadObservation, RouteOffloadSlot};
+use super::dispatcher_impl::RouteOffloadSlot;
 use association::{
     AssociationConfig, FlowClosed, ReplyActivity, UdpAssociationPool,
     UdpConnectContext, UdpFlow,
@@ -93,6 +113,28 @@ impl QueueDrops {
     }
 }
 
+pub(super) fn mix_u32(mut x: u32) -> u32 {
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x85EB_CA6B);
+    x ^= x >> 13;
+    x = x.wrapping_mul(0xC2B2_AE35);
+    x ^ (x >> 16)
+}
+
+pub(super) fn socket_addr_hash(addr: SocketAddr) -> u32 {
+    let ip = match addr.ip() {
+        IpAddr::V4(ip) => u32::from(ip),
+        IpAddr::V6(ip) => ip
+            .segments()
+            .iter()
+            .fold(0u32, |hash, value| hash.rotate_left(5) ^ u32::from(*value)),
+    };
+    let port = u32::from(addr.port());
+    // Mix all IP bits and high port bits, while Gray-coding the low port bits
+    // so both consecutive ports and even-only ports (e.g. RTP) spread evenly.
+    mix_u32(ip ^ (port >> 3)) ^ (port ^ (port >> 1))
+}
+
 #[inline]
 fn is_short_flow_port(port: u16) -> bool {
     matches!(port, 53 | 123 | 5353)
@@ -119,9 +161,10 @@ impl OutboundSession {
         &mut self,
         delay_queue: &mut DelayQueue<UdpQueueEvent>,
         timeout: Duration,
+        now: Instant,
     ) {
-        self.last_upload = Instant::now();
-        self.idle_deadline = self.last_upload + timeout;
+        self.last_upload = now;
+        self.idle_deadline = now + timeout;
         // Keep an earlier timer in place. When it fires, the actor will check
         // the latest activity and reschedule only if the flow is still active.
         if self.idle_deadline < self.scheduled_deadline {
@@ -198,7 +241,7 @@ struct UdpDispatchContext {
     resolver: ThreadSafeDNSResolver,
     mode: Arc<AtomicU8>,
     replies: ReplyTarget,
-    session_semaphore: Arc<tokio::sync::Semaphore>,
+    session_semaphore: Arc<Semaphore>,
     associations: Arc<UdpAssociationPool>,
     #[cfg(all(target_os = "linux", feature = "ebpf"))]
     route_offload: Option<RouteOffloadSlot>,
@@ -212,31 +255,50 @@ fn make_udp_flow_session(
     mapped_domain: Option<String>,
     inbound_user: Option<Arc<str>>,
 ) -> Session {
-    let mut sess = sess_base.clone();
     #[cfg(feature = "tun")]
-    if sess.typ == Type::Tun {
-        sess.iface = get_default_outbound_interface();
+    let iface = if sess_base.typ == Type::Tun {
+        get_default_outbound_interface()
+    } else {
+        sess_base.iface.clone()
+    };
+    #[cfg(not(feature = "tun"))]
+    let iface = sess_base.iface.clone();
+
+    Session {
+        id: generate_session_id(),
+        network: sess_base.network,
+        typ: sess_base.typ,
+        source: src_addr,
+        destination: dest,
+        resolved_ip: None,
+        so_mark: sess_base.so_mark,
+        iface,
+        country: None,
+        asn: None,
+        process_name: if sess_base.source.port() != 0 {
+            sess_base.process_name.clone()
+        } else {
+            None
+        },
+        inbound_user: inbound_user.or_else(|| sess_base.inbound_user.clone()),
+        sniffed_domain: None,
+        mapped_domain,
+        orig_destination: Some(orig_inbound_dst),
+        udp_timeout: sess_base.udp_timeout,
+        proxy_chain: ProxyChain::new(),
     }
-    sess.id = crate::session::generate_session_id();
-    sess.source = src_addr;
-    sess.destination = dest;
-    sess.orig_destination = Some(orig_inbound_dst);
-    sess.inbound_user = inbound_user.or_else(|| sess_base.inbound_user.clone());
-    sess.mapped_domain = mapped_domain;
-    sess.proxy_chain = crate::session::ProxyChain::new();
-    sess
 }
 
 impl Dispatcher {
     pub fn dispatch_datagram(
         &self, sess: Session, udp_inbound: AnyInboundDatagram,
-    ) -> impl Future<Output = tokio::sync::oneshot::Sender<u8>> + Send + '_ {
+    ) -> impl Future<Output = oneshot::Sender<u8>> + Send + '_ {
         let span = info_span!("dispatch_datagram", trace_id = sess.id);
         async move {
             let (replies, reply_rx) = replies::channel(UDP_CHANNEL_CAPACITY);
             let (ctx, closed_rx) =
                 self.udp_dispatch_context(&sess, replies.into(), #[cfg(feature = "tun")] None);
-            let (close_sender, mut close_receiver) = tokio::sync::oneshot::channel();
+            let (close_sender, mut close_receiver) = oneshot::channel();
             let sniffer = self.sniffer.clone();
             let allow_quic = self.allow_quic.clone();
             // A connected inbound already isolates one client; wide UDP listeners
@@ -256,7 +318,7 @@ impl Dispatcher {
                     _ = &mut close_receiver => {},
                     _ = shards.receive(closed_rx, |cx, batch| local.poll_recv_batch(cx, batch)) => {},
                 }
-            }.instrument(tracing::Span::current()));
+            }.instrument(Span::current()));
             close_sender
         }.instrument(span)
     }
@@ -307,13 +369,14 @@ impl Dispatcher {
 }
 
 fn start_connecting_session(
+    session_key: SessionKey,
     sess: Session,
     packets: Vec<UdpPacket>,
     override_dest: bool,
     ctx: &UdpDispatchContext,
-    established_tx: &tokio::sync::mpsc::Sender<EstablishOutcome>,
+    established_tx: &mpsc::Sender<EstablishOutcome>,
     active_session_count: usize,
-    connecting_sessions: &mut HashMap<SessionKey, ConnectingSession>,
+    connecting_sessions: &mut RouteMap<SessionKey, ConnectingSession, RandomState>,
     delay_queue: &mut DelayQueue<UdpQueueEvent>,
 ) {
     if connecting_sessions.len() >= MAX_CONNECTING_SESSIONS {
@@ -340,19 +403,13 @@ fn start_connecting_session(
         return;
     };
 
-    let session_key = (
-        sess.source,
-        sess.orig_destination
-            .clone()
-            .unwrap_or_else(|| sess.destination.clone()),
-        sess.inbound_user.clone(),
-    );
     let sess_id = sess.id;
     let delay_key = delay_queue.insert(
         UdpQueueEvent::Connecting(session_key.clone(), sess_id),
         CONNECTING_SESSION_TIMEOUT,
     );
     let establish_handle = spawn_establish_session(
+        session_key.clone(),
         sess,
         override_dest,
         ctx,
@@ -372,76 +429,61 @@ fn start_connecting_session(
 }
 
 fn spawn_establish_session(
+    session_key: SessionKey,
     sess: Session,
     override_dest: bool,
     ctx: &UdpDispatchContext,
-    established_tx: &tokio::sync::mpsc::Sender<EstablishOutcome>,
+    established_tx: &mpsc::Sender<EstablishOutcome>,
     capacity_permit: tokio::sync::OwnedSemaphorePermit,
 ) -> JoinHandle<()> {
     let ctx = ctx.clone();
     let established_tx = established_tx.clone();
     let sess_id = sess.id;
-    let session_key = (
-        sess.source,
-        sess.orig_destination
-            .clone()
-            .unwrap_or_else(|| sess.destination.clone()),
-        sess.inbound_user.clone(),
-    );
 
     tokio::spawn(async move {
         let outcome = match establish_outbound_session(
+            session_key,
             sess,
             override_dest,
             &ctx,
         )
         .await
         {
-            Some(established) => {
+            Ok(established) => {
                 EstablishOutcome::Success(established, capacity_permit)
             }
-            None => EstablishOutcome::Failed(session_key, sess_id),
+            Err(session_key) => EstablishOutcome::Failed(session_key, sess_id),
         };
         let _ = established_tx.send(outcome).await;
     }.instrument(info_span!("udp_outbound", trace_id = sess_id)))
 }
 
 async fn establish_outbound_session(
+    session_key: SessionKey,
     mut sess: Session,
     override_dest: bool,
     ctx: &UdpDispatchContext,
-) -> Option<EstablishedSession> {
-    let orig_inbound_dst = sess
-        .orig_destination
-        .clone()
-        .unwrap_or_else(|| sess.destination.clone());
-    let orig_dst_ip = orig_inbound_dst.ip();
-    let is_fake_ip = orig_dst_ip.map_or(false, |ip| ctx.resolver.is_fake_ip(ip));
-    let is_real_ip = match orig_dst_ip {
-        Some(_) => !is_fake_ip,
-        None => false,
-    };
-    if is_real_ip {
-        sess.resolved_ip = orig_dst_ip;
-    }
-
+) -> Result<EstablishedSession, SessionKey> {
+    let orig_inbound_dst = &session_key.1;
     let mode = decode_mode(ctx.mode.load(Ordering::Relaxed));
-    let (outbound_name, rule) = match mode {
-        RunMode::Global => (PROXY_GLOBAL, None),
-        RunMode::Rule => ctx.router.match_route(&mut sess).await,
-        RunMode::Direct => (PROXY_DIRECT, None),
-    };
-
-    let handler = ctx.outbound_manager.get_outbound_or_direct(outbound_name);
-    #[cfg(all(target_os = "linux", feature = "ebpf"))]
-    let offload = RouteOffloadObservation::capture(
-        ctx.route_offload.as_ref(), &ctx.router, &sess,
-        if is_real_ip { orig_dst_ip } else { None }, mode, rule,
-    );
-
-    if !override_dest && is_real_ip {
-        sess.destination = orig_inbound_dst.clone();
-    }
+    let ResolvedRoute {
+        rule,
+        handler,
+        #[cfg(all(target_os = "linux", feature = "ebpf"))]
+        offload,
+        ..
+    } = resolve_route(
+        &ctx.router,
+        &ctx.resolver,
+        &ctx.outbound_manager,
+        #[cfg(all(target_os = "linux", feature = "ebpf"))]
+        ctx.route_offload.as_ref(),
+        &mut sess,
+        orig_inbound_dst,
+        mode,
+        override_dest,
+    )
+    .await;
 
     let flow = match async {
         let prepared = handler.prepare_datagram(&sess);
@@ -460,7 +502,7 @@ async fn establish_outbound_session(
         Ok(Some(flow)) => flow,
         Ok(None) => {
             info!("[UDP Short-Circuit] Drop packet immediately for sess: {}", sess);
-            return None;
+            return Err(session_key);
         }
         Err(err) => {
             if is_reject_error(&err) {
@@ -471,14 +513,17 @@ async fn establish_outbound_session(
             } else {
                 error!("failed to connect outbound: sess = {} ,err = {}", sess, err);
             }
-            return None;
+            return Err(session_key);
         }
     };
 
     let reply_activity = flow.reply_activity();
-    Some(EstablishedSession {
-        session_key: (sess.source, orig_inbound_dst, sess.inbound_user.clone()), sess_id: sess.id,
-        dest: sess.destination, flow, reply_activity,
+    Ok(EstablishedSession {
+        session_key,
+        sess_id: sess.id,
+        dest: sess.destination,
+        flow,
+        reply_activity,
     })
 }
 

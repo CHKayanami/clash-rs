@@ -3,7 +3,7 @@ use portable_atomic::AtomicU64;
 use crate::app::dispatcher::Manager;
 
 #[derive(Default)]
-pub(crate) struct UserTrafficCounters {
+pub struct UserTrafficCounters {
     pub(crate) upload: AtomicU64,
     pub(crate) download: AtomicU64,
 }
@@ -17,7 +17,7 @@ pub(super) struct UdpTraffic {
 
 impl UdpTraffic {
     pub(super) fn new(manager: Arc<Manager>, user: Option<&Arc<str>>) -> Self {
-        let user = user.map(|user| manager.udp_user_counters(user));
+        let user = user.map(|user| manager.user_counters(user));
         Self { manager, user }
     }
 
@@ -48,7 +48,7 @@ mod tests {
         let counters = Arc::downgrade(first.user.as_ref().unwrap());
         first.push_upload(5);
         second.push_download(7);
-        let stats = manager.drain_user_stats().await;
+        let stats = manager.drain_user_stats();
         assert_eq!(stats["test-user"].upload, 5);
         assert_eq!(stats["test-user"].download, 7);
         assert!(manager.active_connections_snapshot().is_empty());
@@ -56,11 +56,11 @@ mod tests {
         first.push_upload(3);
         drop(first);
         drop(second);
-        let stats = manager.drain_user_stats().await;
+        let stats = manager.drain_user_stats();
         assert_eq!(stats["test-user"].upload, 3);
         assert_eq!(stats["test-user"].download, 0);
         assert!(counters.upgrade().is_none());
-        assert!(manager.drain_user_stats().await.is_empty());
+        assert!(manager.drain_user_stats().is_empty());
     }
 
     #[tokio::test]
@@ -81,12 +81,12 @@ mod tests {
         assert_eq!(snapshot["uploadTotal"], 16);
         assert_eq!(snapshot["downloadTotal"], 20);
         assert_eq!(snapshot["connections"].as_array().unwrap().len(), 1);
-        let stats = manager.drain_user_stats().await;
+        let stats = manager.drain_user_stats();
         assert_eq!(stats["test-user"].upload, 16);
         assert_eq!(stats["test-user"].download, 20);
         manager.untrack(sess.id);
         drop(udp);
-        assert!(manager.drain_user_stats().await.is_empty());
+        assert!(manager.drain_user_stats().is_empty());
         assert_eq!(manager.traffic_summary().4, 0);
     }
 
@@ -111,19 +111,19 @@ mod tests {
         let mut upload = 0;
         let mut download = 0;
         while tasks.iter().any(|task| !task.is_finished()) {
-            for (_, traffic) in manager.drain_user_stats().await {
+            for (_, traffic) in manager.drain_user_stats() {
                 upload += traffic.upload;
                 download += traffic.download;
             }
         }
         for task in tasks { task.await.unwrap(); }
-        for (_, traffic) in manager.drain_user_stats().await {
+        for (_, traffic) in manager.drain_user_stats() {
             upload += traffic.upload;
             download += traffic.download;
         }
         assert_eq!(upload, 1024);
         assert_eq!(download, 2048);
-        assert!(manager.drain_user_stats().await.is_empty());
+        assert!(manager.drain_user_stats().is_empty());
         assert!(manager.active_connections_snapshot().is_empty());
     }
 

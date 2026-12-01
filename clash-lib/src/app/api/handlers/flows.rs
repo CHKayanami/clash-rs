@@ -172,7 +172,7 @@ pub(crate) async fn build_flow_records(
                 acc.rule_payload = info.rule_payload.clone();
             }
             if acc.chains.is_empty() {
-                let c = info.proxy_chain_holder.snapshot();
+                let c = info.session_holder.proxy_chain.snapshot();
                 if !c.is_empty() {
                     acc.chains = c;
                 }
@@ -184,7 +184,7 @@ pub(crate) async fn build_flow_records(
                 acc.asn = info.session_holder.asn.clone();
             }
         } else {
-            let chains = info.proxy_chain_holder.snapshot();
+            let chains = info.session_holder.proxy_chain.snapshot();
             let bytes_total = upload + download;
             map.insert(
                 key,

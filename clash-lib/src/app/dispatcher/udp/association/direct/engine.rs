@@ -35,6 +35,7 @@ pub(crate) struct Engine {
     entries: Entries,
     ingress: Uploads,
     ready: Arc<Queue>,
+    external: VecDeque<Arc<Ready>>,
     outputs: VecDeque<u64>,
     local: VecDeque<u64>,
     compact: VecDeque<u64>,
@@ -51,7 +52,7 @@ pub(in crate::app::dispatcher::udp::association) struct Sender { channel: mpsc::
 pub(super) fn channel(mtu: Option<usize>) -> (Sender, Engine) {
     let (sender, incoming) = mpsc::unbounded_channel();
     (Sender { channel: sender, offload: mtu.is_some() }, Engine { #[cfg(target_os = "linux")] receive_slots: Default::default(), incoming, entries: Entries::default(), ingress: Uploads::new(), ready: Arc::default(),
-        outputs: VecDeque::new(), local: VecDeque::new(), compact: VecDeque::new(), blocked: BTreeMap::new(), pending_uploads: HashSet::new(), output_blocked: false, pending_bytes: 0, pending_frames: 0, mtu })
+        external: VecDeque::new(), outputs: VecDeque::new(), local: VecDeque::new(), compact: VecDeque::new(), blocked: BTreeMap::new(), pending_uploads: HashSet::new(), output_blocked: false, pending_bytes: 0, pending_frames: 0, mtu })
 }
 impl Sender {
     // Each queued registration owns an association-capacity permit.
@@ -107,15 +108,19 @@ impl Engine {
                 self.schedule_local(ready.id);
             }
         }
-        let mut external = self.ready.len();
-        let visits = (self.local.len() + external).min(ASSOCIATIONS);
+        self.ready.drain_into(&mut self.external);
+        let visits = (self.local.len() + self.external.len()).min(ASSOCIATIONS);
         let (mut frames, mut bytes) = (0, 0);
         for index in 0..visits {
             if frames >= FRAMES || bytes >= BYTES { break; }
-            let (id, local) = if !self.local.is_empty() && (index % 2 == 0 || external == 0) {
+            let (id, local) = if !self.local.is_empty() && (index % 2 == 0 || self.external.is_empty()) {
                 (self.local.pop_front().expect("local UDP work"), true)
-            } else if let Some(ready) = self.ready.pop() { external = external.saturating_sub(1); (ready.id, false) }
-            else { break; };
+            } else if let Some(ready) = self.external.pop_front() {
+                ready.mark_dequeued();
+                (ready.id, false)
+            } else {
+                break;
+            };
             let receive = self.receive_available();
             let Some(entry) = self.entries.get_mut(&id) else { continue; };
             let generation = entry.ready.generation();
@@ -146,31 +151,41 @@ impl Engine {
             self.track_upload(id);
             if work.again { self.schedule_local(id); }
         }
-        if !self.local.is_empty() || !self.ready.is_empty() || (self.receive_available() && !self.blocked.is_empty()) {
+        if !self.local.is_empty()
+            || !self.external.is_empty()
+            || !self.ready.is_empty()
+            || (self.receive_available() && !self.blocked.is_empty())
+        {
             cx.waker().wake_by_ref();
         }
         progress
     }
     pub(crate) fn take_reply(&mut self) -> Option<DatagramSegments> {
-        let id = self.outputs.pop_front()?;
-        let entry = self.entries.get_mut(&id).expect("UDP reply owner");
-        let group = entry.session.replies.pop_front().expect("UDP reply frame");
-        self.pending_bytes -= group.packet.data.len(); self.pending_frames -= 1;
-        entry.output_frames += 1; entry.output_bytes += group.packet.data.len();
-        if entry.session.replies.is_empty() {
-            entry.output_queued = false; entry.output_frames = 0; entry.output_bytes = 0;
-            self.schedule_local(id);
-        } else if entry.output_frames < MAX_BATCH_PACKETS && entry.output_bytes < MAX_BATCH_BYTES {
-            // Keep a transport batch contiguous so native TUN UDP GSO can
-            // coalesce it. Rotate at the frame/byte limit to preserve fairness.
-            self.outputs.push_front(id);
-        } else {
-            entry.output_frames = 0; entry.output_bytes = 0; self.outputs.push_back(id);
+        while let Some(id) = self.outputs.pop_front() {
+            let Some(entry) = self.entries.get_mut(&id) else {
+                continue;
+            };
+            let group = entry.session.replies.pop_front().expect("UDP reply frame");
+            self.pending_bytes -= group.packet.data.len(); self.pending_frames -= 1;
+            entry.output_frames += 1; entry.output_bytes += group.packet.data.len();
+            if entry.session.replies.is_empty() {
+                entry.output_queued = false; entry.output_frames = 0; entry.output_bytes = 0;
+                self.schedule_local(id);
+            } else if entry.output_frames < MAX_BATCH_PACKETS && entry.output_bytes < MAX_BATCH_BYTES {
+                // Keep a transport batch contiguous so native TUN UDP GSO can
+                // coalesce it. Rotate at the frame/byte limit to preserve fairness.
+                self.outputs.push_front(id);
+            } else {
+                entry.output_frames = 0; entry.output_bytes = 0; self.outputs.push_back(id);
+            }
+            return Some(group);
         }
-        Some(group)
+        None
     }
     pub(crate) fn needs_poll(&self) -> bool {
-        !self.local.is_empty() || (self.receive_available() && !self.blocked.is_empty())
+        !self.local.is_empty()
+            || !self.external.is_empty()
+            || (self.receive_available() && !self.blocked.is_empty())
     }
     pub(crate) fn compact_pending(&mut self) {
         for id in &self.pending_uploads {
@@ -194,13 +209,9 @@ impl Engine {
             for group in &entry.session.replies {
                 self.pending_bytes -= group.packet.data.len(); self.pending_frames -= 1;
             }
-            // Output owners are bounded by PENDING_FRAMES, including tiny UDP.
-            if entry.output_queued { self.outputs.retain(|current| *current != id); }
         }
         self.pending_uploads.remove(&id);
         self.blocked.remove(&id);
-        self.local.retain(|current| *current != id);
-        self.compact.retain(|current| *current != id);
     }
 }
 

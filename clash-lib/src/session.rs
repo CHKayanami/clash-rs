@@ -541,6 +541,18 @@ impl ProxyChain {
         self.0.write().push(s);
     }
 
+    pub fn len(&self) -> usize {
+        self.0.read().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.read().is_empty()
+    }
+
+    pub fn truncate(&self, len: usize) {
+        self.0.write().truncate(len);
+    }
+
     pub fn snapshot(&self) -> Vec<String> {
         self.0.read().clone()
     }
@@ -788,4 +800,20 @@ fn test_session_clone_shares_outbound_interface() {
     let cloned = sess.clone();
     assert!(Arc::ptr_eq(cloned.iface.as_ref().unwrap(), &iface));
     assert_eq!(cloned.iface.as_ref().unwrap().name, "test-interface");
+}
+
+#[test]
+fn test_proxy_chain_truncate() {
+    let chain = ProxyChain::new();
+    assert!(chain.is_empty());
+    assert_eq!(chain.len(), 0);
+    chain.push("node".to_owned());
+    chain.push("group".to_owned());
+    assert!(!chain.is_empty());
+    assert_eq!(chain.len(), 2);
+    chain.truncate(1);
+    assert_eq!(chain.len(), 1);
+    assert_eq!(chain.snapshot(), vec!["node".to_owned()]);
+    chain.truncate(0);
+    assert!(chain.is_empty());
 }

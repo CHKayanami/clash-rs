@@ -20,6 +20,11 @@ impl Ready {
         Arc::new(Self { id, queued: AtomicBool::new(false), generation: AtomicU64::new(0), live: AtomicBool::new(true), queue: Arc::downgrade(queue) })
     }
     pub fn generation(&self) -> u64 { self.generation.load(Ordering::Acquire) }
+    pub fn mark_dequeued(&self) {
+        // Pair AcqRel RMW with schedule()'s swap(true, AcqRel) so concurrent
+        // wakeups cannot be reordered past reading generation().
+        self.queued.swap(false, Ordering::AcqRel);
+    }
     pub fn schedule(self: &Arc<Self>) {
         self.generation.fetch_add(1, Ordering::AcqRel);
         if self.live.load(Ordering::Acquire) && let Some(queue) = self.queue.upgrade()
@@ -34,11 +39,11 @@ impl ArcWake for Ready {
     fn wake_by_ref(this: &Arc<Self>) { this.schedule(); }
 }
 impl Queue {
-    pub fn pop(&self) -> Option<Arc<Ready>> {
-        let ready = self.ids.lock().pop_front()?;
-        ready.queued.store(false, Ordering::Release);
-        Some(ready)
+    pub fn drain_into(&self, dst: &mut VecDeque<Arc<Ready>>) -> usize {
+        let mut ids = self.ids.lock();
+        let count = ids.len();
+        dst.append(&mut ids);
+        count
     }
     pub fn is_empty(&self) -> bool { self.ids.lock().is_empty() }
-    pub fn len(&self) -> usize { self.ids.lock().len() }
 }

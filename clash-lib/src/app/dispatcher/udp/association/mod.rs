@@ -24,18 +24,31 @@ pub(crate) use flow::{FlowClosed, ReplyActivity, UdpFlow};
 use flow::FlowState;
 use worker::AssociationRelay;
 use super::replies::ReplyTarget;
+use super::{mix_u32, socket_addr_hash};
 #[cfg(feature = "tun")]
 use crate::app::net::{network_generation, subscribe_network_changes};
 use semantics::{FlowIsolation, IsolationReason};
 
-use std::{collections::HashMap, io, net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr}, sync::{Arc, Weak, atomic::{AtomicBool, AtomicU64, Ordering}}, time::Duration};
+use std::{
+    collections::HashMap,
+    hash::{Hash, Hasher},
+    io::{self, ErrorKind},
+    net::{IpAddr, SocketAddr},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 use futures::future::BoxFuture;
 use parking_lot::Mutex;
 use tokio::{sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, mpsc, oneshot}};
 
 use crate::{
     app::{
-        dns::ThreadSafeDNSResolver, dispatcher::{Manager, TrackGuard, TrackerInfo},
+        dns::ThreadSafeDNSResolver,
+        dispatcher::{Manager, TrackGuard, TrackerInfo},
+        net::OutboundInterface,
         router::Rule,
     },
     session::{Session, SocksAddr, Type, generate_session_id},
@@ -47,6 +60,30 @@ use crate::proxy::{DatagramConnector, AnyOutboundDatagram, ProtocolOutbound, dat
 const QUEUE_CAPACITY: usize = 64;
 const POOL_SHARDS: usize = 16;
 
+#[derive(Clone)]
+struct InterfaceKey(Arc<OutboundInterface>);
+
+impl PartialEq for InterfaceKey {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+            || (self.0.index == other.0.index
+                && self.0.addr_v4 == other.0.addr_v4
+                && self.0.addr_v6 == other.0.addr_v6
+                && self.0.name == other.0.name)
+    }
+}
+
+impl Eq for InterfaceKey {}
+
+impl Hash for InterfaceKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.name.hash(state);
+        self.0.index.hash(state);
+        self.0.addr_v4.hash(state);
+        self.0.addr_v6.hash(state);
+    }
+}
+
 /// Endpoint-independent mapping within one inbound/outbound security scope.
 /// Destinations belong to logical flows and are deliberately absent here.
 #[derive(Clone, Hash, PartialEq, Eq)]
@@ -55,7 +92,7 @@ struct AssociationKey {
     source: SocketAddr,
     inbound: Type,
     user: Option<Arc<str>>,
-    interface: Option<(String, u32, Option<Ipv4Addr>, Option<Ipv6Addr>)>,
+    interface: Option<InterfaceKey>,
     #[cfg(feature = "tun")]
     network_generation: u64,
     mark: Option<u32>,
@@ -135,15 +172,24 @@ impl UdpAssociationPool {
     }
 
     fn shard(&self, key: &AssociationKey) -> &Mutex<HashMap<AssociationKey, Arc<Slot>>> {
-        // Source port is stable across all target flows from the same client.
-        &self.slots[usize::from(key.source.port()) % POOL_SHARDS]
+        let mixed = mix_u32(socket_addr_hash(key.source) ^ (key.outbound as u32));
+        &self.slots[(mixed as usize) % POOL_SHARDS]
     }
 
-    fn slot(self: &Arc<Self>, key: AssociationKey, outbound: &ProtocolOutbound) -> Arc<Slot> {
-        self.shard(&key).lock().entry(key.clone()).or_insert_with(|| Arc::new(Slot {
-            generation: AtomicU64::new(0), association: AsyncMutex::new(None), key, pool: Arc::downgrade(self),
+    fn slot(self: &Arc<Self>, key: &AssociationKey, outbound: &ProtocolOutbound) -> Arc<Slot> {
+        let mut slots = self.shard(key).lock();
+        if let Some(slot) = slots.get(key) {
+            return slot.clone();
+        }
+        let slot = Arc::new(Slot {
+            generation: AtomicU64::new(0),
+            association: AsyncMutex::new(None),
+            key: key.clone(),
+            pool: Arc::downgrade(self),
             _outbound: outbound.clone(),
-        })).clone()
+        });
+        slots.insert(key.clone(), slot.clone());
+        slot
     }
 
     /// Keep the establishment state behind a single cold-path allocation.
@@ -158,6 +204,7 @@ impl UdpAssociationPool {
         self: &Arc<Self>, outbound: &ProtocolOutbound, sess: &Session,
         resolver: ThreadSafeDNSResolver, tracker: Arc<TrackerInfo>, isolation: Option<IsolationReason>,
     ) -> io::Result<UdpFlow> {
+        let chain_len = sess.proxy_chain.len();
         let original = sess.orig_destination.as_ref().unwrap_or(&sess.destination);
         let fake = original.ip().is_some_and(|ip| resolver.is_fake_ip(ip));
         let direct = matches!(outbound, ProtocolOutbound::Direct(_));
@@ -174,15 +221,15 @@ impl UdpAssociationPool {
         let unresolved_fake = fake && resolved.is_none() && !direct;
         let key = AssociationKey {
             outbound: outbound.identity(), source: sess.source, inbound: sess.typ,
-            user: sess.inbound_user.clone(), interface: sess.iface.as_ref()
-                .map(|i| (i.name.clone(), i.index, i.addr_v4, i.addr_v6)),
+            user: sess.inbound_user.clone(),
+            interface: sess.iface.clone().map(InterfaceKey),
             #[cfg(feature = "tun")]
             network_generation: if sess.typ == Type::Tun { network_generation() } else { 0 },
             mark: sess.so_mark,
             isolated: FlowIsolation::select(sess.id, isolation, unresolved_fake, sess.source.port()),
         };
         let (association, reused) = loop {
-            let slot = self.slot(key.clone(), outbound);
+            let slot = self.slot(&key, outbound);
             let _empty = EmptySlotGuard(slot.clone());
             let mut current = slot.association.lock().await;
             // A waiter may hold a slot removed while it awaited the dial lock.
@@ -194,7 +241,7 @@ impl UdpAssociationPool {
             }
             current.take();
             let permit = self.config.capacity.clone().try_acquire_owned()
-                .map_err(|_| io::Error::new(io::ErrorKind::OutOfMemory, "UDP association limit reached"))?;
+                .map_err(|_| io::Error::new(ErrorKind::OutOfMemory, "UDP association limit reached"))?;
             let datagram = match outbound {
                 ProtocolOutbound::Direct(handler) => handler.connect_datagram_unpooled(sess)?,
                 _ => outbound.connect_datagram(sess, resolver.clone()).await?,
@@ -204,7 +251,7 @@ impl UdpAssociationPool {
                 private_key.isolated = Some(FlowIsolation::new(sess.id, IsolationReason::FixedTarget));
                 self.retire(&slot, generation);
                 drop(current);
-                let private_slot = self.slot(private_key, outbound);
+                let private_slot = self.slot(&private_key, outbound);
                 return self.install_private(private_slot, datagram, sess, tracker, resolved, unresolved_fake, permit).await;
             }
             let association = self.start(&slot, generation, datagram, sess, unresolved_fake, permit)?;
@@ -217,8 +264,17 @@ impl UdpAssociationPool {
                 if reused { for name in &association.chain { sess.push_chain(name); } }
                 Ok(flow)
             }
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists && isolation.is_none() => {
+            Err(err) if err.kind() == ErrorKind::AlreadyExists && isolation.is_none() => {
+                if !reused {
+                    sess.proxy_chain.truncate(chain_len);
+                }
                 Box::pin(self.connect_inner(outbound, sess, resolver, tracker, Some(IsolationReason::ConflictingReplyAlias))).await
+            }
+            Err(err) if err.kind() == ErrorKind::OutOfMemory && isolation.is_none() => {
+                if !reused {
+                    sess.proxy_chain.truncate(chain_len);
+                }
+                Box::pin(self.connect_inner(outbound, sess, resolver, tracker, Some(IsolationReason::PeerCapacityReached))).await
             }
             Err(err) => Err(err),
         }
@@ -235,7 +291,7 @@ impl UdpAssociationPool {
             let mut current = slot.association.lock().await;
             let Some(generation) = self.claim(&slot, None) else {
                 drop(current);
-                let replacement = self.slot(slot.key.clone(), &slot._outbound);
+                let replacement = self.slot(&slot.key, &slot._outbound);
                 drop(_empty);
                 slot = replacement;
                 continue;
@@ -338,11 +394,11 @@ impl UdpAssociationPool {
             _guard: TrackGuard::new(sess.id, self.config.manager.clone()),
         });
         let (close_tx, close_rx) = oneshot::channel();
-        self.config.manager.track(sess.id, tracker, close_tx);
         let (tx, rx) = oneshot::channel();
         association.control.send(Registration { state: state.clone(), close_rx, reply: tx })
             .await.map_err(|_| closed())?;
         rx.await.map_err(|_| closed())??;
+        self.config.manager.track(sess.id, tracker, close_tx);
         #[cfg(feature = "tun")]
         let direct_registration = association.direct.as_ref().and_then(|lease|
             self.config.direct.as_ref().and_then(|path| path.registration(&state, lease.generation, &self.config.allow_quic)));

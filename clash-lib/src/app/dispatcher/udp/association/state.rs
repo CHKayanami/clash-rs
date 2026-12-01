@@ -1,6 +1,17 @@
-use std::{collections::{HashMap, VecDeque}, io, net::SocketAddr, pin::Pin,
-    sync::{Arc, atomic::{AtomicBool, Ordering}}, task::{Context, Poll}, time::Duration};
-use futures::{Stream, stream::FuturesUnordered, future::BoxFuture};
+use std::{
+    collections::{HashMap, VecDeque},
+    future::Future,
+    io,
+    net::SocketAddr,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::{Context, Poll},
+    time::Duration,
+};
+use futures::{Stream, stream::FuturesUnordered};
 use tokio::{sync::{mpsc, oneshot}, time::{Instant, Sleep, sleep}};
 use tracing::warn;
 
@@ -8,13 +19,31 @@ use crate::{proxy::datagram::{UdpPacket, batch::MAX_BATCH_PACKETS}, session::Soc
 use super::{AssociationConfig, Registration, Outgoing, flow::FlowState, traffic::UdpTraffic, peer::PeerTable};
 
 const CONTROL_BUDGET: usize = 32;
+
+struct ClosingFlow {
+    id: u64,
+    rx: oneshot::Receiver<()>,
+}
+
+impl Future for ClosingFlow {
+    type Output = u64;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        match Pin::new(&mut self.rx).poll(cx) {
+            Poll::Ready(_) => Poll::Ready(self.id),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
 pub(super) struct AssociationState {
     commands: mpsc::Receiver<Registration>,
     flows: HashMap<u64, Arc<FlowState>>,
     peers: PeerTable,
-    closing: FuturesUnordered<BoxFuture<'static, u64>>,
+    closing: FuturesUnordered<ClosingFlow>,
     sending: VecDeque<(Arc<FlowState>, usize)>,
     last_sender: Option<Arc<FlowState>>,
+    selected_peer_owner: Option<u64>,
     source: SocketAddr,
     allow_quic: Arc<AtomicBool>,
     traffic: UdpTraffic,
@@ -33,7 +62,8 @@ impl AssociationState {
     ) -> Self {
         Self {
             commands, flows: HashMap::new(), peers: PeerTable::default(),
-            closing: FuturesUnordered::new(), sending: VecDeque::with_capacity(MAX_BATCH_PACKETS + 1), last_sender: None,
+            closing: FuturesUnordered::new(), sending: VecDeque::with_capacity(MAX_BATCH_PACKETS + 1),
+            last_sender: None, selected_peer_owner: None,
             source, allow_quic: config.allow_quic.clone(),
             traffic: UdpTraffic::new(config.manager.clone(), user.as_ref()), force_source, user, native,
             timeout: config.timeout, last_active: Instant::now(), timer: Box::pin(sleep(config.timeout)),
@@ -69,6 +99,7 @@ impl AssociationState {
         if let Some(flow) = self.flows.remove(&id) {
             flow.close();
             self.last_sender = None;
+            self.selected_peer_owner = None;
             self.peers.remove(&flow, &self.flows);
         }
     }
@@ -76,11 +107,10 @@ impl AssociationState {
     fn register(&mut self, state: Arc<FlowState>, close_rx: oneshot::Receiver<()>) -> io::Result<()> {
         self.peers.register(&state)?;
         self.last_sender = None;
+        self.selected_peer_owner = None;
         let id = state.id;
         self.flows.insert(id, state);
-        // One small control future per route, never a forwarding task. Dropped
-        // senders (expired routes) also complete and reclaim this registration.
-        self.closing.push(Box::pin(async move { let _ = close_rx.await; id }));
+        self.closing.push(ClosingFlow { id, rx: close_rx });
         Ok(())
     }
 }
@@ -93,6 +123,20 @@ impl Drop for AssociationState {
 }
 
 impl AssociationState {
+    fn poll_closing(&mut self, cx: &mut Context<'_>) {
+        for index in 0..CONTROL_BUDGET {
+            match Pin::new(&mut self.closing).poll_next(cx) {
+                Poll::Ready(Some(id)) => {
+                    self.remove(id);
+                    if index + 1 == CONTROL_BUDGET {
+                        cx.waker().wake_by_ref();
+                    }
+                }
+                _ => break,
+            }
+        }
+    }
+
     pub(super) fn poll_control(&mut self, cx: &mut Context<'_>) -> bool {
         if self.timer.as_mut().poll(cx).is_ready() {
             let deadline = self.last_active + self.timeout;
@@ -100,27 +144,34 @@ impl AssociationState {
             self.timer.as_mut().reset(deadline);
             let _ = self.timer.as_mut().poll(cx);
         }
-        for index in 0..CONTROL_BUDGET {
-            if index + 1 == CONTROL_BUDGET { cx.waker().wake_by_ref(); }
-            match Pin::new(&mut self.closing).poll_next(cx) {
-                Poll::Ready(Some(id)) => self.remove(id),
-                _ => break,
-            }
-        }
+        self.poll_closing(cx);
+        let mut added = false;
+        let mut exhausted = true;
         for _ in 0..CONTROL_BUDGET {
             match self.commands.poll_recv(cx) {
                 Poll::Ready(Some(Registration { state, close_rx, reply })) => {
                     let id = state.id;
                     let result = self.register(state, close_rx);
-                    if reply.send(result).is_err() { self.remove(id); }
-                    // Newly pushed close futures must be polled to subscribe
-                    // their receivers before this relay becomes idle.
-                    cx.waker().wake_by_ref();
+                    if result.is_ok() {
+                        added = true;
+                    }
+                    if reply.send(result).is_err() {
+                        self.remove(id);
+                    }
                 }
-                _ => return true,
+                _ => {
+                    exhausted = false;
+                    break;
+                }
             }
         }
-        cx.waker().wake_by_ref();
+        if added {
+            // Subscribe newly pushed ClosingFlow futures in the same poll cycle.
+            self.poll_closing(cx);
+        }
+        if exhausted {
+            cx.waker().wake_by_ref();
+        }
         true
     }
 
@@ -144,7 +195,10 @@ impl AssociationState {
     pub(super) fn sent_direct(&mut self, flow: &FlowState, bytes: usize, now: Instant) {
         self.last_active = now;
         self.traffic.push_upload(bytes);
-        if !flow.is_closed() { self.peers.select_sender(flow); }
+        if !flow.is_closed() && self.selected_peer_owner != Some(flow.id) {
+            self.peers.select_sender(flow);
+            self.selected_peer_owner = Some(flow.id);
+        }
         flow.tracker.record_upload(bytes);
     }
 
@@ -176,24 +230,34 @@ impl AssociationState {
         let (flow, _) = self.sending.front().expect("queued UDP flow completion");
         self.last_active = now;
         self.traffic.push_upload(len);
-        if !flow.is_closed() { self.peers.select_sender(flow); }
+        if !flow.is_closed() && self.selected_peer_owner != Some(flow.id) {
+            self.peers.select_sender(flow);
+            self.selected_peer_owner = Some(flow.id);
+        }
         flow.tracker.record_upload(len);
     }
     #[cfg(feature = "tun")]
     pub(super) fn sent_batch(&mut self, lengths: impl IntoIterator<Item = usize>, now: Instant) {
         let mut lengths = lengths.into_iter().peekable();
         while lengths.peek().is_some() {
-            let (flow, remaining) = self.sending.front_mut().expect("queued UDP flow completion");
-            let mut bytes = 0;
-            while *remaining > 0 {
-                let Some(length) = lengths.next() else { break; };
-                bytes += length; *remaining -= 1;
-            }
-            self.last_active = now;
-            self.traffic.push_upload(bytes);
-            if !flow.is_closed() { self.peers.select_sender(flow); }
-            flow.tracker.record_upload(bytes);
-            if *remaining == 0 { self.sending.pop_front(); }
+            let emptied = {
+                let (flow, remaining) = self.sending.front_mut().expect("queued UDP flow completion");
+                let mut bytes = 0;
+                while *remaining > 0 {
+                    let Some(length) = lengths.next() else { break; };
+                    bytes += length;
+                    *remaining -= 1;
+                }
+                self.last_active = now;
+                self.traffic.push_upload(bytes);
+                if !flow.is_closed() && self.selected_peer_owner != Some(flow.id) {
+                    self.peers.select_sender(flow);
+                    self.selected_peer_owner = Some(flow.id);
+                }
+                flow.tracker.record_upload(bytes);
+                *remaining == 0
+            };
+            if emptied { self.sending.pop_front(); }
         }
     }
     pub(super) fn finish_send(&mut self) {

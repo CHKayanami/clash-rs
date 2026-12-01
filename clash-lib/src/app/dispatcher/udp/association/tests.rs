@@ -354,10 +354,10 @@ async fn association_and_flow_statistics_count_user_bytes_once() {
     assert_eq!(fixture.manager.traffic_summary().4, 2);
     assert_eq!(a.state.tracker.download_total(), 5);
     assert_eq!(b.state.tracker.download_total(), 0);
-    let user = fixture.manager.drain_user_stats().await;
+    let user = fixture.manager.drain_user_stats();
     assert_eq!(user["test-user"].upload, 11);
     assert_eq!(user["test-user"].download, 12);
-    assert!(fixture.manager.drain_user_stats().await.is_empty());
+    assert!(fixture.manager.drain_user_stats().is_empty());
     fixture.manager.close(a.state.id);
     assert_eq!(timeout(Duration::from_secs(2), fixture.events.recv()).await.unwrap().unwrap().id, a.state.id);
     drop(a);
@@ -489,14 +489,14 @@ async fn late_and_unknown_replies_are_counted_without_flow_trackers() {
     assert!(snapshot["connections"].as_array().unwrap().is_empty());
     assert_eq!(snapshot["uploadTotal"], 1);
     assert_eq!(snapshot["downloadTotal"], 11);
-    let stats = fixture.manager.drain_user_stats().await;
+    let stats = fixture.manager.drain_user_stats();
     assert_eq!(stats["test-user"].upload, 1);
     assert_eq!(stats["test-user"].download, 11);
     fixture.manager.close_all();
     timeout(Duration::from_secs(2), async {
         while !association.outgoing.is_closed() { tokio::task::yield_now().await; }
     }).await.expect("close_all must stop an association with no tracked flows");
-    assert!(fixture.manager.drain_user_stats().await.is_empty());
+    assert!(fixture.manager.drain_user_stats().is_empty());
     assert!(fixture.manager.closed_flows_snapshot().await.keys().all(|key| key.dst_port == 30001));
 }
 
@@ -505,7 +505,7 @@ async fn shared_routes_can_register_before_an_earlier_registration_is_acknowledg
     let fixture = Fixture::new(Duration::from_secs(60));
     let (outbound, count, _servers) = outbound();
     let first = session(30001);
-    let slot = fixture.pool.slot(AssociationKey { outbound: outbound.identity(),
+    let slot = fixture.pool.slot(&AssociationKey { outbound: outbound.identity(),
         source: first.source, inbound: first.typ, user: None, interface: None,
         #[cfg(feature = "tun")]
         network_generation: 0,
@@ -610,7 +610,7 @@ async fn native_batch_preserves_flow_statistics_after_a_failed_datagram() {
         assert_eq!(b.state.tracker.upload_total(), 4);
         assert_eq!(a.state.tracker.download_total(), 4);
         assert_eq!(b.state.tracker.download_total(), 4);
-        let stats = fixture.manager.drain_user_stats().await;
+        let stats = fixture.manager.drain_user_stats();
         assert_eq!(stats["batch-user"].upload, 8);
         assert_eq!(stats["batch-user"].download, 8);
     }).await.unwrap();

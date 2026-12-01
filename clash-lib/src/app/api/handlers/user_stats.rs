@@ -12,7 +12,7 @@ use crate::app::{api::AppState, dispatcher::StatisticsManager};
 /// Response: `{ "<user_id>": { "upload": <bytes>, "download": <bytes> }, … }`
 pub async fn handle(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
     let mgr: Arc<StatisticsManager> = state.statistics_manager.clone();
-    let stats = mgr.drain_user_stats().await;
+    let stats = mgr.drain_user_stats();
     Json(
         serde_json::to_value(stats)
             .unwrap_or(serde_json::Value::Object(serde_json::Map::new())),

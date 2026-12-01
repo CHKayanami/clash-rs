@@ -1,21 +1,32 @@
 use std::{
     collections::HashMap,
+    net::IpAddr,
     num::NonZeroUsize,
-    sync::{Arc, atomic::Ordering},
+    sync::{Arc, Weak, atomic::Ordering},
+    time::Duration,
 };
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use dashmap::{DashMap, mapref::entry::Entry};
 use lru::LruCache;
 use memory_stats::memory_stats;
 use portable_atomic::{AtomicU64, AtomicUsize};
-use serde::Serialize;
-use tokio::sync::oneshot::Sender;
+use serde::{Serialize, Serializer, ser::SerializeStruct};
+use tokio::sync::{
+    mpsc::{self, Receiver, Sender},
+    oneshot,
+};
+use tokio::time::{MissedTickBehavior, interval};
+use tracing::debug;
 
 use crate::{
-    app::router::{Rule, RuleMatcher},
+    app::{
+        dispatcher::udp::association::{
+            AssociationGuard, AssociationRegistry, UserTrafficCounters,
+        },
+        router::{Rule, RuleMatcher},
+    },
     session::{Network, Session},
-    app::dispatcher::udp::association::{AssociationGuard, AssociationRegistry, UserTrafficCounters},
 };
 
 /// Per-user traffic since the last drain.  Both upload and download are in
@@ -28,57 +39,54 @@ pub struct UserTraffic {
 
 pub use crate::session::ProxyChain;
 
-fn serialize_id_as_string<S>(id: &u64, serializer: S) -> Result<S::Ok, S::Error>
-where
-    S: serde::Serializer,
-{
-    serializer.collect_str(id)
+struct DisplayStr<T>(T);
+
+impl<T: std::fmt::Display> Serialize for DisplayStr<T> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(&self.0)
+    }
 }
 
-#[derive(Serialize, Default)]
-pub struct TrackerInfo {
-    #[serde(rename = "id", serialize_with = "serialize_id_as_string")]
-    pub id: u64,
-    #[serde(rename = "metadata")]
-    pub session_holder: Session,
-    #[serde(rename = "upload")]
-    upload_total: AtomicU64,
-    #[serde(rename = "download")]
-    download_total: AtomicU64,
-    #[serde(skip)]
-    pub start_time: chrono::DateTime<Utc>,
-    #[serde(rename = "start")]
-    pub start_time_str: String,
-    #[serde(rename = "chains")]
-    pub proxy_chain_holder: ProxyChain,
-    #[serde(rename = "rule")]
-    pub rule: String,
-    #[serde(rename = "rulePayload")]
-    pub rule_payload: String,
+/// Align hot atomic counters to 128 bytes to prevent false sharing on both
+/// 64-byte (x86_64) and 128-byte (Apple Silicon / ARM64) cache lines.
+#[repr(align(128))]
+#[derive(Default)]
+struct CachePadded<T>(T);
 
-    /// Per-user byte counters, separate from `upload_total`/`download_total`.
-    /// Only incremented when `session_holder.inbound_user` is set.
-    /// Swapped to 0 on drain — never touched by `snapshot()`.
-    #[serde(skip)]
-    user_upload: AtomicU64,
-    #[serde(skip)]
-    user_download: AtomicU64,
+#[derive(Default)]
+pub struct TrackerInfo {
+    pub id: u64,
+    pub session_holder: Session,
+    upload_total: AtomicU64,
+    download_total: AtomicU64,
+    pub start_time: DateTime<Utc>,
+    pub rule: String,
+    pub rule_payload: String,
+}
+
+impl Serialize for TrackerInfo {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut state = serializer.serialize_struct("TrackerInfo", 8)?;
+        state.serialize_field("id", &DisplayStr(self.id))?;
+        state.serialize_field("metadata", &self.session_holder)?;
+        state.serialize_field("upload", &self.upload_total)?;
+        state.serialize_field("download", &self.download_total)?;
+        state.serialize_field("start", &DisplayStr(self.start_time.to_rfc3339()))?;
+        state.serialize_field("chains", &self.session_holder.proxy_chain)?;
+        state.serialize_field("rule", &self.rule)?;
+        state.serialize_field("rulePayload", &self.rule_payload)?;
+        state.end()
+    }
 }
 
 impl TrackerInfo {
-    pub fn new(
-        sess: &Session,
-        rule: Option<&Rule>,
-    ) -> Self {
-        let now = chrono::Utc::now();
+    pub fn new(sess: &Session, rule: Option<&Rule>) -> Self {
         Self {
             id: sess.id,
             session_holder: sess.clone(),
-            start_time: now,
-            start_time_str: now.to_rfc3339(),
+            start_time: Utc::now(),
             rule: rule.map(|r| r.type_name().to_string()).unwrap_or_default(),
             rule_payload: rule.map(|r| r.payload()).unwrap_or_default(),
-            proxy_chain_holder: sess.proxy_chain.clone(),
             ..Default::default()
         }
     }
@@ -104,7 +112,6 @@ impl TrackerInfo {
     pub fn download_total(&self) -> u64 {
         self.download_total.load(Ordering::Relaxed)
     }
-
 }
 
 impl Clone for TrackerInfo {
@@ -115,14 +122,8 @@ impl Clone for TrackerInfo {
             upload_total: AtomicU64::new(self.upload_total()),
             download_total: AtomicU64::new(self.download_total()),
             start_time: self.start_time,
-            start_time_str: self.start_time_str.clone(),
             rule: self.rule.clone(),
             rule_payload: self.rule_payload.clone(),
-            proxy_chain_holder: self.proxy_chain_holder.clone(),
-            user_upload: AtomicU64::new(self.user_upload.load(Ordering::Relaxed)),
-            user_download: AtomicU64::new(
-                self.user_download.load(Ordering::Relaxed),
-            ),
         }
     }
 }
@@ -134,17 +135,21 @@ pub enum TrafficTracker {
     Active {
         tracker: Arc<TrackerInfo>,
         manager: Arc<Manager>,
-        has_user: bool,
+        user: Option<Arc<UserTrafficCounters>>,
     },
 }
 
 impl TrafficTracker {
     pub fn new(tracker: Arc<TrackerInfo>, manager: Arc<Manager>) -> Self {
-        let has_user = tracker.session_holder.inbound_user.is_some();
+        let user = tracker
+            .session_holder
+            .inbound_user
+            .as_ref()
+            .map(|u| manager.user_counters(u));
         Self::Active {
             tracker,
             manager,
-            has_user,
+            user,
         }
     }
 
@@ -157,12 +162,12 @@ impl TrafficTracker {
         if let Self::Active {
             tracker,
             manager,
-            has_user,
+            user,
         } = self
         {
             tracker.record_upload(n);
-            if *has_user {
-                tracker.user_upload.fetch_add(n as u64, Ordering::Relaxed);
+            if let Some(counters) = user {
+                counters.upload.fetch_add(n as u64, Ordering::Relaxed);
             }
             manager.push_uploaded(n);
         }
@@ -173,12 +178,12 @@ impl TrafficTracker {
         if let Self::Active {
             tracker,
             manager,
-            has_user,
+            user,
         } = self
         {
             tracker.record_download(n);
-            if *has_user {
-                tracker.user_download.fetch_add(n as u64, Ordering::Relaxed);
+            if let Some(counters) = user {
+                counters.download.fetch_add(n as u64, Ordering::Relaxed);
             }
             manager.push_downloaded(n);
         }
@@ -241,70 +246,55 @@ pub struct ClosedFlowEntry {
     pub conn_count: usize,
     pub upload_total: u64,
     pub download_total: u64,
-    pub src_ips: Vec<std::net::IpAddr>,
+    pub src_ips: Vec<IpAddr>,
     pub rule: String,
     pub rule_payload: String,
     pub chains: Vec<String>,
     pub country: Option<String>,
     pub asn: Option<String>,
-    pub last_seen: chrono::DateTime<Utc>,
+    pub last_seen: DateTime<Utc>,
 }
 
 /// The close notifier is an `Option` so that [`Manager::close`] can *take* it
 /// (a `oneshot::Sender` is consumed by `send`) without removing the map entry.
 /// Removal — and the byte accounting that goes with it — stays the exclusive
 /// job of [`Manager::untrack`], which runs from the tracker's `Drop`.
-type ConnectionMap = DashMap<u64, (Arc<TrackerInfo>, Option<Sender<()>>)>;
+type ConnectionMap = DashMap<u64, (Arc<TrackerInfo>, Option<oneshot::Sender<()>>)>;
+
+const STATS_COMMAND_CAPACITY: usize = 4096;
 
 enum StatsCommand {
-    ConnectionClosed {
-        info: Arc<TrackerInfo>,
-        upload: u64,
-        download: u64,
-    },
-    GetClosedFlows(
-        tokio::sync::oneshot::Sender<HashMap<FlowKey, ClosedFlowEntry>>,
-    ),
-    DrainUserStats(tokio::sync::oneshot::Sender<HashMap<String, UserTraffic>>),
-    #[cfg(test)]
-    InjectClosedUserBytes {
-        user: String,
-        upload: u64,
-        download: u64,
-    },
+    ConnectionClosed(Arc<TrackerInfo>),
+    GetClosedFlows(oneshot::Sender<HashMap<FlowKey, ClosedFlowEntry>>),
 }
 
 pub struct Manager {
     connections: ConnectionMap,
-    connection_count: AtomicUsize,
+    connection_count: CachePadded<AtomicUsize>,
     association_lifetimes: Arc<AssociationRegistry>,
-    udp_user_traffic: DashMap<Arc<str>, Arc<UserTrafficCounters>>,
-    tx: tokio::sync::mpsc::UnboundedSender<StatsCommand>,
-    upload_temp: AtomicU64,
-    download_temp: AtomicU64,
+    user_traffic: DashMap<Arc<str>, Arc<UserTrafficCounters>>,
+    tx: Sender<StatsCommand>,
     upload_blip: AtomicU64,
     download_blip: AtomicU64,
-    upload_total: AtomicU64,
-    download_total: AtomicU64,
+    upload_total: CachePadded<AtomicU64>,
+    download_total: CachePadded<AtomicU64>,
 }
 
 impl Manager {
     pub fn new() -> Arc<Self> {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(STATS_COMMAND_CAPACITY);
         tokio::spawn(Self::run_actor(rx));
 
         let v = Arc::new(Self {
             connections: DashMap::new(),
-            connection_count: AtomicUsize::new(0),
+            connection_count: CachePadded(AtomicUsize::new(0)),
             association_lifetimes: Arc::new(AssociationRegistry::default()),
-            udp_user_traffic: DashMap::new(),
+            user_traffic: DashMap::new(),
             tx,
-            upload_temp: AtomicU64::new(0),
-            download_temp: AtomicU64::new(0),
             upload_blip: AtomicU64::new(0),
             download_blip: AtomicU64::new(0),
-            upload_total: AtomicU64::new(0),
-            download_total: AtomicU64::new(0),
+            upload_total: CachePadded(AtomicU64::new(0)),
+            download_total: CachePadded(AtomicU64::new(0)),
         });
         // Hold a *weak* reference: a strong one would make the ticker task own
         // the Manager it ticks, so the Arc count could never reach zero and the
@@ -317,29 +307,14 @@ impl Manager {
         v
     }
 
-    async fn run_actor(mut rx: tokio::sync::mpsc::UnboundedReceiver<StatsCommand>) {
+    async fn run_actor(mut rx: Receiver<StatsCommand>) {
         const MAX_CLOSED_FLOWS: usize = 500;
         let mut closed_flows: LruCache<FlowKey, ClosedFlowEntry> =
             LruCache::new(NonZeroUsize::new(MAX_CLOSED_FLOWS).unwrap());
-        let mut user_period_stats: HashMap<Arc<str>, UserTraffic> = HashMap::new();
 
         while let Some(cmd) = rx.recv().await {
             match cmd {
-                StatsCommand::ConnectionClosed {
-                    info,
-                    upload,
-                    download,
-                } => {
-                    if let Some(ref user) = info.session_holder.inbound_user
-                        && (upload > 0 || download > 0)
-                    {
-                        let entry = user_period_stats
-                            .entry(user.clone())
-                            .or_insert_with(UserTraffic::default);
-                        entry.upload += upload;
-                        entry.download += download;
-                    }
-
+                StatsCommand::ConnectionClosed(info) => {
                     Self::record_closed_flow(&mut closed_flows, &info);
                 }
                 StatsCommand::GetClosedFlows(reply) => {
@@ -348,25 +323,6 @@ impl Manager {
                         snapshot.insert(k.clone(), v.clone());
                     }
                     let _ = reply.send(snapshot);
-                }
-                StatsCommand::DrainUserStats(reply) => {
-                    let drained = std::mem::take(&mut user_period_stats);
-                    let _ = reply.send(
-                        drained
-                            .into_iter()
-                            .map(|(user, traffic)| (user.to_string(), traffic))
-                            .collect(),
-                    );
-                }
-                #[cfg(test)]
-                StatsCommand::InjectClosedUserBytes {
-                    user,
-                    upload,
-                    download,
-                } => {
-                    let entry = user_period_stats.entry(user.into()).or_default();
-                    entry.upload += upload;
-                    entry.download += download;
                 }
             }
         }
@@ -402,7 +358,7 @@ impl Manager {
                 entry.rule_payload = info.rule_payload.clone();
             }
             if entry.chains.is_empty() {
-                let c = info.proxy_chain_holder.snapshot();
+                let c = info.session_holder.proxy_chain.snapshot();
                 if !c.is_empty() {
                     entry.chains = c;
                 }
@@ -414,7 +370,7 @@ impl Manager {
                 entry.asn = info.session_holder.asn.clone();
             }
         } else {
-            let chains = info.proxy_chain_holder.snapshot();
+            let chains = info.session_holder.proxy_chain.snapshot();
             closed_flows.push(
                 key,
                 ClosedFlowEntry {
@@ -433,10 +389,15 @@ impl Manager {
         }
     }
 
-    pub fn track(&self, id: u64, item: Arc<TrackerInfo>, close_notify: Sender<()>) {
+    pub fn track(
+        &self,
+        id: u64,
+        item: Arc<TrackerInfo>,
+        close_notify: oneshot::Sender<()>,
+    ) {
         match self.connections.entry(id) {
             Entry::Vacant(entry) => {
-                self.connection_count.fetch_add(1, Ordering::Relaxed);
+                self.connection_count.0.fetch_add(1, Ordering::Relaxed);
                 entry.insert((item, Some(close_notify)));
             }
             Entry::Occupied(mut entry) => {
@@ -452,20 +413,14 @@ impl Manager {
         // Update the count before releasing the same entry lock used by track.
         let removed = match self.connections.entry(id) {
             Entry::Occupied(entry) => {
-                self.connection_count.fetch_sub(1, Ordering::Relaxed);
+                self.connection_count.0.fetch_sub(1, Ordering::Relaxed);
                 Some(entry.remove())
             }
             Entry::Vacant(_) => None,
         };
 
         if let Some((info, _)) = removed {
-            let upload = info.user_upload.swap(0, Ordering::Relaxed);
-            let download = info.user_download.swap(0, Ordering::Relaxed);
-            let _ = self.tx.send(StatsCommand::ConnectionClosed {
-                info,
-                upload,
-                download,
-            });
+            let _ = self.tx.try_send(StatsCommand::ConnectionClosed(info));
         }
     }
 
@@ -483,8 +438,8 @@ impl Manager {
     pub async fn closed_flows_snapshot(
         &self,
     ) -> HashMap<FlowKey, ClosedFlowEntry> {
-        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-        if self.tx.send(StatsCommand::GetClosedFlows(reply_tx)).is_ok() {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if self.tx.send(StatsCommand::GetClosedFlows(reply_tx)).await.is_ok() {
             reply_rx.await.unwrap_or_default()
         } else {
             HashMap::new()
@@ -495,60 +450,32 @@ impl Manager {
     /// and currently-active connections) and reset all counters.
     ///
     /// Called by the `/user-stats` REST endpoint so FAC can poll for deltas.
-    pub async fn drain_user_stats(&self) -> HashMap<String, UserTraffic> {
-        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-        let mut result =
-            if self.tx.send(StatsCommand::DrainUserStats(reply_tx)).is_ok() {
-                reply_rx.await.unwrap_or_default()
-            } else {
-                HashMap::new()
-            };
-
-        // Include bytes from still-active connections by atomically swapping
-        // their user counters to 0. upload_total/download_total are untouched
-        // so /connections keeps seeing the correct cumulative values.
-        for r in self.connections.iter() {
-            let (info, _) = r.value();
-            if let Some(ref user) = info.session_holder.inbound_user {
-                let upload = info.user_upload.swap(0, Ordering::Relaxed);
-                let download = info.user_download.swap(0, Ordering::Relaxed);
-                Self::merge_user_traffic(&mut result, user, upload, download);
-            }
-        }
-
-        for r in self.udp_user_traffic.iter() {
+    pub fn drain_user_stats(&self) -> HashMap<String, UserTraffic> {
+        let mut result = HashMap::new();
+        for r in self.user_traffic.iter() {
             let upload = r.value().upload.swap(0, Ordering::Relaxed);
             let download = r.value().download.swap(0, Ordering::Relaxed);
-            Self::merge_user_traffic(&mut result, r.key(), upload, download);
+            if upload != 0 || download != 0 {
+                result.insert(r.key().to_string(), UserTraffic { upload, download });
+            }
         }
         // The entry lock excludes new handles during reclamation. An active
         // worker holds an Arc, so its counters cannot be removed while writing.
-        self.udp_user_traffic.retain(|_, counters| Arc::strong_count(counters) > 1
-            || counters.upload.load(Ordering::Relaxed) != 0
-            || counters.download.load(Ordering::Relaxed) != 0);
+        self.user_traffic.retain(|_, counters| {
+            Arc::strong_count(counters) > 1
+                || counters.upload.load(Ordering::Relaxed) != 0
+                || counters.download.load(Ordering::Relaxed) != 0
+        });
         result
-    }
-
-    fn merge_user_traffic(result: &mut HashMap<String, UserTraffic>, user: &str,
-        upload: u64, download: u64,
-    ) {
-        if upload == 0 && download == 0 { return; }
-        let entry = match result.get_mut(user) {
-            Some(entry) => entry,
-            None => result.entry(user.to_owned()).or_default(),
-        };
-        entry.upload += upload;
-        entry.download += download;
     }
 
     /// Signal a connection to close.
     ///
     /// This deliberately does **not** remove the map entry. The tracker sees the
     /// signal on its next poll, returns `BrokenPipe`/EOF, and is dropped — and
-    /// its `Drop` calls [`Manager::untrack`], which is what flushes the final
-    /// per-user bytes into `user_period_stats` and pushes the flow into
+    /// its `Drop` calls [`Manager::untrack`], which pushes the flow into
     /// `closed_flows`. Removing the entry here would make that `untrack` a no-op
-    /// and silently lose both.
+    /// and silently lose the closed-flow record.
     pub fn close(&self, id: u64) {
         if let Some(mut entry) = self.connections.get_mut(&id)
             && let Some(close_notify) = entry.value_mut().1.take()
@@ -565,72 +492,54 @@ impl Manager {
         }
     }
 
-    pub(crate) fn register_udp_association(&self, id: u64, close: Sender<()>) -> AssociationGuard {
+    pub(crate) fn register_udp_association(
+        &self,
+        id: u64,
+        close: oneshot::Sender<()>,
+    ) -> AssociationGuard {
         self.association_lifetimes.register(id, close)
     }
 
-    pub(crate) fn udp_user_counters(&self, user: &Arc<str>) -> Arc<UserTrafficCounters> {
-        self.udp_user_traffic.entry(user.clone()).or_default().clone()
+    pub(crate) fn user_counters(&self, user: &Arc<str>) -> Arc<UserTrafficCounters> {
+        self.user_traffic.entry(user.clone()).or_default().clone()
     }
 
     pub fn push_uploaded(&self, n: usize) {
-        self.upload_temp
-            .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
-        self.upload_total
-            .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+        self.upload_total.0.fetch_add(n as u64, Ordering::Relaxed);
     }
 
     pub fn push_downloaded(&self, n: usize) {
-        self.download_temp
-            .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
-        self.download_total
-            .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+        self.download_total.0.fetch_add(n as u64, Ordering::Relaxed);
     }
 
     pub fn now(&self) -> (u64, u64) {
         (
-            self.upload_blip.load(std::sync::atomic::Ordering::Relaxed),
-            self.download_blip
-                .load(std::sync::atomic::Ordering::Relaxed),
+            self.upload_blip.load(Ordering::Relaxed),
+            self.download_blip.load(Ordering::Relaxed),
         )
     }
 
     pub fn traffic_summary(&self) -> (u64, u64, u64, u64, usize) {
         (
-            self.upload_blip.load(std::sync::atomic::Ordering::Relaxed),
-            self.download_blip
-                .load(std::sync::atomic::Ordering::Relaxed),
-            self.upload_total.load(std::sync::atomic::Ordering::Relaxed),
-            self.download_total
-                .load(std::sync::atomic::Ordering::Relaxed),
-            self.connection_count.load(Ordering::Relaxed),
+            self.upload_blip.load(Ordering::Relaxed),
+            self.download_blip.load(Ordering::Relaxed),
+            self.upload_total.0.load(Ordering::Relaxed),
+            self.download_total.0.load(Ordering::Relaxed),
+            self.connection_count.0.load(Ordering::Relaxed),
         )
     }
 
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
-            download_total: self
-                .download_total
-                .load(std::sync::atomic::Ordering::Relaxed),
-            upload_total: self
-                .upload_total
-                .load(std::sync::atomic::Ordering::Relaxed),
+            download_total: self.download_total.0.load(Ordering::Relaxed),
+            upload_total: self.upload_total.0.load(Ordering::Relaxed),
             connections: self.active_connections_snapshot(),
             memory: self.memory_usage(),
         }
     }
 
-    /// Shrink connection map capacity immediately if capacity is bloated.
-    pub fn maybe_shrink(&self) {
-        let len = self.connections.len();
-        let capacity = self.connections.capacity();
-        if capacity > 512 && capacity > len.saturating_mul(4) {
-            self.shrink_connections(capacity, len);
-        }
-    }
-
     fn shrink_connections(&self, capacity: usize, len: usize) {
-        tracing::debug!(
+        debug!(
             "shrinking connections DashMap from capacity {} (active len: {})",
             capacity,
             len
@@ -638,48 +547,42 @@ impl Manager {
         self.connections.shrink_to_fit();
     }
 
-    #[allow(dead_code)]
-    pub fn reset_statistic(&self) {
-        self.upload_temp.store(0, Ordering::Relaxed);
-        self.upload_blip.store(0, Ordering::Relaxed);
-        self.upload_total.store(0, Ordering::Relaxed);
-        self.download_temp.store(0, Ordering::Relaxed);
-        self.download_blip.store(0, Ordering::Relaxed);
-        self.download_total.store(0, Ordering::Relaxed);
-    }
-
     pub fn memory_usage(&self) -> usize {
         memory_stats().map(|x| x.physical_mem).unwrap_or(0)
     }
 
-    /// Test helper: directly populate `user_period_stats` to simulate closed
+    /// Test helper: directly populate `user_traffic` to simulate closed
     /// connections without going through the full `Tracked` machinery.
     #[cfg(test)]
-    pub async fn inject_closed_user_bytes(
+    pub fn inject_closed_user_bytes(
         &self,
         user: &str,
         upload: u64,
         download: u64,
     ) {
-        let _ = self.tx.send(StatsCommand::InjectClosedUserBytes {
-            user: user.to_string(),
-            upload,
-            download,
-        });
-        // Yield to allow the actor to process the message before test assertions.
-        tokio::task::yield_now().await;
+        let user: Arc<str> = Arc::from(user);
+        let counters = self.user_counters(&user);
+        counters.upload.fetch_add(upload, Ordering::Relaxed);
+        counters.download.fetch_add(download, Ordering::Relaxed);
     }
 
-    async fn kick_off(this: std::sync::Weak<Self>) {
-        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(1));
+    async fn kick_off(this: Weak<Self>) {
+        let mut ticker = interval(Duration::from_secs(1));
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut shrink_controller = ShrinkController::new();
+        let mut prev_upload = 0u64;
+        let mut prev_download = 0u64;
 
         loop {
             ticker.tick().await;
             // Last owner gone — nothing left to tick for.
             let Some(me) = this.upgrade() else { break };
-            let up_blip = me.upload_temp.swap(0, Ordering::Relaxed);
-            let down_blip = me.download_temp.swap(0, Ordering::Relaxed);
+            let cur_upload = me.upload_total.0.load(Ordering::Relaxed);
+            let cur_download = me.download_total.0.load(Ordering::Relaxed);
+            let up_blip = cur_upload.saturating_sub(prev_upload);
+            let down_blip = cur_download.saturating_sub(prev_download);
+            prev_upload = cur_upload;
+            prev_download = cur_download;
 
             me.upload_blip.store(up_blip, Ordering::Relaxed);
             me.download_blip.store(down_blip, Ordering::Relaxed);
@@ -802,16 +705,16 @@ mod tests {
     #[tokio::test]
     async fn test_drain_user_stats_empty() {
         let mgr = Manager::new();
-        let stats = mgr.drain_user_stats().await;
+        let stats = mgr.drain_user_stats();
         assert!(stats.is_empty(), "fresh manager should have no user stats");
     }
 
     #[tokio::test]
     async fn test_drain_user_stats_returns_closed_connection_bytes() {
         let mgr = Manager::new();
-        mgr.inject_closed_user_bytes("user1", 1000, 2000).await;
+        mgr.inject_closed_user_bytes("user1", 1000, 2000);
 
-        let stats = mgr.drain_user_stats().await;
+        let stats = mgr.drain_user_stats();
         let u = stats.get("user1").expect("user1 not found");
         assert_eq!(u.upload, 1000);
         assert_eq!(u.download, 2000);
@@ -820,12 +723,12 @@ mod tests {
     #[tokio::test]
     async fn test_drain_user_stats_resets_on_read() {
         let mgr = Manager::new();
-        mgr.inject_closed_user_bytes("user1", 500, 750).await;
+        mgr.inject_closed_user_bytes("user1", 500, 750);
 
-        let first = mgr.drain_user_stats().await;
+        let first = mgr.drain_user_stats();
         assert!(!first.is_empty());
 
-        let second = mgr.drain_user_stats().await;
+        let second = mgr.drain_user_stats();
         assert!(
             second.is_empty(),
             "second drain should be empty after reset"
@@ -835,10 +738,10 @@ mod tests {
     #[tokio::test]
     async fn test_drain_user_stats_multiple_users() {
         let mgr = Manager::new();
-        mgr.inject_closed_user_bytes("alice", 100, 200).await;
-        mgr.inject_closed_user_bytes("bob", 300, 400).await;
+        mgr.inject_closed_user_bytes("alice", 100, 200);
+        mgr.inject_closed_user_bytes("bob", 300, 400);
 
-        let stats = mgr.drain_user_stats().await;
+        let stats = mgr.drain_user_stats();
         assert_eq!(stats.len(), 2);
         assert_eq!(stats["alice"].upload, 100);
         assert_eq!(stats["alice"].download, 200);
@@ -850,10 +753,10 @@ mod tests {
     async fn test_drain_user_stats_accumulates_across_connections() {
         let mgr = Manager::new();
         // Same user closes two separate connections before a drain.
-        mgr.inject_closed_user_bytes("user1", 100, 200).await;
-        mgr.inject_closed_user_bytes("user1", 50, 80).await;
+        mgr.inject_closed_user_bytes("user1", 100, 200);
+        mgr.inject_closed_user_bytes("user1", 50, 80);
 
-        let stats = mgr.drain_user_stats().await;
+        let stats = mgr.drain_user_stats();
         let u = stats.get("user1").expect("user1 not found");
         assert_eq!(u.upload, 150, "upload should be sum of both connections");
         assert_eq!(
@@ -879,7 +782,7 @@ mod tests {
         tracker1.record_upload(100);
         tracker1.record_download(200);
 
-        let (close_tx1, _) = tokio::sync::oneshot::channel();
+        let (close_tx1, _) = oneshot::channel();
         mgr.track(sess1.id, tracker1, close_tx1);
 
         let mut sess2 = Session::default();
@@ -890,7 +793,7 @@ mod tests {
         tracker2.record_upload(300);
         tracker2.record_download(400);
 
-        let (close_tx2, _) = tokio::sync::oneshot::channel();
+        let (close_tx2, _) = oneshot::channel();
         mgr.track(sess2.id, tracker2, close_tx2);
 
         // Untrack both (they close)
@@ -916,14 +819,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_connections_maybe_shrink() {
+    async fn test_connections_shrink_via_controller() {
         let mgr = Manager::new();
         // Insert 2000 connections to force DashMap growth
         for i in 0..2000u64 {
             let mut sess = Session::default();
             sess.id = i;
             let tracker = Arc::new(TrackerInfo::new(&sess, None));
-            let (tx, _) = tokio::sync::oneshot::channel();
+            let (tx, _) = oneshot::channel();
             mgr.track(i, tracker, tx);
         }
 
@@ -934,13 +837,20 @@ mod tests {
         for i in 0..1990u64 {
             mgr.untrack(i);
         }
-        assert_eq!(mgr.connections.len(), 10);
+        let len = mgr.connections.len();
+        assert_eq!(len, 10);
 
         // Before shrink, capacity remains high due to tombstone retention
-        assert!(mgr.connections.capacity() > 512);
+        let capacity = mgr.connections.capacity();
+        assert!(capacity > 512);
 
-        // Trigger adaptive shrink
-        mgr.maybe_shrink();
+        // Trigger shrink once ShrinkController approves sustained idle period
+        let mut controller = ShrinkController::new();
+        for _ in 0..59 {
+            assert!(!controller.should_shrink(len, capacity, 0));
+        }
+        assert!(controller.should_shrink(len, capacity, 0));
+        mgr.shrink_connections(capacity, len);
 
         let cap_after = mgr.connections.capacity();
         assert!(
@@ -953,6 +863,30 @@ mod tests {
             cap_after <= 512,
             "capacity should be shrunk near active count, got {}",
             cap_after
+        );
+    }
+
+    #[test]
+    fn tracker_info_serializes_expected_fields() {
+        let mut sess = Session::default();
+        sess.id = 42;
+        sess.push_chain("DIRECT");
+        let tracker = TrackerInfo::new(&sess, None);
+        tracker.record_upload(12);
+        tracker.record_download(34);
+
+        let value = serde_json::to_value(&tracker).unwrap();
+        let obj = value.as_object().unwrap();
+        assert_eq!(obj["id"], "42");
+        assert_eq!(obj["upload"], 12);
+        assert_eq!(obj["download"], 34);
+        assert_eq!(obj["chains"], serde_json::json!(["DIRECT"]));
+        assert_eq!(obj["rule"], "");
+        assert_eq!(obj["rulePayload"], "");
+        assert!(obj["metadata"].is_object());
+        assert_eq!(
+            obj["start"].as_str().unwrap(),
+            tracker.start_time.to_rfc3339()
         );
     }
 

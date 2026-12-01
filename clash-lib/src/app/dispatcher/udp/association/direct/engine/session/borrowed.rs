@@ -1,71 +1,125 @@
 //! Synchronous sends borrow immutable ingress owners. Only an unsent suffix is
 //! copied into the ordinary queue, before the device may recycle those owners.
-use std::{net::SocketAddr, sync::Arc};
+use std::{mem::MaybeUninit, slice::from_raw_parts, sync::Arc};
 use super::*;
 use crate::{app::dispatcher::udp::association::{direct::Upload, flow::FlowState},
     proxy::{direct::native::SendWorkspace, datagram::batch::MAX_BATCH_BYTES, utils::udp_batch::DatagramSlice}, session::SocksAddr};
 
-struct Batch<'a> {
-    slices: [DatagramSlice<'a>; MAX_DIRECT_BATCH_PACKETS],
-    uploads: [Option<&'a Upload>; MAX_DIRECT_BATCH_PACKETS],
-    owners: [Option<Arc<FlowState>>; MAX_DIRECT_BATCH_PACKETS],
-    owner_index: [usize; MAX_DIRECT_BATCH_PACKETS],
+pub(in crate::app::dispatcher::udp::association::direct::engine) struct BorrowedWorkspace {
+    pub send: Box<SendWorkspace>,
+    owners: Vec<Arc<FlowState>>,
+    owner_index: Vec<usize>,
+    upload_index: Vec<usize>,
+}
+
+impl BorrowedWorkspace {
+    pub fn new() -> Self {
+        Self {
+            send: Box::default(),
+            owners: Vec::with_capacity(MAX_DIRECT_BATCH_PACKETS),
+            owner_index: Vec::with_capacity(MAX_DIRECT_BATCH_PACKETS),
+            upload_index: Vec::with_capacity(MAX_DIRECT_BATCH_PACKETS),
+        }
+    }
+}
+
+struct Batch<'a, 'w> {
+    slices: [MaybeUninit<DatagramSlice<'a>>; MAX_DIRECT_BATCH_PACKETS],
+    workspace: &'w mut BorrowedWorkspace,
     count: usize,
-    owner_count: usize,
     bytes: usize,
 }
-impl<'a> Batch<'a> {
-    fn new() -> Self {
-        Self { slices: std::array::from_fn(|_| DatagramSlice { header: &[], payload: &[],
-            destination: SocketAddr::from(([0, 0, 0, 0], 0)) }), uploads: [None; MAX_DIRECT_BATCH_PACKETS],
-            owners: std::array::from_fn(|_| None), owner_index: [0; MAX_DIRECT_BATCH_PACKETS],
-            count: 0, owner_count: 0, bytes: 0 }
+
+impl Drop for Batch<'_, '_> {
+    fn drop(&mut self) {
+        self.workspace.owners.clear();
+        self.workspace.owner_index.clear();
+        self.workspace.upload_index.clear();
     }
+}
+
+impl<'a, 'w> Batch<'a, 'w> {
+    fn new(workspace: &'w mut BorrowedWorkspace) -> Self {
+        workspace.owners.clear();
+        workspace.owner_index.clear();
+        workspace.upload_index.clear();
+        Self {
+            slices: [const { MaybeUninit::uninit() }; MAX_DIRECT_BATCH_PACKETS],
+            workspace,
+            count: 0,
+            bytes: 0,
+        }
+    }
+
+    fn slices(&self) -> &[DatagramSlice<'a>] {
+        // SAFETY: `DatagramSlice` is `Copy` with no `Drop`, and slots `0..self.count`
+        // were initialized via `MaybeUninit::write` before `self.count` was incremented.
+        unsafe { from_raw_parts(self.slices.as_ptr().cast(), self.count) }
+    }
+
+    fn split_send(&mut self) -> (&[DatagramSlice<'a>], &mut SendWorkspace) {
+        // SAFETY: `DatagramSlice` is `Copy` with no `Drop`, and slots `0..self.count`
+        // were initialized via `MaybeUninit::write` before `self.count` was incremented.
+        let slices = unsafe { from_raw_parts(self.slices.as_ptr().cast(), self.count) };
+        (slices, &mut self.workspace.send)
+    }
+
     fn collect(&mut self, state: &mut AssociationState, uploads: &[&'a Upload], cursor: &mut usize, now: Instant) {
         while let Some(upload) = uploads.get(*cursor) {
             if upload.segmentation.is_some() || self.count == MAX_DIRECT_BATCH_PACKETS { break; }
             let length = upload.data().len();
             if self.count > 0 && self.bytes + length > MAX_BATCH_BYTES { break; }
-            let owner = self.owners[..self.owner_count].iter().position(|flow|
-                flow.as_ref().is_some_and(|flow| flow.id == upload.id));
+            let owner = self.workspace.owners.iter().position(|flow| flow.id == upload.id);
             let index = if let Some(index) = owner {
                 // Cached owners can be closed concurrently by another worker.
-                if self.owners[index].as_ref().unwrap().is_closed() { *cursor += 1; continue; }
+                if self.workspace.owners[index].is_closed() { *cursor += 1; continue; }
                 index
             } else {
                 let Some(flow) = state.direct_flow(upload.id, now) else { *cursor += 1; continue; };
-                self.owners[self.owner_count] = Some(flow);
-                self.owner_count += 1; self.owner_count - 1
+                let index = self.workspace.owners.len();
+                self.workspace.owners.push(flow);
+                index
             };
-            let flow = self.owners[index].as_ref().unwrap();
+            let flow = &self.workspace.owners[index];
             let SocksAddr::Ip(destination) = flow.target else { break; };
-            self.slices[self.count] = DatagramSlice { header: &[], payload: upload.data(), destination };
-            self.uploads[self.count] = Some(upload);
-            self.owner_index[self.count] = index;
-            self.count += 1; self.bytes += length; *cursor += 1;
+            self.slices[self.count].write(DatagramSlice {
+                header: &[],
+                payload: upload.data(),
+                destination,
+            });
+            self.workspace.owner_index.push(index);
+            self.workspace.upload_index.push(*cursor);
+            self.count += 1;
+            self.bytes += length;
+            *cursor += 1;
         }
     }
+
     fn complete(&self, state: &mut AssociationState, count: usize, now: Instant) {
+        let slices = self.slices();
         let mut index = 0;
         while index < count {
-            let owner = self.owner_index[index];
+            let owner = self.workspace.owner_index[index];
             let mut bytes = 0;
-            while index < count && self.owner_index[index] == owner {
-                bytes += self.slices[index].payload.len(); index += 1;
+            while index < count && self.workspace.owner_index[index] == owner {
+                bytes += slices[index].payload.len();
+                index += 1;
             }
-            state.sent_direct(self.owners[owner].as_ref().unwrap(), bytes, now);
+            state.sent_direct(&self.workspace.owners[owner], bytes, now);
         }
     }
-    fn retain(&self, session: &mut Session, from: usize, now: Instant) {
+
+    fn retain(&self, session: &mut Session, uploads: &[&'a Upload], from: usize, now: Instant) {
         for index in from..self.count {
-            let flow = self.owners[self.owner_index[index]].as_ref().unwrap();
-            session.retain_admitted(self.uploads[index].unwrap(), flow, 0, None, now);
+            let flow = &self.workspace.owners[self.workspace.owner_index[index]];
+            let upload = uploads[self.workspace.upload_index[index]];
+            session.retain_admitted(upload, flow, 0, None, now);
         }
     }
 }
 
 impl Session {
-    pub(in crate::app::dispatcher::udp::association::direct::engine) fn upload_borrowed(&mut self, cx: &mut Context<'_>, uploads: &[&Upload], checked: bool, now: Instant, workspace: &mut SendWorkspace) -> Work {
+    pub(in crate::app::dispatcher::udp::association::direct::engine) fn upload_borrowed(&mut self, cx: &mut Context<'_>, uploads: &[&Upload], checked: bool, now: Instant, workspace: &mut BorrowedWorkspace) -> Work {
         if !checked && !self.poll_control(cx) { return Work { close: true, ..Work::default() }; }
         let mut work = if self.has_upload() { self.poll_send(cx, now) } else { Work::default() };
         let mut cursor = 0;
@@ -74,9 +128,9 @@ impl Session {
                 self.upload_owned(cx, uploads[cursor], now, &mut work); cursor += 1; continue;
             }
             if uploads[cursor].segmentation.is_some() {
-                self.upload_segmented(cx, uploads[cursor], now, &mut work, workspace); cursor += 1; continue;
+                self.upload_segmented(cx, uploads[cursor], now, &mut work, &mut workspace.send); cursor += 1; continue;
             }
-            let mut batch = Batch::new();
+            let mut batch = Batch::new(workspace);
             batch.collect(&mut self.state, uploads, &mut cursor, now);
             if batch.count == 0 {
                 if cursor < uploads.len() {
@@ -86,14 +140,15 @@ impl Session {
                 }
                 continue;
             }
-            let result = self.datagram.native_udp().unwrap().poll_send_slices_with(cx, &batch.slices[..batch.count], workspace);
+            let (slices, send) = batch.split_send();
+            let result = self.datagram.native_udp().unwrap().poll_send_slices_with(cx, slices, send);
             match result {
-                Poll::Pending => batch.retain(self, 0, now),
+                Poll::Pending => batch.retain(self, uploads, 0, now),
                 Poll::Ready(result) => {
                     assert!(result.sent > 0 || result.error.is_some(), "borrowed UDP send made no progress");
                     batch.complete(&mut self.state, result.sent, now);
                     work.frames += result.sent;
-                    work.bytes += batch.slices[..result.sent].iter().map(|slice| slice.payload.len()).sum::<usize>();
+                    work.bytes += batch.slices()[..result.sent].iter().map(|slice| slice.payload.len()).sum::<usize>();
                     work.progress = true;
                     let mut retained = result.sent;
                     if let Some(error) = result.error {
@@ -101,7 +156,7 @@ impl Session {
                         work.close = !self.state.send_error(error) || result.fatal;
                     }
                     if !work.close {
-                        batch.retain(self, retained, now);
+                        batch.retain(self, uploads, retained, now);
                         work.again |= retained < batch.count;
                     }
                 },

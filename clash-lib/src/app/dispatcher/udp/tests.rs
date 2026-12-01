@@ -5,7 +5,8 @@ use tracing::warn;
 use crate::app::dns::ClashResolver;
 use futures::{Sink, Stream};
 use tokio_util::task::AbortOnDropHandle;
-use std::{io, task::{Context, Poll}};
+use std::{collections::HashMap, io, task::{Context, Poll}};
+use crate::config::def::RunMode;
 use super::*;
 use crate::app::dispatcher::udp::association::tests::inert_flow as test_flow;
 
@@ -320,11 +321,11 @@ async fn active_session_defers_timer_reset_until_its_scheduled_deadline() {
     };
 
     let queued_deadline = delay_queue.deadline(&session.delay_key);
-    session.refresh_idle(&mut delay_queue, Duration::from_secs(60));
+    session.refresh_idle(&mut delay_queue, Duration::from_secs(60), Instant::now());
     assert_eq!(delay_queue.deadline(&session.delay_key), queued_deadline);
     assert!(session.idle_deadline > session.scheduled_deadline);
 
-    session.refresh_idle(&mut delay_queue, Duration::from_secs(1));
+    session.refresh_idle(&mut delay_queue, Duration::from_secs(1), Instant::now());
     assert!(delay_queue.deadline(&session.delay_key) < queued_deadline);
     assert_eq!(session.idle_deadline, session.scheduled_deadline);
 }
@@ -363,7 +364,7 @@ async fn reply_activity_obeys_latest_direction_and_short_flow_timeout() {
     assert_eq!(session.latest_idle_deadline(timeout), Instant::now() + FAST_RESPONSE_TIMEOUT);
 
     tokio::time::advance(Duration::from_secs(1)).await;
-    session.refresh_idle(&mut delay_queue, SHORT_FLOW_INIT_TIMEOUT);
+    session.refresh_idle(&mut delay_queue, SHORT_FLOW_INIT_TIMEOUT, Instant::now());
     assert_eq!(session.latest_idle_deadline(timeout), Instant::now() + SHORT_FLOW_INIT_TIMEOUT);
 
     // Once uploads promote the flow, later replies use the normal timeout.
@@ -1249,4 +1250,50 @@ async fn tun_network_change_reconnects_an_existing_udp_route() {
         .await.unwrap().unwrap();
     assert_eq!(&reply.data[..], b"reply");
     let _ = closer.send(0);
+}
+
+#[test]
+fn make_udp_flow_session_clears_per_flow_metadata_and_gates_process_name() {
+    let orig: SocksAddr = "198.51.100.1:443".parse::<SocketAddr>().unwrap().into();
+    let dest: SocksAddr = SocksAddr::Domain("example.test".into(), 443);
+    let mut base = Session {
+        network: Network::Udp,
+        typ: Type::Socks5,
+        source: "127.0.0.1:0".parse().unwrap(),
+        resolved_ip: Some("203.0.113.10".parse().unwrap()),
+        country: Some("US".to_owned()),
+        asn: Some("AS12345".to_owned()),
+        process_name: Some("curl".to_owned()),
+        sniffed_domain: Some("stale.example".to_owned()),
+        ..Default::default()
+    };
+
+    let shared = make_udp_flow_session(
+        &base,
+        "127.0.0.1:50000".parse().unwrap(),
+        orig.clone(),
+        dest.clone(),
+        None,
+        None,
+    );
+    assert_eq!(shared.resolved_ip, None);
+    assert_eq!(shared.country, None);
+    assert_eq!(shared.asn, None);
+    assert_eq!(shared.sniffed_domain, None);
+    assert_eq!(shared.process_name, None);
+
+    base.source = "127.0.0.1:50000".parse().unwrap();
+    let client_bound = make_udp_flow_session(
+        &base,
+        base.source,
+        orig,
+        dest,
+        None,
+        None,
+    );
+    assert_eq!(client_bound.resolved_ip, None);
+    assert_eq!(client_bound.country, None);
+    assert_eq!(client_bound.asn, None);
+    assert_eq!(client_bound.sniffed_domain, None);
+    assert_eq!(client_bound.process_name.as_deref(), Some("curl"));
 }

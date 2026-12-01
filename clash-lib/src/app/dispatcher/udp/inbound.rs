@@ -41,13 +41,20 @@ impl<D: DatagramBatch> InboundIo<D> {
         if let Poll::Ready(result) = self.datagram.poll_send_batch(cx, &mut self.sending) {
             assert!(result.sent > 0 || result.error.is_some(), "batch send made no progress");
             for _ in 0..result.sent { self.sending.complete(); }
+            let mut completed = result.sent;
             if let Some(error) = result.error {
                 self.sending.complete();
+                completed += 1;
                 error!("failed to send UDP packet to local: {error}");
                 if result.fatal { self.closed = true; self.replies.close(); return None; }
             }
+            if let Some(batch) = &mut self.deferred {
+                batch.release(completed);
+                if self.sending.is_empty() && !batch.is_empty() {
+                    return Some(true);
+                }
+            }
             if !self.sending.is_empty() { return Some(true); }
-            if self.deferred.as_ref().is_some_and(|batch| !batch.is_empty()) { return Some(true); }
             self.deferred = None;
             // Register the receiver's waker even after the last ready reply.
             // try_recv does not subscribe us to the next arrival.

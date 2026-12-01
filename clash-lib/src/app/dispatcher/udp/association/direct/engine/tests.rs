@@ -109,6 +109,7 @@ async fn reply_backpressure_is_bounded_and_cancellation_releases_paused_owners()
     })).await.unwrap();
     assert_eq!(fixture.engine.pending_frames, 0);
     assert_eq!(fixture.engine.pending_bytes, 0);
+    assert!(fixture.engine.take_reply().is_none());
     assert!(fixture.engine.outputs.is_empty());
     assert!(fixture.engine.blocked.is_empty());
     assert!(fixture.tasks.iter().all(Task::is_finished));
@@ -163,7 +164,9 @@ async fn local_service_covers_an_already_queued_external_event() {
     fixture.engine.schedule_local(1);
     fixture.engine.poll(&mut cx, Instant::now());
     assert_eq!(fixture.polled.load(Ordering::Relaxed), 1);
-    assert!(fixture.engine.local.is_empty()); assert!(fixture.engine.ready.is_empty());
+    assert!(fixture.engine.local.is_empty());
+    assert!(fixture.engine.external.is_empty());
+    assert!(fixture.engine.ready.is_empty());
 }
 
 #[tokio::test]
@@ -194,4 +197,26 @@ async fn control_is_rechecked_only_after_a_new_event() {
     fixture.engine.entries[&1].ready.schedule();
     fixture.engine.poll(&mut cx, Instant::now());
     assert_eq!(fixture.polled.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn remove_skips_stale_output_and_local_entries_without_scanning() {
+    let mut fixture = Fixture::new();
+    let address = fixture.socket(1).await;
+    let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    peer.send_to(b"reply", address).await.unwrap();
+    timeout(Duration::from_secs(2), poll_fn(|cx| {
+        fixture.engine.poll(cx, Instant::now());
+        if fixture.engine.pending_frames == 0 { return Poll::Pending; }
+        Poll::Ready(())
+    })).await.unwrap();
+    fixture.engine.schedule_local(1);
+    fixture.engine.remove(1);
+    assert!(!fixture.engine.outputs.is_empty());
+    assert!(fixture.engine.take_reply().is_none());
+    assert!(fixture.engine.outputs.is_empty());
+    let wake = noop_waker();
+    let mut cx = Context::from_waker(&wake);
+    assert!(!fixture.engine.poll(&mut cx, Instant::now()));
+    assert!(fixture.engine.local.is_empty());
 }

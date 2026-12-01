@@ -1,7 +1,7 @@
 //! Ingress appends to session-local index chains. No payload is copied, and
 //! every owner remains in this bounded batch until its synchronous flush ends.
 use super::*;
-use crate::proxy::direct::native::SendWorkspace;
+use super::session::borrowed::BorrowedWorkspace;
 use crate::proxy::datagram::batch::MAX_DIRECT_BATCH_PACKETS;
 const END: usize = usize::MAX;
 
@@ -9,12 +9,12 @@ pub(super) struct Uploads {
     packets: Vec<Upload>,
     next: [usize; MAX_DIRECT_BATCH_PACKETS],
     dirty: Vec<(usize, u64)>,
-    send: Box<SendWorkspace>,
+    send: BorrowedWorkspace,
 }
 impl Uploads {
     pub fn new() -> Self {
         Self { packets: Vec::with_capacity(MAX_DIRECT_BATCH_PACKETS), next: [END; MAX_DIRECT_BATCH_PACKETS],
-            dirty: Vec::with_capacity(MAX_DIRECT_BATCH_PACKETS), send: Box::default() }
+            dirty: Vec::with_capacity(MAX_DIRECT_BATCH_PACKETS), send: BorrowedWorkspace::new() }
     }
 }
 impl Engine {

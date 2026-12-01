@@ -8,7 +8,7 @@ use bytes::Bytes;
 use tokio::{sync::mpsc, time::Instant};
 use crate::proxy::{AnyOutboundDatagram, datagram::{UdpPacket, segments::DatagramSegments,
     batch::{DatagramBatch, PacketBatch, MAX_DIRECT_BATCH_PACKETS}}};
-mod borrowed;
+pub(in crate::app::dispatcher::udp::association::direct::engine) mod borrowed;
 use super::super::super::{Outgoing, DirectLifetime, state::AssociationState};
 
 pub(in crate::app::dispatcher::udp::association) struct Session {

@@ -1,49 +1,46 @@
 use super::udp::MAX_GLOBAL_UDP_SESSIONS;
 use crate::{
     app::{
-        dns::ClashResolver, outbound::manager::ThreadSafeOutboundManager,
-        router::ArcRouter,
+        dns::{ClashResolver, ThreadSafeDNSResolver},
+        outbound::manager::ThreadSafeOutboundManager,
+        router::{ArcRouter, Rule},
+        sniffer::{ArcSniffer, tls::is_valid_hostname},
     },
-    common::io::copy_bidirectional,
+    common::io::{CopyBidirectionalError, copy_bidirectional},
     config::{
         def::RunMode,
         internal::proxy::{PROXY_DIRECT, PROXY_GLOBAL},
     },
-    proxy::{
-        AnyStream, RouteChange, reject::is_reject_error,
-    },
+    proxy::{AnyStream, OutboundNode, RouteChange, reject::is_reject_error},
     session::{Session, SocksAddr},
 };
 #[cfg(all(target_os = "linux", feature = "ebpf"))]
 use crate::{
-    app::router::Rule,
     common::domain::has_valid_domain_labels,
     proxy::PreparedOutbound,
     session::Type,
 };
 #[cfg(all(target_os = "linux", feature = "ebpf"))]
 use arc_swap::ArcSwapOption;
+#[cfg(all(target_os = "linux", feature = "ebpf"))]
+use std::net::IpAddr;
 use std::{
-    fmt::{Debug, Formatter},
+    fmt::{self, Debug, Formatter},
     future::Future,
-    net::IpAddr,
+    io::ErrorKind,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU8, Ordering},
     },
 };
+use tokio::sync::{Semaphore, oneshot};
 use tracing::{Instrument, debug, error, info, info_span, trace, warn};
-
-use crate::app::dns::ThreadSafeDNSResolver;
 
 use super::statistics_manager::{Manager, TrackGuard, TrackerInfo, TrafficTracker};
 
-use crate::app::sniffer::{ArcSniffer, tls::is_valid_hostname};
-
-// SS2022 (AEAD-2022) MAX_PACKET_SIZE is 0xFFFF (65535 bytes). Using a relay
-// buffer smaller than that forces the cipher to split every full packet into
-// multiple smaller encrypted chunks, multiplying encrypt/decrypt overhead.
-// Classic AEAD ciphers cap at 0x3FFF (16383 bytes) so they are unaffected.
+// Default 16 KiB per-direction relay buffer balances per-connection memory and
+// throughput; high-throughput setups (e.g., SS2022) can override via
+// `experimental.tcp-buffer-size`.
 const DEFAULT_BUFFER_SIZE: usize = 16 * 1024;
 
 #[cfg(all(target_os = "linux", feature = "ebpf"))]
@@ -82,14 +79,14 @@ pub struct Dispatcher {
     pub(super) manager: Arc<Manager>,
     pub(super) sniffer: Option<ArcSniffer>,
     pub(super) tcp_buffer_size: usize,
-    pub(super) udp_session_semaphore: Arc<tokio::sync::Semaphore>,
-    pub(super) udp_association_semaphore: Arc<tokio::sync::Semaphore>,
+    pub(super) udp_session_semaphore: Arc<Semaphore>,
+    pub(super) udp_association_semaphore: Arc<Semaphore>,
     #[cfg(all(target_os = "linux", feature = "ebpf"))]
     pub(super) route_offload: Option<RouteOffloadSlot>,
 }
 
 impl Debug for Dispatcher {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("Dispatcher").finish()
     }
 }
@@ -115,10 +112,10 @@ impl Dispatcher {
             manager,
             sniffer,
             tcp_buffer_size: tcp_buffer_size.unwrap_or(DEFAULT_BUFFER_SIZE),
-            udp_session_semaphore: Arc::new(tokio::sync::Semaphore::new(
+            udp_session_semaphore: Arc::new(Semaphore::new(
                 MAX_GLOBAL_UDP_SESSIONS,
             )),
-            udp_association_semaphore: Arc::new(tokio::sync::Semaphore::new(
+            udp_association_semaphore: Arc::new(Semaphore::new(
                 MAX_GLOBAL_UDP_SESSIONS,
             )),
             #[cfg(all(target_os = "linux", feature = "ebpf"))]
@@ -247,34 +244,25 @@ impl Dispatcher {
                     }
                 }
 
-                // Set resolved_ip if original destination was a real IP (not a Fake-IP)
-                let is_real_ip = match orig_dest.ip() {
-                    Some(ip) => !self.resolver.is_fake_ip(ip),
-                    None => false,
-                };
-                if is_real_ip {
-                    sess.resolved_ip = orig_dest.ip();
-                }
-
                 let mode = self.get_mode();
-                let (outbound_name, rule) = match mode {
-                    RunMode::Global => (PROXY_GLOBAL, None),
-                    RunMode::Rule => self.router.match_route(&mut sess).await,
-                    RunMode::Direct => (PROXY_DIRECT, None),
-                };
-
-                let handler = self.outbound_manager.get_outbound_or_direct(outbound_name);
-                #[cfg(all(target_os = "linux", feature = "ebpf"))]
-                let offload = RouteOffloadObservation::capture(
-                    self.route_offload.as_ref(), &self.router, &sess,
-                    if is_real_ip { orig_dest.ip() } else { None }, mode, rule,
-                );
-
-                // If override_destination is not requested and original destination was a real IP,
-                // restore original destination for outbound connection
-                if !override_dest && is_real_ip {
-                    sess.destination = orig_dest.clone();
-                }
+                let ResolvedRoute {
+                    outbound_name,
+                    rule,
+                    handler,
+                    #[cfg(all(target_os = "linux", feature = "ebpf"))]
+                    offload,
+                } = resolve_route(
+                    &self.router,
+                    &self.resolver,
+                    &self.outbound_manager,
+                    #[cfg(all(target_os = "linux", feature = "ebpf"))]
+                    self.route_offload.as_ref(),
+                    &mut sess,
+                    &orig_dest,
+                    mode,
+                    override_dest,
+                )
+                .await;
 
                 debug!("dispatching {} to {}[{}]", sess, outbound_name, mode);
 
@@ -311,7 +299,7 @@ impl Dispatcher {
                 (rhs, tracker_info, copy_span)
             };
 
-            let (close_tx, close_rx) = tokio::sync::oneshot::channel();
+            let (close_tx, close_rx) = oneshot::channel();
             self.manager.track(sess.id, tracker_info.clone(), close_tx);
             let _track_guard = TrackGuard::new(sess.id, self.manager.clone());
 
@@ -335,68 +323,31 @@ impl Dispatcher {
                                 sess, up, down
                             );
                         }
-                        Err(err) => match err {
-                            crate::common::io::CopyBidirectionalError::LeftClosed(
-                                err,
-                            ) => match err.kind() {
-                                std::io::ErrorKind::UnexpectedEof
-                                | std::io::ErrorKind::ConnectionReset
-                                | std::io::ErrorKind::BrokenPipe
-                                | std::io::ErrorKind::TimedOut
-                                | std::io::ErrorKind::NotConnected => {
+                        Err(err) => {
+                            let (err, side) = match err {
+                                CopyBidirectionalError::LeftClosed(err) => (err, "local"),
+                                CopyBidirectionalError::RightClosed(err) => (err, "remote"),
+                                CopyBidirectionalError::Other(err) => (err, "unknown"),
+                            };
+                            match err.kind() {
+                                ErrorKind::UnexpectedEof
+                                | ErrorKind::ConnectionReset
+                                | ErrorKind::BrokenPipe
+                                | ErrorKind::TimedOut
+                                | ErrorKind::NotConnected => {
                                     debug!(
-                                        "connection {} closed with error {} by local",
-                                        sess, err
+                                        "connection {} closed with error {} by {}",
+                                        sess, err, side
                                     );
                                 }
                                 _ => {
                                     warn!(
-                                        "connection {} closed with error {} by local",
-                                        sess, err
+                                        "connection {} closed with error {} by {}",
+                                        sess, err, side
                                     );
-                                }
-                            },
-                            crate::common::io::CopyBidirectionalError::RightClosed(
-                                err,
-                            ) => match err.kind() {
-                                std::io::ErrorKind::UnexpectedEof
-                                | std::io::ErrorKind::ConnectionReset
-                                | std::io::ErrorKind::BrokenPipe
-                                | std::io::ErrorKind::TimedOut
-                                | std::io::ErrorKind::NotConnected => {
-                                    debug!(
-                                        "connection {} closed with error {} by remote",
-                                        sess, err
-                                    );
-                                }
-                                _ => {
-                                    warn!(
-                                        "connection {} closed with error {} by remote",
-                                        sess, err
-                                    );
-                                }
-                            },
-                            crate::common::io::CopyBidirectionalError::Other(err) => {
-                                match err.kind() {
-                                    std::io::ErrorKind::UnexpectedEof
-                                    | std::io::ErrorKind::ConnectionReset
-                                    | std::io::ErrorKind::BrokenPipe
-                                    | std::io::ErrorKind::TimedOut
-                                    | std::io::ErrorKind::NotConnected => {
-                                        debug!(
-                                            "connection {} closed with error {} by unknown",
-                                            sess, err
-                                        );
-                                    }
-                                    _ => {
-                                        warn!(
-                                            "connection {} closed with error {} by unknown",
-                                            sess, err
-                                        );
-                                    }
                                 }
                             }
-                        },
+                        }
                     }
                 }
                 _ = close_rx => {
@@ -406,6 +357,62 @@ impl Dispatcher {
         }
     }
 
+}
+
+pub(super) struct ResolvedRoute<'a> {
+    pub outbound_name: &'a str,
+    pub rule: Option<&'a Rule>,
+    pub handler: OutboundNode,
+    #[cfg(all(target_os = "linux", feature = "ebpf"))]
+    pub offload: Option<RouteOffloadObservation>,
+}
+
+pub(super) async fn resolve_route<'a>(
+    router: &'a ArcRouter,
+    resolver: &ThreadSafeDNSResolver,
+    outbound_manager: &ThreadSafeOutboundManager,
+    #[cfg(all(target_os = "linux", feature = "ebpf"))] route_offload: Option<&RouteOffloadSlot>,
+    sess: &mut Session,
+    orig_dest: &SocksAddr,
+    mode: RunMode,
+    override_dest: bool,
+) -> ResolvedRoute<'a> {
+    // Set resolved_ip if original destination was a real IP (not a Fake-IP).
+    let orig_ip = orig_dest.ip().filter(|&ip| !resolver.is_fake_ip(ip));
+    if orig_ip.is_some() {
+        sess.resolved_ip = orig_ip;
+    }
+
+    let (outbound_name, rule) = match mode {
+        RunMode::Global => (PROXY_GLOBAL, None),
+        RunMode::Rule => router.match_route(sess).await,
+        RunMode::Direct => (PROXY_DIRECT, None),
+    };
+
+    let handler = outbound_manager.get_outbound_or_direct(outbound_name);
+    #[cfg(all(target_os = "linux", feature = "ebpf"))]
+    let offload = RouteOffloadObservation::capture(
+        route_offload,
+        router,
+        sess,
+        orig_ip,
+        mode,
+        rule,
+    );
+
+    // If override_destination is not requested and original destination was a real IP,
+    // restore original destination for outbound connection.
+    if !override_dest && orig_ip.is_some() {
+        sess.destination = orig_dest.clone();
+    }
+
+    ResolvedRoute {
+        outbound_name,
+        rule,
+        handler,
+        #[cfg(all(target_os = "linux", feature = "ebpf"))]
+        offload,
+    }
 }
 
 pub(super) fn decode_mode(raw: u8) -> RunMode {
@@ -482,8 +489,9 @@ pub(super) fn apply_sniffed_domain(
     should_override: bool,
 ) -> bool {
     // Keep IP literals as sniff metadata, without changing routing or dialing.
+    // `is_valid_hostname` already rejects `:` (IPv6), and requiring at least one
+    // ASCII letter, `-`, or `_` excludes numeric IPv4 literals.
     let valid_domain = is_valid_hostname(&domain)
-        && domain.parse::<IpAddr>().is_err()
         && domain.bytes().any(|b| {
             b.is_ascii_alphabetic() || b == b'-' || b == b'_'
         });
@@ -558,7 +566,8 @@ pub(super) fn reverse_lookup(
     let dst = match dst {
         SocksAddr::Ip(socket_addr) => {
             let ip = socket_addr.ip();
-            if resolver.fake_ip_enabled() && resolver.is_fake_ip(ip) {
+            let fake_ip_enabled = resolver.fake_ip_enabled();
+            if fake_ip_enabled && resolver.is_fake_ip(ip) {
                 trace!("looking up fake ip: {}", ip);
                 let host = resolver.reverse_lookup(ip);
                 match host {
@@ -568,7 +577,7 @@ pub(super) fn reverse_lookup(
                         return None;
                     }
                 }
-            } else if force_dns_mapping || !resolver.fake_ip_enabled() {
+            } else if force_dns_mapping || !fake_ip_enabled {
                 trace!("looking up resolve cache ip: {}", ip);
                 match resolver.cached_for(ip) {
                     Some(resolved) => to_addr(resolved, socket_addr.port())?,

@@ -125,6 +125,9 @@ impl DirectPath {
         };
         if current.wrapping_sub(cache.revision) > INVALIDATION_LOG_CAP as u64 {
             cache.entries.clear();
+            if cache.entries.capacity() > INVALIDATION_LOG_CAP {
+                cache.entries.shrink_to(INVALIDATION_LOG_CAP);
+            }
         } else {
             for key in cache.stale.drain(..) {
                 cache.entries.remove(&key);
