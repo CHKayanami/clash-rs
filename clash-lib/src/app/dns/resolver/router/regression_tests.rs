@@ -274,6 +274,38 @@ async fn independent_proxy_nameserver_resolves_node_domain() {
 }
 
 #[tokio::test]
+async fn proxy_nameserver_failure_falls_back_to_request_routing_and_skips_when_no_node_domains() {
+    let mut fallback_server = TestServer::new(vec!["192.0.2.9".parse().unwrap()]).await;
+    let mut cfg = RouterConfig::default();
+    cfg.proxy_server_nameserver.push(NameServer {
+        net: DNSNetMode::Udp,
+        host: url::Host::Ipv4("127.0.0.1".parse().unwrap()),
+        port: 53,
+        path: None,
+        interface: None,
+        proxy: Some("missing-proxy".into()),
+    });
+    cfg.upstreams.push(upstream("fallback", Some(fallback_server.ns.clone())));
+    cfg.request_fallback = RequestAction::Route("fallback".into());
+
+    let empty_outbounds: OutboundNodeRegistry = Arc::new(ArcSwap::from_pointee(HashMap::new()));
+    let without_domains = RouterResolver::new(cfg.clone(), None, None, empty_outbounds).await.unwrap();
+    assert!(without_domains.proxy_server_dns.is_none());
+
+    let outbounds: OutboundNodeRegistry = Arc::new(ArcSwap::from_pointee(HashMap::new()));
+    let mut handlers: HashMap<String, OutboundNode> = HashMap::new();
+    handlers.insert("node".into(), OutboundNode::protocol(Arc::new(Handler::new(HandlerOptions {
+        name: "node".into(), server: "example.test".into(), port: 1080,
+        ..Default::default()
+    }, None))));
+    outbounds.store(Arc::new(handlers));
+    let resolver = RouterResolver::new(cfg, None, None, outbounds).await.unwrap();
+    assert!(resolver.proxy_server_dns.is_some());
+    assert_eq!(resolver.resolve("example.test", false).await.unwrap(), Some("192.0.2.9".parse().unwrap()));
+    fallback_server.received().await;
+}
+
+#[tokio::test]
 async fn source_ip_selects_request_rule() {
     let mut cfg = RouterConfig::default();
     cfg.request_rules.push(RequestRule {
@@ -415,7 +447,6 @@ async fn constructor_returns_error_for_invalid_fakeip_configuration() {
 
 #[tokio::test]
 async fn stale_response_ttl_is_sixty_even_with_override() {
-    use super::transport::DnsTransport;
     use crate::app::dns::wire::extract_min_ttl_from_dns_response;
     let server = TestServer::new(vec!["192.0.2.10".parse().unwrap()]).await;
     for override_ttl in [None, Some(300)] {
@@ -438,7 +469,6 @@ async fn stale_response_ttl_is_sixty_even_with_override() {
 
 #[tokio::test]
 async fn fresh_cache_hit_uses_remaining_ttl_even_with_override() {
-    use super::transport::DnsTransport;
     use crate::app::dns::wire::extract_min_ttl_from_dns_response;
     let server = TestServer::new(vec!["192.0.2.10".parse().unwrap()]).await;
     let mut cfg = RouterConfig::default();

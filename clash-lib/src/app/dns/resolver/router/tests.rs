@@ -411,7 +411,7 @@ fn test_response_routing_empty_ips_and_invert() {
 #[tokio::test]
 async fn test_fakeip_transport_ttl() {
     use crate::app::dns::fakeip::{FakeDns, Opts as FakeDnsOpts};
-    use crate::app::dns::resolver::router::transport::{DnsTransport, FakeIpTransport};
+    use crate::app::dns::resolver::router::transport::FakeIpTransport;
     use crate::app::dns::wire::extract_ips_with_ttl;
     use crate::config::def::FakeIpFilterMode;
     use std::sync::Arc;
@@ -879,7 +879,7 @@ async fn remote_failover_leaves_budget_for_second_server() {
     use std::sync::Arc;
     use std::time::Duration;
     use tokio::net::UdpSocket;
-    use super::transport::{RemoteEndpoint, TransportEndpoint};
+    use super::transport::RemoteEndpoint;
     use crate::app::dns::config::{NameServer, DNSNetMode};
     use crate::app::dns::upstream_pool::{UpstreamEntry, UpstreamPool};
 

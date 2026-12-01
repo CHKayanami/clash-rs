@@ -50,9 +50,14 @@ use self::config::{
 use self::hosts::HostsSnapshot;
 use self::routing::DnsRouter;
 use self::transport::{
-    CachedTransport, DnsCachePolicy, DnsResolvedNotifier, DnsTransport, ExchangeResult,
+    CachedTransport, DnsCachePolicy, DnsResolvedNotifier, ExchangeResult,
     FakeIpTransport, Transport,
 };
+
+struct ProxyServerDns {
+    domains: DomainMatcher,
+    transport: CachedTransport,
+}
 
 pub struct RouterResolver {
     cfg: RouterConfig,
@@ -65,8 +70,7 @@ pub struct RouterResolver {
     cache: DnsCache,
     ipv6: AtomicBool,
     resolution_hook: Arc<ArcSwapOption<DnsResolutionHookWrapper>>,
-    proxy_server_domains: Option<DomainMatcher>,
-    proxy_server_transports: Vec<Transport>,
+    proxy_server_dns: Option<ProxyServerDns>,
     notifier: DnsResolvedNotifier,
     real_transport: Option<Transport>,
 }
@@ -166,7 +170,7 @@ impl RouterResolver {
                     for ns in &u.servers {
                         let _ = register_ns(ns, &mut entries, u.proxy.as_deref(), u.client_subnet.as_ref());
                     }
-                    // RemoteTransport 会在 pool 初始化后绑定
+                    // Remote 上游会在 pool 初始化后绑定到 CachedTransport
                 }
                 UpstreamType::Local => {
                     transports.insert(
@@ -229,7 +233,7 @@ impl RouterResolver {
             None,
         );
 
-        // 为 Remote Upstreams 构建 RemoteTransport
+        // 为 Remote Upstreams 构建 CachedTransport
         for u in &cfg.upstreams {
             if u.upstream_type == UpstreamType::Remote {
                 let mut keys = Vec::new();
@@ -254,28 +258,20 @@ impl RouterResolver {
         }
 
         // 3. 处理 proxy_server_nameserver
-        let mut proxy_server_transports = Vec::new();
-        if !cfg.proxy_server_nameserver.is_empty() {
-            let keys = proxy_keys;
-            if !keys.is_empty() {
-                proxy_server_transports.push(Transport::Cached(
-                    CachedTransport::new_remote(
-                        "__proxy_server_dns".to_string(),
-                        None,
-                        keys,
-                        pool.clone(),
-                        cache.clone(),
-                        cache_policy,
-                    ),
-                ));
-            }
-        }
-
-        let proxy_server_domains = if proxy_server_transports.is_empty() {
-            None
-        } else {
-            proxy_server_domain_matcher(&outbounds)
-        };
+        let proxy_server_dns = (!proxy_keys.is_empty())
+            .then(|| proxy_server_domain_matcher(&outbounds))
+            .flatten()
+            .map(|domains| ProxyServerDns {
+                domains,
+                transport: CachedTransport::new_remote(
+                    "__proxy_server_dns".to_string(),
+                    None,
+                    proxy_keys,
+                    pool.clone(),
+                    cache.clone(),
+                    cache_policy,
+                ),
+            });
 
         // Real connection addresses use the first non-Fake-IP upstream,
         // falling back to bootstrap nameservers when none is configured.
@@ -314,8 +310,7 @@ impl RouterResolver {
             reverse_lookup_cache,
             cache,
             resolution_hook,
-            proxy_server_domains,
-            proxy_server_transports,
+            proxy_server_dns,
             notifier,
             real_transport,
         })
@@ -388,34 +383,29 @@ impl RouterResolver {
         }
 
         // 2. 检查节点域名直连解析通道 (proxy-server-nameserver)
-        if let (Some(domains), false) = (
-            &self.proxy_server_domains,
-            self.proxy_server_transports.is_empty(),
-        ) {
-            if domains.matches(qname) {
-                debug!(
-                    domain = qname,
-                    ?qtype,
-                    "using proxy-server-nameserver for proxy node domain"
-                );
-                for transport in &self.proxy_server_transports {
-                    if let Ok(mut res) = transport.exchange(query).await {
-                        if let Some(ticket) = res.refresh_ticket.take() {
-                            let notifier = self.notifier.clone();
-                            tokio::spawn(async move {
-                                let qname = ticket.query().qdomain().unwrap_or_default().to_string();
-                                if let Ok(result) = ticket.run().await {
-                                    notifier.on_fresh_response(&qname, &result.answer_ips, result.ttl);
-                                }
-                            });
+        if let Some(proxy_dns) = &self.proxy_server_dns
+            && proxy_dns.domains.matches(qname)
+        {
+            debug!(
+                domain = qname,
+                ?qtype,
+                "using proxy-server-nameserver for proxy node domain"
+            );
+            if let Ok(mut res) = proxy_dns.transport.exchange(query).await {
+                if let Some(ticket) = res.refresh_ticket.take() {
+                    let notifier = self.notifier.clone();
+                    tokio::spawn(async move {
+                        let qname = ticket.query().qdomain().unwrap_or_default().to_string();
+                        if let Ok(result) = ticket.run().await {
+                            notifier.on_fresh_response(&qname, &result.answer_ips, result.ttl);
                         }
-                        if res.is_fresh {
-                            self.notifier
-                                .on_fresh_response(qname, &res.answer_ips, res.ttl);
-                        }
-                        return Ok(res.into());
-                    }
+                    });
                 }
+                if res.is_fresh {
+                    self.notifier
+                        .on_fresh_response(qname, &res.answer_ips, res.ttl);
+                }
+                return Ok(res.into());
             }
         }
 
@@ -446,7 +436,7 @@ impl RouterResolver {
             "dispatching query to upstream"
         );
 
-        // 4. 执行初次上游查询（若为 RemoteTransport，其内部自治命中 Cache / Singleflight 并发收敛）
+        // 4. 执行初次上游查询（若为 CachedTransport，其内部自治命中 Cache / Singleflight 并发收敛）
         let mut exchange_res = transport.exchange(query).await?;
         let current_tag = initial_tag;
 

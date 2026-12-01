@@ -1,6 +1,5 @@
 use arc_swap::ArcSwap;
 use bytes::Bytes;
-use crate::app::dns::query::build_dns_query_wire;
 use super::*;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -10,8 +9,8 @@ use tokio::net::UdpSocket;
 use tokio::sync::Notify;
 
 use crate::app::dns::config::{DNSNetMode, NameServer};
+use crate::app::dns::query::{DnsName, IngressProfile, build_dns_query_wire};
 use crate::app::dns::response::build_dns_nxdomain;
-use crate::app::dns::query::IngressProfile;
 use crate::app::dns::singleflight::MAX_WAITERS_PER_FLIGHT;
 use crate::app::dns::upstream_pool::UpstreamEntry;
 use crate::app::dns::wire::{extract_ips_from_dns_response, skip_dns_name};

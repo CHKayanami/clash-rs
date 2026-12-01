@@ -3,11 +3,10 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use enum_dispatch::enum_dispatch;
 use tracing::debug;
 
 use crate::app::dns::fakeip::FakeDns;
-use crate::app::dns::query::{DnsName, IngressProfile, QType, QueryContext};
+use crate::app::dns::query::{IngressProfile, QType, QueryContext};
 use crate::app::dns::resolver::enhanced::{
     CacheLookup, DnsCache, ReverseLookupCache,
 };
@@ -167,36 +166,6 @@ impl From<ExchangeResult> for RenderedResponse {
     }
 }
 
-#[allow(async_fn_in_trait)]
-#[enum_dispatch]
-pub trait DnsTransport: Send + Sync {
-    fn tag(&self) -> &str;
-    fn upstream_type(&self) -> UpstreamType;
-
-    fn is_fake_ip(&self) -> bool {
-        self.upstream_type() == UpstreamType::FakeIp
-    }
-
-    async fn exchange(
-        &self,
-        query: &QueryContext,
-    ) -> anyhow::Result<ExchangeResult>;
-    async fn resolve_ip(
-        &self,
-        host: &str,
-        ipv6: bool,
-    ) -> anyhow::Result<Vec<IpAddr>>;
-}
-
-#[allow(async_fn_in_trait)]
-#[enum_dispatch]
-pub trait TransportEndpoint: Send + Sync + 'static {
-    async fn fetch(
-        &self,
-        query: &QueryContext,
-    ) -> anyhow::Result<Vec<u8>>;
-}
-
 #[derive(Clone)]
 pub struct RemoteEndpoint {
     tag: String,
@@ -216,10 +185,8 @@ impl RemoteEndpoint {
             pool,
         }
     }
-}
 
-impl TransportEndpoint for RemoteEndpoint {
-    async fn fetch(
+    pub async fn fetch(
         &self,
         query: &QueryContext,
     ) -> anyhow::Result<Vec<u8>> {
@@ -282,10 +249,8 @@ impl LocalEndpoint {
     pub fn new(tag: String) -> Self {
         Self { tag }
     }
-}
 
-impl TransportEndpoint for LocalEndpoint {
-    async fn fetch(
+    pub async fn fetch(
         &self,
         query: &QueryContext,
     ) -> anyhow::Result<Vec<u8>> {
@@ -324,16 +289,33 @@ impl TransportEndpoint for LocalEndpoint {
 }
 
 #[derive(Clone)]
-#[enum_dispatch(TransportEndpoint)]
 pub enum Endpoint {
     Remote(RemoteEndpoint),
     Local(LocalEndpoint),
 }
 
+impl Endpoint {
+    pub fn upstream_type(&self) -> UpstreamType {
+        match self {
+            Self::Remote(_) => UpstreamType::Remote,
+            Self::Local(_) => UpstreamType::Local,
+        }
+    }
+
+    pub async fn fetch(
+        &self,
+        query: &QueryContext,
+    ) -> anyhow::Result<Vec<u8>> {
+        match self {
+            Self::Remote(endpoint) => endpoint.fetch(query).await,
+            Self::Local(endpoint) => endpoint.fetch(query).await,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct CachedTransport {
     tag: Arc<str>,
-    upstream_type: UpstreamType,
     override_ttl: Option<u32>,
     endpoint: Endpoint,
     cache: DnsCache,
@@ -344,7 +326,6 @@ pub struct CachedTransport {
 impl CachedTransport {
     pub fn new(
         tag: String,
-        upstream_type: UpstreamType,
         override_ttl: Option<u32>,
         endpoint: Endpoint,
         cache: DnsCache,
@@ -352,7 +333,6 @@ impl CachedTransport {
     ) -> Self {
         Self {
             tag: Arc::from(tag),
-            upstream_type,
             override_ttl,
             endpoint,
             cache,
@@ -425,7 +405,6 @@ impl CachedTransport {
             Endpoint::Remote(RemoteEndpoint::new(tag.clone(), upstream_keys, pool));
         Self::new(
             tag,
-            UpstreamType::Remote,
             override_ttl,
             endpoint,
             cache,
@@ -442,25 +421,22 @@ impl CachedTransport {
         let endpoint = Endpoint::Local(LocalEndpoint::new(tag.clone()));
         Self::new(
             tag,
-            UpstreamType::Local,
             override_ttl,
             endpoint,
             cache,
             policy,
         )
     }
-}
 
-impl DnsTransport for CachedTransport {
-    fn tag(&self) -> &str {
+    pub fn tag(&self) -> &str {
         &self.tag
     }
 
-    fn upstream_type(&self) -> UpstreamType {
-        self.upstream_type
+    pub fn upstream_type(&self) -> UpstreamType {
+        self.endpoint.upstream_type()
     }
 
-    async fn exchange(
+    pub async fn exchange(
         &self,
         query: &QueryContext,
     ) -> anyhow::Result<ExchangeResult> {
@@ -531,23 +507,7 @@ impl DnsTransport for CachedTransport {
         }
         anyhow::bail!("DNS singleflight leader repeatedly cancelled")
     }
-
-    async fn resolve_ip(
-        &self,
-        host: &str,
-        ipv6: bool,
-    ) -> anyhow::Result<Vec<IpAddr>> {
-        let qtype = if ipv6 { QType::AAAA } else { QType::A };
-        let name = DnsName::from_domain(host)
-            .ok_or_else(|| anyhow::anyhow!("invalid domain: {host}"))?;
-        let query = QueryContext::new(name, qtype);
-        let resp = self.exchange(&query).await?;
-        Ok(resp.answer_ips.to_vec())
-    }
 }
-
-pub type RemoteTransport = CachedTransport;
-pub type LocalTransport = CachedTransport;
 
 #[derive(Clone)]
 pub struct FakeIpTransport {
@@ -561,21 +521,15 @@ impl FakeIpTransport {
         Self { tag, fake_dns, ttl }
     }
 
-    pub fn fake_dns(&self) -> &Arc<FakeDns> {
-        &self.fake_dns
-    }
-}
-
-impl DnsTransport for FakeIpTransport {
-    fn tag(&self) -> &str {
+    pub fn tag(&self) -> &str {
         &self.tag
     }
 
-    fn upstream_type(&self) -> UpstreamType {
+    pub fn upstream_type(&self) -> UpstreamType {
         UpstreamType::FakeIp
     }
 
-    async fn exchange(
+    pub async fn exchange(
         &self,
         query: &QueryContext,
     ) -> anyhow::Result<ExchangeResult> {
@@ -606,28 +560,42 @@ impl DnsTransport for FakeIpTransport {
             Ok(ExchangeResult::synthetic(build_dns_nodata(raw_query), Arc::from([]), 0))
         }
     }
-
-    async fn resolve_ip(
-        &self,
-        host: &str,
-        ipv6: bool,
-    ) -> anyhow::Result<Vec<IpAddr>> {
-        if host.is_empty() {
-            return Ok(vec![]);
-        }
-        if ipv6 {
-            Ok(vec![self.fake_dns.lookupv6(host)])
-        } else {
-            Ok(vec![self.fake_dns.lookup(host)])
-        }
-    }
 }
 
 #[derive(Clone)]
-#[enum_dispatch(DnsTransport)]
 pub enum Transport {
     Cached(CachedTransport),
     FakeIp(FakeIpTransport),
+}
+
+impl Transport {
+    pub fn tag(&self) -> &str {
+        match self {
+            Self::Cached(transport) => transport.tag(),
+            Self::FakeIp(transport) => transport.tag(),
+        }
+    }
+
+    pub fn upstream_type(&self) -> UpstreamType {
+        match self {
+            Self::Cached(transport) => transport.upstream_type(),
+            Self::FakeIp(transport) => transport.upstream_type(),
+        }
+    }
+
+    pub fn is_fake_ip(&self) -> bool {
+        matches!(self, Self::FakeIp(_))
+    }
+
+    pub async fn exchange(
+        &self,
+        query: &QueryContext,
+    ) -> anyhow::Result<ExchangeResult> {
+        match self {
+            Self::Cached(transport) => transport.exchange(query).await,
+            Self::FakeIp(transport) => transport.exchange(query).await,
+        }
+    }
 }
 
 #[cfg(test)]
