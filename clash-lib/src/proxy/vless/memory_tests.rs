@@ -105,7 +105,7 @@ fn vless_first_write_64k() {
 fn vision_after_padding_end_64k() {
     measure(65535, 1024, true, || {
         VisionStream::new(
-            AnyStream::dynamic(DiscardStream),
+            DiscardStream,
             "5415d8e0-df92-3655-afa4-b79de66413f5", None,
         ).unwrap()
     });

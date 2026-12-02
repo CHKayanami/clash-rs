@@ -8,7 +8,7 @@ use std::{
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use futures::{ready, Sink, Stream};
-use tokio::io::AsyncWrite;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::io::poll_read_buf;
 use tracing::{trace, warn};
 
@@ -21,8 +21,8 @@ use super::codec::{PacketHeader, decode_header, encode_header, append_header};
 const INITIAL_BUFFER_SIZE: usize = 2048;
 const COALESCE_PAYLOAD_LIMIT: usize = 2048;
 
-pub struct OutboundDatagramUotV2 {
-    inner: AnyStream,
+pub struct OutboundDatagramUotV2<S = AnyStream> {
+    inner: S,
     batch_writer: FramedBatch,
     target_addr: SocksAddr,
     packet_mode: bool,
@@ -39,8 +39,8 @@ pub struct OutboundDatagramUotV2 {
     is_eof: bool,
 }
 
-impl OutboundDatagramUotV2 {
-    pub fn new(inner: AnyStream, target_addr: SocksAddr) -> Self {
+impl<S> OutboundDatagramUotV2<S> {
+    pub fn new(inner: S, target_addr: SocksAddr) -> Self {
         Self {
             inner, batch_writer: FramedBatch::default(), target_addr, packet_mode: false,
             header_buf: BytesMut::new(), header_written: 0,
@@ -50,7 +50,7 @@ impl OutboundDatagramUotV2 {
         }
     }
 
-    pub fn packet_mode(inner: AnyStream) -> Self {
+    pub fn packet_mode(inner: S) -> Self {
         let mut datagram = Self::new(inner, SocksAddr::any_ipv4());
         datagram.packet_mode = true;
         datagram
@@ -72,7 +72,7 @@ impl OutboundDatagramUotV2 {
     }
 }
 
-impl Sink<UdpPacket> for OutboundDatagramUotV2 {
+impl<S: AsyncWrite + Unpin> Sink<UdpPacket> for OutboundDatagramUotV2<S> {
     type Error = io::Error;
 
     fn poll_ready(
@@ -156,7 +156,7 @@ impl Sink<UdpPacket> for OutboundDatagramUotV2 {
     }
 }
 
-impl Stream for OutboundDatagramUotV2 {
+impl<S: AsyncRead + Unpin> Stream for OutboundDatagramUotV2<S> {
     type Item = UdpPacket;
 
     fn poll_next(
@@ -223,7 +223,7 @@ impl Stream for OutboundDatagramUotV2 {
 #[path = "tests.rs"]
 mod tests;
 
-impl DatagramBatch for OutboundDatagramUotV2 {
+impl<S: AsyncRead + AsyncWrite + Unpin> DatagramBatch for OutboundDatagramUotV2<S> {
     fn poll_send_batch(&mut self, cx: &mut Context<'_>, batch: &mut PacketBatch) -> Poll<BatchResult> {
         if !self.batch_writer.is_active() && batch.len() == 1 {
             return poll_send_stream(self, cx, batch);

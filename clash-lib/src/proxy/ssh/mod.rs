@@ -27,7 +27,7 @@ use crate::{
         AnyOutboundDatagram, AnyStream, DialWithConnector,
         HandlerCommonOptions, OutboundHandler, OutboundType,
         PlainProxyAPIResponse, ProxyStream,
-        utils::{GLOBAL_DIRECT_CONNECTOR, RemoteConnector},
+        utils::RemoteConnector,
     },
     session::Session,
 };
@@ -161,22 +161,10 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<AnyStream> {
-        let connector = match self.connector.as_deref() {
-            Some(connector) => connector,
-            None if self.opts.common_opts.connector.is_some() => {
-                return Err(io::Error::other("ssh dialer-proxy connector is unavailable"));
-            }
-            None => GLOBAL_DIRECT_CONNECTOR.as_ref(),
-        };
-        self.connect_stream_with_connector(sess, resolver, connector).await
-    }
-
-    async fn connect_stream_with_connector(
-        &self,
-        sess: &Session,
-        resolver: ThreadSafeDNSResolver,
-        connector: &RemoteConnector,
-    ) -> io::Result<AnyStream> {
+        if self.connector.is_none() && self.opts.common_opts.connector.is_some() {
+            return Err(io::Error::other("ssh dialer-proxy connector is unavailable"));
+        }
+        let connector = RemoteConnector::resolve_or_direct(self.connector.as_ref(), self);
         // key exchange algorithms
         let kex = Cow::Borrowed(KEX_ALGORITHMS);
         // host key algorithms

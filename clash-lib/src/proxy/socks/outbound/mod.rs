@@ -13,14 +13,14 @@ use crate::{
         AnyOutboundDatagram, AnyStream, DialWithConnector,
         HandlerCommonOptions, OutboundHandler, OutboundType,
         PlainProxyAPIResponse, transport::TransportLayer,
-        utils::{GLOBAL_DIRECT_CONNECTOR, RemoteConnector},
+        utils::RemoteConnector,
     },
     session::Session,
 };
 pub(crate) use datagram::Socks5Datagram;
 use erased_serde::Serialize as ErasedSerialize;
 use std::{collections::HashMap, fmt::Debug, sync::Arc};
-use tracing::{debug, trace};
+use tracing::trace;
 
 #[derive(Default)]
 pub struct HandlerOptions {
@@ -153,47 +153,7 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> std::io::Result<AnyStream> {
-        if let Some(dialer) = self.connector.as_ref() {
-            debug!("{:?} is connecting via {:?}", self, dialer);
-            self.connect_stream_with_connector(sess, resolver, dialer.as_ref())
-                .await
-        } else {
-            self.connect_stream_with_connector(
-                sess,
-                resolver,
-                &**GLOBAL_DIRECT_CONNECTOR,
-            )
-            .await
-        }
-    }
-
-    // it;s up to the server to allow full cone UDP
-    // https://github.com/wzshiming/socks5/blob/0e66f80351778057703bd652e8b177fabe443f34/server.go#L368
-    async fn connect_datagram(
-        &self,
-        sess: &Session,
-        resolver: ThreadSafeDNSResolver,
-    ) -> std::io::Result<AnyOutboundDatagram> {
-        if let Some(dialer) = self.connector.as_ref() {
-            debug!("{:?} is connecting via {:?}", self, dialer);
-            self.connect_datagram_with_connector(sess, resolver, dialer.as_ref())
-                .await
-        } else {
-            self.connect_datagram_with_connector(
-                sess,
-                resolver,
-                &**GLOBAL_DIRECT_CONNECTOR,
-            )
-            .await
-        }
-    }
-
-    async fn connect_stream_with_connector(
-        &self,
-        sess: &Session,
-        resolver: ThreadSafeDNSResolver,
-        connector: &RemoteConnector,
-    ) -> std::io::Result<AnyStream> {
+        let connector = RemoteConnector::resolve_or_direct(self.connector.as_ref(), self);
         let s = connector
             .connect_stream(
                 resolver,
@@ -212,12 +172,14 @@ impl OutboundHandler for Handler {
         Ok(s)
     }
 
-    async fn connect_datagram_with_connector(
+    // it;s up to the server to allow full cone UDP
+    // https://github.com/wzshiming/socks5/blob/0e66f80351778057703bd652e8b177fabe443f34/server.go#L368
+    async fn connect_datagram(
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-        connector: &RemoteConnector,
     ) -> std::io::Result<AnyOutboundDatagram> {
+        let connector = RemoteConnector::resolve_or_direct(self.connector.as_ref(), self);
         dialer_route::association(matches!(connector, RemoteConnector::DialerProxy(_)), async {
             let s = connector
                 .connect_stream(

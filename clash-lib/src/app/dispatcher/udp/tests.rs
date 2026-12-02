@@ -493,7 +493,7 @@ async fn selector_reject_is_detected_before_connecting() {
 async fn ebpf_udp_failed_preparation_emits_proxy_veto() {
     use crate::{
         app::dispatcher::{RouteOffloadAction, RouteOffloadEvent, RouteOffloadObserver},
-        config::internal::rule::RuleType,
+        config::internal::{proxy::PROXY_DIRECT, rule::RuleType},
     };
     use parking_lot::Mutex;
 
@@ -531,7 +531,8 @@ async fn ebpf_udp_failed_preparation_emits_proxy_veto() {
     let (ctx, _closed_rx) = dispatcher.udp_dispatch_context(
         &sess, replies.into(), #[cfg(feature = "tun")] None,
     );
-    assert!(establish_outbound_session(sess, false, &ctx).await.is_none());
+    let session_key = (sess.source, sess.destination.clone(), sess.inbound_user.clone());
+    assert!(establish_outbound_session(session_key, sess, false, &ctx).await.is_err());
     let events = observer.0.lock();
     let [event] = events.as_slice() else { panic!("expected one route observation") };
     assert_eq!(event.outbound.as_ref(), "empty");

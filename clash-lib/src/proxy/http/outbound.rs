@@ -13,7 +13,7 @@ use crate::{
         AnyOutboundDatagram, AnyStream, DialWithConnector,
         HandlerCommonOptions, OutboundHandler, OutboundType,
         PlainProxyAPIResponse, transport::TransportLayer,
-        utils::{GLOBAL_DIRECT_CONNECTOR, RemoteConnector},
+        utils::RemoteConnector,
     },
     session::Session,
 };
@@ -161,14 +161,7 @@ impl OutboundHandler for Handler {
     fn support_udp(&self) -> bool { false }
 
     async fn connect_stream(&self, sess: &Session, resolver: ThreadSafeDNSResolver) -> io::Result<AnyStream> {
-        let connector = self.connector.as_ref().unwrap_or(&GLOBAL_DIRECT_CONNECTOR);
-        self.connect_stream_with_connector(sess, resolver, connector.as_ref()).await
-    }
-
-    async fn connect_stream_with_connector(
-        &self, sess: &Session, resolver: ThreadSafeDNSResolver,
-        connector: &RemoteConnector,
-    ) -> io::Result<AnyStream> {
+        let connector = RemoteConnector::resolve_or_direct(self.connector.as_ref(), self);
         let stream = connector.connect_stream(
             resolver, &self.opts.server, self.opts.port, self.opts.common_opts.tfo,
             sess.iface.as_ref(),

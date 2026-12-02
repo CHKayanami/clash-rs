@@ -15,8 +15,6 @@ use std::{
 
 use tokio::io::{AsyncRead, AsyncWrite};
 
-use self::utils::RemoteConnector;
-
 pub mod direct;
 pub mod reject;
 
@@ -290,36 +288,6 @@ pub trait OutboundHandler: Sync + Send + Unpin + DialWithConnector + Debug {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> impl Future<Output = io::Result<AnyOutboundDatagram>> + Send;
-
-    fn connect_stream_with_connector(
-        &self,
-        _sess: &Session,
-        _resolver: ThreadSafeDNSResolver,
-        _connector: &RemoteConnector,
-    ) -> impl Future<Output = io::Result<AnyStream>> + Send {
-        async move {
-            Err(io::Error::other(format!(
-                "tcp connector not supported for {}",
-                self.proto()
-            )))
-
-        }
-    }
-
-    fn connect_datagram_with_connector(
-        &self,
-        _sess: &Session,
-        _resolver: ThreadSafeDNSResolver,
-        _connector: &RemoteConnector,
-    ) -> impl Future<Output = io::Result<AnyOutboundDatagram>> + Send {
-        async move {
-            Err(io::Error::other(format!(
-                "udp connector not supported for {}",
-                self.proto()
-            )))
-
-        }
-    }
 
     /// Controls whether this outbound should keep idle pooled/multiplexed
     /// connections alive. When set to `false`, implementations should close

@@ -17,7 +17,7 @@ use crate::{
         HandlerCommonOptions, OutboundHandler, OutboundType,
         PlainProxyAPIResponse, shadowsocks::map_cipher,
         transport::TransportLayer,
-        utils::{GLOBAL_DIRECT_CONNECTOR, RemoteConnector, new_udp_socket},
+        utils::{RemoteConnector, new_udp_socket},
     },
     session::{Session, SocksAddr},
 };
@@ -29,7 +29,6 @@ use shadowsocks::{
 };
 use std::{collections::HashMap, fmt::Debug, io, sync::Arc};
 use tokio::io::AsyncWriteExt;
-use tracing::debug;
 
 use crate::proxy::transport::mux::{
     H2MuxPool, MuxOption, h2mux::protocol::carrier_session,
@@ -210,49 +209,7 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<AnyStream> {
-        if let Some(dialer) = self.connector.as_ref() {
-            debug!("{:?} is connecting via {:?}", self, dialer);
-            self.connect_stream_with_connector(sess, resolver, dialer.as_ref())
-                .await
-        } else {
-            self.connect_stream_with_connector(
-                sess,
-                resolver,
-                &**GLOBAL_DIRECT_CONNECTOR,
-            )
-            .await
-        }
-    }
-
-    async fn connect_datagram(
-        &self,
-        sess: &Session,
-        resolver: ThreadSafeDNSResolver,
-    ) -> io::Result<AnyOutboundDatagram> {
-        if let Some(dialer) = self.connector.as_ref() {
-            debug!("{:?} is connecting via {:?}", self, dialer);
-            self.connect_datagram_with_connector(sess, resolver, dialer.as_ref())
-                .await
-        } else if self.opts.uot
-            || self.mux_pool.as_ref().is_some_and(|pool| pool.supports_udp())
-        {
-            self.connect_datagram_with_connector(
-                sess,
-                resolver,
-                &**GLOBAL_DIRECT_CONNECTOR,
-            )
-            .await
-        } else {
-            self.connect_datagram_direct(sess, resolver).await
-        }
-    }
-
-    async fn connect_stream_with_connector(
-        &self,
-        sess: &Session,
-        resolver: ThreadSafeDNSResolver,
-        connector: &RemoteConnector,
-    ) -> io::Result<AnyStream> {
+        let connector = RemoteConnector::resolve_or_direct(self.connector.as_ref(), self);
         if let Some(mux) = &self.mux_pool {
             let dialer = || self.dial_mux_carrier(sess, resolver.clone(), connector);
             let s = mux.open_stream(&sess.destination, false, dialer).await?;
@@ -277,12 +234,18 @@ impl OutboundHandler for Handler {
         Ok(s)
     }
 
-    async fn connect_datagram_with_connector(
+    async fn connect_datagram(
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-        connector: &RemoteConnector,
     ) -> io::Result<AnyOutboundDatagram> {
+        let connector = RemoteConnector::resolve_or_direct(self.connector.as_ref(), self);
+        if matches!(connector, RemoteConnector::Direct)
+            && !self.opts.uot
+            && !self.mux_pool.as_ref().is_some_and(|pool| pool.supports_udp())
+        {
+            return self.connect_datagram_direct(sess, resolver).await;
+        }
         if let Some(mux) = self.mux_pool.as_ref().filter(|pool| pool.supports_udp()) {
             let dialer = || self.dial_mux_carrier(sess, resolver.clone(), connector);
             let datagram = mux.open_datagram(&sess.destination, dialer).await?;
@@ -405,6 +368,7 @@ mod tests {
     use crate::{
         proxy::{
             transport::*,
+            utils::GLOBAL_DIRECT_CONNECTOR,
             utils::test_utils::{
                 Suite,
                 config_helper::test_config_base_dir,

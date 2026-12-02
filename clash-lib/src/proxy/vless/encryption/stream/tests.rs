@@ -527,7 +527,7 @@ async fn vision_direct_keeps_buffered_plaintext_before_raw_transport() {
         AnyStream::new(encrypted), uuid, &destination,
         VLESS_COMMAND_TCP, Some("xtls-rprx-vision"),
     ).unwrap();
-    let mut vision = VisionStream::new(AnyStream::new(vless), uuid, Some(VisionOptions {
+    let mut vision = VisionStream::new(vless, uuid, Some(VisionOptions {
         read_flag: read_flag.clone(), write_flag,
     })).unwrap();
 

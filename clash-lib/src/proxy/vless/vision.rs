@@ -14,7 +14,8 @@ use futures::ready;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_util::io::poll_read_buf;
 
-use crate::proxy::{AnyStream, ProxyStream, transport::VisionOptions};
+use super::VlessStream;
+use crate::proxy::{ProxyStream, transport::VisionOptions};
 use rand::RngExt;
 
 /// Vision command bytes (first byte of each frame header).
@@ -319,8 +320,8 @@ impl ReadState {
 /// the outer Reality TLS layer and communicate over raw TCP.  VisionStream
 /// signals this via optional `Arc<AtomicBool>` flags shared with the
 /// `SplicableTlsStream` that sits below VlessStream in the stack.
-pub struct VisionStream {
-    inner: AnyStream,
+pub struct VisionStream<S = VlessStream> {
+    inner: S,
 
     // --- write state ---
     /// User UUID to prepend to the very first Vision frame, then `None`.
@@ -360,7 +361,7 @@ pub struct VisionStream {
     write_splice_flag: Option<Arc<AtomicBool>>,
 }
 
-impl ProxyStream for VisionStream {
+impl<S: ProxyStream> ProxyStream for VisionStream<S> {
     fn needs_handshake(&self) -> bool {
         self.inner.needs_handshake()
     }
@@ -370,15 +371,14 @@ impl ProxyStream for VisionStream {
     }
 }
 
-impl VisionStream {
+impl VisionStream<VlessStream> {
     #[cfg(test)]
     pub(super) fn transport_alpn(&self) -> Option<&[u8]> {
-        match &self.inner {
-            AnyStream::Vless(vless) => vless.transport_alpn(),
-            _ => None,
-        }
+        self.inner.transport_alpn()
     }
+}
 
+impl<S> VisionStream<S> {
     #[cfg(test)]
     pub(super) fn direct_flags(&self) -> (Arc<AtomicBool>, Arc<AtomicBool>) {
         (
@@ -394,7 +394,7 @@ impl VisionStream {
     /// inside `opts` signal `SplicableTlsStream` to bypass outer TLS and
     /// communicate over raw TCP. Pass `None` when no splice is available.
     pub fn new(
-        inner: AnyStream,
+        inner: S,
         uuid: &str,
         opts: Option<VisionOptions>,
     ) -> io::Result<Self> {
@@ -498,7 +498,7 @@ impl VisionStream {
 // AsyncRead
 // ---------------------------------------------------------------------------
 
-impl AsyncRead for VisionStream {
+impl<S: AsyncRead + Unpin> AsyncRead for VisionStream<S> {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -638,7 +638,7 @@ fn decode_vision_frames(
 // AsyncWrite
 // ---------------------------------------------------------------------------
 
-impl AsyncWrite for VisionStream {
+impl<S: AsyncWrite + Unpin> AsyncWrite for VisionStream<S> {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -735,6 +735,7 @@ impl AsyncWrite for VisionStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proxy::AnyStream;
     use futures::task::noop_waker;
     use std::sync::Mutex;
     use tokio::{
@@ -749,10 +750,10 @@ mod tests {
         0xe6, 0x64, 0x13, 0xf5,
     ];
 
-    fn make_vision_pair() -> (VisionStream, DuplexStream) {
+    fn make_vision_pair() -> (VisionStream<DuplexStream>, DuplexStream) {
         let (client, server) = duplex(65536);
         (
-            VisionStream::new(AnyStream::new(client), TEST_UUID_STR, None).unwrap(),
+            VisionStream::new(client, TEST_UUID_STR, None).unwrap(),
             server,
         )
     }
@@ -773,7 +774,7 @@ mod tests {
                 AnyStream::new(raw), TEST_UUID_STR, &"192.0.2.1:80".parse().unwrap(),
                 VLESS_COMMAND_TCP, Some("xtls-rprx-vision"),
             ).unwrap();
-            let vision = VisionStream::new(AnyStream::new(vless), TEST_UUID_STR, None).unwrap();
+            let vision = VisionStream::new(vless, TEST_UUID_STR, None).unwrap();
             assert!(vision.needs_handshake());
 
             let (mut client, inbound) = duplex(1024);
@@ -822,13 +823,13 @@ mod tests {
     }
 
     fn make_vision_pair_with_splice_flags()
-    -> (VisionStream, DuplexStream, Arc<AtomicBool>) {
+    -> (VisionStream<DuplexStream>, DuplexStream, Arc<AtomicBool>) {
         let (vs, server, read_flag, _) = make_vision_pair_with_both_splice_flags();
         (vs, server, read_flag)
     }
 
     fn make_vision_pair_with_both_splice_flags()
-    -> (VisionStream, DuplexStream, Arc<AtomicBool>, Arc<AtomicBool>) {
+    -> (VisionStream<DuplexStream>, DuplexStream, Arc<AtomicBool>, Arc<AtomicBool>) {
         let (client, server) = duplex(65536);
         let read_flag = Arc::new(AtomicBool::new(false));
         let write_flag = Arc::new(AtomicBool::new(false));
@@ -837,7 +838,7 @@ mod tests {
             write_flag: Arc::clone(&write_flag),
         };
         (
-            VisionStream::new(AnyStream::new(client), TEST_UUID_STR, Some(opts))
+            VisionStream::new(client, TEST_UUID_STR, Some(opts))
                 .unwrap(),
             server,
             read_flag,
@@ -1342,7 +1343,7 @@ mod tests {
         };
 
         let mut vs =
-            VisionStream::new(AnyStream::dynamic(mock), TEST_UUID_STR, None).unwrap();
+            VisionStream::new(mock, TEST_UUID_STR, None).unwrap();
 
         // 1. Initial write of 50 bytes of app data
         let payload = vec![0x42; 50];

@@ -9,14 +9,13 @@ use super::{
     AnyOutboundDatagram, AnyStream, DialWithConnector,
     HandlerCommonOptions, OutboundHandler, OutboundType, PlainProxyAPIResponse,
     transport::{TransportDialer, TransportLayer, VisionOptions},
-    utils::{GLOBAL_DIRECT_CONNECTOR, RemoteConnector},
+    utils::RemoteConnector,
 };
 use crate::{
     app::dns::ThreadSafeDNSResolver, impl_default_connector, session::Session,
 };
 use erased_serde::Serialize as ErasedSerialize;
 use std::{collections::HashMap, io, sync::{Arc, atomic::AtomicBool}};
-use tracing::debug;
 
 pub mod encryption;
 mod stream;
@@ -211,7 +210,7 @@ impl Handler {
 
         if flow == Some("xtls-rprx-vision") {
             Ok(AnyStream::new(VisionStream::new(
-                AnyStream::new(vless_stream),
+                vless_stream,
                 &self.opts.uuid,
                 vision_opts,
             )?))
@@ -244,45 +243,7 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<AnyStream> {
-        if let Some(dialer) = self.connector.as_ref() {
-            debug!("{:?} is connecting via {:?}", self, dialer);
-            self.connect_stream_with_connector(sess, resolver, dialer.as_ref())
-                .await
-        } else {
-            self.connect_stream_with_connector(
-                sess,
-                resolver,
-                &**GLOBAL_DIRECT_CONNECTOR,
-            )
-            .await
-        }
-    }
-
-    async fn connect_datagram(
-        &self,
-        sess: &Session,
-        resolver: ThreadSafeDNSResolver,
-    ) -> io::Result<AnyOutboundDatagram> {
-        if let Some(dialer) = self.connector.as_ref() {
-            debug!("{:?} is connecting via {:?}", self, dialer);
-            self.connect_datagram_with_connector(sess, resolver, dialer.as_ref())
-                .await
-        } else {
-            self.connect_datagram_with_connector(
-                sess,
-                resolver,
-                &**GLOBAL_DIRECT_CONNECTOR,
-            )
-            .await
-        }
-    }
-
-    async fn connect_stream_with_connector(
-        &self,
-        sess: &Session,
-        resolver: ThreadSafeDNSResolver,
-        connector: &RemoteConnector,
-    ) -> io::Result<AnyStream> {
+        let connector = RemoteConnector::resolve_or_direct(self.connector.as_ref(), self);
         if let Some(mux) = &self.mux_pool {
             let dialer = || self.dial_mux_carrier(sess, resolver.clone(), connector);
             let s = mux.open_stream(&sess.destination, false, dialer).await?;
@@ -295,12 +256,12 @@ impl OutboundHandler for Handler {
         Ok(s)
     }
 
-    async fn connect_datagram_with_connector(
+    async fn connect_datagram(
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-        connector: &RemoteConnector,
     ) -> io::Result<AnyOutboundDatagram> {
+        let connector = RemoteConnector::resolve_or_direct(self.connector.as_ref(), self);
         if let Some(mux) = self.mux_pool.as_ref().filter(|pool| pool.supports_udp()) {
             let dialer = || self.dial_mux_carrier(sess, resolver.clone(), connector);
             let datagram = mux.open_datagram(&sess.destination, dialer).await?;

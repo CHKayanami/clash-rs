@@ -10,7 +10,7 @@ use crate::{
         AnyOutboundDatagram, AnyStream, DialWithConnector,
         HandlerCommonOptions, OutboundHandler, OutboundType, PlainProxyAPIResponse,
         transport::TransportLayer,
-        utils::{GLOBAL_DIRECT_CONNECTOR, RemoteConnector},
+        utils::RemoteConnector,
     },
     session::{Session, SocksAddr},
 };
@@ -240,45 +240,7 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<AnyStream> {
-        if let Some(dialer) = self.connector.as_ref() {
-            debug!("{:?} is connecting via {:?}", self, dialer);
-            self.connect_stream_with_connector(sess, resolver, dialer.as_ref())
-                .await
-        } else {
-            self.connect_stream_with_connector(
-                sess,
-                resolver,
-                &**GLOBAL_DIRECT_CONNECTOR,
-            )
-            .await
-        }
-    }
-
-    async fn connect_datagram(
-        &self,
-        sess: &Session,
-        resolver: ThreadSafeDNSResolver,
-    ) -> io::Result<AnyOutboundDatagram> {
-        if let Some(dialer) = self.connector.as_ref() {
-            debug!("{:?} is connecting via {:?}", self, dialer);
-            self.connect_datagram_with_connector(sess, resolver, dialer.as_ref())
-                .await
-        } else {
-            self.connect_datagram_with_connector(
-                sess,
-                resolver,
-                &**GLOBAL_DIRECT_CONNECTOR,
-            )
-            .await
-        }
-    }
-
-    async fn connect_stream_with_connector(
-        &self,
-        sess: &Session,
-        resolver: ThreadSafeDNSResolver,
-        connector: &RemoteConnector,
-    ) -> io::Result<AnyStream> {
+        let connector = RemoteConnector::resolve_or_direct(self.connector.as_ref(), self);
         let stream = self
             .open_stream_with_retry(resolver, connector, sess, &sess.destination)
             .await?;
@@ -287,12 +249,12 @@ impl OutboundHandler for Handler {
         Ok(AnyStream::new(stream))
     }
 
-    async fn connect_datagram_with_connector(
+    async fn connect_datagram(
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-        connector: &RemoteConnector,
     ) -> io::Result<AnyOutboundDatagram> {
+        let connector = RemoteConnector::resolve_or_direct(self.connector.as_ref(), self);
         let uot_dest = SocksAddr::try_from((
             UDP_OVER_TCP_V2_MAGIC_HOST.to_owned(),
             0,
@@ -306,7 +268,7 @@ impl OutboundHandler for Handler {
             )
             .await?;
 
-        let datagram = OutboundDatagramUotV2::packet_mode(AnyStream::new(stream));
+        let datagram = OutboundDatagramUotV2::packet_mode(stream);
         sess.push_chain(self.name());
         Ok(AnyOutboundDatagram::new(datagram))
     }
@@ -402,6 +364,14 @@ pub(crate) mod tests {
 }"#;
 
     fn make_handler(udp: bool, with_tls: bool) -> Handler {
+        make_handler_with_connector(udp, with_tls, None)
+    }
+
+    fn make_handler_with_connector(
+        udp: bool,
+        with_tls: bool,
+        connector: Option<Arc<RemoteConnector>>,
+    ) -> Handler {
         use crate::proxy::transport::{TlsClient, TransportLayer};
         Handler::new(
             HandlerOptions {
@@ -429,7 +399,7 @@ pub(crate) mod tests {
                 },
                 transport: None,
             },
-            None,
+            connector,
         )
     }
 

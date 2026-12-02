@@ -25,10 +25,7 @@ use crate::{
 use erased_serde::Serialize as ErasedSerialize;
 use std::collections::HashMap;
 
-use super::{
-    DialWithConnector, OutboundType, PlainProxyAPIResponse,
-    utils::RemoteConnector,
-};
+use super::{DialWithConnector, OutboundType, PlainProxyAPIResponse};
 
 #[derive(Clone)]
 pub struct Handler {
@@ -144,48 +141,6 @@ impl OutboundHandler for Handler {
         )?;
         Ok(AnyOutboundDatagram::Direct(Box::new(datagram)))
     }
-
-    async fn connect_stream_with_connector(
-        &self,
-        sess: &Session,
-        resolver: ThreadSafeDNSResolver,
-        connector: &RemoteConnector,
-    ) -> std::io::Result<AnyStream> {
-        let s = connector
-            .connect_stream(
-                resolver,
-                sess.destination.host_cow().as_ref(),
-                sess.destination.port(),
-                false,
-                sess.iface.as_ref(),
-                #[cfg(target_os = "linux")]
-                sess.so_mark,
-            )
-            .await?;
-        sess.push_chain(self.name());
-        Ok(s)
-    }
-
-    async fn connect_datagram_with_connector(
-        &self,
-        sess: &Session,
-        resolver: ThreadSafeDNSResolver,
-        connector: &RemoteConnector,
-    ) -> std::io::Result<AnyOutboundDatagram> {
-        let d = connector
-            .connect_datagram(
-                resolver,
-                None,
-                sess.destination.clone(),
-                sess.iface.as_ref(),
-                #[cfg(target_os = "linux")]
-                sess.so_mark,
-            )
-            .await?;
-        sess.push_chain(self.name());
-        Ok(d)
-    }
-
 }
 
 impl PlainProxyAPIResponse for Handler {

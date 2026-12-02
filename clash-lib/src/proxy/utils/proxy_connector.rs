@@ -1,8 +1,11 @@
 use std::{
+    fmt::Debug,
     io,
     net::SocketAddr,
     sync::{Arc, LazyLock},
 };
+
+use tracing::debug;
 
 use super::{DialerProxyConnector, dial_tcp_with_happy_eyeballs, new_udp_socket};
 #[cfg(test)]
@@ -31,6 +34,19 @@ pub enum RemoteConnector {
 }
 
 impl RemoteConnector {
+    pub(crate) fn resolve_or_direct<'a>(
+        connector: Option<&'a Arc<Self>>,
+        handler: &impl Debug,
+    ) -> &'a Self {
+        match connector.map(Arc::as_ref) {
+            Some(Self::Direct) | None => &GLOBAL_DIRECT_CONNECTOR,
+            Some(dialer) => {
+                debug!("{handler:?} is connecting via {dialer:?}");
+                dialer
+            }
+        }
+    }
+
     pub fn outbound_dependency(&self) -> Option<OutboundNode> {
         match self { Self::DialerProxy(connector) => connector.outbound_dependency(), _ => None }
     }

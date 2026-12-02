@@ -3,7 +3,7 @@ use std::{
     fmt::{self, Debug},
     future::Future,
     io,
-    mem::take,
+    mem::{replace, take},
     pin::Pin,
     task::{Context, Poll, Waker},
 };
@@ -32,41 +32,68 @@ use crate::{
 use super::websocket::WebsocketConn;
 
 type UpgradeFuture =
-    Pin<Box<dyn Future<Output = io::Result<AnyStream>> + Send + Sync>>;
+    Pin<Box<dyn Future<Output = io::Result<WebsocketConn>> + Send + Sync>>;
+
+enum State {
+    Idle {
+        stream: AnyStream,
+        req: Request<()>,
+        ws_config: Option<WebSocketConfig>,
+    },
+    Upgrading(UpgradeFuture),
+    Upgraded(WebsocketConn),
+    ClosingWithoutUpgrade(AnyStream),
+    Failed(io::Error),
+    Transitioning,
+}
 
 pub struct WebsocketEarlyDataConn {
-    stream: Option<AnyStream>,
-    req: Option<Request<()>>,
-    stream_future: Option<UpgradeFuture>,
+    state: State,
     early_waker: Option<Waker>,
     flush_waker: Option<Waker>,
-    ws_config: Option<WebSocketConfig>,
     early_data_header_name: String,
     max_early_data: usize,
     write_committed: usize,
-    early_data_flushed: bool,
-    upgrade_error: Option<io::Error>,
-    closing_without_upgrade: bool,
 }
 
 impl crate::proxy::ProxyStream for WebsocketEarlyDataConn {}
 
 impl Debug for WebsocketEarlyDataConn {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("WebsocketEarlyDataConn")
-            .field("req", &self.req)
-            .field("early_waker", &self.early_waker)
+        let mut s = f.debug_struct("WebsocketEarlyDataConn");
+        match &self.state {
+            State::Idle { req, ws_config, .. } => {
+                s.field("state", &"Idle")
+                    .field("req", req)
+                    .field("ws_config", ws_config);
+            }
+            State::Upgrading(_) => {
+                s.field("state", &"Upgrading");
+            }
+            State::Upgraded(_) => {
+                s.field("state", &"Upgraded");
+            }
+            State::ClosingWithoutUpgrade(_) => {
+                s.field("state", &"ClosingWithoutUpgrade");
+            }
+            State::Failed(error) => {
+                s.field("state", &"Failed").field("upgrade_error", error);
+            }
+            State::Transitioning => {
+                s.field("state", &"Transitioning");
+            }
+        }
+        s.field("early_waker", &self.early_waker)
             .field("flush_waker", &self.flush_waker)
-            .field("ws_config", &self.ws_config)
             .field("early_data_header_name", &self.early_data_header_name)
             .field("max_early_data", &self.max_early_data)
             .field("write_committed", &self.write_committed)
-            .field("early_data_flushed", &self.early_data_flushed)
-            .field("upgrade_in_progress", &self.stream_future.is_some())
-            .field("upgrade_error", &self.upgrade_error)
-            .field("closing_without_upgrade", &self.closing_without_upgrade)
             .finish()
     }
+}
+
+fn clone_io_error(error: &io::Error) -> io::Error {
+    io::Error::new(error.kind(), error.to_string())
 }
 
 impl WebsocketEarlyDataConn {
@@ -78,18 +105,16 @@ impl WebsocketEarlyDataConn {
         max_early_data: usize,
     ) -> Self {
         Self {
-            stream: Some(stream),
-            req: Some(req),
-            stream_future: None,
+            state: State::Idle {
+                stream,
+                req,
+                ws_config,
+            },
             early_waker: None,
             flush_waker: None,
-            ws_config,
             early_data_header_name,
             max_early_data,
             write_committed: 0,
-            early_data_flushed: false,
-            upgrade_error: None,
-            closing_without_upgrade: false,
         }
     }
 
@@ -102,26 +127,24 @@ impl WebsocketEarlyDataConn {
         }
     }
 
-    fn check_upgrade_error(&self) -> io::Result<()> {
-        match &self.upgrade_error {
-            Some(error) => Err(io::Error::new(error.kind(), error.to_string())),
-            None => Ok(()),
-        }
-    }
-
     fn poll_upgrade(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let future = self.stream_future.as_mut().expect("Upgrade started");
+        let State::Upgrading(future) = &mut self.state else {
+            unreachable!("Upgrade started");
+        };
         let result = ready!(future.as_mut().poll(cx));
-        self.stream_future = None;
-        match result {
-            Ok(stream) => {
-                self.stream = Some(stream);
-                self.early_data_flushed = true;
+        let result = match result {
+            Ok(conn) => {
+                self.state = State::Upgraded(conn);
+                Ok(())
             }
-            Err(error) => self.upgrade_error = Some(error),
-        }
+            Err(error) => {
+                let err = clone_io_error(&error);
+                self.state = State::Failed(error);
+                Err(err)
+            }
+        };
         self.wake_upgrade_waiters();
-        Poll::Ready(self.check_upgrade_error())
+        Poll::Ready(result)
     }
 
     fn proxy_stream(
@@ -135,7 +158,7 @@ impl WebsocketEarlyDataConn {
             req: Request<()>,
             config: Option<WebSocketConfig>,
             early_data_subprotocol: bool,
-        ) -> io::Result<AnyStream> {
+        ) -> io::Result<WebsocketConn> {
             // This header carries proxy early data, not a negotiated WebSocket
             // subprotocol. Servers need not echo it in the upgrade response.
             if early_data_subprotocol {
@@ -169,7 +192,7 @@ impl WebsocketEarlyDataConn {
                 let stream = WebSocketStream::from_partially_read(
                     stream, response.split_off(size), Role::Client, config,
                 ).await;
-                return Ok(AnyStream::new(WebsocketConn::from_websocket(stream)));
+                return Ok(WebsocketConn::from_websocket(stream));
             }
             let (stream, resp) = client_async_with_config(req, stream, config)
                 .await
@@ -179,8 +202,7 @@ impl WebsocketEarlyDataConn {
                     "msg: websocket early data handshake failed",
                 ));
             }
-            let rv = WebsocketConn::from_websocket(stream);
-            Ok(AnyStream::new(rv))
+            Ok(WebsocketConn::from_websocket(stream))
         }
 
         Box::pin(run(stream, req, config, early_data_subprotocol))
@@ -207,99 +229,133 @@ fn validate_early_data_response(resp: &Response, key: &str) -> io::Result<()> {
 
 impl AsyncRead for WebsocketEarlyDataConn {
     fn poll_read(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if buf.remaining() == 0 || self.closing_without_upgrade {
+        if buf.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
-        self.check_upgrade_error()?;
-        if !self.early_data_flushed {
-            self.early_waker = Some(cx.waker().clone());
-            return Poll::Pending;
-        }
-        let pin = self.get_mut();
-        match &mut pin.stream {
-            None => unreachable!("bad state"),
-            Some(s) => Pin::new(s).poll_read(cx, buf),
+        let this = self.get_mut();
+        match &mut this.state {
+            State::ClosingWithoutUpgrade(_) => Poll::Ready(Ok(())),
+            State::Failed(error) => Poll::Ready(Err(clone_io_error(error))),
+            State::Idle { .. } | State::Upgrading(_) => {
+                this.early_waker = Some(cx.waker().clone());
+                Poll::Pending
+            }
+            State::Upgraded(conn) => Pin::new(conn).poll_read(cx, buf),
+            State::Transitioning => unreachable!("bad state"),
         }
     }
 }
 
 impl AsyncWrite for WebsocketEarlyDataConn {
     fn poll_write(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<Result<usize, io::Error>> {
-        self.check_upgrade_error()?;
-        if self.closing_without_upgrade {
-            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        let this = self.get_mut();
+        match &this.state {
+            State::Failed(error) => return Poll::Ready(Err(clone_io_error(error))),
+            State::ClosingWithoutUpgrade(_) => {
+                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+            }
+            _ => {}
         }
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        if let Some(mut req) = self.req.take() {
-            if let Some(value) = req.headers_mut().get_mut(&self.early_data_header_name) {
-                self.write_committed = cmp::min(self.max_early_data, buf.len());
-                let encoded = URL_SAFE_NO_PAD.encode(&buf[..self.write_committed]);
+        if matches!(this.state, State::Idle { .. }) {
+            let State::Idle {
+                stream,
+                mut req,
+                ws_config,
+            } = replace(&mut this.state, State::Transitioning)
+            else {
+                unreachable!("checked Idle state");
+            };
+            if let Some(value) = req.headers_mut().get_mut(&this.early_data_header_name) {
+                this.write_committed = cmp::min(this.max_early_data, buf.len());
+                let encoded = URL_SAFE_NO_PAD.encode(&buf[..this.write_committed]);
                 *value = HeaderValue::from_str(&encoded).expect("bad header value");
             }
-            let stream = self.stream.take().expect("transport before Upgrade");
-            let config = self.ws_config.take();
-            let subprotocol = self.early_data_header_name
+            let subprotocol = this
+                .early_data_header_name
                 .eq_ignore_ascii_case("Sec-WebSocket-Protocol");
-            self.stream_future = Some(Self::proxy_stream(stream, req, config, subprotocol));
+            this.state =
+                State::Upgrading(Self::proxy_stream(stream, req, ws_config, subprotocol));
         }
-        if self.stream_future.is_some() {
-            ready!(self.poll_upgrade(cx))?;
+        if matches!(this.state, State::Upgrading(_)) {
+            ready!(this.poll_upgrade(cx))?;
         }
         // An intervening flush may already have sent the bytes in the Upgrade.
-        if self.write_committed != 0 {
-            return Poll::Ready(Ok(take(&mut self.write_committed)));
+        if this.write_committed != 0 {
+            return Poll::Ready(Ok(take(&mut this.write_committed)));
         }
 
-        match &mut self.as_mut().stream {
-            None => unreachable!("bad state"),
-            Some(s) => Pin::new(s).poll_write(cx, buf),
+        match &mut this.state {
+            State::Upgraded(conn) => Pin::new(conn).poll_write(cx, buf),
+            _ => unreachable!("bad state"),
         }
     }
 
     fn poll_flush(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Result<(), io::Error>> {
-        self.check_upgrade_error()?;
-        if self.req.is_some() || self.closing_without_upgrade {
-            // A flush without a write must preserve the early data opportunity.
-            return Poll::Ready(Ok(()));
+        let this = self.get_mut();
+        match &this.state {
+            State::Failed(error) => return Poll::Ready(Err(clone_io_error(error))),
+            State::Idle { .. } | State::ClosingWithoutUpgrade(_) => {
+                // A flush without a write must preserve the early data opportunity.
+                return Poll::Ready(Ok(()));
+            }
+            _ => {}
         }
-        if self.stream_future.is_some() {
-            self.flush_waker = Some(cx.waker().clone());
-            ready!(self.poll_upgrade(cx))?;
+        if matches!(this.state, State::Upgrading(_)) {
+            match this.poll_upgrade(cx) {
+                Poll::Pending => {
+                    this.flush_waker = Some(cx.waker().clone());
+                    return Poll::Pending;
+                }
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Ready(Ok(())) => {}
+            }
         }
-        match &mut self.stream {
-            None => unreachable!("bad state"),
-            Some(s) => Pin::new(s).poll_flush(cx),
+        match &mut this.state {
+            State::Upgraded(conn) => Pin::new(conn).poll_flush(cx),
+            _ => unreachable!("bad state"),
         }
     }
 
     fn poll_shutdown(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Result<(), io::Error>> {
-        self.check_upgrade_error()?;
-        if self.req.take().is_some() {
-            self.closing_without_upgrade = true;
-            self.wake_upgrade_waiters();
-        } else if !self.closing_without_upgrade && !self.early_data_flushed {
-            ready!(self.poll_upgrade(cx))?;
+        let this = self.get_mut();
+        match &this.state {
+            State::Failed(error) => return Poll::Ready(Err(clone_io_error(error))),
+            State::Idle { .. } => {
+                let State::Idle { stream, .. } =
+                    replace(&mut this.state, State::Transitioning)
+                else {
+                    unreachable!("checked Idle state");
+                };
+                this.state = State::ClosingWithoutUpgrade(stream);
+                this.wake_upgrade_waiters();
+            }
+            _ => {}
         }
-        let pin = self.get_mut();
-        match &mut pin.stream {
-            None => unreachable!("bad state"),
-            Some(s) => Pin::new(s).poll_shutdown(cx),
+        this.write_committed = 0;
+        if matches!(this.state, State::Upgrading(_)) {
+            ready!(this.poll_upgrade(cx))?;
+        }
+        match &mut this.state {
+            State::ClosingWithoutUpgrade(stream) => Pin::new(stream).poll_shutdown(cx),
+            State::Upgraded(conn) => Pin::new(conn).poll_shutdown(cx),
+            _ => unreachable!("bad state"),
         }
     }
 }
@@ -418,6 +474,28 @@ mod tests {
         conn.read_exact(&mut reply).await.unwrap();
         assert_eq!(&reply, b"reply");
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_after_pending_write_clears_committed_early_data() {
+        let (mut conn, peer) = early_data_pair();
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert!(Pin::new(&mut conn).poll_write(&mut cx, b"hello").is_pending());
+
+        let server = tokio::spawn(async move {
+            let mut ws = accept_hdr_async(peer, |req: &Request<()>, resp| {
+                assert_eq!(req.headers()["Sec-WebSocket-Protocol"], "aGVsbG8");
+                Ok(resp)
+            }).await.unwrap();
+            assert!(matches!(ws.next().await, Some(Ok(Message::Close(_))) | None));
+        });
+
+        timeout(Duration::from_secs(2), async {
+            conn.shutdown().await.unwrap();
+            assert!(conn.write(b"after").await.is_err());
+            server.await.unwrap();
+        }).await.unwrap();
     }
 
     #[test]

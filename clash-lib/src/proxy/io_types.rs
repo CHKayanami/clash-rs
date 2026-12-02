@@ -310,7 +310,8 @@ define_transport!($, AnyOutboundDatagram, DynamicDatagram, [OutboundDatagram], d
     ShadowsocksUdp(OutboundDatagramShadowsocks<ShadowsocksUdpSocket>),
     Trojan(OutboundDatagramTrojan),
     Vmess(OutboundDatagramVmess),
-    Uot(OutboundDatagramUotV2),
+    Uot(OutboundDatagramUotV2<AnyStream>),
+    AnyTlsUot(OutboundDatagramUotV2<AnyTlsStream>),
     H2Mux(H2MuxDatagram),
     Xudp(XudpChildDatagram),
 ]);
@@ -361,6 +362,7 @@ impl AnyOutboundDatagram {
     pub(crate) fn read_error_handle(&self) -> Option<DatagramReadError> {
         match self {
             Self::Uot(datagram) => Some(datagram.read_error_handle()),
+            Self::AnyTlsUot(datagram) => Some(datagram.read_error_handle()),
             _ => None,
         }
     }
@@ -371,6 +373,7 @@ impl AnyOutboundDatagram {
     pub(crate) fn supports_multi_target(&self) -> bool {
         match self {
             Self::Uot(datagram) => datagram.supports_multi_target(),
+            Self::AnyTlsUot(datagram) => datagram.supports_multi_target(),
             Self::Udp(_) | Self::NativeUdp(_) | Self::Socks5(_) | Self::Hysteria2(_) | Self::Trojan(_)
             | Self::H2Mux(_) | Self::Xudp(_) => true,
             #[cfg(feature = "shadowsocks")]

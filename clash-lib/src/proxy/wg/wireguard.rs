@@ -1,7 +1,6 @@
 use std::{
     fmt::Debug,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::Arc,
     time::Duration,
 };
 
@@ -31,7 +30,7 @@ use crate::{
     proxy::{
         AnyOutboundDatagram,
         datagram::UdpPacket,
-        utils::{GLOBAL_DIRECT_CONNECTOR, RemoteConnector},
+        utils::RemoteConnector,
     },
     session::{Session, SocksAddr},
 };
@@ -93,7 +92,7 @@ impl WireguardTunnel {
         packet_writer: Sender<(PortProtocol, Bytes)>,
         packet_reader: Receiver<Bytes>,
         resolver: ThreadSafeDNSResolver,
-        connector: Option<Arc<RemoteConnector>>,
+        connector: &RemoteConnector,
         sess: &Session,
     ) -> Result<Self, Error> {
         let peer = Tunn::new(
@@ -107,7 +106,6 @@ impl WireguardTunnel {
 
         let remote_endpoint = config.remote_endpoint;
 
-        let connector = connector.unwrap_or(GLOBAL_DIRECT_CONNECTOR.clone());
         let udp = connector
             .connect_datagram(
                 resolver,

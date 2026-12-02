@@ -1,4 +1,4 @@
-use super::{make_handler, read_frame_raw};
+use super::{make_handler, make_handler_with_connector, read_frame_raw};
 use bytes::{Bytes, BytesMut};
 use crate::{
     app::{dns::{MockClashResolver, ThreadSafeDNSResolver}, net::OutboundInterface},
@@ -226,7 +226,13 @@ async fn udp_late_stream_rejection_is_reported() {
 
 async fn udp_first_packet_ack(reject: bool) {
     timeout(Duration::from_secs(2), async {
-        let handler = make_handler(true, false);
+        let handler = make_handler_with_connector(
+            true,
+            false,
+            Some(Arc::new(RemoteConnector::Counting(Arc::new(
+                CountingConnector::default(),
+            )))),
+        );
         let (client, mut server) = duplex(65536);
         let session = AnyTlsClientSession::new(
             AnyStream::new(client), "secret", PaddingFactory::default_factory(),
@@ -284,11 +290,7 @@ async fn udp_first_packet_ack(reject: bool) {
             ..Default::default()
         };
         let resolver: ThreadSafeDNSResolver = Arc::new(MockClashResolver::new());
-        let datagram = handler.connect_datagram_with_connector(
-            &sess, resolver, &RemoteConnector::Counting(Arc::new(
-                CountingConnector::default(),
-            )),
-        ).await.unwrap();
+        let datagram = handler.connect_datagram(&sess, resolver).await.unwrap();
         let read_error = datagram.read_error_handle().unwrap();
         let (mut sink, mut stream) = datagram.split();
         sink.send(UdpPacket::new(

@@ -1,5 +1,6 @@
 use super::*;
 use crate::proxy::datagram::ChannelDatagram;
+use std::sync::Arc;
 use tokio::sync::mpsc;
 
 fn ipv4_packet(source: [u8; 4], destination: [u8; 4]) -> Vec<u8> {

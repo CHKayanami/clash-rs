@@ -308,7 +308,7 @@ impl Handler {
             recv_pair.0,
             send_pair.1,
             resolver.clone(),
-            self.connector.clone(),
+            RemoteConnector::resolve_or_direct(self.connector.as_ref(), self),
             sess,
         )
         .await
