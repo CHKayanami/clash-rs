@@ -6,6 +6,17 @@ use crate::link::packet::IpPacket;
 
 pub struct PacketHeaders<'a> { packet: IpPacket<&'a [u8]> }
 impl<'a> PacketHeaders<'a> {
+    /// Classify for dispatch only. The selected protocol still validates the header.
+    #[inline]
+    pub fn peek_protocol(data: &[u8]) -> Option<IpProtocol> {
+        let offset = match data.first()? >> 4 {
+            4 => 9,
+            6 => 6,
+            _ => return None,
+        };
+        data.get(offset).copied().map(IpProtocol::from)
+    }
+
     pub fn new(data: &'a [u8]) -> Option<Self> {
         data.first()?;
         Some(Self { packet: IpPacket::new_checked(data).ok()? })

@@ -7,7 +7,9 @@ use clash_netstack::Packet as IpPacket;
 use bytes::BytesMut;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
+#[cfg(any(target_os = "linux", target_os = "android", test))]
 const BYTE_BUDGET: usize = 4 * 1024 * 1024;
+#[cfg(any(target_os = "linux", target_os = "android", test))]
 const PACKET_BUDGET: usize = 512;
 
 pub(super) struct Packet {
@@ -32,11 +34,6 @@ pub(super) fn channel() -> (Sender, Receiver) {
     let (channel, receiver) = mpsc::channel(PACKET_BUDGET);
     let budget = Arc::new(Semaphore::new(BYTE_BUDGET));
     (Sender { channel, budget: budget.clone() }, Receiver { channel: receiver, budget })
-}
-#[cfg(not(any(target_os = "linux", target_os = "android", test)))]
-pub(super) fn closed() -> Receiver {
-    let (_, channel) = mpsc::channel(PACKET_BUDGET);
-    Receiver { channel, budget: Arc::new(Semaphore::new(BYTE_BUDGET)) }
 }
 impl Receiver {
     pub fn poll_recv_many(&mut self, cx: &mut Context<'_>, packets: &mut Vec<Packet>,
@@ -74,4 +71,5 @@ impl Sender {
 }
 
 #[cfg(test)]
+#[path = "packet_queue_tests.rs"]
 mod tests;

@@ -31,4 +31,5 @@ impl Receiver {
     pub fn reclaimed(&mut self, now: Instant) { self.growth.reclaimed(now); }
 }
 #[cfg(test)]
+#[path = "receiver_tests.rs"]
 mod tests;

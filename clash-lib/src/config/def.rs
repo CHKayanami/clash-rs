@@ -204,7 +204,7 @@ pub struct TunConfig {
     ///
     /// *Note*: macOS requires the `utun` prefix
     pub device_id: String,
-    /// tun protocol stack (e.g. system, gvisor, mixed)
+    /// TCP stack, defaults to smoltcp. Other values except gvisor log a warning.
     pub stack: Option<String>,
     /// tun interface address
     #[serde(alias = "inet4-address")]
@@ -1743,7 +1743,7 @@ allow-lan: false
 
 tun:
   enable: true
-  stack: system
+  stack: smoltcp
   device-id: dev://clash0
 
 bind-address: '*'

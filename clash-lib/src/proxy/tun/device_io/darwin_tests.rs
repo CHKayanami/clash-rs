@@ -22,15 +22,15 @@ async fn tiny_packets_do_not_retain_large_receive_allocations() {
     let scratch: Vec<_> = reader.buffers.iter().map(|buffer| buffer.as_ptr()).collect();
     let payload = [0x45; 40];
     let frame = [&(libc::AF_INET as u32).to_be_bytes()[..], &payload].concat();
-    let mut retained = Vec::new();
+    let mut retained = VecDeque::new();
     for _ in 0..8 {
         for _ in 0..4 { peer.send(&frame).unwrap(); }
-        let mut batch = Vec::new();
+        let mut batch = VecDeque::new();
         assert_eq!(timeout(Duration::from_secs(1), reader.recv(&mut batch)).await.unwrap().unwrap(), 4);
         retained.extend(batch);
     }
     assert_eq!(retained.len(), 32);
-    assert!(retained.iter().all(|packet| packet.capacity() == payload.len()));
+    assert!(retained.iter().all(|packet| packet.backing_capacity() == payload.len()));
     for (buffer, pointer) in reader.buffers.iter().zip(scratch) {
         assert_eq!(buffer.as_ptr(), pointer, "small receives should reuse their scratch slot");
     }
@@ -47,13 +47,13 @@ async fn large_packets_take_exclusive_ownership_without_a_payload_copy() {
     let payload = [0x45; 1400];
     let frame = [&(libc::AF_INET as u32).to_be_bytes()[..], &payload].concat();
     peer.send(&frame).unwrap();
-    let mut retained = Vec::new();
+    let mut retained = VecDeque::new();
     assert_eq!(reader.recv(&mut retained).await.unwrap(), 1);
     assert_eq!(retained[0].as_ptr(), original);
-    assert!(retained[0].capacity() <= 2 * retained[0].len());
+    assert!(retained[0].backing_capacity() <= 2 * retained[0].len());
     assert_eq!(reader.buffers[0].capacity(), 0);
     peer.send(&frame).unwrap();
-    let mut next = Vec::new();
+    let mut next = VecDeque::new();
     assert_eq!(reader.recv(&mut next).await.unwrap(), 1);
     assert_ne!(next[0].as_ptr(), original);
     assert_eq!(&retained[0][..], &payload);
@@ -70,7 +70,7 @@ async fn native_receive_preserves_ipv4_ipv6_boundaries_and_discards_truncation()
         frame.extend_from_slice(payload);
         peer.send(&frame).unwrap();
     }
-    let mut packets = Vec::new();
+    let mut packets = VecDeque::new();
     assert_eq!(timeout(Duration::from_secs(1), reader.recv(&mut packets)).await.unwrap().unwrap(), 2);
     assert_eq!(&packets[0][..], b"ipv4");
     assert_eq!(&packets[1][..], b"ipv6");
@@ -127,7 +127,7 @@ async fn shared_registration_handles_simultaneous_read_and_write() {
     let payload = Bytes::from_static(b"\x45duplex");
     let outgoing = [payload.clone()];
     let frame = [&(libc::AF_INET as u32).to_be_bytes()[..], &payload[..]].concat();
-    let mut packets = Vec::new();
+    let mut packets = VecDeque::new();
     timeout(Duration::from_secs(2), async {
         tokio::try_join!(
             reader.recv(&mut packets),
@@ -171,7 +171,7 @@ async fn native_utun_udp_roundtrip() {
         client.send_to(&[index; 32], SocketAddr::from((peer, 5555))).await.unwrap();
     }
     let mut reader = Reader::new(&device, 1500).unwrap();
-    let mut packets = Vec::new();
+    let mut packets = VecDeque::new();
     let mut replies = Vec::new();
     timeout(Duration::from_secs(5), async {
         while replies.len() < 8 {

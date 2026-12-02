@@ -2,9 +2,9 @@ use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
 use futures::{FutureExt, StreamExt, task::{AtomicWaker, noop_waker}};
 use smoltcp::wire::{IpAddress, Ipv4Packet, TcpPacket};
-use clash_netstack::{NetStack, TcpDriver};
 use super::*;
-use crate::proxy::tun::{datagram, packet::tests::tcp_syn, system_stack::SystemTcpNat};
+use crate::{app::dispatcher::udp::association::direct::DirectPath,
+    proxy::tun::packet::tests::tcp_syn};
 
 struct MockIo {
     input: VecDeque<BytesMut>,
@@ -15,9 +15,9 @@ struct MockIo {
 }
 
 impl PacketIo for MockIo {
-    fn poll_receive(&mut self, _: &mut Context<'_>, packets: &mut Vec<Packet>) -> Poll<io::Result<usize>> {
+    fn poll_receive(&mut self, _: &mut Context<'_>, packets: &mut VecDeque<Packet>) -> Poll<io::Result<usize>> {
         match self.input.pop_front() {
-            Some(packet) => { packets.push(Packet::from(packet)); Poll::Ready(Ok(1)) },
+            Some(packet) => { packets.push_back(Packet::from(packet)); Poll::Ready(Ok(1)) },
             None => Poll::Pending,
         }
     }
@@ -41,17 +41,16 @@ fn syn(port: u16) -> BytesMut {
 #[tokio::test]
 async fn blocked_write_keeps_tcp_ingress_live_and_never_replays_a_batch() {
     let (tcp, mut listener) = TcpDriver::new(1500, DEVICE_BATCH).unwrap();
-    let (stack, _, _udp) = NetStack::new_with_protocols(false, true);
-    let (sink, stream) = stack.split();
+    let (udp, _socket) = UdpDevice::new(1500).unwrap();
     let (_replies, receive) = packet_queue::channel();
-    let packets = PacketDispatcher { enable_tcp: true, system_tcp: false, ipv4: None, ipv6: None,
-        nat: Arc::new(SystemTcpNat::new()), direct: datagram::direct_path(None), uploads: Default::default() };
+    let (path, engine) = DirectPath::integrated(None);
+    let packets = UdpIngress::new(path);
     let written = Arc::new(Mutex::new(Vec::new()));
     let blocked = Arc::new(AtomicBool::new(true));
     let wake = Arc::new(AtomicWaker::new());
     let io = MockIo { input: [syn(10001), syn(10002)].into(), pending: Vec::new(),
         written: written.clone(), blocked: blocked.clone(), wake: wake.clone() };
-    let mut driver = DeviceLoop::new(io, Protocols { tcp: Some(tcp), sink, stream }, packets, receive, |_| false);
+    let mut driver = DeviceLoop::new(io, Protocols { tcp: Some(tcp), udp }, packets, engine, Some(receive), |_| false);
     let waker = noop_waker();
     let mut cx = Context::from_waker(&waker);
     for _ in 0..4 { assert!(!matches!(driver.poll(&mut cx), Poll::Ready(Err(_)))); }
@@ -73,17 +72,33 @@ async fn blocked_write_keeps_tcp_ingress_live_and_never_replays_a_batch() {
 }
 
 #[tokio::test]
+async fn disabled_tcp_drops_both_ip_versions_before_device_output() {
+    let (udp, _socket) = UdpDevice::new(1500).unwrap();
+    let (path, engine) = DirectPath::integrated(None);
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let io = MockIo { input: [tcp_syn(false), tcp_syn(true)].into(), pending: Vec::new(),
+        written: written.clone(), blocked: Arc::new(AtomicBool::new(false)),
+        wake: Arc::new(AtomicWaker::new()) };
+    let mut driver = DeviceLoop::new(io, Protocols { tcp: None, udp },
+        UdpIngress::new(path), engine, None, |_| false);
+    let waker = noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    for _ in 0..4 { assert!(!matches!(driver.poll(&mut cx), Poll::Ready(Err(_)))); }
+    assert!(driver.io.input.is_empty());
+    assert!(written.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn pending_device_write_holds_external_byte_credits() {
     use tokio::time::{Duration, timeout};
-    let (stack, _, _udp) = NetStack::new_with_protocols(false, false);
-    let (sink, stream) = stack.split();
+    let (udp, _socket) = UdpDevice::new(1500).unwrap();
     let (replies, receive) = packet_queue::channel();
-    let packets = PacketDispatcher { enable_tcp: false, system_tcp: false, ipv4: None, ipv6: None,
-        nat: Arc::new(SystemTcpNat::new()), direct: datagram::direct_path(None), uploads: Default::default() };
+    let (path, engine) = DirectPath::integrated(None);
+    let packets = UdpIngress::new(path);
     let blocked = Arc::new(AtomicBool::new(true));
     let io = MockIo { input: VecDeque::new(), pending: Vec::new(), written: Arc::default(),
         blocked: blocked.clone(), wake: Arc::new(AtomicWaker::new()) };
-    let mut driver = DeviceLoop::new(io, Protocols { tcp: None, sink, stream }, packets, receive, |_| false);
+    let mut driver = DeviceLoop::new(io, Protocols { tcp: None, udp }, packets, engine, Some(receive), |_| false);
     replies.send(BytesMut::from(&vec![0; 4 * 1024 * 1024][..])).await.unwrap();
     let waker = noop_waker();
     let mut cx = Context::from_waker(&waker);

@@ -4,10 +4,11 @@
 //! syscall() entry point is deprecated; verify both numbers and layout when
 //! updating supported macOS versions. CLASH_RS_MACOS_TUN_NATIVE_IO=0 selects tun-rs
 //! ordinary reads and writes without either private batch syscall.
-use std::{io, mem::{size_of, take, zeroed}, os::fd::{AsRawFd, BorrowedFd, OwnedFd}, ptr::null_mut, sync::Arc,
+use std::{collections::VecDeque, io, mem::{size_of, take, zeroed}, os::fd::{AsRawFd, BorrowedFd, OwnedFd}, ptr::null_mut, sync::Arc,
     time::Duration};
 
 use bytes::BytesMut;
+use clash_netstack::Packet;
 #[cfg(test)]
 use bytes::Bytes;
 use libc::{iovec, msghdr};
@@ -87,7 +88,7 @@ impl Reader {
         Writer::new(self.io.clone())
     }
 
-    pub(super) async fn recv(&mut self, packets: &mut Vec<BytesMut>) -> io::Result<usize> {
+    pub(super) async fn recv(&mut self, packets: &mut VecDeque<Packet>) -> io::Result<usize> {
         let initial = packets.len();
         loop {
             let mut ready = self.io.readable().await?;
@@ -108,7 +109,7 @@ impl Reader {
 }
 
 fn receive(fd: i32, buffers: &mut [BytesMut], frame_size: usize,
-    packets: &mut Vec<BytesMut>) -> io::Result<usize> {
+    packets: &mut VecDeque<Packet>) -> io::Result<usize> {
     let mut headers = messages();
     let mut families = [[0u8; FAMILY_SIZE]; DEVICE_BATCH];
     let empty = iovec { iov_base: null_mut(), iov_len: 0 };
@@ -144,11 +145,11 @@ fn receive(fd: i32, buffers: &mut [BytesMut], frame_size: usize,
         if buffer.len() < buffer.capacity().div_ceil(2) {
             let packet = BytesMut::from(&buffer[..]);
             buffer.clear();
-            packets.push(packet);
+            packets.push_back(Packet::from(packet));
         } else {
             // No shared tail remains in the reader. A retained packet owns
             // its entire allocation, bounded by twice its initialized length.
-            packets.push(take(buffer));
+            packets.push_back(Packet::from(take(buffer)));
         }
     }
     Ok(count)

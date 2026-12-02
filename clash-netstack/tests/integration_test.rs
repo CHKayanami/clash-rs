@@ -222,7 +222,7 @@ async fn test_speedtest_bulk_download() {
 /// socket in the `SocketSet` and replied with RST.
 ///
 /// The current engine registers each socket and admits its SYN together in
-/// `src/tcp/engine.rs`. Active downloads must not delay that registration or
+/// `src/tcp/engine/mod.rs`. Active downloads must not delay that registration or
 /// allow protocol processing to reject a new connection with RST.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_new_connection_during_active_transfer() {

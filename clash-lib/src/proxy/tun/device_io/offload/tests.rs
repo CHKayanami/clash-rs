@@ -1,4 +1,18 @@
 use super::*;
+use bytes::Bytes;
+use clash_netstack::{Packet, split_udp_packet};
+
+fn decode(frame: &mut [u8]) -> io::Result<Packet> {
+    let metadata = receive::prepare(frame)?;
+    let payload = &frame[HEADER_LEN..];
+    Ok(metadata.packet(Bytes::copy_from_slice(payload), payload.len()))
+}
+
+fn decode_tcp(header: &[u8], data: &[u8]) -> io::Result<Packet> {
+    let mut frame = Vec::from(header);
+    frame.extend_from_slice(data);
+    decode(&mut frame)
+}
 use smoltcp::{phy::ChecksumCapabilities, wire::{IpAddress, Ipv4Repr, TcpControl, TcpRepr, TcpSeqNumber, UdpPacket as WireUdpPacket, checksum}};
 
 fn tcp_frame(length: usize, ipv6: bool) -> Vec<u8> {
@@ -33,18 +47,18 @@ fn tcp_super_packet_keeps_payload_and_validates_checksum_metadata() {
     for ipv6 in [false, true] {
         let data = tcp_frame(32 * 1024, ipv6);
         let header = transmit_header(&data, Some(1448)).unwrap();
-        let packet = receive_tcp(&header, &data).unwrap().unwrap();
+        let packet = decode_tcp(&header, &data).unwrap();
         assert_eq!(packet.data(), data);
         assert_eq!(header[1], if ipv6 { 4 } else { 1 });
         assert_eq!(u16::from_ne_bytes([header[4], header[5]]), 1448);
         let mut bad = header;
         bad[8] = 6;
-        assert!(receive_tcp(&bad, &data).is_err());
+        assert!(decode_tcp(&bad, &data).is_err());
         bad = header; bad[4..6].fill(0);
-        assert!(receive_tcp(&bad, &data).is_err());
+        assert!(decode_tcp(&bad, &data).is_err());
         bad = header; bad[1] = 3;
-        assert!(receive_tcp(&bad, &data).is_err());
-        for length in 0..40 { assert!(receive_tcp(&header, &data[..length]).is_err()); }
+        assert!(decode_tcp(&bad, &data).is_err());
+        for length in 0..40 { assert!(decode_tcp(&header, &data[..length]).is_err()); }
     }
 }
 
@@ -82,8 +96,7 @@ fn udp_group_keeps_datagram_boundaries_and_stops_at_different_flows() {
         let mut frame = outgoing.vectors()[..outgoing.vector_count()].iter()
             .flat_map(|slice| slice.iter().copied()).collect::<Vec<_>>();
         assert_eq!(frame.len(), outgoing.length());
-        let mut decoded = Vec::new();
-        receive::decode(&mut frame, &mut decoded).unwrap();
+        let decoded = split_udp_packet(decode(&mut frame).unwrap()).unwrap();
         assert_eq!(decoded.len(), 4);
         for (index, packet) in decoded.iter().enumerate() {
             let udp = WireUdpPacket::new_checked(&packet[ip_len..]).unwrap();
@@ -95,7 +108,7 @@ fn udp_group_keeps_datagram_boundaries_and_stops_at_different_flows() {
         assert_eq!(udp::group(&packets, &mut header).unwrap().count, 2);
         assert!(udp::group(&packets[..1], &mut header).is_none());
         let mut bad = frame.clone(); bad[4..6].fill(0);
-        assert!(receive::decode(&mut bad, &mut Vec::new()).is_err());
+        assert!(decode(&mut bad).is_err());
     }
 }
 
@@ -117,9 +130,7 @@ fn ordinary_partial_udp_checksum_completes_seed_once() {
         let seed = checksum::pseudo_header(&IpAddress::from(source.ip()),
             &IpAddress::from(destination.ip()), IpProtocol::Udp, length as u32);
         WireUdpPacket::new_unchecked(&mut frame[HEADER_LEN + ip_len..]).set_checksum(seed);
-        let mut packets = Vec::new();
-        receive::decode(&mut frame, &mut packets).unwrap();
-        assert_eq!(packets[0].data(), packet.data());
+        assert_eq!(decode(&mut frame).unwrap().data(), packet.data());
     }
 }
 
@@ -156,7 +167,7 @@ fn native_udp_segments_encode_once_and_survive_device_framing() {
         assert_eq!(frame.count, 1);
         assert_eq!(frame.vector_count(), 2);
         let mut encoded = frame.vectors()[..frame.vector_count()].iter().flat_map(|slice| slice.iter().copied()).collect::<Vec<_>>();
-        let mut decoded = Vec::new(); receive::decode(&mut encoded, &mut decoded).unwrap();
+        let decoded = split_udp_packet(decode(&mut encoded).unwrap()).unwrap();
         assert_eq!(decoded.len(), 3);
         let mut rebuilt = Vec::new();
         for packet in &decoded {
@@ -179,12 +190,12 @@ fn owned_receive_retains_original_allocation_until_last_packet_is_dropped() {
         frame.as_mut()[HEADER_LEN..HEADER_LEN + data.len()].copy_from_slice(&data);
         frame.truncate(HEADER_LEN + data.len());
         let pointer = frame.as_ref()[HEADER_LEN..].as_ptr();
-        let mut packets = Vec::new();
-        receive::decode_shared(Bytes::from_owner(frame), 65535 + 80, &mut packets).unwrap();
-        assert_eq!(packets[0].as_ptr(), pointer, "TCP input must not copy payload");
-        assert_eq!(packets[0].data(), data);
-        let retained = packets[0].clone();
-        packets.clear();
+        let metadata = receive::prepare(frame.as_mut()).unwrap();
+        let packet = metadata.packet(Bytes::from_owner(frame).slice(HEADER_LEN..), 65535 + 80);
+        assert_eq!(packet.as_ptr(), pointer, "TCP input must not copy payload");
+        assert_eq!(packet.data(), data);
+        let retained = packet.clone();
+        drop(packet);
         let other = pool.acquire();
         assert_ne!(other.as_ref()[HEADER_LEN..].as_ptr(), pointer);
         drop(other);
@@ -206,16 +217,16 @@ fn small_udp_shares_read_storage_until_the_last_slice_is_released() {
     frame.as_mut()[..HEADER_LEN].fill(0);
     frame.as_mut()[HEADER_LEN..HEADER_LEN + data.len()].copy_from_slice(data.data());
     frame.truncate(HEADER_LEN + data.len());
-    receive::prepare_shared(frame.as_mut()).unwrap();
+    let metadata = receive::prepare(frame.as_mut()).unwrap();
     let pointer = frame.as_ref()[HEADER_LEN..].as_ptr();
     let storage = Bytes::from_owner(frame);
     let retained = storage.clone();
-    let mut packets = Vec::new();
-    receive::decode_shared(storage, 65535 + 80, &mut packets).unwrap();
-    assert_eq!(packets[0].as_ptr(), pointer, "ordinary UDP must borrow the read slab");
-    let (_, _, payload) = parse_udp_packet(&packets[0]).unwrap();
-    assert_eq!(&packets[0][payload], &[0x5a; 1472]);
-    packets.clear();
+    let packet = metadata.packet(storage.slice(HEADER_LEN..), 65535 + 80);
+    drop(storage);
+    assert_eq!(packet.as_ptr(), pointer, "ordinary UDP must borrow the read slab");
+    let (_, _, payload) = parse_udp_packet(&packet).unwrap();
+    assert_eq!(&packet[payload], &[0x5a; 1472]);
+    drop(packet);
     let other = pool.acquire();
     assert_ne!(other.as_ref()[HEADER_LEN..].as_ptr(), pointer);
     drop(other);
@@ -226,7 +237,7 @@ fn small_udp_shares_read_storage_until_the_last_slice_is_released() {
 #[test]
 fn owned_udp_gso_keeps_the_aggregate_until_a_routing_boundary_needs_datagrams() {
     use std::net::SocketAddr;
-    use clash_netstack::{parse_udp_packet, split_udp_packet, UdpPacket as StackPacket};
+    use clash_netstack::{parse_udp_packet, UdpPacket as StackPacket};
     let packet = StackPacket::from((Bytes::from(vec![0x5a; 2501]),
         "192.0.2.1:1234".parse::<SocketAddr>().unwrap(), "192.0.2.2:4321".parse::<SocketAddr>().unwrap()))
         .encode_segments(1200).unwrap();
@@ -235,10 +246,8 @@ fn owned_udp_gso_keeps_the_aggregate_until_a_routing_boundary_needs_datagrams() 
     storage.extend_from_slice(packet.data());
     let pointer = storage[HEADER_LEN..].as_ptr();
     let capacity = storage.capacity();
-    let mut packets = Vec::new();
-    receive::decode_shared(Bytes::from(storage), capacity, &mut packets).unwrap();
-    assert_eq!(packets.len(), 1);
-    let aggregate = packets.pop().unwrap();
+    let metadata = receive::prepare(&mut storage).unwrap();
+    let aggregate = metadata.packet(Bytes::from(storage).slice(HEADER_LEN..), capacity);
     assert_eq!(aggregate.as_ptr(), pointer);
     assert_eq!(aggregate.udp_segmentation(), Some(1200));
     let packets = split_udp_packet(aggregate).unwrap();
@@ -263,10 +272,7 @@ fn checksum_verified_udp_gso_does_not_require_partial_checksum_offsets() {
     header[6..10].fill(0);
     let mut frame = Vec::from(header);
     frame.extend_from_slice(packet.data());
-    let mut packets = Vec::new();
-    receive::decode_shared(Bytes::from(frame), 65535, &mut packets).unwrap();
-    assert_eq!(packets.len(), 1);
-    assert_eq!(packets[0].udp_segmentation(), Some(1200));
+    assert_eq!(decode(&mut frame).unwrap().udp_segmentation(), Some(1200));
 }
 
 #[test]
@@ -286,7 +292,7 @@ fn split_udp_vectors_preserve_payloads_and_encode_a_short_final_segment() {
         assert_eq!(frame.count, 3);
         let mut encoded = Vec::new();
         for vector in frame.vectors().iter().take(frame.vector_count()) { encoded.extend_from_slice(vector); }
-        let mut decoded = Vec::new(); receive::decode(&mut encoded, &mut decoded).unwrap();
+        let decoded = split_udp_packet(decode(&mut encoded).unwrap()).unwrap();
         assert_eq!(decoded.len(), 3);
         for (packet, payload) in decoded.iter().zip(data) {
             let (src, dst, range) = parse_udp_packet(packet).unwrap();
@@ -308,7 +314,7 @@ fn adjacent_gro_groups_merge_only_before_the_first_short_tail() {
     assert_eq!(frame.count, 2, "a short logical tail terminates the merged group");
     let mut encoded = Vec::new();
     for vector in frame.vectors().iter().take(frame.vector_count()) { encoded.extend_from_slice(vector); }
-    let mut decoded = Vec::new(); receive::decode(&mut encoded, &mut decoded).unwrap();
+    let decoded = split_udp_packet(decode(&mut encoded).unwrap()).unwrap();
     assert_eq!(decoded.len(), 5);
     let lengths: Vec<_> = decoded.iter().map(|packet| parse_udp_packet(packet).unwrap().2.len()).collect();
     assert_eq!(lengths, [1200, 1200, 1200, 1200, 71]);
@@ -337,7 +343,7 @@ async fn proxy_udp_reply_preserves_payload_and_partial_checksum_through_stack_ou
     let frame = write::WriteFrame::new(&packets, true, 1500).unwrap();
     let mut encoded = Vec::new();
     for vector in frame.vectors().iter().take(frame.vector_count()) { encoded.extend_from_slice(vector); }
-    let mut decoded = Vec::new(); receive::decode(&mut encoded, &mut decoded).unwrap();
+    let decoded = split_udp_packet(decode(&mut encoded).unwrap()).unwrap();
     let ip = Ipv4Packet::new_checked(decoded[0].data()).unwrap();
     let udp = WireUdpPacket::new_checked(ip.payload()).unwrap();
     assert!(udp.verify_checksum(&IpAddress::from(ip.src_addr()), &IpAddress::from(ip.dst_addr())));

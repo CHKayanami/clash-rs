@@ -19,7 +19,6 @@ mod packet_queue;
 mod pipeline;
 mod packet;
 mod tcp;
-pub mod system_stack;
 
 #[cfg(test)]
 mod tests {

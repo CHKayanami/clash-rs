@@ -60,7 +60,6 @@ struct Cached {
 
 pub(crate) struct DirectPath {
     executor: engine::Sender,
-    engine: Mutex<Option<engine::Engine>>,
     revision: AtomicU64,
     invalidations: Mutex<InvalidationLog>,
     uploads: DashMap<FlowKey, Cached>,
@@ -80,17 +79,17 @@ pub(super) struct Registration {
 }
 
 impl DirectPath {
-    pub(crate) fn integrated(mtu: Option<usize>) -> Arc<Self> {
+    pub(crate) fn integrated(mtu: Option<usize>) -> (Arc<Self>, engine::Engine) {
         let (executor, engine) = engine::channel(mtu);
-        Arc::new(Self {
+        let path = Arc::new(Self {
             executor,
-            engine: Mutex::new(Some(engine)),
             revision: AtomicU64::new(0),
             invalidations: Mutex::new(InvalidationLog {
                 ring: [None; INVALIDATION_LOG_CAP],
             }),
             uploads: DashMap::new(),
-        })
+        });
+        (path, engine)
     }
 
     fn invalidate(&self, key: FlowKey) {
@@ -135,7 +134,6 @@ impl DirectPath {
         }
         cache.revision = current;
     }
-    pub(crate) fn take_engine(&self) -> Option<engine::Engine> { self.engine.lock().take() }
     pub(super) fn executor(&self) -> &engine::Sender { &self.executor }
 
     pub(super) fn registration(self: &Arc<Self>, state: &Arc<FlowState>, generation: u64, allow_quic: &Arc<AtomicBool>) -> Option<Registration> {
@@ -154,13 +152,13 @@ impl DirectPath {
     /// custom ports never reach registration; this does not rely on port 53.
     #[cfg(test)]
     pub(crate) fn upload_frame(&self, packet: Packet, cache: &mut UploadCache, now: Instant) -> Result<Option<Upload>, Packet> {
-        let parsed = parse_udp_packet(&packet);
+        let Some(parsed) = parse_udp_packet(&packet) else { return Err(packet); };
         self.upload_parsed(packet, parsed, cache, now)
     }
 
     pub(crate) fn upload_parsed(&self, packet: Packet,
-        parsed: Option<(SocketAddr, SocketAddr, Range<usize>)>, cache: &mut UploadCache, now: Instant) -> Result<Option<Upload>, Packet> {
-        let Some((mut source, destination, payload)) = parsed else { return Err(packet); };
+        (mut source, destination, payload): (SocketAddr, SocketAddr, Range<usize>),
+        cache: &mut UploadCache, now: Instant) -> Result<Option<Upload>, Packet> {
         source.set_ip(source.ip().to_canonical());
         let key = (source, destination);
         let revision = self.revision.load(Ordering::Acquire);

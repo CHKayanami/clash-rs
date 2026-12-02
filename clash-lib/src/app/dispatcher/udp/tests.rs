@@ -816,7 +816,8 @@ async fn tun_udp_proxy_replies_reach_netstack_and_close_with_either_side() {
             let sess = Session { network: Network::Udp, typ: Type::Tun, ..Session::default() };
             let manager = dispatcher.manager.clone();
             let task = AbortOnDropHandle::new(spawn(async move {
-                dispatcher.dispatch_tun_datagram(sess, datagram, DirectPath::integrated(None)).await;
+                let (path, _engine) = DirectPath::integrated(None);
+                dispatcher.dispatch_tun_datagram(sess, datagram, path).await;
             }));
 
             let client: SocketAddr = "192.0.2.1:12345".parse().unwrap();

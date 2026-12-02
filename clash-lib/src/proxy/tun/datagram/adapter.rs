@@ -127,5 +127,5 @@ pub(crate) fn submit_udp_replies(writer: &SplitWrite, mut packets: &mut [UdpPack
 }
 
 #[cfg(test)]
-#[path = "tests.rs"]
+#[path = "adapter_tests.rs"]
 mod tests;

@@ -22,7 +22,6 @@ use smoltcp::wire::{
     TcpRepr, TcpSeqNumber, TcpTimestampGenerator, TcpTimestampRepr,
 };
 
-#[path = "../congestion/mod.rs"]
 mod congestion;
 
 macro_rules! tcp_trace {
@@ -628,8 +627,7 @@ impl<'a> fmt::Write for Socket<'a> {
 }
 
 #[cfg(test)]
-#[path = "../tests/mod.rs"]
-mod test;
+mod tests;
 
 mod config;
 mod lifecycle;

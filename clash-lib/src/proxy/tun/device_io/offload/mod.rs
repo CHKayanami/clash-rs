@@ -6,10 +6,6 @@ pub(super) mod write;
 #[cfg(any(target_os = "linux", all(test, unix)))]
 pub(super) mod borrowed;
 use std::io;
-#[cfg(test)]
-use bytes::Bytes;
-#[cfg(test)]
-use clash_netstack::Packet;
 use smoltcp::wire::{IpProtocol, Ipv4Packet, Ipv6Packet, TcpPacket};
 
 pub(super) const HEADER_LEN: usize = 10;
@@ -53,26 +49,10 @@ pub(super) fn transmit_header(data: &[u8], segmentation: Option<u16>) -> io::Res
     Ok(header)
 }
 
-/// Keep TCP super-packets intact. UDP keeps datagram boundaries through the
-/// existing splitter; offload metadata must never hide malformed TCP headers.
-#[cfg(test)]
-pub(super) fn receive_tcp(header: &[u8], data: &[u8]) -> io::Result<Option<Packet>> {
-    Ok(receive_tcp_verified(header, data)?.map(|verified| {
-        let packet = Packet::new(Bytes::copy_from_slice(data));
-        if verified { packet.with_verified_rx_checksum() } else { packet }
-    }))
-}
-
-pub(super) fn receive_tcp_verified(header: &[u8], data: &[u8]) -> io::Result<Option<bool>> {
-    if header.len() != HEADER_LEN || header[0] & !(NEEDS_CSUM | DATA_VALID) != 0 {
-        return Err(invalid("unsupported virtio header"));
-    }
-    let kind = header[1] & 0x7f;
-    if !matches!(kind, 0 | 1 | 4 | 5) { return Err(invalid("unsupported GSO type")); }
-    let Some(layout) = tcp_layout(data) else {
-        return if matches!(kind, 1 | 4) { Err(invalid("invalid TCP GSO packet")) } else { Ok(None) };
-    };
-    if kind == 5 || kind == 1 && layout.v6 || kind == 4 && !layout.v6 {
+/// Validate a TCP virtio frame before trusting its checksum metadata.
+fn validate_tcp(header: &[u8], data: &[u8], kind: u8) -> io::Result<()> {
+    let layout = tcp_layout(data).ok_or_else(|| invalid("invalid TCP offload packet"))?;
+    if kind == 1 && layout.v6 || kind == 4 && !layout.v6 {
         return Err(invalid("GSO type does not match TCP packet"));
     }
     if kind != 0 {
@@ -87,7 +67,7 @@ pub(super) fn receive_tcp_verified(header: &[u8], data: &[u8]) -> io::Result<Opt
         let offset = u16::from_ne_bytes([header[8], header[9]]);
         if start != layout.ip || offset != 16 { return Err(invalid("invalid TCP checksum metadata")); }
     }
-    Ok(Some(header[0] & (NEEDS_CSUM | DATA_VALID) != 0))
+    Ok(())
 }
 
 fn invalid(message: &'static str) -> io::Error { io::Error::new(io::ErrorKind::InvalidData, message) }

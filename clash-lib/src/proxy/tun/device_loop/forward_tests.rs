@@ -1,12 +1,12 @@
 //! Exercise the combined loop with actual native I/O and a simulated TCP peer.
-use std::{net::Ipv4Addr, sync::Arc, time::Duration};
+use std::{net::Ipv4Addr, time::Duration};
 use futures::StreamExt;
 use smoltcp::wire::{IpAddress, Ipv4Packet, TcpPacket, TcpSeqNumber};
 use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::{TcpListener, TcpStream}, sync::mpsc, time::{sleep, timeout}};
 use tokio_util::task::AbortOnDropHandle;
-use clash_netstack::NetStack;
 use super::*;
-use crate::proxy::tun::{datagram, packet::tests::tcp_syn, system_stack::SystemTcpNat};
+use crate::{app::dispatcher::udp::association::direct::DirectPath,
+    proxy::tun::packet::tests::tcp_syn};
 
 struct ChannelIo {
     input: mpsc::Receiver<BytesMut>,
@@ -14,9 +14,9 @@ struct ChannelIo {
 }
 
 impl PacketIo for ChannelIo {
-    fn poll_receive(&mut self, cx: &mut Context<'_>, packets: &mut Vec<Packet>) -> Poll<io::Result<usize>> {
+    fn poll_receive(&mut self, cx: &mut Context<'_>, packets: &mut VecDeque<Packet>) -> Poll<io::Result<usize>> {
         self.input.poll_recv(cx).map(|packet| match packet {
-            Some(packet) => { packets.push(Packet::from(packet)); Ok(1) },
+            Some(packet) => { packets.push_back(Packet::from(packet)); Ok(1) },
             None => Ok(0),
         })
     }
@@ -47,16 +47,15 @@ async fn direct_handoff_reads_native_socket_after_idle_and_drains_half_closes() 
     timeout(Duration::from_secs(10), async {
         let (mut tcp, mut listener) = TcpDriver::new(1500, 4).unwrap();
         if gso { tcp.enable_tcp_gso(); }
-        let (stack, _, _udp) = NetStack::new_with_protocols(false, true);
-        let (sink, stream) = stack.split();
+        let (udp, _socket) = UdpDevice::new(1500).unwrap();
         let (_replies, receive) = packet_queue::channel();
-        let packets = PacketDispatcher { enable_tcp: true, system_tcp: false, ipv4: None, ipv6: None,
-            nat: Arc::new(SystemTcpNat::new()), direct: datagram::direct_path(None), uploads: Default::default() };
+        let (path, engine) = DirectPath::integrated(None);
+        let packets = UdpIngress::new(path);
         let (input, incoming) = mpsc::channel(32);
         let (outgoing, mut output) = mpsc::unbounded_channel();
         let owner = AbortOnDropHandle::new(tokio::spawn(DeviceLoop::new(
             ChannelIo { input: incoming, output: outgoing },
-            Protocols { tcp: Some(tcp), sink, stream }, packets, receive, |_| false,
+            Protocols { tcp: Some(tcp), udp }, packets, engine, Some(receive), |_| false,
         ).run()));
         input.send(tcp_syn(false)).await.unwrap();
         let reply = output.recv().await.unwrap();

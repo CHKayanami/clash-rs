@@ -8,7 +8,7 @@ use super::{
     protocol as tcp,
 };
 use crate::{
-    Packet,
+    Packet, PacketHeaders,
     link::device::NetstackDevice,
     link::packet::IpPacket,
     tcp::buffers::Buffers,
@@ -233,29 +233,26 @@ impl Engine {
         frame: Packet,
         streams: &mpsc::Sender<TcpStream>,
     ) -> io::Result<Option<Packet>> {
-        let packet = match IpPacket::new_checked(frame.data()) {
-            Ok(packet) => packet,
-            Err(_) => return Ok(None),
-        };
-        if !matches!(
-            packet.protocol(),
-            IpProtocol::Tcp | IpProtocol::Icmp | IpProtocol::Icmpv6
-        ) {
-            return Ok(Some(frame));
+        let data = frame.data();
+        let Some(protocol) = PacketHeaders::peek_protocol(data) else { return Ok(None); };
+        if !matches!(protocol, IpProtocol::Tcp | IpProtocol::Icmp | IpProtocol::Icmpv6) {
+            return Ok(IpPacket::new_checked(data).is_ok().then_some(frame));
         }
         if self.device.queue_len() == PACKET_BUDGET {
             log::trace!("TCP device input queue full, dropping packet");
             return Ok(None);
         }
-        if matches!(packet.protocol(), IpProtocol::Icmp | IpProtocol::Icmpv6) {
-            self.device.inject(frame);
-            return Ok(None);
-        }
-        let tcp = match TcpPacket::new_checked(packet.payload()) {
-            Ok(tcp) => tcp,
-            Err(_) => return Ok(None),
-        };
-        if tcp.syn() && !tcp.ack() {
+        // Only a new SYN can allocate socket state. All other IP/TCP header
+        // and checksum checks happen in the driver before it processes input.
+        let new_syn = if protocol == IpProtocol::Tcp {
+            let start = if data[0] >> 4 == 4 { usize::from(data[0] & 15) * 4 } else { 40 };
+            let Some(header) = data.get(start..start + 20).filter(|_| start >= 20)
+                else { return Ok(None); };
+            header[13] & 0x12 == 0x02
+        } else { false };
+        if new_syn {
+            let Ok(packet) = IpPacket::new_checked(data) else { return Ok(None); };
+            let Ok(tcp) = TcpPacket::new_checked(packet.payload()) else { return Ok(None); };
             let tuple = (
                 SocketAddr::new(packet.src_addr(), tcp.src_port()),
                 SocketAddr::new(packet.dst_addr(), tcp.dst_port()),

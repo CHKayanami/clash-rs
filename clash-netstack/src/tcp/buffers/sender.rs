@@ -39,4 +39,5 @@ impl Sender {
     pub fn grew(&mut self, now: Instant) { self.growth.grew(now); }
 }
 #[cfg(test)]
+#[path = "sender_tests.rs"]
 mod tests;

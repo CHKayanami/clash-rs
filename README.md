@@ -18,7 +18,7 @@ A custom protocol, rule based network proxy software.
 > [!NOTE]
 > **About this Fork**:
 > - ⚡ **Performance & Stability**: Extensively refactored and performance-tuned with rewritten core protocol stacks.
-> - 🚀 **New Features**: BoringSSL-based browser TLS fingerprints, VLESS Encryption, VLESS XHTTP, Shadowsocks UOT (UDP-over-TCP), Domain Sniffing (TLS SNI / HTTP Host / QUIC SNI), H2MUX, and TUN System Stack.
+> - 🚀 **New Features**: BoringSSL-based browser TLS fingerprints, VLESS Encryption, VLESS XHTTP, Shadowsocks UOT (UDP-over-TCP), Domain Sniffing (TLS SNI / HTTP Host / QUIC SNI), and H2MUX.
 > - ⚡ **eBPF Kernel Transparent Proxy**: High-performance in-kernel transparent proxy inbound powered by eBPF with direct fast-path offload (Linux only).
 > - 🌐 **Full-Cone NAT Support**: Refactored UDP NAT mechanism with full-cone support for proxy outbounds.
 > - 🌐 **Flexible DNS2 Routing Engine**: Introduces a two-stage DNS routing subsystem, allowing flexible upstream steering (direct, proxy detour, Fake-IP) and fine-grained rule-based dispatching.

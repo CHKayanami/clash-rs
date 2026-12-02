@@ -265,6 +265,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tun_stack_values_remain_parseable_for_startup_warnings() {
+        for stack in ["smoltcp", "GVISOR", "system", "mixed", "typo"] {
+            let raw = yaml_serde::from_str(&format!("enable: true\nstack: {stack}")).unwrap();
+            assert_eq!(convert(Some(raw)).unwrap().stack.as_deref(), Some(stack));
+        }
+    }
+
+    #[test]
     fn auto_redirect_dns_addresses_reject_broadcast_and_fake_ip_overlap() {
         let mut cfg = config::TunConfig { auto_redirect: true, dns_hijack: config::DnsHijack::All,
             gateway: "172.18.0.1/30".parse().unwrap(),

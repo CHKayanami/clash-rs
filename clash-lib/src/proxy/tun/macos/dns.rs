@@ -15,8 +15,8 @@ pub(super) struct Dns {
 
 pub(super) fn server(cfg: &TunConfig) -> Option<Ipv4Addr> {
     if !cfg.route_all { return None; }
-    // Use an address adjacent to the interface, never the TCP NAT client (.2)
-    // or the interface's own address. Route it explicitly into the TUN.
+    // Keep the existing supplemental DNS address for explicit hijack rules.
+    // Route it explicitly into the TUN.
     let address = (2..=4).filter_map(|offset| {
         Some(Ipv4Addr::from(u32::from(cfg.gateway.addr()).checked_add(offset)?))
     }).find(|address| *address != cfg.gateway.network()

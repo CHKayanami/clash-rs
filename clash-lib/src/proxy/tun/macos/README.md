@@ -97,30 +97,13 @@ created in that mode; neither private batch syscall is used.
 There is no automatic replay through the plain writer after a syscall error,
 because a failed batch may already have consumed an unreported prefix.
 
-The reply queue has both a packet limit and a 4 MiB byte budget. On macOS,
-system TCP packets returned directly from the device reader charge their actual
-owned allocation capacity. Compact dispatcher replies charge their length.
-Both paths share the same byte budget; there is no fixed MTU-dependent minimum charge. Budget
-permits remain held until device I/O completes, and cancellation
-returns them. This bounds queued packet storage, not total process memory.
+The TUN device loop drives the userspace TCP stack. Legacy `stack: system`
+and `stack: mixed` configurations use smoltcp and log a startup warning.
+`enable-tcp: false` disables TCP forwarding and local ICMP replies. UDP
+forwarding remains enabled. Reply batches reuse their storage and drain
+currently ready packets without waiting for a full batch.
 
-System TCP listeners are bound before startup succeeds; failed bindings cannot
-silently route packets into an unconsumed userspace TCP listener. NAT indexes
-share one read/write lock, and checksum updates touch changed header words rather
-than scanning payloads. Exhausting the NAT port range refuses new mappings
-instead of overwriting existing connections.
-NAT entries are stored inline; reverse lookups copy addresses under the read lock
-without allocating or retaining a session reference. Idle mappings expire after
-300 seconds, checked every 30 seconds.
-
-`enable-tcp: false` disables both TCP forwarding and local ICMP replies;
-UDP forwarding remains enabled. When TCP is enabled, ICMP echo replies are
-synthesized locally and do not establish reachability of the requested target.
-System TCP mode creates no smoltcp TCP listener or background task; its ICMP
-responder is initialized only when needed. Reply batches reuse their storage
-and drain currently ready packets without waiting for a full batch.
-
-`tun/tcp.rs` owns TCP listener initialization and connection tasks. Stopping TUN
+`tun/tcp.rs` owns accepted TCP connection tasks. Stopping TUN
 cancels those tasks and both UDP forwarding directions, including their DNS
 queries. TCP relay configuration is shared across connections. At most 256 UDP
 DNS queries are admitted concurrently, bounding retained query tasks and buffers.
@@ -129,8 +112,8 @@ DNS queries are admitted concurrently, bounding retained query tasks and buffers
 
 Deterministic unit tests cover route ownership and rollback, network-switch
 failure and repair, exclusions, IPv6 gateway scopes, notification filtering and
-cancellation, DNS eligibility, queue admission/cancellation, NAT capacity and
-IPv4/IPv6 incremental checksums. Local datagram sockets exercise native batch
+cancellation, DNS eligibility, and queue admission/cancellation. Local datagram
+sockets exercise native batch
 framing, truncation, backpressure, and wrapper error/cancellation behavior.
 UDP dispatcher regressions verify network-change reconnection and association
 generation isolation.

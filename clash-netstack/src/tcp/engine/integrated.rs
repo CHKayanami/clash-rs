@@ -28,6 +28,9 @@ impl TcpDriver {
     /// metadata and writes frames through a device supporting TCP offload.
     pub fn enable_tcp_gso(&mut self) { self.engine.driver.enable_tcp_gso(); }
 
+    /// Enable synchronous borrowed writes with complete checksums.
+    pub fn enable_plain_tcp_output(&mut self) { self.engine.driver.enable_plain_tcp_output(); }
+
     /// Returns non-TCP/ICMP packets to the caller even when TCP input is full.
     /// Congestion drops only the incoming TCP/ICMP packet, before socket state
     /// changes, rather than blocking the shared device reader.
@@ -44,8 +47,9 @@ impl TcpDriver {
     }
 
     /// The transmitter may borrow header/payload only for the duration of the
-    /// call. Headers contain a partial checksum seed and require device checksum
-    /// offload. Return false without sending any bytes to use queued output.
+    /// call. Headers carry a partial checksum in GSO mode and a complete
+    /// checksum with plain output. Return false without sending any bytes to
+    /// use queued output.
     pub fn poll_with_output(&mut self, cx: &mut Context<'_>,
         transmit: &mut dyn FnMut(&[u8], &[u8], Option<u16>) -> bool) -> Poll<io::Result<()>> {
         if self.streams.is_closed() { return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())); }

@@ -82,21 +82,10 @@ impl NetStack {
     /// Configure the actual L3 link MTU, independently of read buffer capacity.
     pub fn new_with_mtu(enable_tcp: bool, enable_icmp: bool, mtu: usize)
         -> io::Result<(Self, Option<TcpListener>, UdpSocket)> {
-        if !(1280..=65535).contains(&mtu) {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid dual-stack MTU"));
-        }
-        // UDP uses a separate bounded channel. UDP is inherently lossy so
-        // drop-on-full (via try_send) is correct; the bound prevents unbounded
-        // memory growth if a remote floods responses faster than the consumer
-        // can drain them.
-        let (udp_packet_sender, udp_packet_receiver) = mpsc::channel::<Packet>(4096);
-
-        let (udp_inbound_app, udp_outbound_stack) =
-            mpsc::channel::<crate::udp::socket::UdpPacket>(4096);
-
-        // this UdpSocket is essentially an Iface for UDP but much simpler as it only
-        // does packets forwarding
-        let udp_socket = UdpSocket::new(udp_outbound_stack, udp_packet_sender.clone());
+        check_mtu(mtu)?;
+        let (udp, inbound, outbound) = udp_channels();
+        let icmp_outbound = (!enable_tcp && enable_icmp).then(|| outbound.clone());
+        let udp_socket = UdpSocket::new(inbound, outbound);
         let (tcp_inbound_app, tcp_packet_receiver, tcp_listener) = if enable_tcp {
             // Bound local TCP output residence independently of ingress capacity.
             let (sender, receiver) = mpsc::channel(512);
@@ -105,11 +94,11 @@ impl NetStack {
         } else { (None, None, None) };
 
         let stack = NetStack {
-            udp_inbound: udp_inbound_app,
+            udp_inbound: udp.inbound,
             tcp_inbound: tcp_inbound_app,
             tcp_outbound: tcp_packet_receiver,
-            udp_outbound: udp_packet_receiver,
-            icmp_outbound: (!enable_tcp && enable_icmp).then_some(udp_packet_sender),
+            udp_outbound: udp.outbound,
+            icmp_outbound,
             enable_icmp, mtu,
         };
 
@@ -121,6 +110,88 @@ impl NetStack {
             StackSplitSink::new(self.udp_inbound, self.tcp_inbound, self.icmp_outbound, self.enable_icmp, self.mtu),
             StackSplitStream::new(self.tcp_outbound, self.udp_outbound),
         )
+    }
+}
+
+/// The device side of a UDP socket. TCP and ICMP are handled separately.
+pub struct UdpDevice {
+    inbound: mpsc::Sender<UdpPacket>,
+    outbound: mpsc::Receiver<Packet>,
+}
+
+impl UdpDevice {
+    pub fn new(mtu: usize) -> io::Result<(Self, UdpSocket)> {
+        check_mtu(mtu)?;
+        let (device, inbound, outbound) = udp_channels();
+        Ok((device, UdpSocket::new(inbound, outbound)))
+    }
+
+    pub fn send_payloads(&self, packets: impl ExactSizeIterator<Item = UdpPacket>) {
+        send_udp_payloads(&self.inbound, packets);
+    }
+
+    pub fn poll_output(&mut self, cx: &mut Context<'_>) -> Poll<Option<Packet>> {
+        let result = self.outbound.poll_recv(cx);
+        if enabled!(Level::TRACE) && let Poll::Ready(Some(packet)) = &result {
+            trace_ip_packet("tun reply packet", packet.data());
+        }
+        result
+    }
+}
+
+fn check_mtu(mtu: usize) -> io::Result<()> {
+    if !(1280..=65535).contains(&mtu) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid dual-stack MTU"));
+    }
+    Ok(())
+}
+
+fn udp_channels() -> (UdpDevice, mpsc::Receiver<UdpPacket>, mpsc::Sender<Packet>) {
+    // Full queues drop datagrams instead of stalling the device owner.
+    let (inbound, socket_rx) = mpsc::channel(4096);
+    let (socket_tx, outbound) = mpsc::channel(4096);
+    (UdpDevice { inbound, outbound }, socket_rx, socket_tx)
+}
+
+fn send_udp_payloads(inbound: &mpsc::Sender<UdpPacket>, packets: impl ExactSizeIterator<Item = UdpPacket>) {
+    let count = packets.len();
+    if count == 0 { return; }
+    let permits = match inbound.try_reserve_many(count) {
+        Err(mpsc::error::TrySendError::Full(())) => {
+            let available = inbound.capacity().min(count);
+            if available == 0 {
+                log::trace!("UDP inbound queue full, dropped {count} packets");
+                return;
+            }
+            inbound.try_reserve_many(available)
+        }
+        result => result,
+    };
+    match permits {
+        Ok(permits) => {
+            let mut sent = 0;
+            for (permit, packet) in permits.zip(packets) {
+                permit.send(packet);
+                sent += 1;
+            }
+            if sent < count { log::trace!("UDP inbound queue full, dropped {} packets", count - sent); }
+        }
+        Err(mpsc::error::TrySendError::Full(())) => {
+            // Another producer may have reserved some slots since the
+            // capacity snapshot. Keep submitting until the first miss.
+            for (index, packet) in packets.enumerate() {
+                if let Err(error) = inbound.try_send(packet) {
+                    match error {
+                        mpsc::error::TrySendError::Full(_) => log::trace!(
+                            "UDP inbound queue full, dropped {} packets", count - index,
+                        ),
+                        mpsc::error::TrySendError::Closed(_) => log::debug!("UDP inbound queue closed"),
+                    }
+                    break;
+                }
+            }
+        }
+        Err(mpsc::error::TrySendError::Closed(())) => log::debug!("UDP inbound queue closed"),
     }
 }
 
@@ -188,45 +259,7 @@ impl StackSplitSink {
         &mut self, packets: impl ExactSizeIterator<Item = UdpPacket>,
     ) -> io::Result<()> {
         self.flush_pending()?;
-        let count = packets.len();
-        if count == 0 { return Ok(()); }
-        let permits = match self.udp_inbound.try_reserve_many(count) {
-            Err(mpsc::error::TrySendError::Full(())) => {
-                let available = self.udp_inbound.capacity().min(count);
-                if available == 0 {
-                    log::trace!("UDP inbound queue full, dropped {count} packets");
-                    return Ok(());
-                }
-                self.udp_inbound.try_reserve_many(available)
-            }
-            result => result,
-        };
-        match permits {
-            Ok(permits) => {
-                let mut sent = 0;
-                for (permit, packet) in permits.zip(packets) {
-                    permit.send(packet);
-                    sent += 1;
-                }
-                if sent < count { log::trace!("UDP inbound queue full, dropped {} packets", count - sent); }
-            }
-            Err(mpsc::error::TrySendError::Full(())) => {
-                // Another producer may have reserved some slots since the
-                // capacity snapshot. Keep submitting until the first miss.
-                for (index, packet) in packets.enumerate() {
-                    if let Err(error) = self.udp_inbound.try_send(packet) {
-                        match error {
-                            mpsc::error::TrySendError::Full(_) => log::trace!(
-                                "UDP inbound queue full, dropped {} packets", count - index,
-                            ),
-                            mpsc::error::TrySendError::Closed(_) => log::debug!("UDP inbound queue closed"),
-                        }
-                        break;
-                    }
-                }
-            }
-            Err(mpsc::error::TrySendError::Closed(())) => log::debug!("UDP inbound queue closed"),
-        }
+        send_udp_payloads(&self.udp_inbound, packets);
         Ok(())
     }
     fn enqueue_packet(&mut self, item: Packet) -> io::Result<()> {

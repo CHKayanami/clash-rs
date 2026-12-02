@@ -168,4 +168,5 @@ impl Growth {
 }
 
 #[cfg(test)]
+#[path = "growth_tests.rs"]
 mod tests;

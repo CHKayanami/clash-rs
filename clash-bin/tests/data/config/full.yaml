@@ -443,11 +443,9 @@ tun:
   enable: false
   # enable-tcp: true                  # Enable TCP processing in TUN (alias: tcp, default: true). Set to false to omit TCP listener and only receive UDP.
 
-  # TCP/IP protocol stack implementation:
-  #   system   — OS kernel native TCP stack (via virtual TCP-NAT loopback) + zero-copy userspace UDP (default, recommended)
-  #   smoltcp  — Pure userspace network stack (alias: gvisor)
-  #   mixed    — Mixed mode (alias for system)
-  stack: system
+  # smoltcp is the default TCP stack. gvisor is an alias.
+  # Legacy system and mixed values use smoltcp and log a warning.
+  stack: smoltcp
 
   # Device identifier:
   #   "utun1989"       — macOS (utun prefix required by OS)

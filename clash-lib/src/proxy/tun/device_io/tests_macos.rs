@@ -36,7 +36,7 @@ async fn ordinary_mode_disables_both_native_sides_and_preserves_framing() {
     send(&peer, &[0x45; 80]);
     let payload = [0x45; 40];
     send(&peer, &payload);
-    let mut packets = Vec::new();
+    let mut packets = VecDeque::new();
     assert_eq!(timeout(Duration::from_secs(1), reader.recv(&device, &mut packets))
         .await.unwrap().unwrap(), 1);
     assert_eq!(&packets[0][..], &payload);
@@ -60,7 +60,7 @@ async fn invalid_frames_do_not_discard_the_valid_suffix_or_poison_the_next_recei
     invalid_family.extend_from_slice(b"invalid");
     sender.send(&invalid_family).unwrap();
     send(&sender, b"after");
-    let mut packets = Vec::new();
+    let mut packets = VecDeque::new();
     assert_eq!(timeout(Duration::from_secs(1), reader.recv(&device, &mut packets))
         .await.unwrap().unwrap(), 2);
     assert_eq!(&packets[0][..], b"before");
@@ -77,7 +77,7 @@ async fn invalid_only_batch_is_not_eof_and_does_not_prevent_cancellation() {
     let (sender, device, mut reader) = pair(8, true);
     send(&sender, b"payload-too-large");
     sender.send(b"bad").unwrap();
-    let mut packets = Vec::new();
+    let mut packets = VecDeque::new();
     assert!(timeout(Duration::from_millis(20), reader.recv(&device, &mut packets))
         .await.is_err());
     assert!(packets.is_empty());
@@ -90,7 +90,7 @@ async fn invalid_only_batch_is_not_eof_and_does_not_prevent_cancellation() {
 #[tokio::test]
 async fn cancelled_receive_does_not_consume_the_next_packet() {
     let (sender, device, mut reader) = pair(1500, true);
-    let mut packets = Vec::new();
+    let mut packets = VecDeque::new();
     assert!(timeout(Duration::from_millis(20), reader.recv(&device, &mut packets))
         .await.is_err());
     send(&sender, b"after-cancel");
@@ -130,12 +130,12 @@ async fn combined_receive_keeps_its_waiter_between_polls() {
 
     let (peer, device, reader) = pair(64, false);
     let writer = Writer::new(&reader, true).unwrap();
-    let mut io = DeviceIo::new(Arc::new(device), reader, writer, false);
+    let mut io = DeviceIo::new(Arc::new(device), reader, writer);
     let sender = tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(20)).await;
         send(&peer, &[0x45; 40]);
     });
-    let mut packets = Vec::new();
+    let mut packets = VecDeque::new();
     let count = timeout(Duration::from_secs(2), poll_fn(|cx| io.poll_receive(cx, &mut packets)))
         .await.unwrap().unwrap();
     assert_eq!(count, 1);
@@ -153,7 +153,7 @@ async fn inline_writer_preserves_order_and_holds_credits_through_completion() {
     for native in [false, true] {
         let (peer, device, reader) = pair(1500, native);
         let writer = Writer::new(&reader, true).unwrap();
-        let mut io = DeviceIo::new(Arc::new(device), reader, writer, false);
+        let mut io = DeviceIo::new(Arc::new(device), reader, writer);
         let budget = Arc::new(Semaphore::new(1));
         let mut packets = vec![Packet::new(&b"\x45first"[..]), Packet::new(&b"\x60second"[..])];
         let mut credits = vec![budget.clone().acquire_owned().await.unwrap()];

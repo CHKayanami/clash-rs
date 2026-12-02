@@ -40,7 +40,3 @@ pub(crate) async fn handle_inbound_datagram(
     dispatcher.dispatch_tun_datagram(sess, datagram, direct).await;
     warn!("TUN UDP dispatcher stopped");
 }
-
-pub(super) fn direct_path(mtu: Option<usize>) -> Arc<DirectPath> {
-    DirectPath::integrated(mtu)
-}

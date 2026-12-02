@@ -405,6 +405,35 @@ fn borrowed_gso_output_preserves_headers_and_queues_only_after_backpressure() {
 }
 
 #[test]
+fn borrowed_plain_output_completes_checksum_and_reuses_it_when_queued() {
+    for writable in [true, false] {
+        let mut device = NetstackDevice::local(8);
+        let mut driver = Driver::new(1500);
+        driver.enable_plain_tcp_output();
+        let mut sockets = SocketTable::new();
+        established_with_data(&mut driver, &mut sockets, 49152, 511);
+        let mut attempted = Vec::new();
+        driver.poll_egress_with(Instant::ZERO, &mut device, &mut sockets, &mut |header, payload, size| {
+            assert_eq!(size, None);
+            assert_eq!(payload.len(), 511);
+            attempted.extend_from_slice(header);
+            attempted.extend_from_slice(payload);
+            writable
+        });
+        let (ip, transport) = parse_ip(&attempted).unwrap();
+        let tcp = TcpPacket::new_checked(transport).unwrap();
+        assert!(tcp.verify_checksum(&ip.src_addr(), &ip.dst_addr()));
+        if writable {
+            assert!(device.pop_output().is_none());
+        } else {
+            let queued = device.pop_output().unwrap();
+            assert_eq!(queued.data(), attempted);
+            assert_eq!(queued.tcp_segmentation(), None);
+        }
+    }
+}
+
+#[test]
 fn full_output_preserves_fifo_and_direct_write_resumes_after_drain() {
     let mut device = NetstackDevice::local(1);
     let mut driver = Driver::new(1500);

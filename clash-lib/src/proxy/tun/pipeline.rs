@@ -47,4 +47,5 @@ fn stage_exit(name: &'static str, result: Result<(), Error>) -> Result<(), Error
 }
 
 #[cfg(test)]
+#[path = "pipeline_tests.rs"]
 mod tests;

@@ -1,6 +1,5 @@
 //! Retain pending device operations without blocking protocol processing.
-use std::{io, mem, pin::Pin, sync::Arc, task::{Context, Poll}};
-use bytes::BytesMut;
+use std::{collections::VecDeque, io, mem, pin::Pin, sync::Arc, task::{Context, Poll}};
 use clash_netstack::Packet;
 use futures::Future;
 use tokio_util::sync::ReusableBoxFuture;
@@ -10,62 +9,54 @@ use tokio::task::unconstrained;
 use tokio::sync::OwnedSemaphorePermit;
 use super::super::device_loop::PacketIo;
 
-type ReceiveCompletion = (Reader, Vec<Packet>, Vec<BytesMut>, io::Result<usize>);
+type ReceiveCompletion = (Reader, VecDeque<Packet>, io::Result<usize>);
 
 pub(crate) struct DeviceIo {
     device: Arc<AsyncDevice>,
     reader: Option<Reader>,
     receiving: Option<ReusableBoxFuture<'static, ReceiveCompletion>>,
-    reading: bool,
     writer: Option<Writer>,
     sending: Option<ReusableBoxFuture<'static, SendCompletion>>,
-    scratch: Vec<BytesMut>,
-    native_tcp: bool,
 }
 
 type SendCompletion = (Writer, Vec<Packet>, Vec<OwnedSemaphorePermit>, io::Result<()>);
 
 impl DeviceIo {
-    pub(in crate::proxy::tun) fn new(device: Arc<AsyncDevice>, reader: Reader, writer: Writer, native_tcp: bool) -> Self {
-        Self { device, reader: Some(reader), receiving: None, reading: false,
-            writer: Some(writer), sending: None, scratch: Vec::new(), native_tcp }
+    pub(in crate::proxy::tun) fn new(device: Arc<AsyncDevice>, reader: Reader, writer: Writer) -> Self {
+        Self { device, reader: Some(reader), receiving: None,
+            writer: Some(writer), sending: None }
     }
 }
 
 impl PacketIo for DeviceIo {
     fn try_send_tcp(&mut self, header: &[u8], payload: &[u8], size: Option<u16>) -> io::Result<bool> {
         #[cfg(target_os = "linux")]
-        if self.native_tcp {
-            return super::linux::try_send_tcp(&self.device, header, payload, size);
+        { super::linux::try_send_tcp(&self.device, header, payload, size) }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (header, payload, size);
+            Ok(false)
         }
-        let _ = (header, payload, size);
-        Ok(false)
     }
 
-    fn poll_receive(&mut self, cx: &mut Context<'_>, packets: &mut Vec<Packet>) -> Poll<io::Result<usize>> {
-        if !self.reading {
-            let mut reader = self.reader.take().expect("device read owner");
+    fn poll_receive(&mut self, cx: &mut Context<'_>, packets: &mut VecDeque<Packet>) -> Poll<io::Result<usize>> {
+        if let Some(mut reader) = self.reader.take() {
             let device = self.device.clone();
             let mut batch = mem::take(packets);
-            let mut scratch = mem::take(&mut self.scratch);
-            let native_tcp = self.native_tcp;
             let receive = async move {
-                let result = reader.recv_frames(&device, &mut batch, &mut scratch, native_tcp).await;
-                (reader, batch, scratch, result)
+                let result = reader.recv(&device, &mut batch).await;
+                (reader, batch, result)
             };
             match &mut self.receiving {
                 Some(pending) => pending.set(receive),
                 None => self.receiving = Some(ReusableBoxFuture::new(receive)),
             }
-            self.reading = true;
         }
         match Pin::new(self.receiving.as_mut().unwrap()).poll(cx) {
             Poll::Pending => Poll::Pending,
-            Poll::Ready((reader, batch, scratch, result)) => {
+            Poll::Ready((reader, batch, result)) => {
                 *packets = batch;
                 self.reader = Some(reader);
-                self.scratch = scratch;
-                self.reading = false;
                 result.into()
             }
         }

@@ -9,9 +9,10 @@ mod linux;
 #[cfg(any(target_os = "linux", test))]
 mod receive_pool;
 pub(super) use combined::DeviceIo;
-use std::io;
+use std::{collections::VecDeque, io};
 #[cfg(target_os = "linux")]
 use std::io::IoSlice;
+#[cfg(not(target_os = "linux"))]
 use bytes::BytesMut;
 #[cfg(test)]
 use bytes::Bytes;
@@ -25,10 +26,6 @@ use tracing::debug;
 use darwin::{Reader as DarwinReader, Writer as DarwinWriter};
 #[cfg(target_os = "macos")]
 mod darwin;
-#[cfg(target_os = "linux")]
-use tun_rs::{GROTable, IDEAL_BATCH_SIZE, VIRTIO_NET_HDR_LEN};
-#[cfg(target_os = "linux")]
-use futures::FutureExt;
 
 pub(super) const DEVICE_BATCH: usize = 32;
 
@@ -72,6 +69,7 @@ pub(super) struct Reader {
     mtu: usize,
     #[cfg(target_os = "macos")]
     darwin: Option<DarwinReader>,
+    #[cfg(not(target_os = "linux"))]
     original: Vec<u8>,
     #[cfg(target_os = "linux")]
     pending_error: Option<io::Error>,
@@ -79,10 +77,6 @@ pub(super) struct Reader {
     pool: receive_pool::Pool,
     #[cfg(target_os = "linux")]
     frame_capacity: usize,
-    #[cfg(target_os = "linux")]
-    buffers: Vec<Vec<u8>>,
-    #[cfg(target_os = "linux")]
-    sizes: Vec<usize>,
 }
 
 impl Reader {
@@ -112,58 +106,21 @@ impl Reader {
 
     #[cfg(target_os = "linux")]
     fn new_native(frame_size: usize, offload: bool) -> Self {
-        let slots = if offload { IDEAL_BATCH_SIZE } else { 1 };
         let frame_capacity = if offload { 65535 + 80 } else { frame_size + 1 };
-        Self { mtu: frame_size, original: if offload { vec![0; 65535 + 80] } else { Vec::new() },
-            pending_error: None, pool: receive_pool::Pool::new(frame_capacity + 64 * 1024), frame_capacity,
-            buffers: (0..slots).map(|_| Vec::new()).collect(), sizes: vec![0; slots] }
+        Self { mtu: frame_size, pending_error: None,
+            pool: receive_pool::Pool::new(frame_capacity + 64 * 1024), frame_capacity }
     }
 
-    pub(super) async fn recv_frames(&mut self, device: &AsyncDevice, packets: &mut Vec<Packet>,
-        scratch: &mut Vec<BytesMut>, native_tcp: bool) -> io::Result<usize> {
-        #[cfg(target_os = "linux")]
-        {
-            let offload = device.tcp_gso() || device.udp_gso();
-            if !offload || native_tcp { return self.recv_native(device, packets, offload).await; }
-        }
-        #[cfg(not(target_os = "linux"))]
-        let _ = native_tcp;
-        let count = self.recv(device, scratch).await?;
-        packets.extend(scratch.drain(..).map(Packet::from));
-        Ok(count)
+    #[cfg(target_os = "linux")]
+    pub(super) async fn recv(&mut self, device: &AsyncDevice, packets: &mut VecDeque<Packet>) -> io::Result<usize> {
+        self.recv_native(device, packets, device.tcp_gso() || device.udp_gso()).await
     }
 
-    pub(super) async fn recv(&mut self, device: &AsyncDevice, packets: &mut Vec<BytesMut>) -> io::Result<usize> {
-        #[cfg(target_os = "linux")]
-        if let Some(error) = self.pending_error.take() { return Err(error); }
-        #[cfg(target_os = "linux")]
-        {
-            let mut bytes = 0;
-            for buffer in &mut self.buffers { buffer.resize(65535, 0); }
-            loop {
-                let receive = device.recv_multiple(&mut self.original, &mut self.buffers, &mut self.sizes, 0);
-                let result = if packets.is_empty() { receive.await }
-                    else { match receive.now_or_never() { Some(result) => result, None => break } };
-                let count = match result {
-                    Ok(count) => count,
-                    Err(error) if !packets.is_empty() && error.kind() == io::ErrorKind::WouldBlock => break,
-                    // Deliver the prefix before reporting a subsequent device error.
-                    Err(error) if !packets.is_empty() => { self.pending_error = Some(error); break; }
-                    Err(error) => return Err(error),
-                };
-                if count == 0 || (count == 1 && self.sizes[0] == 0) { break; }
-                for i in 0..count {
-                    let size = self.sizes[i];
-                    bytes += size;
-                    // Compact owned packets never retain the large receive scratch.
-                    packets.push(BytesMut::from(&self.buffers[i][..size]));
-                }
-                if packets.len() >= DEVICE_BATCH || bytes >= 64 * 1024 { break; }
-            }
-        }
+    #[cfg(not(target_os = "linux"))]
+    pub(super) async fn recv(&mut self, device: &AsyncDevice, packets: &mut VecDeque<Packet>) -> io::Result<usize> {
         #[cfg(target_os = "macos")]
         if let Some(reader) = &mut self.darwin {
-            reader.recv(packets).await?;
+            return reader.recv(packets).await;
         } else {
             loop {
                 let count = device.recv(&mut self.original).await?;
@@ -172,14 +129,14 @@ impl Reader {
                     debug!(size = count, "dropping oversized TUN packet");
                     continue;
                 }
-                packets.push(BytesMut::from(&self.original[..count]));
+                packets.push_back(Packet::from(BytesMut::from(&self.original[..count])));
                 break;
             }
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let count = device.recv(&mut self.original).await?;
-            if count > 0 { packets.push(BytesMut::from(&self.original[..count])); }
+            if count > 0 { packets.push_back(Packet::from(BytesMut::from(&self.original[..count]))); }
         }
         Ok(packets.len())
     }
@@ -190,12 +147,6 @@ pub(super) struct Writer {
     mtu: usize,
     #[cfg(target_os = "macos")]
     darwin: Option<DarwinWriter>,
-    #[cfg(target_os = "linux")]
-    gro: GROTable,
-    #[cfg(target_os = "linux")]
-    native_offload: bool,
-    #[cfg(target_os = "linux")]
-    buffers: Vec<Vec<u8>>,
 }
 
 impl Writer {
@@ -209,67 +160,24 @@ impl Writer {
             darwin: if native_batch {
                 reader.darwin.as_ref().map(DarwinReader::writer).transpose()?
             } else { None },
-            #[cfg(target_os = "linux")]
-            gro: GROTable::default(),
-            #[cfg(target_os = "linux")]
-            native_offload: false,
-            #[cfg(target_os = "linux")]
-            buffers: (0..DEVICE_BATCH).map(|_| Vec::new()).collect(),
         })
     }
-
-    #[cfg(target_os = "linux")]
-    pub(super) fn enable_native_offload(&mut self) { self.native_offload = true; }
 
     pub(super) async fn send<P: Frame>(&mut self, device: &AsyncDevice, packets: &mut [P]) -> io::Result<()> {
         assert!(packets.len() <= DEVICE_BATCH);
         #[cfg(target_os = "linux")]
         {
-            // Split UDP output requires preserving checksum metadata even on
-            // a descriptor exposing UDP offload independently of TCP offload.
-            if (device.tcp_gso() || device.udp_gso())
-                && (self.native_offload || packets.iter().any(|packet| packet.parts().is_some())) {
+            if device.tcp_gso() || device.udp_gso() {
                 return linux::send_native(device, packets, self.mtu).await;
-            }
-            if !device.tcp_gso() { return send_plain(device, packets).await; }
-            let count = prepare_offload(packets, &mut self.buffers);
-            // Each slice is a complete IP packet with explicit virtio headroom.
-            // tun-rs merges compatible flows only when the device supports it;
-            // without offload it writes independent packets. Never retry an
-            // errored batch: its successful prefix may already be on the device.
-            if count > 0 {
-                device.send_multiple(&mut self.gro, &mut self.buffers[..count], VIRTIO_NET_HDR_LEN).await?;
             }
         }
         #[cfg(target_os = "macos")]
         if let Some(writer) = &mut self.darwin {
-            writer.send(packets).await?;
-        } else {
-            // NetworkExtension utun descriptors may use netif mode; do not
-            // accelerate injection into its bounded kernel input queue.
-            send_plain(device, packets).await?;
+            return writer.send(packets).await;
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        send_plain(device, packets).await?;
-        Ok(())
+        // NetworkExtension utun descriptors may use a bounded netif input queue.
+        send_plain(device, packets).await
     }
-}
-
-#[cfg(target_os = "linux")]
-fn prepare_offload<P: Frame>(packets: &[P], buffers: &mut [Vec<u8>]) -> usize {
-    let mut count = 0;
-    for packet in packets {
-        let packet = packet.as_ref();
-        if !valid_packet(packet) { continue; }
-        let buffer = &mut buffers[count];
-        count += 1;
-        buffer.clear();
-        // tun-rs needs spare capacity for coalescing, plus virtio headroom.
-        buffer.reserve(65535 + 2 * VIRTIO_NET_HDR_LEN);
-        buffer.resize(VIRTIO_NET_HDR_LEN, 0);
-        buffer.extend_from_slice(packet);
-    }
-    count
 }
 
 // Validate before entering tun-rs: its platform-specific validation may reject

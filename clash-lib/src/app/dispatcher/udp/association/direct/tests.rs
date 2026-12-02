@@ -28,9 +28,8 @@ fn packet(sess: &Session, payload: &'static [u8]) -> BytesMut {
 
 // The test owner has external I/O endpoints. Production TUN uploads/replies
 // are passed directly to/from Engine and never use these fixture channels.
-fn drive(path: Arc<DirectPath>, replies: mpsc::Sender<Vec<UdpPacket>>)
+fn drive(mut engine: engine::Engine, replies: mpsc::Sender<Vec<UdpPacket>>)
     -> (mpsc::Sender<Upload>, tokio_util::task::AbortOnDropHandle<()>) {
-    let mut engine = path.take_engine().unwrap();
     let (incoming, mut uploads) = mpsc::channel(16);
     let task = tokio::spawn(async move {
         let mut replies = PollSender::new(replies);
@@ -75,8 +74,8 @@ async fn upload(path: &DirectPath, owner: &mpsc::Sender<Upload>, packet: BytesMu
 async fn direct_data_keeps_fullcone_mapping_and_releases_weak_upload_cache() {
     let manager = Manager::new();
     let (target, mut returned) = mpsc::channel(1);
-    let path = DirectPath::integrated(None);
-    let (incoming, _owner) = drive(path.clone(), target);
+    let (path, engine) = DirectPath::integrated(None);
+    let (incoming, _owner) = drive(engine, target);
     let (fallback, mut fallback_rx) = replies::channel(64);
     let (events, _closed) = mpsc::unbounded_channel();
     let pool = UdpAssociationPool::new(AssociationConfig { replies: fallback.into(), direct: Some(path.clone()),
@@ -140,8 +139,8 @@ async fn fake_ip_upload_and_reply_use_the_established_projection() {
     let fake = SocketAddr::new("198.18.0.5".parse().unwrap(), 443);
     let manager = Manager::new();
     let (target, mut returned) = mpsc::channel(1);
-    let path = DirectPath::integrated(None);
-    let (incoming, _owner) = drive(path.clone(), target);
+    let (path, engine) = DirectPath::integrated(None);
+    let (incoming, _owner) = drive(engine, target);
     let (fallback, _fallback_rx) = replies::channel(64);
     let (events, _closed) = mpsc::unbounded_channel();
     let allow_quic = Arc::new(AtomicBool::new(true));
@@ -180,8 +179,8 @@ async fn fake_ip_upload_and_reply_use_the_established_projection() {
 async fn segmented_upload_preserves_boundaries_and_counts_partial_progress_once() {
     let manager = Manager::new();
     let (returned, _returned) = mpsc::channel(1);
-    let path = DirectPath::integrated(None);
-    let (incoming, _owner) = drive(path.clone(), returned);
+    let (path, engine) = DirectPath::integrated(None);
+    let (incoming, _owner) = drive(engine, returned);
     let (fallback, _fallback) = replies::channel(64);
     let (events, _events) = mpsc::unbounded_channel();
     let pool = UdpAssociationPool::new(AssociationConfig { replies: fallback.into(), direct: Some(path.clone()),
@@ -216,8 +215,8 @@ async fn segmented_upload_preserves_boundaries_and_counts_partial_progress_once(
 async fn interleaved_upload_batch_preserves_peer_order_and_flow_totals() {
     let manager = Manager::new();
     let (returned, _returned) = mpsc::channel(1);
-    let path = DirectPath::integrated(None);
-    let (incoming, _owner) = drive(path.clone(), returned);
+    let (path, engine) = DirectPath::integrated(None);
+    let (incoming, _owner) = drive(engine, returned);
     let (fallback, _fallback) = replies::channel(64);
     let (events, _events) = mpsc::unbounded_channel();
     let pool = UdpAssociationPool::new(AssociationConfig { replies: fallback.into(), direct: Some(path.clone()),
@@ -257,8 +256,8 @@ async fn interleaved_upload_batch_preserves_peer_order_and_flow_totals() {
 async fn warm_owner_cache_observes_policy_and_close_without_holding_a_flow_lease() {
     let manager = Manager::new();
     let (returned, _returned) = mpsc::channel(1);
-    let path = DirectPath::integrated(None);
-    let (_incoming, _owner) = drive(path.clone(), returned);
+    let (path, engine) = DirectPath::integrated(None);
+    let (_incoming, _owner) = drive(engine, returned);
     let (fallback, _fallback) = replies::channel(64);
     let (events, _events) = mpsc::unbounded_channel();
     let allow_quic = Arc::new(AtomicBool::new(true));
@@ -290,8 +289,8 @@ async fn warm_owner_cache_observes_policy_and_close_without_holding_a_flow_lease
 async fn interleaved_clients_keep_each_sessions_order_and_completion_owner() {
     let manager = Manager::new();
     let (returned, _returned) = mpsc::channel(1);
-    let path = DirectPath::integrated(None);
-    let (incoming, _owner) = drive(path.clone(), returned);
+    let (path, engine) = DirectPath::integrated(None);
+    let (incoming, _owner) = drive(engine, returned);
     let (fallback, _fallback) = replies::channel(64);
     let (events, _closed) = mpsc::unbounded_channel();
     let pool = UdpAssociationPool::new(AssociationConfig { replies: fallback.into(), direct: Some(path.clone()),
@@ -331,9 +330,9 @@ async fn interleaved_clients_keep_each_sessions_order_and_completion_owner() {
 #[serial_test::serial(tun_network_changes)]
 async fn unpublished_slot_falls_back_without_evicting_the_route() {
     let manager = Manager::new();
-    let path = DirectPath::integrated(None);
+    let (path, engine) = DirectPath::integrated(None);
     let (target, _returned) = mpsc::channel(1);
-    let (incoming, _owner) = drive(path.clone(), target);
+    let (incoming, _owner) = drive(engine, target);
     let (fallback, _fallback_rx) = replies::channel(16);
     let (events, _closed) = mpsc::unbounded_channel();
     let pool = UdpAssociationPool::new(AssociationConfig { replies: fallback.into(), direct: Some(path.clone()),
@@ -380,9 +379,9 @@ async fn unpublished_slot_falls_back_without_evicting_the_route() {
 #[serial_test::serial(tun_network_changes)]
 async fn unrelated_flow_churn_keeps_warm_cache_entry_and_replaces_same_tuple() {
     let manager = Manager::new();
-    let path = DirectPath::integrated(None);
+    let (path, engine) = DirectPath::integrated(None);
     let (target, _returned) = mpsc::channel(1);
-    let (incoming, _owner) = drive(path.clone(), target);
+    let (incoming, _owner) = drive(engine, target);
     let (fallback, _fallback_rx) = replies::channel(16);
     let (events, _closed) = mpsc::unbounded_channel();
     let pool = UdpAssociationPool::new(AssociationConfig { replies: fallback.into(), direct: Some(path.clone()),
@@ -441,9 +440,9 @@ async fn unrelated_flow_churn_keeps_warm_cache_entry_and_replaces_same_tuple() {
 #[serial_test::serial(tun_network_changes)]
 async fn invalidation_overflow_falls_back_to_clearing_cache() {
     let manager = Manager::new();
-    let path = DirectPath::integrated(None);
+    let (path, engine) = DirectPath::integrated(None);
     let (target, _returned) = mpsc::channel(1);
-    let (_incoming, _owner) = drive(path.clone(), target);
+    let (_incoming, _owner) = drive(engine, target);
     let (fallback, _fallback_rx) = replies::channel(16);
     let (events, _closed) = mpsc::unbounded_channel();
     let pool = UdpAssociationPool::new(AssociationConfig { replies: fallback.into(), direct: Some(path.clone()),

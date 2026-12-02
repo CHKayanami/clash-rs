@@ -31,4 +31,5 @@ fn append(packets: &mut VecDeque<Packet>, packet: UdpPacket, size: Option<u16>, 
     }
 }
 #[cfg(test)]
+#[path = "direct_tests.rs"]
 mod tests;

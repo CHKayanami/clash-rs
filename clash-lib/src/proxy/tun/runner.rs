@@ -7,12 +7,12 @@ use tracing::{error, info, warn};
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use tracing::debug;
 use tun_rs::AsyncDevice;
-use clash_netstack::{NetStack, TcpDriver};
+use clash_netstack::{TcpDriver, UdpDevice};
 
 use crate::{
     Error,
     app::{
-        dispatcher::Dispatcher,
+        dispatcher::{Dispatcher, udp::association::direct::DirectPath},
         dns::ThreadSafeDNSResolver,
     },
     config::{config::TunConfig, internal::tun::{TunDevice, parse_device_id}},
@@ -31,12 +31,13 @@ use crate::app::remote_content_manager::providers::rule_provider::ThreadSafeRule
 use super::{
     device_io::{self, DeviceIo},
     device_loop::{DeviceLoop, Protocols},
-    packet_queue,
     pipeline::PacketPipeline,
-    packet::PacketDispatcher,
+    packet::UdpIngress,
     stream::TcpContext,
-    tcp::TcpListeners,
+    tcp,
 };
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use super::packet_queue;
 #[cfg(not(any(target_os = "macos", target_os = "android")))]
 use super::routes;
 #[cfg(not(any(target_os = "macos", target_os = "android")))]
@@ -291,6 +292,12 @@ impl AsyncService for TunRunner {
             return Ok(());
         }
 
+        if let Some(stack) = self.cfg.stack.as_deref()
+            && !["smoltcp", "gvisor"].iter().any(|name| stack.eq_ignore_ascii_case(name))
+        {
+            warn!(stack, "unsupported tun.stack value; using smoltcp");
+        }
+
         let cfg = self.cfg.clone();
         let so_mark = self.cfg.so_mark;
         let dispatcher = self.dispatcher.clone();
@@ -320,8 +327,7 @@ impl AsyncService for TunRunner {
                 }
             })?;
 
-        // Bind all fallible TCP listeners before publishing platform routes/DNS
-        // or spawning the packet pipeline. Failure releases both listeners.
+        // Roll back routes if protocol or device initialization fails.
         let rollback_routes = || {
             #[cfg(not(any(target_os = "macos", target_os = "android")))]
             if manage_network {
@@ -330,7 +336,6 @@ impl AsyncService for TunRunner {
                 }
             }
         };
-        let listeners = TcpListeners::bind(&cfg).await.inspect_err(|_| rollback_routes())?;
         #[cfg(target_os = "linux")]
         let redirect_listener = redirect_tcp::bind(&cfg)
             .inspect_err(|_| rollback_routes())?;
@@ -340,27 +345,27 @@ impl AsyncService for TunRunner {
         #[cfg(not(target_os = "android"))]
         let frame_size = usize::from(tun.mtu().inspect_err(|_| rollback_routes())?);
 
-        let (tcp_driver, tcp_listener) = if cfg.enable_tcp && !listeners.system {
+        let (tcp_driver, tcp_listener) = if cfg.enable_tcp {
             let (driver, listener) = TcpDriver::new(frame_size, 32)
                 .inspect_err(|_| rollback_routes())?;
             #[cfg(target_os = "linux")]
             let driver = {
                 let mut driver = driver;
                 if tun.tcp_gso() { driver.enable_tcp_gso(); }
+                else { driver.enable_plain_tcp_output(); }
                 driver
             };
             (Some(driver), Some(listener))
         } else { (None, None) };
-        let (stack, _, udp_socket) = NetStack::new_with_mtu(false, cfg.enable_tcp, frame_size)
+        let (udp_device, udp_socket) = UdpDevice::new(frame_size)
             .inspect_err(|_| rollback_routes())?;
 
         #[cfg(target_os = "linux")]
         let udp_socket = {
             let mut socket = udp_socket;
-            if !listeners.system && tun.udp_gso() {
+            if tun.udp_gso() {
                 socket.enable_output_offload();
-            } else if !listeners.system || (!tun.tcp_gso() && !tun.udp_gso()) {
-                // Split replies would steer a system TCP batch away from tun-rs GRO.
+            } else {
                 socket.enable_output_vectored();
             }
             socket
@@ -378,12 +383,6 @@ impl AsyncService for TunRunner {
         let (device_reader, device_writer) = device_io::split(
             &tun, frame_size, manage_network,
         ).inspect_err(|_| rollback_routes())?;
-        #[cfg(target_os = "linux")]
-        let device_writer = {
-            let mut writer = device_writer;
-            if !listeners.system && tun.tcp_gso() { writer.enable_native_offload(); }
-            writer
-        };
         #[cfg(target_os = "linux")]
         let address_sets = self.address_sets.clone();
         #[cfg(target_os = "linux")]
@@ -404,7 +403,6 @@ impl AsyncService for TunRunner {
             ))).inspect_err(|_| rollback_routes())?
                 .inspect_err(|_| rollback_routes())?
         } else { None };
-        let (stack_sink, stack_stream) = stack.split();
 
         #[cfg(not(any(target_os = "macos", target_os = "android")))]
         let auto_detect_cancel = cancellation_token.clone();
@@ -451,42 +449,32 @@ impl AsyncService for TunRunner {
                     address_sets.run(cfg, guard, address_set_updates).await
                 });
             }
-            #[cfg(any(target_os = "linux", target_os = "android", test))]
-            let (_tun_tx, tun_rx) = packet_queue::channel();
-            #[cfg(not(any(target_os = "linux", target_os = "android", test)))]
-            let tun_rx = packet_queue::closed();
             #[cfg(target_os = "linux")]
-            let udp_mtu = (!listeners.system && tun.udp_gso()).then_some(frame_size);
+            let udp_mtu = tun.udp_gso().then_some(frame_size);
             #[cfg(not(target_os = "linux"))]
             let udp_mtu = None;
-            let udp_direct = super::datagram::direct_path(udp_mtu);
+            let (udp_direct, udp_engine) = DirectPath::integrated(udp_mtu);
             #[cfg(any(target_os = "android", target_os = "linux"))]
-            let direct_icmp = if cfg.enable_tcp {
-                let (client, relay) = icmp::channel(frame_size, _tun_tx.clone(), so_mark);
+            let (direct_icmp, tun_rx) = if cfg.enable_tcp {
+                let (replies, tun_rx) = packet_queue::channel();
+                let (client, relay) = icmp::channel(frame_size, replies, so_mark);
                 pipeline.spawn("icmp", async move {
                     relay.run().await?;
                     Err(Error::Operation("TUN ICMP relay stopped unexpectedly".into()))
                 });
-                Some(client)
-            } else { None };
+                (Some(client), Some(tun_rx))
+            } else { (None, None) };
+            #[cfg(not(any(target_os = "android", target_os = "linux")))]
+            let tun_rx = None;
             #[cfg(any(target_os = "android", target_os = "linux"))]
             let icmp_resolver = resolver.clone();
             #[cfg(any(target_os = "android", target_os = "linux"))]
             let icmp_gateway = (cfg.gateway, cfg.gateway_v6);
 
-            let use_system_stack = listeners.system;
-            let v4_nat_info = listeners.ipv4.as_ref().map(|bound| bound.nat);
-            let v6_nat_info = listeners.ipv6.as_ref().map(|bound| bound.nat);
-            info!("TUN stack initialized (system TCP: {})", use_system_stack);
-
-            let system_nat = Arc::new(super::system_stack::SystemTcpNat::new());
+            info!("TUN stack initialized");
 
             // tun -> stack -> dispatcher
-            let enable_tcp = cfg.enable_tcp;
-            let packets = PacketDispatcher {
-                enable_tcp, system_tcp: use_system_stack, ipv4: v4_nat_info, ipv6: v6_nat_info,
-                nat: system_nat.clone(), direct: udp_direct.clone(), uploads: Default::default(),
-            };
+            let packets = UdpIngress::new(udp_direct.clone());
             let intercept = move |packet: &[u8]| {
                 #[cfg(any(target_os = "android", target_os = "linux"))]
                 if let Some(icmp) = &direct_icmp
@@ -499,15 +487,11 @@ impl AsyncService for TunRunner {
                 false
             };
             let device_tun = tun.clone();
-            #[cfg(target_os = "linux")]
-            let native_tcp = !use_system_stack && device_tun.tcp_gso();
-            #[cfg(not(target_os = "linux"))]
-            let native_tcp = false;
             pipeline.spawn("device", async move {
                 let device = DeviceLoop::new(
-                    DeviceIo::new(device_tun, device_reader, device_writer, native_tcp),
-                    Protocols { tcp: tcp_driver, sink: stack_sink, stream: stack_stream },
-                    packets, tun_rx, intercept,
+                    DeviceIo::new(device_tun, device_reader, device_writer),
+                    Protocols { tcp: tcp_driver, udp: udp_device },
+                    packets, udp_engine, tun_rx, intercept,
                 );
                 device.run().await
             });
@@ -525,9 +509,9 @@ impl AsyncService for TunRunner {
                     redirect_tcp::run(listener, context).await
                 });
             }
-            pipeline.spawn("tcp", async move {
-                listeners.run(tcp_listener, system_nat.clone(), tcp_context, enable_tcp).await
-            });
+            if let Some(listener) = tcp_listener {
+                pipeline.spawn("tcp", tcp::run(listener, tcp_context));
+            }
             let udp_timeout = cfg.udp_timeout;
             pipeline.spawn("udp", async move {
                 handle_inbound_datagram(

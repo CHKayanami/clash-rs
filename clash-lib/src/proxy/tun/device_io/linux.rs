@@ -1,10 +1,11 @@
 //! Native offload frames cross the protocol owner without splitting TCP.
-use std::{future::Future, io, os::fd::AsRawFd};
+use std::{collections::VecDeque, future::Future, io, os::fd::AsRawFd};
 use clash_netstack::Packet;
 use bytes::Bytes;
 use tracing::warn;
 use tun_rs::{AsyncDevice, VIRTIO_NET_HDR_LEN};
 use super::{Reader, DEVICE_BATCH, frame::Frame, offload};
+use offload::{HEADER_LEN, borrowed::{self, Framing}, receive::{self, Metadata}};
 
 const _: () = assert!(VIRTIO_NET_HDR_LEN == offload::HEADER_LEN);
 
@@ -22,7 +23,7 @@ impl NativeReceive for AsyncDevice {
 }
 
 impl Reader {
-    pub(super) async fn recv_native<D: NativeReceive>(&mut self, device: &D, packets: &mut Vec<Packet>, offload: bool) -> io::Result<usize> {
+    pub(super) async fn recv_native<D: NativeReceive>(&mut self, device: &D, packets: &mut VecDeque<Packet>, offload: bool) -> io::Result<usize> {
         if let Some(error) = self.pending_error.take() { return Err(error); }
         loop {
             // One allocation/owner per burst, with room for a final maximum
@@ -30,7 +31,8 @@ impl Reader {
             // every packet slice has been sent, compacted or dropped.
             let mut buffer = self.pool.acquire();
             buffer.reset();
-            let mut ranges = [(0usize, 0usize); DEVICE_BATCH];
+            let mut ranges = [(0usize, 0usize, Metadata::Plain); DEVICE_BATCH];
+            let header_len = if offload { HEADER_LEN } else { 0 };
             let (mut count, mut bytes) = (0, 0);
             let mut eof = false;
             for _ in 0..DEVICE_BATCH {
@@ -47,26 +49,29 @@ impl Reader {
                     Err(error) if count > 0 => { self.pending_error = Some(error); break; },
                     Err(error) => return Err(error),
                 };
-                if offload && let Err(error) = offload::receive::prepare_shared(&mut buffer.as_mut()[bytes..bytes + length]) {
-                    warn!("dropping invalid TUN frame: {error}"); continue;
-                }
-                ranges[count] = (bytes, length); count += 1; bytes += length;
+                let metadata = if offload {
+                    match receive::prepare(&mut buffer.as_mut()[bytes..bytes + length]) {
+                        Ok(metadata) => metadata,
+                        Err(error) => { warn!("dropping invalid TUN frame: {error}"); continue; },
+                    }
+                } else { Metadata::Plain };
+                ranges[count] = (bytes + header_len, bytes + length, metadata);
+                count += 1;
+                bytes += length;
                 if bytes >= 64 * 1024 { break; }
             }
-            if count == 0 && eof { return Ok(0); }
+            if count == 0 {
+                if eof { return Ok(0); }
+                tokio::task::consume_budget().await;
+                continue;
+            }
             let capacity = buffer.as_ref().len();
             buffer.truncate(bytes);
             let storage = Bytes::from_owner(buffer);
-            for &(offset, length) in &ranges[..count] {
-                let frame = storage.slice(offset..offset + length);
-                if offload {
-                    if let Err(error) = offload::receive::decode_shared(frame, capacity, packets) {
-                        warn!("dropping invalid TUN frame: {error}");
-                    }
-                } else { packets.push(Packet::new(frame).with_backing_capacity(capacity)); }
+            for &(start, end, metadata) in &ranges[..count] {
+                packets.push_back(metadata.packet(storage.slice(start..end), capacity));
             }
-            if !packets.is_empty() { return Ok(packets.len()); }
-            tokio::task::consume_budget().await;
+            return Ok(count);
         }
     }
 }
@@ -107,6 +112,8 @@ pub(super) async fn send_native<P: Frame>(device: &AsyncDevice, packets: &mut [P
 /// Borrow socket storage for one atomic nonblocking TUN write. EAGAIN leaves
 /// ownership with the caller, which can encode a queued packet instead.
 pub(super) fn try_send_tcp(device: &AsyncDevice, header: &[u8], payload: &[u8], size: Option<u16>) -> io::Result<bool> {
-    use std::os::fd::AsRawFd;
-    offload::borrowed::send(device.as_raw_fd(), header, payload, size)
+    let framing = if device.tcp_gso() { Framing::Offload(size) }
+        else if device.udp_gso() { Framing::Virtio }
+        else { Framing::Plain };
+    borrowed::send(device.as_raw_fd(), header, payload, framing)
 }
