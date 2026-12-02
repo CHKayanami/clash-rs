@@ -35,8 +35,7 @@ pub struct ParseTransportCtx {
     pub udph: UdpHdr,         // struct udphdr
     pub ihl: u8,              // IP header length in 4-byte units
     pub l4proto: u8,          // Actual L4 protocol
-    pub listener_l4proto: u8, // Listener protocol
-    pub pad: u8,              // Alignment padding
+    pub _pad: [u8; 2],       // Preserve the per-CPU map value layout.
 }
 
 #[cfg(all(feature = "user", target_os = "linux"))]

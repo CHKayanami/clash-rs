@@ -1,10 +1,10 @@
 //! Client return routing uses the same bucket protocol as its collector.
 use core::ptr::{addr_of, addr_of_mut, read_volatile};
 use aya_ebpf_bindings::{bindings::BPF_NOEXIST, helpers::bpf_ktime_get_ns};
-use clash_ebpf_bpf::policy::{udp_reply_expired, udp_reply_refresh_due, udp_reply_route};
+use clash_ebpf_bpf::policy::{udp_reply_expired, udp_reply_refresh_due};
 use clash_ebpf_common::{DaeEventType, RedirectEntry, RedirectTuple, TrackingGcRequest,
     UdpReplyEntry, UdpReplyKey, tracking::gate::{load_u64, store_u64, try_lock}};
-use crate::{gate, maps::UDP_REPLY_TRACK, send_dae_event};
+use crate::{gate, maps::UDP_REPLY_TRACK, send_dae_event, tracking::route_words_match};
 
 #[inline(always)]
 unsafe fn refresh(ptr: *mut UdpReplyEntry, observed: u64, now: u64) {
@@ -26,7 +26,7 @@ pub fn publish(tuple: &RedirectTuple, route: &RedirectEntry, now: u64) -> bool {
     let refresh_only = if let Some(ptr) = UDP_REPLY_TRACK.get_ptr_mut(&key) {
         let activity = unsafe { load_u64(addr_of!((*ptr).last_seen_ns)) };
         if !udp_reply_expired(activity, now)
-            && unsafe { read_volatile(addr_of!((*ptr).route)) } == *route
+            && unsafe { route_words_match(addr_of!((*ptr).route), route) }
         {
             if !udp_reply_refresh_due(activity, now) {
                 return true;
@@ -48,7 +48,7 @@ pub fn publish(tuple: &RedirectTuple, route: &RedirectEntry, now: u64) -> bool {
     if let Some(ptr) = ptr {
         let old_ts = unsafe { load_u64(addr_of!((*ptr).last_seen_ns)) };
         if !udp_reply_expired(old_ts, now) {
-            if unsafe { read_volatile(addr_of!((*ptr).route)) } != *route {
+            if !unsafe { route_words_match(addr_of!((*ptr).route), route) } {
                 return false;
             }
             unsafe {
@@ -88,16 +88,24 @@ pub fn lookup_into(key: &UdpReplyKey, now: u64, out: &mut RedirectEntry) -> i32 
     let Some(ptr) = UDP_REPLY_TRACK.get_ptr_mut(key) else { return 0; };
     let activity = unsafe { load_u64(addr_of!((*ptr).last_seen_ns)) };
     if udp_reply_expired(activity, now) { return 0; }
-    let route = unsafe { read_volatile(addr_of!((*ptr).route)) };
-    if !udp_reply_refresh_due(activity, now) { *out = route; return 1; }
-    let Some(epoch) = gate::word(gate::reply_bucket(key)) else { return -1; };
-    let Some(_guard) = try_lock(epoch) else { *out = route; return 1; };
-    let Some(ptr) = UDP_REPLY_TRACK.get_ptr_mut(key) else { return 0; };
-    let state = unsafe { read_volatile(ptr) };
-    let now = unsafe { bpf_ktime_get_ns() };
-    let Some(route) = udp_reply_route(&state, now) else { return 0; };
-    unsafe { refresh(ptr, state.last_seen_ns, now); }
-    *out = route;
+    let ptr = if udp_reply_refresh_due(activity, now) {
+        let Some(epoch) = gate::word(gate::reply_bucket(key)) else { return -1; };
+        if let Some(_guard) = try_lock(epoch) {
+            let Some(current) = UDP_REPLY_TRACK.get_ptr_mut(key) else { return 0; };
+            let activity = unsafe { load_u64(addr_of!((*current).last_seen_ns)) };
+            // Recheck expiry against the current entry after taking the gate.
+            let now = unsafe { bpf_ktime_get_ns() };
+            if udp_reply_expired(activity, now) { return 0; }
+            unsafe { refresh(current, activity, now); }
+            current
+        } else {
+            ptr
+        }
+    } else {
+        ptr
+    };
+    // The selected route is immutable for the lifetime of this invocation.
+    *out = unsafe { read_volatile(addr_of!((*ptr).route)) };
     1
 }
 

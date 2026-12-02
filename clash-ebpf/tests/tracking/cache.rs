@@ -131,8 +131,14 @@ fn ipv4_options_reuse_the_same_cached_tuple_and_reply_binding() {
 #[test]
 #[ignore = "requires freshly built BPF bytecode and root; attaches no hooks"]
 fn arp_icmp_and_special_destinations_do_not_allocate_tracking_state() {
+    use aya::{maps::{PerCpuArray, PerCpuValues}, util::nr_cpus};
     let mut bpf = load();
-    for kind in ["arp", "icmp", "icmp6", "link_local", "multicast"] {
+    let marker = [0xabcddcba12344321u64; 7];
+    let values = PerCpuValues::try_from(vec![marker; nr_cpus().unwrap().get() as usize]).unwrap();
+    PerCpuArray::<_, [u64; 7]>::try_from(bpf.map_mut("PARSED_PKT_MAP").unwrap())
+        .unwrap().set(0, values, 0).unwrap();
+    for kind in ["arp", "icmp", "icmp6", "igmp_with_router_alert", "first_fragment", "later_fragment",
+        "multicast", "link_local", "link_local_with_options"] {
         let mut data = packet(10).to_vec();
         match kind {
             "arp" => data[12..14].copy_from_slice(&0x0806u16.to_be_bytes()),
@@ -141,11 +147,31 @@ fn arp_icmp_and_special_destinations_do_not_allocate_tracking_state() {
                 data.resize(70, 0); data[12..14].copy_from_slice(&0x86ddu16.to_be_bytes());
                 data[14] = 0x60; data[20] = 58;
             }
-            "link_local" => data[30..34].copy_from_slice(&[169, 254, 1, 2]),
+            "igmp_with_router_alert" => {
+                data.splice(34..34, [0x94, 4, 0, 0]);
+                data[14] = 0x46;
+                data[16..18].copy_from_slice(&32u16.to_be_bytes());
+                data[23] = 2;
+            }
+            "first_fragment" => data[20..22].copy_from_slice(&0x2000u16.to_be_bytes()),
+            "later_fragment" => data[20..22].copy_from_slice(&1u16.to_be_bytes()),
+            "link_local" | "link_local_with_options" => {
+                data[30..34].copy_from_slice(&[169, 254, 1, 2]);
+                if kind == "link_local_with_options" {
+                    data.splice(34..34, [1, 1, 1, 1]);
+                    data[14] = 0x46;
+                    data[16..18].copy_from_slice(&32u16.to_be_bytes());
+                }
+            }
             "multicast" => data[..6].fill(0xff),
             _ => unreachable!(),
         }
         assert_eq!(run(&mut bpf, &data), 0, "pass {kind}");
+        if kind != "link_local_with_options" {
+            let scratch = PerCpuArray::<_, [u64; 7]>::try_from(bpf.map("PARSED_PKT_MAP").unwrap())
+                .unwrap().get(&0, 0).unwrap();
+            assert!(scratch.iter().all(|value| *value == marker), "{kind} bypasses the full parser");
+        }
     }
     assert_eq!(HashMap::<_, RedirectTuple, FlowTrackEntry>::try_from(bpf.map("FLOW_TRACK").unwrap()).unwrap().keys().count(), 0);
 }
@@ -153,6 +179,9 @@ fn arp_icmp_and_special_destinations_do_not_allocate_tracking_state() {
 #[test]
 #[ignore = "requires freshly built BPF bytecode and root; attaches no hooks"]
 fn ipv6_extension_fallback_preserves_cached_rules_and_udp_reply_routes() {
+    use aya::maps::RingBuf;
+    use clash_ebpf_common::{DaeEvent, DaeEventType};
+
     let mut bpf = load();
     let mut data = vec![0u8; 62];
     data[..12].copy_from_slice(&packet(10)[..12]);
@@ -171,7 +200,17 @@ fn ipv6_extension_fallback_preserves_cached_rules_and_udp_reply_routes() {
     assert_eq!(run(&mut bpf, &data), 0, "extension fallback honors the existing direct decision");
     assert_eq!(state(&bpf).1 >> 32, first >> 32);
     HashMap::<_, RedirectTuple, FlowTrackEntry>::try_from(bpf.map_mut("FLOW_TRACK").unwrap()).unwrap().remove(&tuple).unwrap();
+    params(&mut bpf, DaeParam { log_events: 1, ..DaeParam::default() });
+    let mut events = RingBuf::try_from(bpf.take_map("EVENT_RINGBUF").unwrap()).unwrap();
     assert_eq!(run(&mut bpf, &data), 7, "new connection evaluates current rules through the fallback");
+    {
+        let event = events.next().expect("redirect event includes the IPv6 endpoints");
+        let sip = std::mem::offset_of!(DaeEvent, sip);
+        let dip = std::mem::offset_of!(DaeEvent, dip);
+        assert_eq!(u32::from_ne_bytes(event[8..12].try_into().unwrap()), DaeEventType::Redirected as u32);
+        assert_eq!(&event[sip..sip + 16], &data[22..38]);
+        assert_eq!(&event[dip..dip + 16], &data[38..54]);
+    }
     let mut reply = data.clone();
     reply[22..38].copy_from_slice(&data[38..54]); reply[38..54].copy_from_slice(&data[22..38]);
     reply[62..64].copy_from_slice(&7777u16.to_be_bytes()); reply[64..66].copy_from_slice(&40000u16.to_be_bytes());
@@ -214,6 +253,12 @@ fn stable_forward_and_tcp_reply_reads_leave_decision_scratch_untouched() {
     reply[34..36].copy_from_slice(&8443u16.to_be_bytes()); reply[36..38].copy_from_slice(&40001u16.to_be_bytes());
     let program: &mut SchedClassifier = bpf.program_mut("dae0_ingress_l2").unwrap().try_into().unwrap();
     assert_eq!(program.test_run(TestRunOptions { data_in: Some(&reply), ..TestRunOptions::new() }).unwrap().return_value, 7);
+    let mut options = reply.to_vec();
+    options.splice(34..34, [1, 1, 1, 1]);
+    options[14] = 0x46;
+    options[16..18].copy_from_slice(&44u16.to_be_bytes());
+    assert_eq!(program.test_run(TestRunOptions { data_in: Some(&options), ..TestRunOptions::new() })
+        .unwrap().return_value, 7, "TCP reply with options uses the same reverse key");
     let scratch = PerCpuArray::<_, [u64; 10]>::try_from(bpf.map("FLOW_SCRATCH").unwrap()).unwrap().get(&0, 0).unwrap();
     assert!(scratch.iter().all(|value| *value == marker));
 }

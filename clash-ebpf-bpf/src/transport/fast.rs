@@ -1,17 +1,15 @@
-//! Common linear headers only; options, extensions and non-linear headers
-//! return to the full parser. Packet references never survive a modifying helper.
-use core::{mem::size_of, ptr::{addr_of_mut, copy_nonoverlapping, write_bytes}};
+//! Parse common linear headers and pass traffic that cannot be proxied.
+//! Complex headers that may carry TCP or UDP go to the full parser.
 use aya_ebpf::programs::TcContext;
-use clash_ebpf_common::{In6Addr, RedirectTuple};
+use clash_ebpf_common::{RedirectTuple, UdpReplyKey};
 use crate::maps::PARSED_PKT_MAP;
-use super::ParsedPacket;
-use super::{ETH_HLEN, ETH_P_IP, ETH_P_IPV6, IPPROTO_TCP, IPPROTO_UDP};
+use super::{ETH_HLEN, ETH_P_IP, ETH_P_IPV6, IPPROTO_TCP, IPPROTO_UDP, TCP_FLAGS_OFFSET,
+    is_extension_header};
 
 #[derive(Default)]
 pub struct Packet {
     pub tuple: RedirectTuple,
-    pub smac: [u8; 6],
-    pub dmac: [u8; 6],
+    /// Zero for UDP.
     pub flags: u8,
 }
 
@@ -24,138 +22,178 @@ fn bytes<const N: usize>(ctx: &TcContext, offset: usize) -> Option<&[u8; N]> {
     Some(unsafe { &*((data + offset) as *const [u8; N]) })
 }
 
-#[inline(always)]
-pub fn parse_ip(ctx: &TcContext, link: usize, tuple: &mut RedirectTuple) -> Option<usize> {
-    parse_ip_fields(ctx, link, tuple, false)
-}
-
-/// UDP replies only need the client destination. The constant reply mode is
-/// inlined so the unused remote address is never materialized on that path.
-#[inline(always)]
-pub fn parse_reply_ip(ctx: &TcContext, link: usize, tuple: &mut RedirectTuple) -> Option<usize> {
-    parse_ip_fields(ctx, link, tuple, true)
+pub enum ForwardParseError {
+    Pass,
+    Fallback,
 }
 
 #[inline(always)]
-fn parse_ip_fields(ctx: &TcContext, link: usize, tuple: &mut RedirectTuple, reply: bool) -> Option<usize> {
-    let protocol = if link == ETH_HLEN as usize {
-        let eth = bytes::<14>(ctx, 0)?;
+fn ipv4_has_fragment(ip: &[u8; 20]) -> bool {
+    u16::from_be_bytes([ip[6], ip[7]]) & 0x3fff != 0
+}
+
+#[inline(always)]
+fn ipv4_mapped(ip: &[u8]) -> [u8; 16] {
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, ip[0], ip[1], ip[2], ip[3]]
+}
+
+#[inline(always)]
+pub fn parse_forward<const LINK: usize>(
+    ctx: &TcContext, packet: &mut Packet,
+) -> Result<(), ForwardParseError> {
+    use ForwardParseError::{Fallback, Pass};
+
+    let protocol = if LINK == ETH_HLEN as usize {
+        let eth = bytes::<14>(ctx, 0).ok_or(Fallback)?;
+        if eth[0] & 1 != 0 { return Err(Pass); }
         u16::from_be_bytes([eth[12], eth[13]])
-    } else if link == 0 { u16::from_be(ctx.skb.protocol() as u16) }
-    else { return None; };
-    if protocol == ETH_P_IP {
-        let ip = bytes::<20>(ctx, link)?;
-        if ip[0] != 0x45 || u16::from_be_bytes([ip[6], ip[7]]) & 0x3fff != 0 {
-            return None;
+    } else {
+        u16::from_be(ctx.skb.protocol() as u16)
+    };
+    match protocol {
+        ETH_P_IP => {
+            let ip = bytes::<20>(ctx, LINK).ok_or(Fallback)?;
+            let proto = ip[9];
+            if ip[0] != 0x45 {
+                if (0x46..=0x4f).contains(&ip[0])
+                    && (ipv4_has_fragment(ip) || !matches!(proto, IPPROTO_TCP | IPPROTO_UDP))
+                {
+                    return Err(Pass);
+                }
+                return Err(Fallback);
+            }
+            if ipv4_has_fragment(ip) { return Err(Pass); }
+            parse_ports::<false>(ctx, LINK + 20, proto, packet)?;
+            packet.tuple.src_ip = ipv4_mapped(&ip[12..16]);
+            packet.tuple.dst_ip = ipv4_mapped(&ip[16..20]);
+            packet.tuple.ip_version = 4;
         }
-        if !reply || ip[9] != IPPROTO_UDP {
-            tuple.src_ip = [0; 16];
-            tuple.src_ip[10] = 0xff; tuple.src_ip[11] = 0xff;
-            tuple.src_ip[12..].copy_from_slice(&ip[12..16]);
+        ETH_P_IPV6 => {
+            let ip = bytes::<40>(ctx, LINK).ok_or(Fallback)?;
+            if ip[0] >> 4 != 6 { return Err(Fallback); }
+            parse_ports::<true>(ctx, LINK + 40, ip[6], packet)?;
+            packet.tuple.src_ip.copy_from_slice(&ip[8..24]);
+            packet.tuple.dst_ip.copy_from_slice(&ip[24..40]);
+            packet.tuple.ip_version = 6;
         }
-        tuple.dst_ip = [0; 16];
-        tuple.dst_ip[10] = 0xff; tuple.dst_ip[11] = 0xff;
-        tuple.dst_ip[12..].copy_from_slice(&ip[16..20]);
-        tuple.proto = ip[9]; tuple.ip_version = 4;
-        Some(link + 20)
-    } else if protocol == ETH_P_IPV6 {
-        let ip = bytes::<40>(ctx, link)?;
-        if ip[0] >> 4 != 6 { return None; }
-        if !reply || ip[6] != IPPROTO_UDP { tuple.src_ip.copy_from_slice(&ip[8..24]); }
-        tuple.dst_ip.copy_from_slice(&ip[24..40]);
-        tuple.proto = ip[6]; tuple.ip_version = 6;
-        if tuple.proto != IPPROTO_TCP && tuple.proto != IPPROTO_UDP { return None; }
-        Some(link + 40)
-    } else { None }
+        _ => return Err(Pass),
+    }
+    Ok(())
 }
 
 #[inline(always)]
-pub fn parse_forward(ctx: &TcContext, link: usize, packet: &mut Packet) -> bool {
-    let Some(offset) = parse_ip(ctx, link, &mut packet.tuple) else { return false; };
-    parse_ports(ctx, offset, packet)
-}
+fn parse_ports<const IPV6: bool>(
+    ctx: &TcContext, offset: usize, proto: u8, packet: &mut Packet,
+) -> Result<(), ForwardParseError> {
+    use ForwardParseError::{Fallback, Pass};
 
-#[inline(always)]
-pub fn parse_ports(ctx: &TcContext, offset: usize, packet: &mut Packet) -> bool {
-    let ports = if packet.tuple.proto == IPPROTO_TCP {
-        let Some(tcp) = bytes::<20>(ctx, offset) else { return false; };
-        packet.flags = tcp[13];
-        [tcp[0], tcp[1], tcp[2], tcp[3]]
-    } else if packet.tuple.proto == IPPROTO_UDP {
-        let Some(udp) = bytes::<8>(ctx, offset) else { return false; };
-        [udp[0], udp[1], udp[2], udp[3]]
-    } else { return false; };
+    let ports = match proto {
+        IPPROTO_TCP => {
+            let tcp = bytes::<20>(ctx, offset).ok_or(Fallback)?;
+            packet.flags = tcp[TCP_FLAGS_OFFSET];
+            [tcp[0], tcp[1], tcp[2], tcp[3]]
+        }
+        IPPROTO_UDP => {
+            let udp = bytes::<8>(ctx, offset).ok_or(Fallback)?;
+            [udp[0], udp[1], udp[2], udp[3]]
+        }
+        _ if IPV6 && is_extension_header(proto) => return Err(Fallback),
+        _ => return Err(Pass),
+    };
+    packet.tuple.proto = proto;
     packet.tuple.src_port = u16::from_be_bytes([ports[0], ports[1]]);
     packet.tuple.dst_port = u16::from_be_bytes([ports[2], ports[3]]);
-    true
+    Ok(())
 }
 
-/// Reply tracking needs TCP ports, but no TCP flags or Ethernet metadata.
-#[inline(always)]
-pub fn parse_tcp_ports(ctx: &TcContext, offset: usize, tuple: &mut RedirectTuple) -> bool {
-    let Some(tcp) = bytes::<20>(ctx, offset) else { return false; };
-    tuple.src_port = u16::from_be_bytes([tcp[0], tcp[1]]);
-    tuple.dst_port = u16::from_be_bytes([tcp[2], tcp[3]]);
-    true
+pub enum ReplyKey {
+    Tcp(RedirectTuple),
+    Udp(UdpReplyKey),
 }
 
+/// Parse straight into the lookup key: TCP fields are reversed and UDP only
+/// needs the client endpoint.
 #[inline(always)]
-pub fn read_macs(ctx: &TcContext, link: usize, packet: &mut Packet) -> bool {
-    if link == ETH_HLEN as usize {
-        let Some(eth) = bytes::<14>(ctx, 0) else { return false; };
-        packet.dmac.copy_from_slice(&eth[..6]);
-        packet.smac.copy_from_slice(&eth[6..12]);
+pub fn parse_reply(ctx: &TcContext) -> Option<ReplyKey> {
+    const LINK: usize = ETH_HLEN as usize;
+    let eth = bytes::<LINK>(ctx, 0)?;
+    match u16::from_be_bytes([eth[12], eth[13]]) {
+        ETH_P_IP => {
+            let ip = bytes::<20>(ctx, LINK)?;
+            if ip[0] != 0x45 || ipv4_has_fragment(ip) { return None; }
+            parse_reply_transport::<4, 4>(ctx, LINK + 20, ip[9],
+                ip[16..20].as_array().unwrap(), ip[12..16].as_array().unwrap())
+        }
+        ETH_P_IPV6 => {
+            let ip = bytes::<40>(ctx, LINK)?;
+            if ip[0] >> 4 != 6 { return None; }
+            parse_reply_transport::<6, 16>(ctx, LINK + 40, ip[6],
+                ip[24..40].as_array().unwrap(), ip[8..24].as_array().unwrap())
+        }
+        _ => None,
     }
-    true
 }
 
 #[inline(always)]
-pub fn udp_destination_port(ctx: &TcContext, offset: usize) -> Option<u16> {
-    let udp = bytes::<8>(ctx, offset)?;
-    Some(u16::from_be_bytes([udp[2], udp[3]]))
+fn parse_reply_transport<const VERSION: u8, const N: usize>(
+    ctx: &TcContext, offset: usize, proto: u8, client: &[u8; N], peer: &[u8; N],
+) -> Option<ReplyKey> {
+    match proto {
+        IPPROTO_TCP => {
+            let tcp = bytes::<20>(ctx, offset)?;
+            Some(ReplyKey::Tcp(RedirectTuple {
+                src_ip: reply_address::<N>(client), dst_ip: reply_address::<N>(peer),
+                src_port: u16::from_be_bytes([tcp[2], tcp[3]]),
+                dst_port: u16::from_be_bytes([tcp[0], tcp[1]]),
+                proto, ip_version: VERSION, _pad: [0; 2],
+            }))
+        }
+        IPPROTO_UDP => {
+            let udp = bytes::<8>(ctx, offset)?;
+            Some(ReplyKey::Udp(UdpReplyKey {
+                client_ip: reply_address::<N>(client),
+                client_port: u16::from_be_bytes([udp[2], udp[3]]),
+                ip_version: VERSION, _pad: [0; 5],
+            }))
+        }
+        _ => None,
+    }
 }
 
-/// Read only the group bit before the cached direct decision.
 #[inline(always)]
-pub fn group_destination(ctx: &TcContext, link: usize) -> bool {
-    link == ETH_HLEN as usize && bytes::<1>(ctx, 0).is_some_and(|b| b[0] & 1 != 0)
+fn reply_address<const N: usize>(ip: &[u8; N]) -> [u8; 16] {
+    if N == 4 {
+        ipv4_mapped(ip)
+    } else {
+        *ip.as_slice().as_array().unwrap()
+    }
+}
+
+#[inline(always)]
+pub fn read_macs(ctx: &TcContext, link: usize) -> Option<([u8; 6], [u8; 6])> {
+    if link == ETH_HLEN as usize {
+        let eth = bytes::<14>(ctx, 0)?;
+        Some((*eth[6..12].as_array().unwrap(), *eth[..6].as_array().unwrap()))
+    } else {
+        Some(([0; 6], [0; 6]))
+    }
 }
 
 /// Materialize the cold-path input from already validated linear headers.
 /// The per-CPU allocation is used only within this invocation, before redirect.
 #[inline(never)]
-pub fn prepare_miss(ctx: &TcContext, link: usize, packet: &mut Packet) -> bool {
-    if !read_macs(ctx, link, packet) { return false; }
+pub fn prepare_miss(ctx: &TcContext, link: usize, packet: &Packet) -> bool {
+    let Some((smac, dmac)) = read_macs(ctx, link) else { return false; };
     let Some(ip) = bytes::<2>(ctx, link) else { return false; };
     let Some(ptr) = PARSED_PKT_MAP.get_ptr_mut(0) else { return false; };
-    // All fields are initialized, including unused transport fields. No packet
-    // pointers are stored in the map; only copied values survive this call.
-    unsafe { write_bytes(ptr.cast::<u8>(), 0, size_of::<ParsedPacket>()); }
     let out = unsafe { &mut *ptr };
-    out.ethh.src_addr = packet.smac;
-    out.ethh.dst_addr = packet.dmac;
+    // The key is fully initialized, including its explicit map-key padding.
+    out.tuple = packet.tuple;
+    out.ethh.src_addr = smac;
+    out.ethh.dst_addr = dmac;
     out.ethh.ether_type = if packet.tuple.ip_version == 4 { ETH_P_IP } else { ETH_P_IPV6 }.to_be();
-    out.tuples.five.src_ip = In6Addr { u6_addr8: packet.tuple.src_ip };
-    out.tuples.five.dst_ip = In6Addr { u6_addr8: packet.tuple.dst_ip };
-    out.tuples.five.src_port = packet.tuple.src_port;
-    out.tuples.five.dst_port = packet.tuple.dst_port;
-    out.tuples.five.l4proto = packet.tuple.proto;
-    out.tuples.dscp = if packet.tuple.ip_version == 4 { ip[1] >> 2 }
+    out.dscp = if packet.tuple.ip_version == 4 { ip[1] >> 2 }
         else { ((ip[0] & 0x0f) << 2) | (ip[1] >> 6) };
-    out.l4proto = packet.tuple.proto;
-    let offset = link + if packet.tuple.ip_version == 4 { 20 } else { 40 };
-    if packet.tuple.proto == IPPROTO_TCP {
-        let Some(header) = bytes::<20>(ctx, offset) else { return false; };
-        // Copy wire bytes into the initialized header, without unaligned Rust
-        // references. The packet and map allocations do not overlap.
-        unsafe { copy_nonoverlapping(header.as_ptr(),
-            addr_of_mut!(out.tcph).cast::<u8>(), 20); }
-        out.listener_l4proto = if packet.flags & 0x12 == 0x02 { IPPROTO_TCP } else { 0 };
-    } else {
-        let Some(header) = bytes::<8>(ctx, offset) else { return false; };
-        unsafe { copy_nonoverlapping(header.as_ptr(),
-            addr_of_mut!(out.udph).cast::<u8>(), 8); }
-        out.listener_l4proto = IPPROTO_UDP;
-    }
+    out.tcp_flags = packet.flags;
     true
 }

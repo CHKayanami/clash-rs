@@ -1,5 +1,8 @@
 //! Atomic activity reads and serialized lifecycle changes, including collection.
-use core::ptr::{addr_of, null, read_volatile};
+use core::{
+    mem::{align_of, size_of},
+    ptr::{addr_of, null, read_volatile},
+};
 use aya_ebpf_bindings::{bindings::BPF_NOEXIST, helpers::bpf_ktime_get_ns};
 use clash_ebpf_common::{DaeEventType, FlowTrackEntry, RedirectEntry, RedirectTuple,
     TrackingGcRequest, tracking::{self, DIRECT, CLOSING, MAX_GENERATION, expired,
@@ -53,7 +56,27 @@ pub unsafe fn read_into(ptr: *const FlowTrackEntry, out: &mut Decision) {
 /// `ptr` must be a non-null FLOW_TRACK allocation borrowed by this invocation.
 #[inline(always)]
 pub unsafe fn route_matches(ptr: *const FlowTrackEntry, route: &RedirectEntry) -> bool {
-    unsafe { read_volatile(addr_of!((*ptr).route)) == *route }
+    unsafe { route_words_match(addr_of!((*ptr).route), route) }
+}
+
+/// # Safety
+/// `ptr` must point to an immutable route in a live map allocation for this
+/// invocation. All 20 bytes are initialized, including the explicit padding.
+#[inline(always)]
+pub unsafe fn route_words_match(ptr: *const RedirectEntry, route: &RedirectEntry) -> bool {
+    const {
+        assert!(size_of::<RedirectEntry>() == 5 * size_of::<u32>());
+        assert!(align_of::<RedirectEntry>() >= align_of::<u32>());
+    }
+    let stored = ptr.cast::<u32>();
+    let candidate = (route as *const RedirectEntry).cast::<u32>();
+    unsafe {
+        read_volatile(stored) == *candidate
+            && read_volatile(stored.add(1)) == *candidate.add(1)
+            && read_volatile(stored.add(2)) == *candidate.add(2)
+            && read_volatile(stored.add(3)) == *candidate.add(3)
+            && read_volatile(stored.add(4)) == *candidate.add(4)
+    }
 }
 
 /// # Safety

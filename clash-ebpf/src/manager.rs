@@ -80,6 +80,7 @@ struct EbpfRunningState {
     netns: Arc<DaeNs>,
     _listener: Arc<EbpfListener>,
     bpf_manager: BpfProgramManager,
+    direct_offload_enabled: bool,
     _host_link: OwnedHostLink,
     _instance_lock: File,
 }
@@ -426,6 +427,7 @@ impl EbpfManager {
                 netns: ns,
                 _listener: listener.clone(),
                 bpf_manager,
+                direct_offload_enabled: config.auto_direct_offload,
                 _host_link: host_link,
                 _instance_lock: instance_lock,
             })),
@@ -448,7 +450,7 @@ impl EbpfManager {
         info!("clash-ebpf datapath stopped successfully");
     }
 
-    /// Dynamically update direct bypass IP destinations in batch.
+    /// Update direct bypass IP destinations while automatic offload is enabled.
     pub async fn update_dynamic_bypass_batch(
         &self,
         add_v4: &[std::net::Ipv4Addr],
@@ -460,6 +462,9 @@ impl EbpfManager {
         let Some(state) = guard.as_ref() else {
             return Err("eBPF datapath not running".to_string());
         };
+        if !state.direct_offload_enabled {
+            return Err("eBPF direct offload is disabled".to_string());
+        }
         state
             .bpf_manager
             .update_dynamic_bypass_batch(add_v4, add_v6, remove_v4, remove_v6)

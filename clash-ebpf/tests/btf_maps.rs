@@ -122,7 +122,7 @@ fn btf_map_definitions_match_userspace_abi() {
         // Aya now records the event type in BTF; the loader clears the ring
         // buffer's value size before creating the kernel map.
         ("EVENT_RINGBUF", BPF_MAP_TYPE_RINGBUF, 262144, 0, Some(size_of::<DaeEvent>())),
-        ("PARSED_PKT_MAP", BPF_MAP_TYPE_PERCPU_ARRAY, 1, 4, None),
+        ("PARSED_PKT_MAP", BPF_MAP_TYPE_PERCPU_ARRAY, 1, 4, Some(56)),
     ];
     assert_eq!(
         obj.maps

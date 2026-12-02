@@ -134,7 +134,11 @@ fn tcp_syn_resets_identity_and_fin_retains_reply_route_until_close_timeout() {
     states.insert(&key, &entry, 0).unwrap();
     assert_ne!(run(&mut bpf, &tcp_packet(16)), 2);
     assert_eq!(state(&bpf).1, first, "active TCP does not refresh its timestamp");
-    assert_ne!(run(&mut bpf, &tcp_packet(17)), 2);
+    let mut fin = tcp_packet(17).to_vec();
+    fin.splice(34..34, [1, 1, 1, 1]);
+    fin[14] = 0x46;
+    fin[16..18].copy_from_slice(&44u16.to_be_bytes());
+    assert_ne!(run(&mut bpf, &fin), 2, "FIN with IPv4 options uses the full parser");
     let (_, closing) = state(&bpf);
     assert_ne!(closing & (1u64 << 61), 0);
     let (key, _) = state(&bpf);

@@ -33,17 +33,21 @@ use static_bypass::StaticBypass;
 use event_log::EventLogLimits;
 use std::time::Instant;
 
-/// Keep inactive process tracking maps minimal; their BPF references still
+/// Keep inactive maps minimal; their BPF references still
 /// require a real map, so zero capacity is not valid for a hash map.
 fn load_object(
-    obj_bytes: &[u8], proxy_local: bool, static_bypass: &StaticBypass,
+    obj_bytes: &[u8], param: &DaeParam, static_bypass: &StaticBypass,
 ) -> Result<Ebpf, String> {
     let mut loader = EbpfLoader::new();
     for (name, capacity) in static_bypass.map_capacities()? {
         loader.map_max_entries(name, capacity);
     }
-    if !proxy_local {
+    if param.proxy_local == 0 {
         loader.map_max_entries("COOKIE_PID_MAP", 1);
+    }
+    if param.direct_offload_enabled == 0 {
+        loader.map_max_entries("DYNAMIC_BYPASS_DST_IPS", 1);
+        loader.map_max_entries("DYNAMIC_BYPASS_DST_IP6S", 1);
     }
     loader
         .load(obj_bytes)
@@ -353,7 +357,7 @@ impl BpfProgramManager {
             bypass_src_ports, bypass_dst_ports, bypass_src_ips, bypass_dst_ips,
             param.tproxy_port as u16,
         )?;
-        let mut bpf = load_object(obj_bytes, param.proxy_local != 0, &static_bypass)?;
+        let mut bpf = load_object(obj_bytes, param, &static_bypass)?;
         let StaticBypass {
             source_ports: source_bypass_ports, dest_ports: dest_bypass_ports,
             source_v4: bypass_src_v4, source_v6: bypass_src_v6,
@@ -1462,6 +1466,7 @@ async fn consume_dae_events(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aya::maps::Map;
 
     #[tokio::test]
     #[ignore = "requires root, freshly built eBPF bytecode, and IPv6"]
@@ -1480,7 +1485,7 @@ mod tests {
         let bypass = StaticBypass::new(&[], &[], &[], &[], tproxy_port).unwrap();
         let listener = EbpfListener::bind(&ns, tproxy_port).unwrap();
         let mut manager = BpfProgramManager::new();
-        manager.bpf = Some(load_object(EMBEDDED_BPF_OBJECT, false, &bypass).unwrap());
+        manager.bpf = Some(load_object(EMBEDDED_BPF_OBJECT, &DaeParam::default(), &bypass).unwrap());
         manager.publish_listener_sockets(
             listener.tcp_v4_raw_fd(),
             Some(listener.tcp_v6_raw_fd().expect("IPv6 listener")),
@@ -1514,7 +1519,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires root and freshly built eBPF bytecode"]
-    fn process_tracking_capacity_follows_local_proxy_setting() {
+    fn map_capacities_follow_runtime_settings() {
         let mut ips: Vec<String> = (0..5000u32)
             .map(|i| Ipv4Addr::from(0x0a00_0000 + i * 2).to_string())
             .collect();
@@ -1522,11 +1527,14 @@ mod tests {
             .map(|i| Ipv6Addr::from(0x20010db8u128 << 96 | i * 2).to_string()));
         let ports: Vec<u16> = (1..=300).collect();
         let bypass = StaticBypass::new(&ports, &ports, &ips, &ips, 12345).unwrap();
-        for (proxy_local, expected) in [(false, 1), (true, 65536)] {
-            let mut bpf = load_object(EMBEDDED_BPF_OBJECT, proxy_local, &bypass).unwrap();
+        for (proxy_local, direct_offload_enabled, process_capacity, offload_capacity) in
+            [(0, 1, 1, 16384), (1, 0, 65536, 1)]
+        {
+            let param = DaeParam { proxy_local, direct_offload_enabled, ..DaeParam::default() };
+            let mut bpf = load_object(EMBEDDED_BPF_OBJECT, &param, &bypass).unwrap();
             for (name, capacity) in bypass.map_capacities().unwrap() {
                 let map = match bpf.map(name).unwrap() {
-                    aya::maps::Map::HashMap(map) | aya::maps::Map::LpmTrie(map) => map,
+                    Map::HashMap(map) | Map::LpmTrie(map) => map,
                     _ => panic!("unexpected static bypass map type: {name}"),
                 };
                 assert_eq!(map.info().unwrap().max_entries(), capacity);
@@ -1567,11 +1575,17 @@ mod tests {
                     assert_eq!(map.get(port, 0).unwrap(), 1);
                 }
             }
-            let aya::maps::Map::HashMap(map) = bpf.map("COOKIE_PID_MAP").unwrap() else {
+            let Map::HashMap(map) = bpf.map("COOKIE_PID_MAP").unwrap() else {
                 panic!("COOKIE_PID_MAP must be a hash map");
             };
-            assert_eq!(map.info().unwrap().max_entries(), expected);
-            // Even the minimal map must remain compatible with every program.
+            assert_eq!(map.info().unwrap().max_entries(), process_capacity);
+            for name in ["DYNAMIC_BYPASS_DST_IPS", "DYNAMIC_BYPASS_DST_IP6S"] {
+                let Map::LruHashMap(map) = bpf.map(name).unwrap() else {
+                    panic!("{name} must be an LRU hash map");
+                };
+                assert_eq!(map.info().unwrap().max_entries(), offload_capacity);
+            }
+            // The minimal maps must still be compatible with every program.
             for (name, program) in bpf.programs_mut() {
                 let result = match program {
                     aya::programs::Program::SchedClassifier(p) => p.load(),

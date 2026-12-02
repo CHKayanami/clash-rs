@@ -1,5 +1,4 @@
 use aya_ebpf::bindings::{TC_ACT_OK, TC_ACT_REDIRECT};
-use clash_ebpf_common::{RedirectEntry, UdpReplyEntry};
 use network_types::ip::Ipv4Hdr;
 
 #[inline(always)]
@@ -32,17 +31,11 @@ pub fn udp_reply_refresh_due(last_seen_ns: u64, now: u64) -> bool {
     now.saturating_sub(last_seen_ns) >= REDIRECT_REFRESH_NS
 }
 
-#[inline(always)]
-pub fn udp_reply_route(entry: &UdpReplyEntry, now: u64) -> Option<RedirectEntry> {
-    if udp_reply_expired(entry.last_seen_ns, now) { None }
-    else { Some(entry.route) }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use aya_ebpf::bindings::TC_ACT_SHOT;
-    use clash_ebpf_common::{RedirectTuple, UdpReplyKey};
+    use clash_ebpf_common::{RedirectTuple, UdpReplyEntry, UdpReplyKey};
 
     #[test]
     fn tcp_socket_policy_is_only_cached_for_pass_or_redirect() {
@@ -81,10 +74,10 @@ mod tests {
 
     #[test]
     fn udp_reply_route_expires_after_the_timeout_and_refresh_interval() {
-        let entry = UdpReplyEntry { last_seen_ns: 10, ..Default::default() };
-        let boundary = entry.last_seen_ns + UDP_CONN_TIMEOUT_NS + REDIRECT_REFRESH_NS;
-        assert_eq!(udp_reply_route(&entry, boundary), Some(entry.route));
-        assert_eq!(udp_reply_route(&entry, boundary + 1), None);
+        let last_seen = 10;
+        let boundary = last_seen + UDP_CONN_TIMEOUT_NS + REDIRECT_REFRESH_NS;
+        assert!(!udp_reply_expired(last_seen, boundary));
+        assert!(udp_reply_expired(last_seen, boundary + 1));
     }
 
     #[test]

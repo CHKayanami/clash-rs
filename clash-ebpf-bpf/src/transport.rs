@@ -4,11 +4,10 @@ use crate::maps::{PARSE_CTX_MAP, PARSED_PKT_MAP};
 use aya_ebpf::{EbpfContext, programs::TcContext};
 use aya_ebpf_bindings::helpers::bpf_skb_load_bytes;
 use clash_ebpf_bpf::policy::ipv4_is_fragment;
-use clash_ebpf_common::{In6Addr, ParseTransportCtx, Tuples};
+use clash_ebpf_common::{In6Addr, ParseTransportCtx, RedirectTuple};
 use core::{ffi::c_long, mem, ptr};
 use network_types::{
     eth::EthHdr,
-    icmp::Icmpv6Hdr,
     ip::{Ipv4Hdr, Ipv6Hdr},
     tcp::TcpHdr,
     udp::UdpHdr,
@@ -22,12 +21,12 @@ pub const ETH_P_IPV6: u16 = 0x86DD;
 pub const IPPROTO_NONE: u8 = 59;
 pub const IPPROTO_TCP: u8 = 6;
 pub const IPPROTO_UDP: u8 = 17;
-pub const IPPROTO_ICMPV6: u8 = 58;
 pub const IPPROTO_HOPOPTS: u8 = 0;
 pub const IPPROTO_ROUTING: u8 = 43;
 pub const IPPROTO_FRAGMENT: u8 = 44;
 pub const IPPROTO_DSTOPTS: u8 = 60;
 pub const IPV6_MAX_EXTENSIONS: usize = 8;
+const TCP_FLAGS_OFFSET: usize = 13;
 
 /// True for IPv6 extension headers (hop-by-hop, routing, fragment, destination options).
 #[inline(always)]
@@ -44,15 +43,20 @@ pub fn ipv6_optlen(hdr_ext_len: u8) -> u32 {
 }
 
 #[inline(always)]
-pub fn is_pure_syn(tcph: &TcpHdr) -> bool {
-    tcph.syn() != 0 && tcph.ack() == 0
+pub fn is_pure_syn(flags: u8) -> bool {
+    flags & 0x12 == 0x02
 }
 
-/// Return `IPPROTO_TCP` when the TCP segment is a pure SYN (no ACK),
-/// or `0` otherwise.
 #[inline(always)]
-pub fn tcp_listener_l4proto(tcph: &TcpHdr) -> u8 {
-    if is_pure_syn(tcph) { IPPROTO_TCP } else { 0 }
+pub fn is_fin_or_rst(flags: u8) -> bool {
+    flags & 0x05 != 0
+}
+
+#[inline(always)]
+fn tcp_flags(header: &TcpHdr) -> u8 {
+    const { assert!(TCP_FLAGS_OFFSET < mem::size_of::<TcpHdr>()); }
+    // The parser has validated or copied the entire wire header.
+    unsafe { *((header as *const TcpHdr).cast::<u8>().add(TCP_FLAGS_OFFSET)) }
 }
 
 #[repr(C)]
@@ -67,13 +71,13 @@ pub struct FragHdr {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct ParsedPacket {
+    pub tuple: RedirectTuple,
     pub ethh: EthHdr,
-    pub tuples: Tuples,
-    pub tcph: TcpHdr,
-    pub udph: UdpHdr,
-    pub l4proto: u8,
-    pub listener_l4proto: u8,
+    pub dscp: u8,
+    pub tcp_flags: u8,
 }
+
+const _: () = assert!(mem::size_of::<ParsedPacket>() == 56);
 
 /// Malformed packet: invalid header, bad length, too many extension headers.
 pub const ERR_MALFORMED: c_long = -14;
@@ -100,7 +104,7 @@ pub fn dst_is_special(pkt: &ParsedPacket, link_h_len: u32) -> bool {
     if link_h_len == ETH_HLEN && pkt.ethh.dst_addr[0] & 1 != 0 {
         return true;
     }
-    dst_ip_is_special(pkt.tuples.five.dst_ip.as_bytes())
+    dst_ip_is_special(&pkt.tuple.dst_ip)
 }
 
 #[inline(always)]
@@ -132,7 +136,7 @@ pub fn udp_has_quic_long_header(
     link_h_len: u32,
     pkt: &ParsedPacket,
 ) -> bool {
-    if pkt.l4proto != IPPROTO_UDP {
+    if pkt.tuple.proto != IPPROTO_UDP {
         return false;
     }
 
@@ -227,7 +231,7 @@ pub fn udp_has_quic_long_header(
 pub trait ParseTransportExt {
     fn parse_slow(&mut self, ctx: &TcContext, link_h_len: u32)
     -> Result<(), c_long>;
-    fn fill_tuples(&self, tuples: &mut Tuples);
+    fn fill_packet(&self, out: &mut ParsedPacket);
 }
 
 impl ParseTransportExt for ParseTransportCtx {
@@ -266,7 +270,6 @@ impl ParseTransportExt for ParseTransportCtx {
 
         self.ihl = 0;
         self.l4proto = 0;
-        self.listener_l4proto = 0;
         if self.ethh.ether_type == ETH_P_IP.to_be() {
             let r = unsafe {
                 bpf_skb_load_bytes(
@@ -307,7 +310,6 @@ impl ParseTransportExt for ParseTransportCtx {
                     if r != 0 {
                         return Err(ERR_MALFORMED);
                     }
-                    self.listener_l4proto = tcp_listener_l4proto(&self.tcph);
                 }
                 IPPROTO_UDP => {
                     let r = unsafe {
@@ -321,7 +323,6 @@ impl ParseTransportExt for ParseTransportCtx {
                     if r != 0 {
                         return Err(ERR_MALFORMED);
                     }
-                    self.listener_l4proto = IPPROTO_UDP;
                 }
                 _ => return Err(PASS_UNSUPPORTED),
             }
@@ -377,35 +378,18 @@ impl ParseTransportExt for ParseTransportCtx {
                     break;
                 }
 
-                {
-                    let mut next = 0u8;
-                    let r = unsafe {
-                        bpf_skb_load_bytes(
-                            skb_ptr,
-                            offset,
-                            &mut next as *mut _ as *mut _,
-                            1,
-                        )
-                    };
-                    if r != 0 {
-                        return Err(ERR_MALFORMED);
-                    }
-                    let mut hdr_ext_len = 0u8;
-                    let r = unsafe {
-                        bpf_skb_load_bytes(
-                            skb_ptr,
-                            offset + 1,
-                            &mut hdr_ext_len as *mut _ as *mut _,
-                            1,
-                        )
-                    };
-                    if r != 0 {
-                        return Err(ERR_MALFORMED);
-                    }
-                    nexthdr = next;
-                    offset += ipv6_optlen(hdr_ext_len);
-                    self.l4proto = nexthdr;
+                let mut extension = [0u8; 2];
+                let r = unsafe {
+                    bpf_skb_load_bytes(
+                        skb_ptr, offset, extension.as_mut_ptr().cast(), extension.len() as u32,
+                    )
+                };
+                if r != 0 {
+                    return Err(ERR_MALFORMED);
                 }
+                nexthdr = extension[0];
+                offset += ipv6_optlen(extension[1]);
+                self.l4proto = nexthdr;
             }
 
             if is_extension_header(nexthdr) {
@@ -426,7 +410,6 @@ impl ParseTransportExt for ParseTransportCtx {
                     if r != 0 {
                         return Err(ERR_MALFORMED);
                     }
-                    self.listener_l4proto = tcp_listener_l4proto(&self.tcph);
                 }
                 IPPROTO_UDP => {
                     let r = unsafe {
@@ -435,20 +418,6 @@ impl ParseTransportExt for ParseTransportCtx {
                             offset,
                             &mut self.udph as *mut _ as *mut _,
                             mem::size_of::<UdpHdr>() as u32,
-                        )
-                    };
-                    if r != 0 {
-                        return Err(ERR_MALFORMED);
-                    }
-                    self.listener_l4proto = IPPROTO_UDP;
-                }
-                IPPROTO_ICMPV6 => {
-                    let r = unsafe {
-                        bpf_skb_load_bytes(
-                            skb_ptr,
-                            offset,
-                            &mut self.icmp6h as *mut _ as *mut _,
-                            mem::size_of::<Icmpv6Hdr>() as u32,
                         )
                     };
                     if r != 0 {
@@ -464,29 +433,31 @@ impl ParseTransportExt for ParseTransportCtx {
     }
 
     #[inline(always)]
-    fn fill_tuples(&self, tuples: &mut Tuples) {
-        tuples.five.l4proto = self.l4proto;
-
+    fn fill_packet(&self, out: &mut ParsedPacket) {
+        out.ethh = self.ethh;
+        let tuple = &mut out.tuple;
+        tuple.proto = self.l4proto;
+        tuple._pad = [0; 2];
         if self.ethh.ether_type == ETH_P_IP.to_be() {
-            tuples.five.src_ip = In6Addr::from_ipv4_bytes(self.iph.src_addr);
-            tuples.five.dst_ip = In6Addr::from_ipv4_bytes(self.iph.dst_addr);
-            tuples.dscp = self.iph.dscp();
+            tuple.ip_version = 4;
+            tuple.src_ip = *In6Addr::from_ipv4_bytes(self.iph.src_addr).as_bytes();
+            tuple.dst_ip = *In6Addr::from_ipv4_bytes(self.iph.dst_addr).as_bytes();
+            out.dscp = self.iph.dscp();
         } else {
-            tuples.five.src_ip = In6Addr::from_ipv6_addr(self.ipv6h.src_addr());
-            tuples.five.dst_ip = In6Addr::from_ipv6_addr(self.ipv6h.dst_addr());
-            tuples.dscp = self.ipv6h.dscp();
+            tuple.ip_version = 6;
+            tuple.src_ip = self.ipv6h.src_addr().octets();
+            tuple.dst_ip = self.ipv6h.dst_addr().octets();
+            out.dscp = self.ipv6h.dscp();
         }
 
-        match self.l4proto {
-            IPPROTO_TCP => {
-                tuples.five.src_port = u16::from_be_bytes(self.tcph.source);
-                tuples.five.dst_port = u16::from_be_bytes(self.tcph.dest);
-            }
-            IPPROTO_UDP => {
-                tuples.five.src_port = u16::from_be_bytes(self.udph.src);
-                tuples.five.dst_port = u16::from_be_bytes(self.udph.dst);
-            }
-            _ => {}
+        if self.l4proto == IPPROTO_TCP {
+            tuple.src_port = u16::from_be_bytes(self.tcph.source);
+            tuple.dst_port = u16::from_be_bytes(self.tcph.dest);
+            out.tcp_flags = tcp_flags(&self.tcph);
+        } else {
+            tuple.src_port = u16::from_be_bytes(self.udph.src);
+            tuple.dst_port = u16::from_be_bytes(self.udph.dst);
+            out.tcp_flags = 0;
         }
     }
 }
@@ -502,14 +473,6 @@ impl ParsedPacket {
         let data_end = ctx.data_end() as *const u8;
         let mut offset = 0u32;
 
-        unsafe {
-            ptr::write_bytes(
-                self as *mut _ as *mut u8,
-                0,
-                mem::size_of::<ParsedPacket>(),
-            );
-        }
-
         if link_h_len == ETH_HLEN {
             let eth_ptr = data as *const EthHdr;
             if unsafe { data.add(mem::size_of::<EthHdr>()) } > data_end {
@@ -521,8 +484,12 @@ impl ParsedPacket {
             self.ethh.src_addr.copy_from_slice(&eth.src_addr);
             offset += mem::size_of::<EthHdr>() as u32;
         } else {
+            self.ethh.dst_addr = [0; 6];
+            self.ethh.src_addr = [0; 6];
             self.ethh.ether_type = ctx.skb.protocol() as u16;
         }
+        // Successful branches initialize the entire key, including padding.
+        self.tuple._pad = [0; 2];
 
         if self.ethh.ether_type == ETH_P_IP.to_be() {
             let iph_ptr = unsafe { data.add(offset as usize) as *const Ipv4Hdr };
@@ -536,10 +503,10 @@ impl ParsedPacket {
                 return Err(ERR_MALFORMED);
             }
 
-            self.tuples.five.src_ip = In6Addr::from_ipv4_bytes(iph.src_addr);
-            self.tuples.five.dst_ip = In6Addr::from_ipv4_bytes(iph.dst_addr);
-            self.tuples.dscp = iph.dscp();
-            self.l4proto = iph.proto;
+            self.tuple.src_ip = *In6Addr::from_ipv4_bytes(iph.src_addr).as_bytes();
+            self.tuple.dst_ip = *In6Addr::from_ipv4_bytes(iph.dst_addr).as_bytes();
+            self.dscp = iph.dscp();
+            self.tuple.ip_version = 4;
 
             if ipv4_is_fragment(iph) {
                 return Err(PARSE_FRAGMENT as c_long);
@@ -556,11 +523,10 @@ impl ParsedPacket {
                         return Err(ERR_FALLBACK);
                     }
                     let tcph = unsafe { &*tcph_ptr };
-                    self.tcph = unsafe { ptr::read(tcph_ptr) };
-                    self.tuples.five.src_port = u16::from_be_bytes(tcph.source);
-                    self.tuples.five.dst_port = u16::from_be_bytes(tcph.dest);
-                    self.tuples.five.l4proto = IPPROTO_TCP;
-                    self.listener_l4proto = tcp_listener_l4proto(tcph);
+                    self.tcp_flags = tcp_flags(tcph);
+                    self.tuple.src_port = u16::from_be_bytes(tcph.source);
+                    self.tuple.dst_port = u16::from_be_bytes(tcph.dest);
+                    self.tuple.proto = IPPROTO_TCP;
                     return Ok(());
                 }
                 IPPROTO_UDP => {
@@ -571,11 +537,10 @@ impl ParsedPacket {
                         return Err(ERR_FALLBACK);
                     }
                     let udph = unsafe { &*udph_ptr };
-                    self.udph = unsafe { ptr::read(udph_ptr) };
-                    self.tuples.five.src_port = u16::from_be_bytes(udph.src);
-                    self.tuples.five.dst_port = u16::from_be_bytes(udph.dst);
-                    self.tuples.five.l4proto = IPPROTO_UDP;
-                    self.listener_l4proto = IPPROTO_UDP;
+                    self.tuple.src_port = u16::from_be_bytes(udph.src);
+                    self.tuple.dst_port = u16::from_be_bytes(udph.dst);
+                    self.tuple.proto = IPPROTO_UDP;
+                    self.tcp_flags = 0;
                     return Ok(());
                 }
                 _ => return Err(PASS_UNSUPPORTED),
@@ -591,10 +556,10 @@ impl ParsedPacket {
             }
             let ipv6h = unsafe { &*ipv6h_ptr };
 
-            self.tuples.five.src_ip = In6Addr::from_ipv6_addr(ipv6h.src_addr());
-            self.tuples.five.dst_ip = In6Addr::from_ipv6_addr(ipv6h.dst_addr());
-            self.tuples.dscp = ipv6h.dscp();
-            self.l4proto = ipv6h.next_hdr;
+            self.tuple.src_ip = ipv6h.src_addr().octets();
+            self.tuple.dst_ip = ipv6h.dst_addr().octets();
+            self.dscp = ipv6h.dscp();
+            self.tuple.ip_version = 6;
             offset += mem::size_of::<Ipv6Hdr>() as u32;
 
             let mut nexthdr = ipv6h.next_hdr;
@@ -614,7 +579,6 @@ impl ParsedPacket {
                     }
                     let fragh = unsafe { &*fragh_ptr };
                     nexthdr = fragh.nexthdr;
-                    self.l4proto = nexthdr;
                     offset += mem::size_of::<FragHdr>() as u32;
                     if (u16::from_be(fragh.frag_off) & 0xFFF9) != 0 {
                         return Err(PARSE_FRAGMENT as c_long);
@@ -631,14 +595,12 @@ impl ParsedPacket {
                 nexthdr = unsafe { *ext_hdr };
                 let hdr_ext_len = unsafe { *ext_hdr.add(1) };
                 offset += ipv6_optlen(hdr_ext_len);
-                self.l4proto = nexthdr;
             }
 
             if is_extension_header(nexthdr) {
                 return Err(ERR_MALFORMED);
             }
 
-            self.l4proto = nexthdr;
             match nexthdr {
                 IPPROTO_TCP => {
                     let tcph_ptr =
@@ -650,11 +612,10 @@ impl ParsedPacket {
                         return Err(ERR_FALLBACK);
                     }
                     let tcph = unsafe { &*tcph_ptr };
-                    self.tcph = unsafe { ptr::read(tcph_ptr) };
-                    self.tuples.five.src_port = u16::from_be_bytes(tcph.source);
-                    self.tuples.five.dst_port = u16::from_be_bytes(tcph.dest);
-                    self.tuples.five.l4proto = IPPROTO_TCP;
-                    self.listener_l4proto = tcp_listener_l4proto(tcph);
+                    self.tcp_flags = tcp_flags(tcph);
+                    self.tuple.src_port = u16::from_be_bytes(tcph.source);
+                    self.tuple.dst_port = u16::from_be_bytes(tcph.dest);
+                    self.tuple.proto = IPPROTO_TCP;
                     return Ok(());
                 }
                 IPPROTO_UDP => {
@@ -667,14 +628,12 @@ impl ParsedPacket {
                         return Err(ERR_FALLBACK);
                     }
                     let udph = unsafe { &*udph_ptr };
-                    self.udph = unsafe { ptr::read(udph_ptr) };
-                    self.tuples.five.src_port = u16::from_be_bytes(udph.src);
-                    self.tuples.five.dst_port = u16::from_be_bytes(udph.dst);
-                    self.tuples.five.l4proto = IPPROTO_UDP;
-                    self.listener_l4proto = IPPROTO_UDP;
+                    self.tuple.src_port = u16::from_be_bytes(udph.src);
+                    self.tuple.dst_port = u16::from_be_bytes(udph.dst);
+                    self.tuple.proto = IPPROTO_UDP;
+                    self.tcp_flags = 0;
                     return Ok(());
                 }
-                IPPROTO_ICMPV6 => return Err(PASS_UNSUPPORTED),
                 _ => return Err(PASS_UNSUPPORTED),
             }
         }
@@ -701,21 +660,6 @@ pub fn parse_packet<'a>(
     let scratch = PARSE_CTX_MAP.get_ptr_mut(0).ok_or(ERR_MALFORMED)?;
     let tctx = unsafe { &mut *scratch };
     tctx.parse_slow(ctx, link_h_len)?;
-    if tctx.l4proto == IPPROTO_ICMPV6 {
-        return Err(PASS_UNSUPPORTED);
-    }
-
-    unsafe {
-        ptr::write_bytes(pkt_ptr.cast::<u8>(), 0, mem::size_of::<ParsedPacket>())
-    };
-    out.ethh = tctx.ethh;
-    match tctx.l4proto {
-        IPPROTO_TCP => out.tcph = tctx.tcph,
-        IPPROTO_UDP => out.udph = tctx.udph,
-        _ => return Err(PASS_UNSUPPORTED),
-    }
-    out.l4proto = tctx.l4proto;
-    out.listener_l4proto = tctx.listener_l4proto;
-    tctx.fill_tuples(&mut out.tuples);
+    tctx.fill_packet(out);
     Ok(out)
 }
