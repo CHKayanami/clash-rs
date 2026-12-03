@@ -129,11 +129,13 @@ fn test_dns_domain_set_request_and_response_routing() {
             ResponseRule { domain: vec!["unrelated.example".to_owned()],
                 action: ResponseAction::Requery("unused".to_owned()),
                 rule_set: vec![], query_type: HashSet::new(),
+                rcode: HashSet::new(),
                 ip_cidr: vec![], invert: false, from_upstream: None },
             ResponseRule { domain: patterns,
                 from_upstream: Some("source".to_owned()),
                 action: ResponseAction::Requery("matched".to_owned()),
                 rule_set: vec![], query_type: HashSet::new(),
+                rcode: HashSet::new(),
                 ip_cidr: vec![], invert: false },
         ],
         request_fallback: RequestAction::Route("fallback".to_owned()),
@@ -144,15 +146,15 @@ fn test_dns_domain_set_request_and_response_routing() {
     for domain in ["b.example", " B.EXAMPLE. "] {
         assert_eq!(router.route_request(domain, QType::A, None),
             &RequestAction::Route("matched".to_owned()));
-        assert_eq!(router.route_response("source", domain, QType::A, &[]),
+        assert_eq!(router.route_response("source", domain, QType::A, 0, &[]),
             &ResponseAction::Requery("matched".to_owned()));
-        assert_eq!(router.route_response("other", domain, QType::A, &[]),
+        assert_eq!(router.route_response("other", domain, QType::A, 0, &[]),
             &ResponseAction::Accept);
     }
     for domain in ["example", "a.b.example", "a..example", ""] {
         assert_eq!(router.route_request(domain, QType::A, None),
             &RequestAction::Route("fallback".to_owned()));
-        assert_eq!(router.route_response("source", domain, QType::A, &[]),
+        assert_eq!(router.route_response("source", domain, QType::A, 0, &[]),
             &ResponseAction::Accept);
     }
 }
@@ -168,7 +170,7 @@ fn test_dns_domain_set_routing_invert() {
         response_rules: vec![ResponseRule {
             domain: vec!["+.example".to_owned()], invert: true,
             action: ResponseAction::Requery("outside".to_owned()),
-            rule_set: vec![], query_type: HashSet::new(), ip_cidr: vec![],
+            rule_set: vec![], query_type: HashSet::new(), rcode: HashSet::new(), ip_cidr: vec![],
             from_upstream: None,
         }],
         request_fallback: RequestAction::Route("fallback".to_owned()),
@@ -178,11 +180,11 @@ fn test_dns_domain_set_routing_invert() {
     let router = DnsRouter::new(&cfg);
     assert_eq!(router.route_request("outside.test", QType::A, None),
         &RequestAction::Route("outside".to_owned()));
-    assert_eq!(router.route_response("source", "outside.test", QType::A, &[]),
+    assert_eq!(router.route_response("source", "outside.test", QType::A, 0, &[]),
         &ResponseAction::Requery("outside".to_owned()));
     assert_eq!(router.route_request("a.example", QType::A, None),
         &RequestAction::Route("fallback".to_owned()));
-    assert_eq!(router.route_response("source", "example", QType::A, &[]),
+    assert_eq!(router.route_response("source", "example", QType::A, 0, &[]),
         &ResponseAction::Accept);
 }
 
@@ -330,6 +332,7 @@ fn test_response_routing_with_from_upstream() {
             domain: vec![],
             rule_set: vec![],
             query_type: HashSet::new(),
+            rcode: HashSet::new(),
             ip_cidr: vec![polluted_cidr],
             action: ResponseAction::Requery("foreign-dns".to_string()),
             invert: false,
@@ -351,6 +354,7 @@ fn test_response_routing_with_from_upstream() {
         "local-dns",
         "polluted.com",
         QType::A,
+        0,
         &[polluted_ip],
     );
     assert_eq!(*res1, ResponseAction::Requery("foreign-dns".to_string()));
@@ -360,6 +364,7 @@ fn test_response_routing_with_from_upstream() {
         "local-dns",
         "normal.com",
         QType::A,
+        0,
         &[normal_ip],
     );
     assert_eq!(*res2, ResponseAction::Accept);
@@ -369,9 +374,48 @@ fn test_response_routing_with_from_upstream() {
         "foreign-dns",
         "some.host",
         QType::A,
+        0,
         &[polluted_ip],
     );
     assert_eq!(*res3, ResponseAction::Accept);
+}
+
+#[test]
+fn test_response_routing_rcode_and_invert() {
+    let mut cfg = RouterConfig {
+        response_rules: vec![ResponseRule {
+            from_upstream: None,
+            domain: vec![],
+            rule_set: vec![],
+            query_type: HashSet::new(),
+            rcode: HashSet::from([2, 3, 23]),
+            ip_cidr: vec![],
+            action: ResponseAction::Reject,
+            invert: false,
+        }],
+        ..Default::default()
+    };
+    let router = DnsRouter::new(&cfg);
+    for rcode in [2, 3, 23] {
+        assert_eq!(router.route_response("primary", "example.test", QType::A, rcode, &[]),
+            &ResponseAction::Reject);
+    }
+    assert_eq!(router.route_response("primary", "example.test", QType::A, 0, &[]),
+        &ResponseAction::Accept);
+
+    let rule = &mut cfg.response_rules[0];
+    rule.from_upstream = Some("primary".into());
+    rule.query_type.insert(QType::A);
+    rule.invert = true;
+    let router = DnsRouter::new(&cfg);
+    for (tag, qtype, rcode, expected) in [
+        ("primary", QType::A, 3, ResponseAction::Accept),
+        ("primary", QType::TXT, 3, ResponseAction::Reject),
+        ("primary", QType::A, 0, ResponseAction::Reject),
+        ("other", QType::A, 0, ResponseAction::Accept),
+    ] {
+        assert_eq!(router.route_response(tag, "example.test", qtype, rcode, &[]), &expected);
+    }
 }
 
 #[test]
@@ -385,13 +429,14 @@ fn test_response_routing_empty_ips_and_invert() {
             domain: vec![],
             rule_set: vec![],
             query_type: HashSet::new(),
+            rcode: HashSet::new(),
             ip_cidr: vec![internal_cidr],
             action: ResponseAction::Requery("foreign-dns".to_string()),
             invert: true,
         },
     ];
 
-    let cfg = RouterConfig {
+    let mut cfg = RouterConfig {
         response_rules,
         response_fallback: ResponseAction::Accept,
         ..Default::default()
@@ -400,12 +445,21 @@ fn test_response_routing_empty_ips_and_invert() {
 
     // 1. 普通非 10.0.0.0/8 IP -> 命中 invert，触发 Requery
     let public_ip = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
-    let res1 = router.route_response("local-dns", "example.com", QType::A, &[public_ip]);
+    let res1 = router.route_response("local-dns", "example.com", QType::A, 0, &[public_ip]);
     assert_eq!(*res1, ResponseAction::Requery("foreign-dns".to_string()));
 
     // 2. NODATA 或非 IP 请求（answer_ips 为空）-> 不应被 invert 误判为触发 Requery，应安全放行走 fallback (Accept)
-    let res2 = router.route_response("local-dns", "example.com", QType::TXT, &[]);
+    let res2 = router.route_response("local-dns", "example.com", QType::TXT, 0, &[]);
     assert_eq!(*res2, ResponseAction::Accept);
+
+    cfg.response_rules[0].rcode.insert(0);
+    let router = DnsRouter::new(&cfg);
+    for rcode in [0, 3] {
+        let action = router.route_response("local-dns", "example.com", QType::A, rcode, &[]);
+        assert_eq!(*action, ResponseAction::Accept);
+    }
+    let action = router.route_response("local-dns", "example.com", QType::A, 0, &[public_ip]);
+    assert_eq!(*action, ResponseAction::Requery("foreign-dns".to_string()));
 }
 
 #[tokio::test]
@@ -715,6 +769,7 @@ async fn test_router_resolver_polluted_requery_prevents_dirty_cache_and_hook() {
             domain: vec![],
             rule_set: vec![],
             query_type: HashSet::new(),
+            rcode: HashSet::new(),
             ip_cidr: vec!["198.18.0.0/16".parse().unwrap()],
             action: ResponseAction::Requery("remote-up".to_string()),
             invert: false,

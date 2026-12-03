@@ -1,8 +1,35 @@
 use super::*;
+use crate::config::def::Config;
 
 fn config(yaml: &str) -> Result<RouterConfig, Error> {
     let def: DefDns2Config = yaml_serde::from_str(yaml).unwrap();
     RouterConfig::from_def(&def, true)
+}
+
+#[test]
+fn response_rcode_names_and_numbers() {
+    let def: Config = "dns2: {routing: {response: [{rcode: [nxDomain, 2, BADCOOKIE, '4095']}]}}"
+        .parse().unwrap();
+    let cfg = RouterConfig::from_def(&def.dns2.unwrap(), true).unwrap();
+    assert_eq!(cfg.response_rules[0].rcode, HashSet::from([3, 2, 23, 4095]));
+}
+
+#[test]
+fn invalid_response_rcode_identifies_rule_and_value() {
+    for value in ["NXDOMAN", "NODATA", "-1", "4096"] {
+        let error = config(&format!("routing: {{response: [{{rcode: [{value}]}}]}}"))
+            .unwrap_err().to_string();
+        assert!(error.contains("dns2.routing.response[0].rcode"), "{error}");
+        assert!(error.contains(value), "{error}");
+    }
+}
+
+#[test]
+fn response_fallback_rejects_rcode_condition() {
+    let error = config("routing: {response: [{fallback: reject, rcode: [SERVFAIL]}]}")
+        .unwrap_err().to_string();
+    assert!(error.contains("dns2.routing.response[0].rcode"), "{error}");
+    assert!(error.contains("unconditional fallback"), "{error}");
 }
 
 #[test]

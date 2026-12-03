@@ -68,6 +68,7 @@ impl ResponseMetadata {
 }
 
 struct ValidatedLayout {
+    rcode: u16,
     question_end: usize,
     records: Vec<RecordBoundary>,
     answer_records: Vec<usize>,
@@ -100,6 +101,7 @@ impl RenderedResponse {
 pub struct ResponseTemplate {
     domain: Arc<str>,
     qtype: QType,
+    rcode: u16,
     wire: Bytes,
     question_end: usize,
     records: Vec<RecordBoundary>,
@@ -130,6 +132,7 @@ impl ResponseTemplate {
         Self {
             domain,
             qtype,
+            rcode: layout.rcode,
             wire,
             question_end: layout.question_end,
             records: layout.records,
@@ -141,6 +144,10 @@ impl ResponseTemplate {
 
     pub(crate) fn answer_ips(&self) -> Arc<[IpAddr]> {
         Arc::clone(&self.answer_ips)
+    }
+
+    pub(crate) fn rcode(&self) -> u16 {
+        self.rcode
     }
 
     pub(crate) fn cache_ttl(&self) -> Option<u32> {
@@ -434,7 +441,7 @@ fn validate_layout(
         answer_ttl
     };
     let metadata = ResponseMetadata { cache_ttl, negative };
-    Ok(ValidatedLayout { question_end, records, answer_records, metadata,
+    Ok(ValidatedLayout { rcode, question_end, records, answer_records, metadata,
         answer_ttl, negative_ttl, max_answer_ttl, max_other_ttl })
 }
 

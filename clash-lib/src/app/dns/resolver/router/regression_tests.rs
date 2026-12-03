@@ -216,6 +216,7 @@ fn response_rule(from: &str, action: ResponseAction) -> ResponseRule {
         domain: vec![],
         rule_set: vec![],
         query_type: HashSet::new(),
+        rcode: HashSet::new(),
         ip_cidr: vec![],
         action,
         invert: false,
@@ -224,6 +225,28 @@ fn response_rule(from: &str, action: ResponseAction) -> ResponseRule {
 
 async fn resolver(cfg: RouterConfig) -> RouterResolver {
     RouterResolver::new(cfg, None, None, Arc::new(ArcSwap::from_pointee(HashMap::new()))).await.unwrap()
+}
+
+#[tokio::test]
+async fn response_rcode_requeries_after_empty_nxdomain() {
+    let mut primary = TestServer::new(vec![]).await;
+    let ip = "192.0.2.9".parse().unwrap();
+    let mut backup = TestServer::new(vec![ip]).await;
+    let mut cfg = RouterConfig::default();
+    cfg.upstreams.push(upstream("primary", Some(primary.ns.clone())));
+    cfg.upstreams.push(upstream("backup", Some(backup.ns.clone())));
+    cfg.request_fallback = RequestAction::Route("primary".into());
+    let mut rule = response_rule("primary", ResponseAction::Requery("backup".into()));
+    rule.rcode.insert(3);
+    cfg.response_rules.push(rule);
+
+    let resolver = resolver(cfg).await;
+    let query = QueryContext::parse(Bytes::from(query(QType::A)), IngressProfile::Internal)
+        .unwrap();
+    let wire = resolver.exchange(&query, None).await.unwrap();
+    assert_eq!(extract_ips_from_dns_response(&wire), vec![ip]);
+    primary.received().await;
+    backup.received().await;
 }
 
 fn query(qtype: QType) -> Vec<u8> {

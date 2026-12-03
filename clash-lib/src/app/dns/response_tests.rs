@@ -53,15 +53,15 @@ fn cached_udp_render_preserves_record_boundaries_and_visible_addresses() {
 fn cached_error_templates_do_not_expose_answer_addresses() {
     let query = build_dns_query_wire(&DnsName::from_domain("error.test").unwrap(), QType::A);
     let context = QueryContext::parse(Bytes::copy_from_slice(&query), IngressProfile::Internal).unwrap();
-    for extended in [false, true] {
+    for (header_rcode, extended, rcode) in [(2, false, 2), (0, true, 16), (2, true, 18)] {
         let mut response = build_dns_ip_response(&QueryContext::parse(Bytes::copy_from_slice(&query), IngressProfile::Internal).unwrap(), &["192.0.2.1".parse().unwrap()], 60).unwrap();
         if extended {
             response[10..12].copy_from_slice(&1u16.to_be_bytes());
             response.extend_from_slice(&[0, 0, 41, 4, 208, 1, 0, 0, 0, 0, 0]);
-        } else {
-            response[3] |= 2;
         }
+        response[3] |= header_rcode;
         let template = ResponseTemplate::validate(&context, &response).unwrap();
+        assert_eq!(template.rcode(), rcode);
         assert!(template.answer_ips().is_empty());
         for limit in [query.len(), response.len() - 1, response.len()] {
             let caller = QueryContext::parse(Bytes::copy_from_slice(&query), IngressProfile::Udp { advertised_size: limit as u16 }).unwrap();

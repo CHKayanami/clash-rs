@@ -127,11 +127,13 @@ async fn zero_ttl_negative_is_cached_for_five_seconds_without_stale_retention() 
         let (_, query) = query();
         let result = transport.exchange(&query).await.unwrap();
         assert_eq!(result.ttl, 5);
+        assert_eq!(result.rcode, u16::from(code));
         task.await.unwrap();
         // The endpoint no longer responds: repeated queries must use the cache.
         for _ in 0..3 {
             let cached = transport.exchange(&query).await.unwrap();
             assert!(!cached.is_fresh);
+            assert_eq!(cached.rcode, u16::from(code));
         }
         let now = Instant::now();
         assert!(matches!(transport.cache.lookup_scoped(&transport.tag, &query,

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 
 use tracing::debug;
@@ -98,6 +98,7 @@ pub struct CompiledResponseRule {
     domain: DomainMatcher,
     rule_set: RuleSetMatcher,
     query_type: QTypeMatcher,
+    rcode: HashSet<u16>,
     ip_cidr: IpNetMatcher,
     action: ResponseAction,
     invert: bool,
@@ -117,6 +118,7 @@ impl CompiledResponseRule {
             rule_set: RuleSetMatcher::new(&rule.rule_set),
             has_query_type: !rule.query_type.is_empty(),
             query_type: QTypeMatcher::new(rule.query_type.clone()),
+            rcode: rule.rcode.clone(),
             has_ip_cidr: !rule.ip_cidr.is_empty(),
             ip_cidr: IpNetMatcher::new(rule.ip_cidr.clone()),
             action: rule.action.clone(),
@@ -134,12 +136,14 @@ impl CompiledResponseRule {
         from_upstream: &str,
         query: Option<&DomainSetQuery<'_>>,
         qtype: QType,
+        rcode: u16,
         answer_ips: &[IpAddr],
     ) -> bool {
         // 1. 无任何匹配条件的空规则不生效
         if self.from_upstream.is_none()
             && !self.has_domain
             && !self.has_query_type
+            && self.rcode.is_empty()
             && !self.has_ip_cidr
             && !self.has_rule_set
         {
@@ -162,14 +166,16 @@ impl CompiledResponseRule {
             return self.invert;
         }
 
-        // 5. 响应 IP / 归属规则集检查 (无 IP 可供判定时直接不匹配；有 IP 时若均不匹配则返回 self.invert)
-        if self.has_ip_cidr || self.has_rule_set {
-            if answer_ips.is_empty() {
-                return false;
-            }
-            if !answer_ips.iter().any(|ip| self.matches_ip(ip)) {
-                return self.invert;
-            }
+        // 无 IP 可供判定时，状态码不匹配也不能触发 IP 规则反选。
+        let checks_answer_ips = self.has_ip_cidr || self.has_rule_set;
+        if checks_answer_ips && answer_ips.is_empty() {
+            return false;
+        }
+        if !self.rcode.is_empty() && !self.rcode.contains(&rcode) {
+            return self.invert;
+        }
+        if checks_answer_ips && !answer_ips.iter().any(|ip| self.matches_ip(ip)) {
+            return self.invert;
         }
 
         !self.invert
@@ -241,16 +247,18 @@ impl DnsRouter {
         from_upstream: &str,
         domain: &str,
         qtype: QType,
+        rcode: u16,
         answer_ips: &[IpAddr],
     ) -> &ResponseAction {
         let domain = normalize_domain(domain);
         let query = self.has_response_domains.then(|| DomainSetQuery::new(&domain));
         for rule in &self.response_rules {
-            if rule.matches(from_upstream, query.as_ref(), qtype, answer_ips) {
+            if rule.matches(from_upstream, query.as_ref(), qtype, rcode, answer_ips) {
                 debug!(
                     from_upstream,
                     domain = %domain,
                     ?qtype,
+                    rcode,
                     action = ?rule.action(),
                     "matched response rule"
                 );

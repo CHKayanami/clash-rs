@@ -123,6 +123,7 @@ impl RefreshTicket {
 
 pub struct ExchangeResult {
     pub wire: Vec<u8>,
+    pub rcode: u16,
     pub is_fresh: bool,
     pub refresh_ticket: Option<RefreshTicket>,
     pub answer_ips: Arc<[IpAddr]>,
@@ -130,9 +131,10 @@ pub struct ExchangeResult {
 }
 
 impl ExchangeResult {
-    fn fresh(wire: Vec<u8>, answer_ips: Arc<[IpAddr]>, ttl: u32) -> Self {
+    fn fresh(wire: Vec<u8>, rcode: u16, answer_ips: Arc<[IpAddr]>, ttl: u32) -> Self {
         Self {
             wire,
+            rcode,
             is_fresh: true,
             refresh_ticket: None,
             answer_ips,
@@ -141,7 +143,7 @@ impl ExchangeResult {
     }
 
     fn synthetic(wire: Vec<u8>, answer_ips: Arc<[IpAddr]>, ttl: u32) -> Self {
-        Self { wire, answer_ips, ttl, is_fresh: false, refresh_ticket: None }
+        Self { wire, rcode: 0, answer_ips, ttl, is_fresh: false, refresh_ticket: None }
     }
 
     fn coalesced(template: &ResponseTemplate, query: &QueryContext) -> anyhow::Result<Self> {
@@ -149,13 +151,13 @@ impl ExchangeResult {
         // UDP truncation makes the rendered packet uncacheable even when the
         // complete published template has a cache TTL.
         let ttl = if rendered.wire[2] & 2 != 0 { 0 } else { template.cache_ttl().unwrap_or(0) };
-        Ok(Self { wire: rendered.wire, answer_ips: rendered.answer_ips,
+        Ok(Self { wire: rendered.wire, rcode: template.rcode(), answer_ips: rendered.answer_ips,
             is_fresh: false, refresh_ticket: None, ttl })
     }
 
     fn cached_with_ttl(template: &ResponseTemplate, query: &QueryContext, ttl: u32, refresh_ticket: Option<RefreshTicket>) -> anyhow::Result<Self> {
         let rendered = template.render_cached(query, ttl)?;
-        Ok(Self { wire: rendered.wire, is_fresh: false, refresh_ticket,
+        Ok(Self { wire: rendered.wire, rcode: template.rcode(), is_fresh: false, refresh_ticket,
             answer_ips: rendered.answer_ips, ttl })
     }
 }
@@ -387,10 +389,11 @@ impl CachedTransport {
             }
             _ => (wire, answer_ips, ttl),
         };
+        let rcode = template.rcode();
         if let Some(leader) = leader {
             leader.publish(template);
         }
-        Ok(ExchangeResult::fresh(wire, answer_ips, ttl))
+        Ok(ExchangeResult::fresh(wire, rcode, answer_ips, ttl))
     }
 
     pub fn new_remote(

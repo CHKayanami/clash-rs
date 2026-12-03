@@ -1114,6 +1114,7 @@ pub struct Dns2ResponseRuleDef {
     pub rule_set: Vec<String>,
     #[serde(alias = "query-type")]
     pub query_type: Vec<String>,
+    pub rcode: Vec<Dns2RcodeDef>,
     #[serde(alias = "ip-cidr", alias = "ip")]
     pub ip_cidr: Vec<String>,
     #[serde(alias = "to-upstream", alias = "server", alias = "requery")]
@@ -1123,6 +1124,12 @@ pub struct Dns2ResponseRuleDef {
     pub invert: bool,
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(untagged, expecting = "a DNS RCODE name or an integer")]
+pub enum Dns2RcodeDef {
+    Name(String),
+    Number(i64),
+}
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(untagged)]

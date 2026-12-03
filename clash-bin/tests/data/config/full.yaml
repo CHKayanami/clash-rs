@@ -371,9 +371,15 @@ dns2:
       - fallback: direct-dns
 
     # ── 阶段二：Response 路由规则 ─────────────────────────────────────────────
-    # 上游解析完成返回 IP 后的防污染校验引擎。
-    # 针对直连上游返回的结果，若发现污染 IP 或异常归属地，可精准触发重查 (Requery)
+    # 根据上游响应的状态码或答案 IP 匹配规则，可触发重查 (Requery)
     response:
+      # rcode 列表任一项命中即可，支持不区分大小写的名称及 0–4095 的十进制编号
+      # 以下规则在 direct-dns 返回 NXDOMAIN 或 SERVFAIL 时重查，即使答案中没有 IP
+      # - from-upstream: direct-dns
+      #   rcode: [NXDOMAIN, SERVFAIL]
+      #   upstream: proxy-dns
+      # NOERROR (0) 同时匹配成功响应和无记录的 NODATA 响应
+
       # 防 DNS 投毒重查：若 direct-dns 返回的 IP 命中了常见投毒保留网段，将该域名重新发往海外清洁 DNS
       - from-upstream: direct-dns
         ip-cidr:

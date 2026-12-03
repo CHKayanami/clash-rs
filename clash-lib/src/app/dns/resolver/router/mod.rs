@@ -338,7 +338,9 @@ impl RouterResolver {
                 let qname = ticket.query().qdomain().unwrap_or_default().to_string();
                 let qtype = ticket.query().qtype().unwrap_or(QType::A);
                 if let Ok(result) = ticket.run().await {
-                    if router.route_response(&tag, &qname, qtype, &result.answer_ips) == &ResponseAction::Accept {
+                    if router.route_response(&tag, &qname, qtype, result.rcode, &result.answer_ips)
+                        == &ResponseAction::Accept
+                    {
                         notifier.on_fresh_response(&qname, &result.answer_ips, result.ttl);
                     }
                 }
@@ -453,7 +455,7 @@ impl RouterResolver {
         // 5. 执行 Response 路由检查 (精准 match-response，防污染重查，限制最多重查 1 次)
         let resp_decision =
             self.router
-                .route_response(&current_tag, qname, qtype, answer_ips);
+                .route_response(&current_tag, qname, qtype, exchange_res.rcode, answer_ips);
 
         match resp_decision {
             ResponseAction::Accept => {}

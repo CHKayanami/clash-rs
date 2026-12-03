@@ -9,7 +9,9 @@ use crate::app::dns::config::{Config as LegacyDnsConfig, EdnsClientSubnet, NameS
 use url::Host;
 use crate::app::dns::query::QType;
 use crate::app::dns::fakeip::{compute_v4_range, compute_v6_range};
-use crate::config::def::{DNSListen, Dns2Config as DefDns2Config, Dns2StringOrList};
+use crate::config::def::{
+    DNSListen, Dns2Config as DefDns2Config, Dns2RcodeDef, Dns2StringOrList,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RejectCode {
@@ -76,9 +78,41 @@ pub struct ResponseRule {
     pub domain: Vec<String>,
     pub rule_set: Vec<String>,
     pub query_type: HashSet<QType>,
+    pub rcode: HashSet<u16>,
     pub ip_cidr: Vec<IpNet>,
     pub action: ResponseAction,
     pub invert: bool,
+}
+
+fn parse_rcode(value: &str) -> Option<u16> {
+    let value = value.trim();
+    if let Ok(code) = value.parse::<u16>() {
+        return Some(code);
+    }
+    // Names from the IANA DNS RCODE registry.
+    Some(match value.to_ascii_uppercase().as_str() {
+        "NOERROR" => 0,
+        "FORMERR" => 1,
+        "SERVFAIL" => 2,
+        "NXDOMAIN" => 3,
+        "NOTIMP" => 4,
+        "REFUSED" => 5,
+        "YXDOMAIN" => 6,
+        "YXRRSET" => 7,
+        "NXRRSET" => 8,
+        "NOTAUTH" => 9,
+        "NOTZONE" => 10,
+        "DSOTYPENI" => 11,
+        "BADVERS" | "BADSIG" => 16,
+        "BADKEY" => 17,
+        "BADTIME" => 18,
+        "BADMODE" => 19,
+        "BADNAME" => 20,
+        "BADALG" => 21,
+        "BADTRUNC" => 22,
+        "BADCOOKIE" => 23,
+        _ => return None,
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -393,6 +427,11 @@ impl RouterConfig {
 
         for (index, r) in def.routing.response.iter().enumerate() {
             if let Some(ref fb) = r.fallback {
+                if !r.rcode.is_empty() {
+                    return Err(Error::InvalidConfig(format!(
+                        "dns2.routing.response[{index}].rcode cannot be used with an unconditional fallback"
+                    )));
+                }
                 response_fallback = match fb.to_ascii_lowercase().as_str() {
                     "reject" => ResponseAction::Reject,
                     _ => ResponseAction::Accept,
@@ -406,6 +445,24 @@ impl RouterConfig {
                     "invalid dns2.routing.response[{index}].query-type '{qt_str}': {e}"
                 )))?;
                 qtypes.insert(qt);
+            }
+
+            let mut rcodes = HashSet::new();
+            for rcode in &r.rcode {
+                let code = match rcode {
+                    Dns2RcodeDef::Name(name) => parse_rcode(name),
+                    Dns2RcodeDef::Number(number) => u16::try_from(*number).ok(),
+                };
+                let code = code.filter(|&code| code <= 0x0fff).ok_or_else(|| {
+                    let value = match rcode {
+                        Dns2RcodeDef::Name(name) => name.clone(),
+                        Dns2RcodeDef::Number(number) => number.to_string(),
+                    };
+                    Error::InvalidConfig(format!(
+                        "invalid dns2.routing.response[{index}].rcode '{value}': expected a DNS RCODE name or a number from 0 to 4095"
+                    ))
+                })?;
+                rcodes.insert(code);
             }
 
             let mut cidrs = Vec::new();
@@ -444,6 +501,7 @@ impl RouterConfig {
                 domain: r.domain.iter().map(|d| d.to_ascii_lowercase()).collect(),
                 rule_set: r.rule_set.clone(),
                 query_type: qtypes,
+                rcode: rcodes,
                 ip_cidr: cidrs,
                 action,
                 invert: r.invert,
