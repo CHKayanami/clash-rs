@@ -189,7 +189,7 @@ tracing = "0.1"
 shadowsocks = { package = "clash-shadowsocks", path = "../clash-shadowsocks", optional = true, default-features = false, features = ["aead-cipher-2022", "stream-cipher", "aead-cipher-extra"] }
 maxminddb = "0.33"
 public-suffix = "0.1"
-murmur3 = "0.5"
+murmur3 = "0.6"
 
 arti-client = { version = "0.48", optional = true, default-features = false, features = ["tokio", "rustls", "static-sqlite"] }
 tor-rtcompat = { version = "0.48", optional = true, default-features = false, features = ["tokio", "rustls"] }
