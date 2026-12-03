@@ -8,7 +8,7 @@ async fn saturated_tcp_queues_do_not_stop_udp_uploads() {
     let (mut upload, _send) = socket.split();
     let (_replies, receive) = packet_queue::channel();
     let (path, engine) = DirectPath::integrated(None);
-    let packets = UdpIngress::new(path);
+    let packets = UdpIngress::new(path, None);
     let datagram = StackUdpPacket::from((Bytes::from_static(b"upload after congestion"),
         "192.0.2.2:53000".parse().unwrap(), "198.51.100.2:9000".parse().unwrap()))
         .encode().unwrap();
@@ -34,7 +34,7 @@ async fn ordinary_udp_batch_preserves_order_across_gro_budget_boundary() {
     let (mut upload, _send) = socket.split();
     let (_replies, receive) = packet_queue::channel();
     let (path, engine) = DirectPath::integrated(None);
-    let dispatcher = UdpIngress::new(path);
+    let dispatcher = UdpIngress::new(path, None);
     let io = MockIo { input: VecDeque::new(), pending: Vec::new(), written: Arc::default(),
         blocked: Arc::new(AtomicBool::new(false)), wake: Arc::new(AtomicWaker::new()) };
     let mut driver = DeviceLoop::new(io, Protocols { tcp: None, udp }, dispatcher, engine, Some(receive), |_| false);

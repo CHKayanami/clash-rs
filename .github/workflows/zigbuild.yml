@@ -73,11 +73,10 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
       CARGO_PROFILE_RELEASE_OPT_LEVEL: ${{ matrix.opt-level }}
+      PACKAGE_SUFFIX: ${{ matrix.static-crt && '-static-crt' || '' }}
       # Match Zig's musl time_t ABI in boring's high-level libc API.
       CARGO_TARGET_I686_UNKNOWN_LINUX_MUSL_RUSTFLAGS: "--cfg tokio_unstable --cfg libc_unstable_musl_v1_2_3"
       CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_RUSTFLAGS: "--cfg tokio_unstable --cfg libc_unstable_musl_v1_2_3"
-      # Rust 1.100's gnullvm std needs explicit libunwind linkage with Zig.
-      CARGO_TARGET_AARCH64_PC_WINDOWS_GNULLVM_RUSTFLAGS: "--cfg tokio_unstable -C link-arg=-lunwind"
     strategy:
       fail-fast: false
       matrix:
@@ -228,37 +227,73 @@ jobs:
             os: macos-latest
             use-zigbuild: false
             opt-level: "3"
-          - target: x86_64-pc-windows-gnu
+          - target: x86_64-pc-windows-msvc
             variant: minimal
             extra-features: ""
             binary-name: clash-rs.exe
             archive-ext: zip
-            os: ubuntu-latest
-            use-zigbuild: true
+            os: windows-latest
+            use-zigbuild: false
             opt-level: "3"
-          - target: x86_64-pc-windows-gnu
+          - target: x86_64-pc-windows-msvc
+            variant: minimal
+            static-crt: true
+            extra-features: ""
+            binary-name: clash-rs.exe
+            archive-ext: zip
+            os: windows-latest
+            use-zigbuild: false
+            opt-level: "3"
+          - target: x86_64-pc-windows-msvc
             variant: standard
             extra-features: ""
             binary-name: clash-rs.exe
             archive-ext: zip
-            os: ubuntu-latest
-            use-zigbuild: true
+            os: windows-latest
+            use-zigbuild: false
             opt-level: "3"
-          - target: aarch64-pc-windows-gnullvm
+          - target: x86_64-pc-windows-msvc
+            variant: standard
+            static-crt: true
+            extra-features: ""
+            binary-name: clash-rs.exe
+            archive-ext: zip
+            os: windows-latest
+            use-zigbuild: false
+            opt-level: "3"
+          - target: aarch64-pc-windows-msvc
             variant: minimal
             extra-features: ""
             binary-name: clash-rs.exe
             archive-ext: zip
-            os: ubuntu-latest
-            use-zigbuild: true
+            os: windows-11-arm
+            use-zigbuild: false
             opt-level: "3"
-          - target: aarch64-pc-windows-gnullvm
+          - target: aarch64-pc-windows-msvc
+            variant: minimal
+            static-crt: true
+            extra-features: ""
+            binary-name: clash-rs.exe
+            archive-ext: zip
+            os: windows-11-arm
+            use-zigbuild: false
+            opt-level: "3"
+          - target: aarch64-pc-windows-msvc
             variant: standard
             extra-features: ""
             binary-name: clash-rs.exe
             archive-ext: zip
-            os: ubuntu-latest
-            use-zigbuild: true
+            os: windows-11-arm
+            use-zigbuild: false
+            opt-level: "3"
+          - target: aarch64-pc-windows-msvc
+            variant: standard
+            static-crt: true
+            extra-features: ""
+            binary-name: clash-rs.exe
+            archive-ext: zip
+            os: windows-11-arm
+            use-zigbuild: false
             opt-level: "3"
 
     steps:
@@ -274,6 +309,42 @@ jobs:
       - name: Install System Dependencies (macOS)
         if: runner.os == 'macOS'
         run: brew install cmake nasm ninja
+
+      - name: Configure MSVC Developer Environment
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ runner.arch == 'ARM64' && 'arm64' || 'amd64' }}
+
+      - name: Configure Windows Native Build Tools
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+          STATIC_CRT: ${{ matrix.static-crt || false }}
+        run: |
+          $llvm = Join-Path $env:ProgramFiles 'LLVM\bin'
+          if (!(Test-Path "$llvm\libclang.dll")) {
+            throw "libclang.dll not found in $llvm"
+          }
+          if ($env:RUNNER_ARCH -eq 'X64' -and !(Get-Command nasm -ErrorAction SilentlyContinue)) {
+            choco install nasm --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          "LIBCLANG_PATH=$llvm" >> $env:GITHUB_ENV
+          'CMAKE_GENERATOR=Ninja' >> $env:GITHUB_ENV
+          $llvm >> $env:GITHUB_PATH
+          (Join-Path $env:ProgramFiles '7-Zip') >> $env:GITHUB_PATH
+          # Git Bash can put its own link.exe ahead of Visual Studio.
+          "CLASH_MSVC_BIN=$(Split-Path (Get-Command cl.exe).Source)" >> $env:GITHUB_ENV
+          if ($env:STATIC_CRT -eq 'true') {
+            $targetKey = $env:TARGET.ToUpperInvariant().Replace('-', '_')
+            $flags = '--cfg tokio_unstable -Ctarget-feature=+crt-static'
+            if ($env:TARGET -eq 'x86_64-pc-windows-msvc') {
+              $flags += ' -C link-arg=/threads:0'
+            }
+            "CARGO_TARGET_${targetKey}_RUSTFLAGS=$flags" >> $env:GITHUB_ENV
+          }
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -295,7 +366,7 @@ jobs:
       - name: Cache Rust Dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: zigbuild-${{ matrix.target }}-${{ matrix.use-zigbuild && format('zig-{0}-cargo-zigbuild-{1}', env.ZIG_VERSION, env.CARGO_ZIGBUILD_VERSION) || 'native' }}
+          shared-key: zigbuild-${{ matrix.target }}${{ env.PACKAGE_SUFFIX }}-${{ matrix.use-zigbuild && format('zig-{0}-cargo-zigbuild-{1}', env.ZIG_VERSION, env.CARGO_ZIGBUILD_VERSION) || 'native' }}
           cmd-format: rustup run stable {0}
           cache-bin: false
           # Feature variants share dependencies; only one job saves each target.
@@ -329,8 +400,8 @@ jobs:
       - name: Upload Archive
         uses: actions/upload-artifact@v7
         with:
-          name: clash-rs-${{ matrix.variant }}-${{ matrix.target }}
-          path: dist/${{ matrix.variant }}/clash-rs-${{ matrix.variant }}-${{ matrix.target }}.${{ matrix.archive-ext }}
+          name: clash-rs-${{ matrix.variant }}-${{ matrix.target }}${{ env.PACKAGE_SUFFIX }}
+          path: dist/${{ matrix.variant }}/clash-rs-${{ matrix.variant }}-${{ matrix.target }}${{ env.PACKAGE_SUFFIX }}.${{ matrix.archive-ext }}
           retention-days: 1
           compression-level: 0
           if-no-files-found: error

@@ -44,7 +44,7 @@ async fn blocked_write_keeps_tcp_ingress_live_and_never_replays_a_batch() {
     let (udp, _socket) = UdpDevice::new(1500).unwrap();
     let (_replies, receive) = packet_queue::channel();
     let (path, engine) = DirectPath::integrated(None);
-    let packets = UdpIngress::new(path);
+    let packets = UdpIngress::new(path, None);
     let written = Arc::new(Mutex::new(Vec::new()));
     let blocked = Arc::new(AtomicBool::new(true));
     let wake = Arc::new(AtomicWaker::new());
@@ -80,7 +80,7 @@ async fn disabled_tcp_drops_both_ip_versions_before_device_output() {
         written: written.clone(), blocked: Arc::new(AtomicBool::new(false)),
         wake: Arc::new(AtomicWaker::new()) };
     let mut driver = DeviceLoop::new(io, Protocols { tcp: None, udp },
-        UdpIngress::new(path), engine, None, |_| false);
+        UdpIngress::new(path, None), engine, None, |_| false);
     let waker = noop_waker();
     let mut cx = Context::from_waker(&waker);
     for _ in 0..4 { assert!(!matches!(driver.poll(&mut cx), Poll::Ready(Err(_)))); }
@@ -94,7 +94,7 @@ async fn pending_device_write_holds_external_byte_credits() {
     let (udp, _socket) = UdpDevice::new(1500).unwrap();
     let (replies, receive) = packet_queue::channel();
     let (path, engine) = DirectPath::integrated(None);
-    let packets = UdpIngress::new(path);
+    let packets = UdpIngress::new(path, None);
     let blocked = Arc::new(AtomicBool::new(true));
     let io = MockIo { input: VecDeque::new(), pending: Vec::new(), written: Arc::default(),
         blocked: blocked.clone(), wake: Arc::new(AtomicWaker::new()) };

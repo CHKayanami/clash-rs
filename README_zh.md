@@ -106,7 +106,7 @@ Shadowsocks、Trojan、VMess 和 VLESS 可通过 `smux` / `multiplex` 配置 H2M
 - Linux
 - macOS
 - Windows
-  - 需要将与系统架构对应的 [wintun.dll](https://wintun.net/) 文件复制到可执行程序同级目录下，并以管理员身份运行。
+  - Windows MSVC 发布包内置 [Wintun](https://www.wintun.net/)。使用 TUN 模式时请以管理员身份运行 ClashRS。选择 `-static-crt` 包可免装 Microsoft Visual C++ 运行库，其余 Windows 包需要对应架构的运行库。
 
 
 ### 本地编译

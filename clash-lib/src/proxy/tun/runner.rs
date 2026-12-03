@@ -474,7 +474,7 @@ impl AsyncService for TunRunner {
             info!("TUN stack initialized");
 
             // tun -> stack -> dispatcher
-            let packets = UdpIngress::new(udp_direct.clone());
+            let packets = UdpIngress::new(udp_direct.clone(), Some(cfg.gateway));
             let intercept = move |packet: &[u8]| {
                 #[cfg(any(target_os = "android", target_os = "linux"))]
                 if let Some(icmp) = &direct_icmp

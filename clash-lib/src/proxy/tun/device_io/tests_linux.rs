@@ -173,7 +173,7 @@ async fn kernel_userspace_tcp_roundtrip() {
         let (udp, _socket) = UdpDevice::new(1500).unwrap();
         let (_tx, rx) = packet_queue::channel();
         let (path, engine) = DirectPath::integrated(None);
-        let dispatcher = UdpIngress::new(path);
+        let dispatcher = UdpIngress::new(path, None);
         let owner = AbortOnDropHandle::new(tokio::spawn(DeviceLoop::new(
             DeviceIo::new(device, reader, writer), Protocols { tcp: Some(tcp), udp },
             dispatcher, engine, Some(rx), |_| false,

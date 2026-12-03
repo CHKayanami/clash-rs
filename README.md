@@ -106,7 +106,7 @@ H2MUX is configured through `smux` / `multiplex` for Shadowsocks, Trojan, VMess,
 - Linux
 - macOS
 - Windows
-  - You need to copy the [wintun.dll](https://wintun.net/) file which matches your architecture to the same directory as your executable and run your program as administrator.
+  - Windows MSVC release builds include [Wintun](https://www.wintun.net/). Run ClashRS as administrator to use TUN mode. Choose a `-static-crt` build to avoid installing the Microsoft Visual C++ Redistributable. The other Windows builds use the redistributable for the matching architecture.
 
 
 ### Local Build

@@ -50,7 +50,7 @@ async fn direct_handoff_reads_native_socket_after_idle_and_drains_half_closes() 
         let (udp, _socket) = UdpDevice::new(1500).unwrap();
         let (_replies, receive) = packet_queue::channel();
         let (path, engine) = DirectPath::integrated(None);
-        let packets = UdpIngress::new(path);
+        let packets = UdpIngress::new(path, None);
         let (input, incoming) = mpsc::channel(32);
         let (outgoing, mut output) = mpsc::unbounded_channel();
         let owner = AbortOnDropHandle::new(tokio::spawn(DeviceLoop::new(

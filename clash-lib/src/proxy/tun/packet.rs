@@ -1,5 +1,6 @@
-use std::sync::Arc;
+use std::{net::{Ipv4Addr, SocketAddr}, sync::Arc};
 
+use ipnet::Ipv4Net;
 use tokio::time::Instant;
 use clash_netstack::{Packet, UdpPacket, parse_udp_packet};
 #[cfg(test)]
@@ -12,6 +13,7 @@ use crate::app::dispatcher::udp::association::direct::{DirectPath, Upload, Uploa
 pub(super) struct UdpIngress {
     direct: Arc<DirectPath>,
     uploads: UploadCache,
+    broadcast: Option<Ipv4Addr>,
 }
 
 pub(super) enum Dispatch {
@@ -22,12 +24,21 @@ pub(super) enum Dispatch {
 }
 
 impl UdpIngress {
-    pub(super) fn new(direct: Arc<DirectPath>) -> Self {
-        Self { direct, uploads: UploadCache::default() }
+    pub(super) fn new(direct: Arc<DirectPath>, subnet: Option<Ipv4Net>) -> Self {
+        let broadcast = subnet.filter(|net| net.prefix_len() < 31)
+            .map(|net| net.broadcast());
+        Self { direct, uploads: UploadCache::default(), broadcast }
     }
 
     pub(super) fn prepare_udp(&mut self, packet: Packet, now: Instant) -> Dispatch {
         let Some(udp) = parse_udp_packet(packet.data()) else { return Dispatch::Drop; };
+        // Re-sending a broadcast on the TUN subnet feeds it back into the same
+        // interface. Drop it before either UDP path can create an association.
+        if let SocketAddr::V4(destination) = udp.1
+            && (destination.ip().is_broadcast() || self.broadcast.as_ref() == Some(destination.ip()))
+        {
+            return Dispatch::Drop;
+        }
         match self.direct.upload_parsed(packet, udp.clone(), &mut self.uploads, now) {
             Ok(Some(upload)) => Dispatch::Direct(upload),
             Ok(None) => Dispatch::Drop,
@@ -49,9 +60,35 @@ pub(super) mod tests {
     use smoltcp::wire::{IpAddress, TcpPacket, TcpSeqNumber};
 
     #[tokio::test]
+    async fn broadcast_does_not_enter_udp_routing() {
+        let (direct, _engine) = DirectPath::integrated(None);
+        let source = "192.0.2.249:137".parse().unwrap();
+
+        for (subnet, destination, drop) in [
+            ("192.0.2.249/30", "192.0.2.251:137", true),
+            ("192.0.2.249/30", "255.255.255.255:137", true),
+            ("192.0.2.249/30", "192.0.2.250:137", false),
+            ("192.0.2.249/30", "198.51.100.255:137", false),
+            ("192.0.2.248/31", "192.0.2.249:137", false),
+            ("192.0.2.249/32", "192.0.2.249:137", false),
+        ] {
+            let mut ingress = UdpIngress::new(direct.clone(), Some(subnet.parse().unwrap()));
+            let destination = destination.parse().unwrap();
+            let frame = UdpPacket::from((Bytes::from_static(b"query"), source, destination))
+                .encode().unwrap();
+            let dispatch = ingress.prepare_udp(frame, Instant::now());
+            assert!(
+                matches!(dispatch, Dispatch::Drop) && drop
+                    || matches!(dispatch, Dispatch::Udp(packet) if packet.remote_addr == destination) && !drop,
+                "unexpected dispatch for {destination} on {subnet}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn udp_route_miss_keeps_checked_payload_and_addresses() {
         let (direct, _engine) = DirectPath::integrated(None);
-        let mut dispatcher = UdpIngress::new(direct);
+        let mut dispatcher = UdpIngress::new(direct, None);
         for (source, destination) in [
             ("192.0.2.1:1234", "198.51.100.1:53"),
             ("[2001:db8::1]:1234", "[2001:db8::2]:53"),

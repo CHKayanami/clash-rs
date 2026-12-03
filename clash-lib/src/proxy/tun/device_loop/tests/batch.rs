@@ -7,7 +7,7 @@ async fn external_batch_preserves_fifo_with_limited_cooperative_budget() {
         let (udp, _socket) = UdpDevice::new(1500).unwrap();
         let (replies, receive) = packet_queue::channel();
         let (path, engine) = DirectPath::integrated(None);
-        let packets = UdpIngress::new(path);
+        let packets = UdpIngress::new(path, None);
         let io = MockIo { input: VecDeque::new(), pending: Vec::new(), written: Arc::default(),
             blocked: Arc::new(AtomicBool::new(true)), wake: Arc::new(AtomicWaker::new()) };
         let mut driver = DeviceLoop::new(io, Protocols { tcp: None, udp }, packets, engine, Some(receive), |_| false);
@@ -30,7 +30,7 @@ async fn prefetched_and_writing_replies_keep_the_same_byte_budget() {
     let (udp, _socket) = UdpDevice::new(1500).unwrap();
     let (replies, receive) = packet_queue::channel();
     let (path, engine) = DirectPath::integrated(None);
-    let packets = UdpIngress::new(path);
+    let packets = UdpIngress::new(path, None);
     let blocked = Arc::new(AtomicBool::new(true));
     let io = MockIo { input: VecDeque::new(), pending: Vec::new(), written: Arc::default(),
         blocked: blocked.clone(), wake: Arc::new(AtomicWaker::new()) };
