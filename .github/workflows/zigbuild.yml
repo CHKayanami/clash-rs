@@ -333,6 +333,15 @@ jobs:
           }
           "LIBCLANG_PATH=$llvm" >> $env:GITHUB_ENV
           'CMAKE_GENERATOR=Ninja' >> $env:GITHUB_ENV
+          if ($env:TARGET -eq 'aarch64-pc-windows-msvc') {
+            # BoringSSL's ARM64 .S files need Clang's integrated assembler.
+            # CMake's Windows Clang ASM rules also accept the CRT property.
+            $assembler = Join-Path $llvm 'clang-cl.exe'
+            if (!(Test-Path $assembler)) {
+              throw "ARM64 assembler not found at $assembler"
+            }
+            ('ASM="{0}" --target={1}' -f $assembler, $env:TARGET) >> $env:GITHUB_ENV
+          }
           $llvm >> $env:GITHUB_PATH
           (Join-Path $env:ProgramFiles '7-Zip') >> $env:GITHUB_PATH
           # Git Bash can put its own link.exe ahead of Visual Studio.
