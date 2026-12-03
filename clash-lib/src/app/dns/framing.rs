@@ -1,6 +1,6 @@
 //! Shared DNS stream framing helpers (RFC 7766 length-prefix).
 
-use std::time::Duration;
+use std::{future::Future, io, time::Duration};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::timeout;
@@ -57,43 +57,45 @@ pub async fn read_length_prefixed_into<S>(
 where
     S: AsyncRead + Unpin,
 {
-    let mut len_buf = [0u8; 2];
-    read_exact_stage(
-        stream,
-        &mut len_buf,
+    let message_len = read_stage(
+        read_message_length(stream),
         query_timeout,
         "DNS stream read length timed out",
     )
     .await?;
-    let message_len = usize::from(u16::from_be_bytes(len_buf));
     if message_len == 0 {
         anyhow::bail!("invalid DNS stream message length {message_len}");
     }
     buffer.resize(message_len, 0);
-    read_exact_stage(
-        stream,
-        buffer,
+    read_stage(
+        stream.read_exact(buffer),
         query_timeout,
         "DNS stream read body timed out",
     )
-    .await
+    .await?;
+    Ok(())
 }
 
-async fn read_exact_stage<S>(
-    stream: &mut S,
-    buffer: &mut [u8],
-    stage_timeout: Option<Duration>,
-    timeout_message: &'static str,
-) -> anyhow::Result<()>
+pub(crate) async fn read_message_length<S>(stream: &mut S) -> io::Result<usize>
 where
     S: AsyncRead + Unpin,
 {
-    if let Some(duration) = stage_timeout {
-        timeout(duration, stream.read_exact(buffer))
+    let mut length = [0u8; 2];
+    stream.read_exact(&mut length).await?;
+    Ok(usize::from(u16::from_be_bytes(length)))
+}
+
+async fn read_stage<T>(
+    read: impl Future<Output = io::Result<T>>,
+    stage_timeout: Option<Duration>,
+    timeout_message: &'static str,
+) -> anyhow::Result<T> {
+    let result = if let Some(duration) = stage_timeout {
+        timeout(duration, read)
             .await
-            .map_err(|_| anyhow::anyhow!(timeout_message))??;
+            .map_err(|_| anyhow::anyhow!(timeout_message))?
     } else {
-        stream.read_exact(buffer).await?;
-    }
-    Ok(())
+        read.await
+    };
+    Ok(result?)
 }

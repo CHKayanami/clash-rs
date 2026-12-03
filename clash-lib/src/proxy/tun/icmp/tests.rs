@@ -36,8 +36,8 @@ fn request(ipv6: bool, sequence: u16) -> BytesMut {
     bytes
 }
 
-fn kernel_reply(request: &Request) -> Vec<u8> {
-    let mut payload = request.payload.clone();
+fn kernel_reply(request: &Request<&[u8]>) -> Vec<u8> {
+    let mut payload = request.payload.to_vec();
     if request.flow.source.is_ipv4() {
         let mut echo = Icmpv4Packet::new_unchecked(&mut payload[..]);
         echo.set_msg_type(Icmpv4Message::EchoReply);
@@ -84,11 +84,14 @@ fn check_reply(bytes: &[u8], expected: Flow, sequence: u16, hop_limit: u8) {
 #[test]
 fn echo_translation_preserves_addresses_identifiers_sequence_and_payload() {
     for ipv6 in [false, true] {
-        let parsed = packet::decode(&request(ipv6, 42), 1500).unwrap().unwrap();
+        let request = request(ipv6, 42);
+        let parsed = packet::decode(&request, 1500).unwrap().unwrap();
+        let ip_header_len = if ipv6 { 40 } else { 20 };
+        assert_eq!(parsed.payload.as_ptr(), request[ip_header_len..].as_ptr());
         assert_eq!(parsed.hop_limit, 47);
         let bytes = packet::reply(parsed.flow, &kernel_reply(&parsed), 1500, 37).unwrap();
         check_reply(&bytes, parsed.flow, 42, 37);
-        assert!(packet::reply(parsed.flow, &parsed.payload, 1500, 37).is_none());
+        assert!(packet::reply(parsed.flow, parsed.payload, 1500, 37).is_none());
         assert!(packet::reply(parsed.flow, &kernel_reply(&parsed), 20, 37).is_none());
     }
 }
@@ -131,11 +134,12 @@ async fn forwarding_waits_for_real_reply_and_restores_virtual_packet() {
         outbound.connect(host.local_addr().unwrap()).await.unwrap();
         let (replies, mut receiver) = packet_queue::channel();
         let (requests, incoming) = mpsc::channel(SESSION_PACKETS);
-        let parsed = packet::decode(&request(ipv6, 99), 1500).unwrap().unwrap();
+        let request = request(ipv6, 99);
+        let parsed = packet::decode(&request, 1500).unwrap().unwrap();
         let flow = parsed.flow;
         let response = kernel_reply(&parsed);
         let task = tokio::spawn(session(outbound, flow, incoming, replies, 1500));
-        requests.send(parsed).await.unwrap();
+        requests.send(parsed.into_owned()).await.unwrap();
         let mut buffer = [0; 128];
         let (length, peer) = timeout(Duration::from_secs(1), host.recv_from(&mut buffer)).await.unwrap().unwrap();
         assert_eq!(length, 16);

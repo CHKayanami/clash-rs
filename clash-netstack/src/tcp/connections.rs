@@ -49,10 +49,6 @@ impl SocketTable {
         &mut self.entry_mut(handle).socket
     }
 
-    pub fn started(&self, handle: SocketHandle) -> bool {
-        self.entries.get(&handle).expect("live TCP handle").started
-    }
-
     pub fn remove(&mut self, handle: SocketHandle) {
         let entry = self.entries.remove(&handle).expect("live TCP handle");
         self.flows.remove(&entry.flow);

@@ -238,39 +238,52 @@ impl Engine {
         if !matches!(protocol, IpProtocol::Tcp | IpProtocol::Icmp | IpProtocol::Icmpv6) {
             return Ok(IpPacket::new_checked(data).is_ok().then_some(frame));
         }
+        self.admit_classified(frame, protocol, streams)?;
+        Ok(None)
+    }
+
+    pub(super) fn admit_classified(
+        &mut self,
+        frame: Packet,
+        protocol: IpProtocol,
+        streams: &mpsc::Sender<TcpStream>,
+    ) -> io::Result<()> {
         if self.device.queue_len() == PACKET_BUDGET {
             log::trace!("TCP device input queue full, dropping packet");
-            return Ok(None);
+            return Ok(());
         }
         // Only a new SYN can allocate socket state. All other IP/TCP header
         // and checksum checks happen in the driver before it processes input.
         let new_syn = if protocol == IpProtocol::Tcp {
-            let start = if data[0] >> 4 == 4 { usize::from(data[0] & 15) * 4 } else { 40 };
+            let data = frame.data();
+            let Some(&first) = data.first() else { return Ok(()); };
+            let start = if first >> 4 == 4 { usize::from(first & 15) * 4 } else { 40 };
             let Some(header) = data.get(start..start + 20).filter(|_| start >= 20)
-                else { return Ok(None); };
+                else { return Ok(()); };
             header[13] & 0x12 == 0x02
         } else { false };
         if new_syn {
-            let Ok(packet) = IpPacket::new_checked(data) else { return Ok(None); };
-            let Ok(tcp) = TcpPacket::new_checked(packet.payload()) else { return Ok(None); };
+            let Ok(packet) = IpPacket::new_checked(frame.data()) else { return Ok(()); };
+            if packet.protocol() != IpProtocol::Tcp { return Ok(()); }
+            let Ok(tcp) = TcpPacket::new_checked(packet.payload()) else { return Ok(()); };
             let tuple = (
                 SocketAddr::new(packet.src_addr(), tcp.src_port()),
                 SocketAddr::new(packet.dst_addr(), tcp.dst_port()),
             );
             if self.sockets.find(&tuple).is_some() {
                 self.device.inject(frame);
-                return Ok(None);
+                return Ok(());
             }
             if !Driver::valid_syn_parsed(&packet, &tcp, frame.rx_checksum_verified())
             {
-                return Ok(None);
+                return Ok(());
             }
             if self.entries.len() >= MAX_CONNECTIONS {
-                return Ok(None);
+                return Ok(());
             }
             let permit = match streams.try_reserve() {
                 Ok(permit) => permit,
-                Err(_) => return Ok(None),
+                Err(_) => return Ok(()),
             };
             let (buffers, mut socket) = Buffers::new();
             socket.set_keep_alive(Some(StackDuration::from_secs(28)));
@@ -298,7 +311,7 @@ impl Engine {
             permit.send(stream);
         }
         self.device.inject(frame);
-        Ok(None)
+        Ok(())
     }
 
     /// Protocol completion is reported directly, even if its one-shot waker
@@ -360,8 +373,9 @@ impl Engine {
             return false;
         };
         let socket_handle = entry.socket;
-        let started = self.sockets.started(socket_handle);
-        let socket = self.sockets.get_mut(socket_handle);
+        let socket_entry = self.sockets.entry_mut(socket_handle);
+        let started = socket_entry.started();
+        let socket = &mut socket_entry.socket;
         let before = (socket.state(), socket.recv_queue(), socket.send_queue());
         let waker = waker_ref(&entry.handle.ready);
         let mut cx = Context::from_waker(&waker);

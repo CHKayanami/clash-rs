@@ -44,8 +44,9 @@ impl Client {
                 if local(request.flow.destination) { return false; }
                 if !packet::valid_address(request.flow.source)
                     || !packet::valid_address(request.flow.destination) { return true; }
-                if self.sender.try_send(request).is_err() {
-                    trace!("dropping ICMP echo: direct queue unavailable");
+                match self.sender.try_reserve() {
+                    Ok(permit) => permit.send(request.into_owned()),
+                    Err(_) => trace!("dropping ICMP echo: direct queue unavailable"),
                 }
                 true
             }

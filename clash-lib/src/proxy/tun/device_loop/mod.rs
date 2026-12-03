@@ -146,7 +146,7 @@ impl<I: PacketIo, F: Fn(&[u8]) -> bool> DeviceLoop<I, F> {
                     if let Some(tcp) = &mut self.protocols.tcp
                         && (protocol == IpProtocol::Tcp || !(self.intercept)(&packet))
                     {
-                        tcp.receive(packet)?;
+                        tcp.receive_classified(packet, protocol)?;
                     }
                     continue;
                 },

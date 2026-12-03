@@ -10,15 +10,21 @@ pub(super) struct Flow {
     pub identifier: u16,
 }
 
-pub(super) struct Request {
+pub(super) struct Request<P = Vec<u8>> {
     pub flow: Flow,
-    pub payload: Vec<u8>,
+    pub payload: P,
     pub hop_limit: u8,
+}
+
+impl Request<&[u8]> {
+    pub fn into_owned(self) -> Request {
+        Request { flow: self.flow, payload: self.payload.to_vec(), hop_limit: self.hop_limit }
+    }
 }
 
 // Inspect the protocol before parsing: ordinary TCP/UDP retain their fast path.
 // Fragmented echo and IPv6 extension headers are not reassembled here.
-pub(super) fn decode(packet: &[u8], mtu: usize) -> Result<Option<Request>, ()> {
+pub(super) fn decode(packet: &[u8], mtu: usize) -> Result<Option<Request<&[u8]>>, ()> {
     match packet.first().map(|byte| byte >> 4) {
         Some(4) if packet.get(9) == Some(&1) => {
             let ip = Ipv4Packet::new_checked(packet).map_err(|_| ())?;
@@ -32,7 +38,7 @@ pub(super) fn decode(packet: &[u8], mtu: usize) -> Result<Option<Request>, ()> {
             Ok(Some(Request {
                 flow: Flow { source: ip.src_addr().into(), destination: ip.dst_addr().into(),
                     identifier: echo.echo_ident() },
-                payload: ip.payload().to_vec(), hop_limit: ip.hop_limit(),
+                payload: ip.payload(), hop_limit: ip.hop_limit(),
             }))
         }
         Some(6) if packet.get(6) == Some(&58) => {
@@ -45,7 +51,7 @@ pub(super) fn decode(packet: &[u8], mtu: usize) -> Result<Option<Request>, ()> {
             Ok(Some(Request {
                 flow: Flow { source: ip.src_addr().into(), destination: ip.dst_addr().into(),
                     identifier: echo.echo_ident() },
-                payload: ip.payload().to_vec(), hop_limit: ip.hop_limit(),
+                payload: ip.payload(), hop_limit: ip.hop_limit(),
             }))
         }
         _ => Ok(None),

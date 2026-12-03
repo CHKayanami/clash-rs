@@ -1,5 +1,6 @@
 //! Synchronously driven TCP owner for a combined device/protocol event loop.
 use std::{io, pin::Pin, sync::Arc, task::{Context, Poll}, time::Duration};
+use smoltcp::wire::IpProtocol;
 use tokio::{sync::mpsc, time::{Instant, Sleep, sleep}};
 use super::{Engine, Ready, SOCKET_BUDGET};
 use crate::{Packet, TcpListener, TcpStream};
@@ -36,6 +37,12 @@ impl TcpDriver {
     /// changes, rather than blocking the shared device reader.
     pub fn receive(&mut self, packet: Packet) -> io::Result<Option<Packet>> {
         self.engine.admit(packet, &self.streams)
+    }
+
+    /// Admit a packet already classified as TCP or ICMP by the device loop.
+    /// The protocol must come from this packet. The driver still validates it.
+    pub fn receive_classified(&mut self, packet: Packet, protocol: IpProtocol) -> io::Result<()> {
+        self.engine.admit_classified(packet, protocol, &self.streams)
     }
 
     pub fn take_output(&mut self) -> Option<Packet> { self.engine.device.pop_output() }
