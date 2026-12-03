@@ -68,7 +68,7 @@ async fn auto_redirect_strict_rp_filter_local_and_forwarded_replies() {
         .enable(true).offload(false).build_async().unwrap();
     let cfg = TunConfig { enable: true, route_all: true, auto_redirect: true,
         device_id: "tun0".into(), route_table: 2022, ..Default::default() };
-    routes::maybe_add_routes(&cfg, "tun0").unwrap();
+    let mut route_guard = routes::Routes::install(&cfg, "tun0").unwrap();
     let client = UdpSocket::bind("192.0.2.1:0").await.unwrap();
     let icmp = Socket::new(Domain::IPV4, Type::RAW, Some(Protocol::ICMPV4)).unwrap();
     let address: SocketAddr = "192.0.2.1:0".parse().unwrap();
@@ -113,7 +113,7 @@ async fn auto_redirect_strict_rp_filter_local_and_forwarded_replies() {
     }
     guard.close().unwrap();
     assert_eq!(fs::read_to_string("/proc/sys/net/ipv4/conf/tun0/rp_filter").unwrap().trim(), "1");
-    routes::maybe_routes_clean_up(&cfg).unwrap();
+    route_guard.close().unwrap();
 }
 
 #[tokio::test]

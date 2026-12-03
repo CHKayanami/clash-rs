@@ -1,6 +1,6 @@
 use std::{collections::HashMap, future::pending, io, sync::Arc, time::Duration};
 
-use tokio::sync::watch::{self, Receiver, Sender};
+use tokio::{sync::watch::{self, Receiver, Sender}, time::{Instant, sleep_until}};
 use tracing::warn;
 
 use crate::{
@@ -76,9 +76,12 @@ impl RouteAddressSets {
         let mut fallback = tokio::time::interval(Duration::from_secs(10));
         fallback.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         fallback.tick().await;
+        let cfg = Arc::new(cfg);
+        let mut sets_retry = None;
+        let mut sources_retry = None;
         loop {
             let sources_only = tokio::select! {
-                changed = updates.changed() => {
+                changed = updates.changed(), if sets_retry.is_none() => {
                     changed.map_err(|error| Error::Operation(
                         format!("TUN address set notifications stopped: {error}"),
                     ))?;
@@ -89,14 +92,19 @@ impl RouteAddressSets {
                         Some(monitor) => monitor.changed().await,
                         None => pending().await,
                     }
-                }, if cfg.dns_hijack.is_enabled() && monitor.is_some() => {
+                }, if monitor.is_some() && sources_retry.is_none() => {
                     if !ready {
                         warn!("netlink local source monitor stopped, falling back to polling");
                         monitor = None;
                     }
                     true
                 }
-                _ = fallback.tick(), if cfg.dns_hijack.is_enabled() && monitor.is_none() => true,
+                _ = fallback.tick(), if cfg.dns_hijack.is_enabled() && monitor.is_none() && sources_retry.is_none() => true,
+                _ = sleep_until(sets_retry.unwrap_or_else(Instant::now)), if sets_retry.is_some() => {
+                    drop(updates.borrow_and_update());
+                    false
+                },
+                _ = sleep_until(sources_retry.unwrap_or_else(Instant::now)), if sources_retry.is_some() => true,
             };
             let sets = self.clone();
             let cfg = cfg.clone();
@@ -107,7 +115,7 @@ impl RouteAddressSets {
             // providers. Keep both off Tokio's worker threads. Capture only the
             // name so cancellation can release the table immediately. Refresh
             // only flushes/adds elements; it cannot recreate a deleted table.
-            match tokio::task::spawn_blocking(move || -> io::Result<_> {
+            let result = tokio::task::spawn_blocking(move || -> io::Result<_> {
                 if sources_only {
                     let sources = local_sources::prefixes(&cfg, &device)?;
                     if sources != previous_sources {
@@ -120,12 +128,18 @@ impl RouteAddressSets {
                     AutoRedirect::update_sets(&table, &sets.snapshot(&cfg))?;
                     Ok(None)
                 }
-            }).await {
-                Ok(Ok(Some(updated))) => sources = updated,
-                Ok(Ok(None)) => {}
-                Ok(Err(error)) => warn!("TUN address set update failed; retrying on next update: {error}"),
-                Err(error) => warn!("TUN address set update task failed; retrying on next update: {error}"),
+            }).await;
+            let retry = if sources_only { &mut sources_retry } else { &mut sets_retry };
+            match result {
+                Ok(Ok(updated)) => {
+                    if let Some(updated) = updated { sources = updated; }
+                    *retry = None;
+                    continue;
+                }
+                Ok(Err(error)) => warn!("TUN address set update failed: {error}"),
+                Err(error) => warn!("TUN address set update task failed: {error}"),
             }
+            *retry = Some(Instant::now() + Duration::from_secs(1));
         }
     }
 }

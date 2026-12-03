@@ -279,7 +279,6 @@ pub struct TunConfig {
     pub include_package: Vec<String>,
     pub exclude_package: Vec<String>,
     pub dns_hijack: DnsHijack,
-    pub max_pooled_buffers: Option<usize>,
 }
 
 impl Default for TunConfig {
@@ -316,7 +315,6 @@ impl Default for TunConfig {
             include_package: Vec::new(),
             exclude_package: Vec::new(),
             dns_hijack: DnsHijack::Disabled,
-            max_pooled_buffers: None,
         }
     }
 }

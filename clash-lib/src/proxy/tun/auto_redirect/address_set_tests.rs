@@ -70,7 +70,14 @@ async fn nftables_address_sets_follow_provider_updates() {
         }
     }).await.unwrap();
     assert!(!task.is_finished());
-    super::nft(&super::rules(&sets.snapshot(&cfg), "tun0", &table, None).unwrap()).unwrap();
+    // Restore empty sets. A retry must pick up the failed update without a new
+    // provider notification.
+    super::nft(&super::rules(&cfg, "tun0", &table, None).unwrap()).unwrap();
+    timeout(Duration::from_secs(5), async {
+        while !listing().contains("192.0.2.0/24") {
+            sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
     fs::write(&path, "\n").unwrap();
     provider.update().await.unwrap();
     timeout(Duration::from_secs(5), async {

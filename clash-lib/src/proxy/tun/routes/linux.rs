@@ -1,747 +1,393 @@
-use std::net::{Ipv4Addr, Ipv6Addr};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::{future::Future, io, net::{IpAddr, Ipv4Addr, Ipv6Addr}, thread};
 
 use futures::stream::TryStreamExt;
 use ipnet::IpNet;
 use netlink_packet_route::{
     AddressFamily,
-    route::{RouteAddress, RouteAttribute},
-    rule::{RuleAction, RuleAttribute, RuleFlags, RulePortRange},
+    route::{RouteAddress, RouteAttribute, RouteMessage, RouteProtocol},
+    rule::{RuleAction, RuleAttribute, RuleFlags, RuleMessage, RulePortRange},
 };
-use rtnetlink::{IpVersion, RouteMessageBuilder, new_connection};
-use tracing::{info, warn};
+use rtnetlink::{Handle, IpVersion, RouteMessageBuilder, new_connection};
+use tokio::{runtime::{Builder, Handle as RuntimeHandle, RuntimeFlavor}, task::{block_in_place, spawn_blocking}};
+use tracing::warn;
 
 use crate::{
-    app::net::OutboundInterface, common::errors::new_io_error,
-    config::internal::config::TunConfig,
+    app::net::{get_interface_by_name, get_outbound_interface},
+    common::errors::new_io_error,
+    config::internal::{config::TunConfig, tun::AUTO_REDIRECT_BYPASS_MARK},
 };
 
-use super::super::auto_redirect::INPUT_MARK as AUTO_REDIRECT_MARK;
-use crate::config::internal::tun::{AUTO_REDIRECT_BYPASS_MARK, TunDevice, parse_device_id};
-
-static LAST_TUN_IFINDEX: AtomicU32 = AtomicU32::new(0);
+use super::super::auto_redirect::{AutoRedirect, INPUT_MARK as AUTO_REDIRECT_MARK};
 
 const FIB_RULE_INVERT: RuleFlags = RuleFlags::from_bits_retain(0x02);
-pub const DEFAULT_IPROUTE2_RULE_INDEX: u32 = 9000;
-pub const DEFAULT_SO_MARK: u32 = 0x162;
+const MAIN_TABLE: u32 = 254;
+const DEFAULT_IPROUTE2_RULE_INDEX: u32 = 9000;
+const DEFAULT_SO_MARK: u32 = 0x162;
+// Private routing protocol number for Clash TUN routes and rules in this namespace.
+const TUN_PROTOCOL: RouteProtocol = RouteProtocol::Other(242);
 
-async fn get_rtnetlink_handle() -> std::io::Result<rtnetlink::Handle> {
-    let (conn, handle, _) = new_connection().map_err(new_io_error)?;
-    tokio::spawn(conn);
+async fn netlink_handle() -> io::Result<Handle> {
+    let (connection, handle, _) = new_connection().map_err(new_io_error)?;
+    tokio::spawn(connection);
     Ok(handle)
 }
 
-fn run_netlink_async<F, T>(fut: F) -> std::io::Result<T>
-where
-    F: std::future::Future<Output = std::io::Result<T>>,
-{
-    match tokio::runtime::Handle::try_current() {
-        Ok(handle) => tokio::task::block_in_place(|| handle.block_on(fut)),
-        Err(_) => {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?;
-            rt.block_on(fut)
+fn run_netlink<F: Future<Output = io::Result<()>> + Send>(future: F) -> io::Result<()> {
+    let run = |future: F| Builder::new_current_thread().enable_all().build()?.block_on(future);
+    match RuntimeHandle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == RuntimeFlavor::MultiThread => {
+            block_in_place(|| handle.block_on(future))
         }
+        Ok(_) => thread::scope(|scope| {
+            thread::Builder::new().spawn_scoped(scope, || run(future))?.join()
+                .map_err(|_| io::Error::other("TUN Netlink worker panicked"))?
+        }),
+        Err(_) => run(future),
     }
 }
 
-fn ignore_already_exists<T>(res: Result<T, rtnetlink::Error>) -> std::io::Result<()> {
-    match res {
-        Ok(_) => Ok(()),
-        Err(rtnetlink::Error::NetlinkError(err_msg))
-            if err_msg.code.map(|c| c.get().abs()) == Some(17) =>
+fn has_errno(error: &rtnetlink::Error, errno: i32) -> bool {
+    matches!(error, rtnetlink::Error::NetlinkError(message)
+        if message.code.is_some_and(|code| code.get().abs() == errno))
+}
+
+struct RouteLocation {
+    destination: IpNet,
+    table: u32,
+    index: u32,
+}
+
+impl RouteLocation {
+    fn from_message(message: &RouteMessage) -> Option<Self> {
+        let prefix = message.header.destination_prefix_length;
+        let mut address = None;
+        let mut table = u32::from(message.header.table);
+        let mut index = None;
+        for attr in &message.attributes {
+            match attr {
+                RouteAttribute::Table(value) => table = *value,
+                RouteAttribute::Destination(RouteAddress::Inet(ip)) => address = Some(IpAddr::V4(*ip)),
+                RouteAttribute::Destination(RouteAddress::Inet6(ip)) => address = Some(IpAddr::V6(*ip)),
+                RouteAttribute::Oif(value) => index = Some(*value),
+                _ => {}
+            }
+        }
+        let address = match (address, message.header.address_family, prefix) {
+            (Some(ip), _, _) => ip,
+            (None, AddressFamily::Inet, 0) => Ipv4Addr::UNSPECIFIED.into(),
+            (None, AddressFamily::Inet6, 0) => Ipv6Addr::UNSPECIFIED.into(),
+            _ => return None,
+        };
+        let destination = IpNet::new(address, prefix).ok()?.trunc();
+        Some(Self { destination, table, index: index? })
+    }
+}
+
+fn route_dump_request(family: AddressFamily) -> RouteMessage {
+    let mut request = RouteMessage::default();
+    request.header.address_family = family;
+    request
+}
+
+async fn verify_existing_route_interface(handle: &Handle, expected: RouteLocation)
+    -> io::Result<()> {
+    let RouteLocation { destination, table, index } = expected;
+    let description = if destination.prefix_len() == 0 { "default route" } else { "route" };
+    let family = if destination.addr().is_ipv4() { AddressFamily::Inet } else { AddressFamily::Inet6 };
+    let mut stream = handle.route().get(route_dump_request(family)).execute();
+    while let Some(message) = stream.try_next().await.map_err(new_io_error)? {
+        let Some(existing) = RouteLocation::from_message(&message) else { continue; };
+        if existing.destination != destination || existing.table != table { continue; }
+        if existing.index == index {
+            warn!("{description} for {destination} in table {table} already exists on expected interface index {index}, maintaining");
+            return Ok(());
+        }
+        return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!(
+            "{description} for {destination} in table {table} already exists on interface index {}, expected {index}",
+            existing.index,
+        )));
+    }
+    Err(io::Error::new(io::ErrorKind::AlreadyExists, format!(
+        "{description} for {destination} in table {table} already exists but matching interface could not be verified",
+    )))
+}
+
+async fn remove_tagged_routes(handle: &Handle) -> io::Result<()> {
+    let mut owned = Vec::new();
+    for family in [AddressFamily::Inet, AddressFamily::Inet6] {
+        let mut dump = handle.route().get(route_dump_request(family)).execute();
+        loop {
+            match dump.try_next().await {
+                Ok(Some(route)) if route.header.protocol == TUN_PROTOCOL => owned.push(route),
+                Ok(Some(_)) => {},
+                Ok(None) => break,
+                Err(error) if has_errno(&error, libc::EAFNOSUPPORT) => break,
+                Err(error) => return Err(new_io_error(error)),
+            }
+        }
+    }
+
+    let mut first_error = None;
+    for route in owned {
+        if let Err(error) = handle.route().del(route).execute().await
+            && !has_errno(&error, libc::ENOENT) && !has_errno(&error, libc::ESRCH)
+            && !has_errno(&error, libc::ENODEV)
         {
-            // -EEXIST (17): File exists, rule already present in kernel
-            Ok(())
+            first_error.get_or_insert_with(|| new_io_error(error));
         }
-        Err(e) => Err(new_io_error(e)),
     }
+    first_error.map_or(Ok(()), Err)
 }
 
-async fn verify_existing_route_interface(
-    handle: &rtnetlink::Handle,
-    expected_ifindex: u32,
-    dest: &IpNet,
-    target_table_id: u32,
-) -> std::io::Result<()> {
-    let req = match dest {
-        IpNet::V4(_) => {
-            let route = RouteMessageBuilder::<Ipv4Addr>::new().build();
-            handle.route().get(route)
-        }
-        IpNet::V6(_) => {
-            let route = RouteMessageBuilder::<Ipv6Addr>::new().build();
-            handle.route().get(route)
-        }
-    };
-    let mut stream = req.execute();
-    while let Some(msg) = stream.try_next().await.map_err(new_io_error)? {
-        let mut table = None;
-        let mut dest_matched = false;
-        let mut oif = None;
-        for attr in &msg.attributes {
-            match attr {
-                RouteAttribute::Table(t) => {
-                    table = Some(*t);
-                }
-                RouteAttribute::Destination(addr) => match (dest, addr) {
-                    (IpNet::V4(v4), RouteAddress::Inet(a))
-                        if *a == v4.addr()
-                            && msg.header.destination_prefix_length == v4.prefix_len() =>
-                    {
-                        dest_matched = true;
-                    }
-                    (IpNet::V6(v6), RouteAddress::Inet6(a))
-                        if *a == v6.addr()
-                            && msg.header.destination_prefix_length == v6.prefix_len() =>
-                    {
-                        dest_matched = true;
-                    }
-                    _ => {}
-                },
-                RouteAttribute::Oif(index) => {
-                    oif = Some(*index);
-                }
-                _ => {}
-            }
-        }
-        let route_table = table.unwrap_or(msg.header.table as u32);
-        if route_table != target_table_id {
-            continue;
-        }
+fn rule_table(rule: &RuleMessage) -> u32 {
+    rule.attributes.iter().find_map(|attr| match attr {
+        RuleAttribute::Table(table) => Some(*table),
+        _ => None,
+    }).unwrap_or(u32::from(rule.header.table))
+}
 
-        if dest.prefix_len() == 0 && msg.header.destination_prefix_length == 0 {
-            dest_matched = true;
-        }
-        if dest_matched {
-            if let Some(actual_ifindex) = oif {
-                if actual_ifindex == expected_ifindex {
-                    warn!(
-                        "route for {} in table {} already exists on expected interface index {}, maintaining",
-                        dest, target_table_id, expected_ifindex
-                    );
-                    return Ok(());
-                } else {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::AlreadyExists,
-                        format!(
-                            "route for {} in table {} already exists on interface index {}, expected {}",
-                            dest, target_table_id, actual_ifindex, expected_ifindex
-                        ),
-                    ));
-                }
-            }
+fn rule_mark(rule: &RuleMessage) -> (u32, u32) {
+    let mut mark = 0;
+    let mut mask = None;
+    for attr in &rule.attributes {
+        match attr {
+            RuleAttribute::FwMark(value) => mark = *value,
+            RuleAttribute::FwMask(value) => mask = Some(*value),
+            _ => {}
         }
     }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::AlreadyExists,
-        format!(
-            "route for {} in table {} already exists but matching interface could not be verified",
-            dest, target_table_id
-        ),
+    (mark, mask.unwrap_or(if mark == 0 { 0 } else { u32::MAX }))
+}
+
+fn policy_attributes(rule: &RuleMessage) -> impl Iterator<Item = &RuleAttribute> {
+    rule.attributes.iter().filter(|attr| !matches!(attr,
+        RuleAttribute::Protocol(_) | RuleAttribute::Table(_) | RuleAttribute::Priority(0)
+        | RuleAttribute::FwMark(_) | RuleAttribute::FwMask(_)
+        | RuleAttribute::SuppressPrefixLen(u32::MAX) | RuleAttribute::SuppressIfGroup(u32::MAX)
     ))
 }
 
-async fn verify_table_default_route_interface(
-    handle: &rtnetlink::Handle,
-    table_id: u32,
-    expected_ifindex: u32,
-    v6: bool,
-) -> std::io::Result<()> {
-    let req = if !v6 {
-        let route = RouteMessageBuilder::<Ipv4Addr>::new().build();
-        handle.route().get(route)
-    } else {
-        let route = RouteMessageBuilder::<Ipv6Addr>::new().build();
-        handle.route().get(route)
-    };
-    let mut stream = req.execute();
-    while let Some(msg) = stream.try_next().await.map_err(new_io_error)? {
-        let mut table = None;
-        let mut oif = None;
-        for attr in &msg.attributes {
-            match attr {
-                RouteAttribute::Table(t) => table = Some(*t),
-                RouteAttribute::Oif(index) => oif = Some(*index),
-                _ => {}
-            }
-        }
-        let in_table = table == Some(table_id)
-            || (table.is_none() && msg.header.table as u32 == table_id);
-        if in_table && msg.header.destination_prefix_length == 0 {
-            if let Some(actual_ifindex) = oif {
-                if actual_ifindex == expected_ifindex {
-                    warn!(
-                        "default route in table {} already exists on expected interface index {}, maintaining",
-                        table_id, expected_ifindex
-                    );
-                    return Ok(());
-                } else {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::AlreadyExists,
-                        format!(
-                            "default route in table {} already exists on interface index {}, expected {}",
-                            table_id, actual_ifindex, expected_ifindex
-                        ),
-                    ));
-                }
+fn same_policy(left: &RuleMessage, right: &RuleMessage) -> bool {
+    let a = &left.header;
+    let b = &right.header;
+    a.family == b.family && a.action == b.action && a.tos == b.tos
+        && a.src_len == b.src_len && a.dst_len == b.dst_len
+        && a.flags.contains(FIB_RULE_INVERT) == b.flags.contains(FIB_RULE_INVERT)
+        && (a.action != RuleAction::ToTable || rule_table(left) == rule_table(right))
+        && rule_mark(left) == rule_mark(right)
+        && policy_attributes(left).count() == policy_attributes(right).count()
+        && policy_attributes(left).all(|attr| policy_attributes(right).any(|other| attr == other))
+}
+
+async fn recover_rules(handle: &Handle, auto_redirect: bool) -> io::Result<Vec<RuleMessage>> {
+    let mut owned = Vec::new();
+    let mut external = Vec::new();
+    for family in [IpVersion::V4, IpVersion::V6] {
+        let mut rules = handle.rule().get(family).execute();
+        loop {
+            let rule = match rules.try_next().await {
+                Ok(Some(rule)) => rule,
+                Ok(None) => break,
+                Err(error) if has_errno(&error, libc::EAFNOSUPPORT) => break,
+                Err(error) => return Err(new_io_error(error)),
+            };
+            if rule.attributes.contains(&RuleAttribute::Protocol(TUN_PROTOCOL)) {
+                owned.push(rule);
+            } else {
+                external.push(rule);
             }
         }
     }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::AlreadyExists,
-        format!(
-            "default route in table {} already exists but matching interface could not be verified",
-            table_id
-        ),
-    ))
-}
 
-async fn add_route_internal(via: &OutboundInterface, dest: &IpNet) -> std::io::Result<()> {
-    let handle = get_rtnetlink_handle().await?;
-    match dest {
-        IpNet::V4(v4) => {
-            let route = RouteMessageBuilder::<Ipv4Addr>::new()
-                .destination_prefix(v4.addr(), v4.prefix_len())
-                .output_interface(via.index)
-                .build();
-            match handle.route().add(route).execute().await {
-                Ok(_) => Ok(()),
-                Err(rtnetlink::Error::NetlinkError(err_msg))
-                    if err_msg.code.map(|c| c.get().abs()) == Some(17) =>
-                {
-                    verify_existing_route_interface(&handle, via.index, dest, 254).await
-                }
-                Err(e) => Err(new_io_error(e)),
-            }
-        }
-        IpNet::V6(v6) => {
-            let route = RouteMessageBuilder::<Ipv6Addr>::new()
-                .destination_prefix(v6.addr(), v6.prefix_len())
-                .output_interface(via.index)
-                .build();
-            match handle.route().add(route).execute().await {
-                Ok(_) => Ok(()),
-                Err(rtnetlink::Error::NetlinkError(err_msg))
-                    if err_msg.code.map(|c| c.get().abs()) == Some(17) =>
-                {
-                    verify_existing_route_interface(&handle, via.index, dest, 254).await
-                }
-                Err(e) => Err(new_io_error(e)),
-            }
+    if auto_redirect || owned.iter().any(|rule| {
+        !rule.header.flags.contains(FIB_RULE_INVERT) && rule_mark(rule).0 == AUTO_REDIRECT_MARK
+    }) {
+        // A crashed auto-redirect may still be setting marks. Detach its nft
+        // hooks before removing the routing policy that handles marked traffic.
+        spawn_blocking(AutoRedirect::remove_stale_tables).await.map_err(io::Error::other)??;
+    }
+    for rule in owned {
+        if let Err(error) = handle.rule().del(rule).execute().await
+            && !has_errno(&error, libc::ENOENT) && !has_errno(&error, libc::ESRCH)
+        {
+            return Err(new_io_error(error));
         }
     }
+    Ok(external)
 }
 
-pub fn add_route(via: &OutboundInterface, dest: &IpNet) -> std::io::Result<()> {
-    warn!("adding route {} dev {}", dest, via.name);
-    run_netlink_async(add_route_internal(via, dest))
+/// A managed TUN owns tagged routes in its network namespace.
+#[derive(Default)]
+pub(in crate::proxy::tun) struct Routes {
+    cleanup_routes: bool,
+    rules: Vec<RuleMessage>,
 }
 
-async fn add_default_route_to_table(
-    handle: &rtnetlink::Handle,
-    table_id: u32,
-    ifindex: u32,
-    v6: bool,
-) -> std::io::Result<()> {
-    if !v6 {
-        let route = RouteMessageBuilder::<Ipv4Addr>::new()
-            .destination_prefix(Ipv4Addr::UNSPECIFIED, 0)
-            .output_interface(ifindex)
-            .table_id(table_id)
-            .build();
-        match handle.route().add(route).execute().await {
-            Ok(_) => Ok(()),
-            Err(rtnetlink::Error::NetlinkError(err_msg))
-                if err_msg.code.map(|c| c.get().abs()) == Some(17) =>
+impl Routes {
+    pub fn install(cfg: &TunConfig, name: &str) -> io::Result<Self> {
+        let mut routes = Self::default();
+        run_netlink(routes.apply(cfg, name))?;
+        Ok(routes)
+    }
+
+    async fn apply(&mut self, cfg: &TunConfig, name: &str) -> io::Result<()> {
+        let handle = netlink_handle().await?;
+        let external_rules = recover_rules(&handle, cfg.auto_redirect).await?;
+        remove_tagged_routes(&handle).await?;
+        self.cleanup_routes = true;
+        if cfg.route_all || !cfg.routes.is_empty() {
+            let interface = get_interface_by_name(name).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, format!("tun interface {name} not found"))
+            })?;
+            if cfg.route_all {
+                self.add_policy(&handle, &external_rules, cfg, interface.index).await?;
+            } else {
+                for destination in &cfg.routes {
+                    self.add_prefix(&handle, interface.index, destination, MAIN_TABLE).await?;
+                }
+            }
+        }
+        if !cfg.auto_redirect && !cfg.route_exclude_address.is_empty()
+            && let Some(interface) = get_outbound_interface()
+        {
+            for destination in &cfg.route_exclude_address {
+                if let Err(error) = self.add_prefix(&handle, interface.index, destination, MAIN_TABLE).await {
+                    warn!("failed to add TUN bypass route for {destination}: {error}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn add_prefix(&mut self, handle: &Handle, index: u32, destination: &IpNet,
+        table: u32) -> io::Result<()> {
+        let destination = destination.trunc();
+        let message = match destination {
+            IpNet::V4(net) => RouteMessageBuilder::<Ipv4Addr>::new()
+                .destination_prefix(net.addr(), net.prefix_len())
+                .output_interface(index).table_id(table).protocol(TUN_PROTOCOL).build(),
+            IpNet::V6(net) => RouteMessageBuilder::<Ipv6Addr>::new()
+                .destination_prefix(net.addr(), net.prefix_len())
+                .output_interface(index).table_id(table).protocol(TUN_PROTOCOL).build(),
+        };
+        match handle.route().add(message).execute().await {
+            Ok(()) => Ok(()),
+            Err(error) if has_errno(&error, libc::EEXIST) => {
+                verify_existing_route_interface(handle, RouteLocation { destination, table, index }).await
+            }
+            Err(error) => Err(new_io_error(error)),
+        }
+    }
+
+    async fn add_rule(&mut self, handle: &Handle, external: &[RuleMessage], family: AddressFamily, action: RuleAction,
+        priority: u32, flags: RuleFlags, attributes: impl IntoIterator<Item = RuleAttribute>) -> io::Result<()> {
+        let mut request = handle.rule().add().action(action).priority(priority);
+        let message = request.message_mut();
+        message.header.family = family;
+        message.header.flags |= flags;
+        message.attributes.extend(attributes);
+        if external.iter().any(|rule| same_policy(rule, message)) {
+            warn!(?family, priority, "keeping existing TUN policy rule without Clash ownership");
+            return Ok(());
+        }
+        message.attributes.push(RuleAttribute::Protocol(TUN_PROTOCOL));
+        let message = message.clone();
+        request.execute().await.map_err(new_io_error)?;
+        self.rules.push(message);
+        Ok(())
+    }
+
+    async fn add_policy(&mut self, handle: &Handle, external: &[RuleMessage], cfg: &TunConfig, index: u32)
+        -> io::Result<()> {
+        let table = cfg.route_table;
+        let priority = cfg.iproute2_rule_index.unwrap_or(DEFAULT_IPROUTE2_RULE_INDEX);
+        let mask = auto_redirect_rule_mask(cfg);
+        let mark = if cfg.auto_redirect { AUTO_REDIRECT_MARK }
+            else { cfg.so_mark.unwrap_or(DEFAULT_SO_MARK) };
+        let ipv6 = cfg.gateway_v6.is_some();
+
+        self.add_prefix(handle, index, &"0.0.0.0/0".parse().unwrap(), table).await?;
+        if ipv6 {
+            self.add_prefix(handle, index, &"::/0".parse().unwrap(), table).await?;
+        }
+
+        let families = [AddressFamily::Inet, AddressFamily::Inet6];
+        let families = &families[..if ipv6 { 2 } else { 1 }];
+        for &family in families {
+            let attrs = [RuleAttribute::Table(table), RuleAttribute::FwMark(mark)]
+                .into_iter().chain(mask.map(RuleAttribute::FwMask));
+            let flags = if mask.is_none() { FIB_RULE_INVERT } else { RuleFlags::empty() };
+            self.add_rule(handle, external, family, RuleAction::ToTable, priority, flags, attrs).await?;
+        }
+        if !cfg.auto_redirect {
+            for &family in families {
+                self.add_rule(handle, external, family, RuleAction::ToTable, priority.saturating_sub(1), RuleFlags::empty(),
+                    [RuleAttribute::Table(MAIN_TABLE), RuleAttribute::SuppressPrefixLen(0)]).await?;
+            }
+            if cfg.dns_hijack.is_enabled() {
+                for &family in families {
+                    self.add_rule(handle, external, family, RuleAction::ToTable, priority.saturating_sub(2), RuleFlags::empty(),
+                        [RuleAttribute::Table(table), RuleAttribute::DestinationPortRange(
+                            RulePortRange { start: 53, end: 53 })]).await?;
+                }
+            }
+        }
+        if cfg.strict_route {
+            warn!("strict_route is enabled, adding blackhole rule to prevent direct route leaks");
+            for &family in families {
+                let attrs = mask.into_iter().flat_map(|mask|
+                    [RuleAttribute::FwMark(AUTO_REDIRECT_MARK), RuleAttribute::FwMask(mask)]);
+                self.add_rule(handle, external, family, RuleAction::Blackhole, priority.saturating_add(1), RuleFlags::empty(), attrs).await?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn close(&mut self) -> io::Result<()> {
+        if self.rules.is_empty() && !self.cleanup_routes { return Ok(()); }
+        run_netlink(self.remove())
+    }
+
+    async fn remove(&mut self) -> io::Result<()> {
+        let handle = netlink_handle().await?;
+        let mut first_error = None;
+        let mut failed_rules = Vec::new();
+        while let Some(rule) = self.rules.pop() {
+            if let Err(error) = handle.rule().del(rule.clone()).execute().await
+                && !has_errno(&error, libc::ENOENT) && !has_errno(&error, libc::ESRCH)
             {
-                verify_table_default_route_interface(handle, table_id, ifindex, false).await
+                first_error.get_or_insert_with(|| new_io_error(error));
+                failed_rules.push(rule);
             }
-            Err(e) => Err(new_io_error(e)),
         }
-    } else {
-        let route = RouteMessageBuilder::<Ipv6Addr>::new()
-            .destination_prefix(Ipv6Addr::UNSPECIFIED, 0)
-            .output_interface(ifindex)
-            .table_id(table_id)
-            .build();
-        match handle.route().add(route).execute().await {
-            Ok(_) => Ok(()),
-            Err(rtnetlink::Error::NetlinkError(err_msg))
-                if err_msg.code.map(|c| c.get().abs()) == Some(17) =>
-            {
-                verify_table_default_route_interface(handle, table_id, ifindex, true).await
+        self.rules.extend(failed_rules.into_iter().rev());
+        if self.cleanup_routes {
+            match remove_tagged_routes(&handle).await {
+                Ok(()) => self.cleanup_routes = false,
+                Err(error) => { first_error.get_or_insert(error); }
             }
-            Err(e) => Err(new_io_error(e)),
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
+    pub fn leave_installed(&mut self) {
+        self.rules.clear();
+        self.cleanup_routes = false;
+    }
+}
+
+impl Drop for Routes {
+    fn drop(&mut self) {
+        if let Err(error) = self.close() {
+            warn!("failed to clean up Linux TUN routes: {error}");
         }
     }
 }
 
-async fn add_rule_fwmark(
-    handle: &rtnetlink::Handle,
-    table_id: u32,
-    so_mark: u32,
-    rule_index: u32,
-    family: AddressFamily,
-    mark_mask: Option<u32>,
-) -> std::io::Result<()> {
-    match family {
-        AddressFamily::Inet => {
-            let mut req = handle.rule().add().v4();
-            let msg = req.message_mut();
-            if mark_mask.is_none() { msg.header.flags |= FIB_RULE_INVERT; }
-            msg.header.action = RuleAction::ToTable;
-            msg.attributes.push(RuleAttribute::FwMark(so_mark));
-            if let Some(mask) = mark_mask { msg.attributes.push(RuleAttribute::FwMask(mask)); }
-            msg.attributes.push(RuleAttribute::Table(table_id));
-            msg.attributes.push(RuleAttribute::Priority(rule_index));
-            ignore_already_exists(req.execute().await)?;
-        }
-        AddressFamily::Inet6 => {
-            let mut req = handle.rule().add().v6();
-            let msg = req.message_mut();
-            if mark_mask.is_none() { msg.header.flags |= FIB_RULE_INVERT; }
-            msg.header.action = RuleAction::ToTable;
-            msg.attributes.push(RuleAttribute::FwMark(so_mark));
-            if let Some(mask) = mark_mask { msg.attributes.push(RuleAttribute::FwMask(mask)); }
-            msg.attributes.push(RuleAttribute::Table(table_id));
-            msg.attributes.push(RuleAttribute::Priority(rule_index));
-            ignore_already_exists(req.execute().await)?;
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
-async fn add_rule_suppress_prefixlength_main(
-    handle: &rtnetlink::Handle,
-    rule_index: u32,
-    family: AddressFamily,
-) -> std::io::Result<()> {
-    match family {
-        AddressFamily::Inet => {
-            let mut req = handle.rule().add().v4();
-            let msg = req.message_mut();
-            msg.header.action = RuleAction::ToTable;
-            msg.attributes.push(RuleAttribute::Table(254));
-            msg.attributes.push(RuleAttribute::SuppressPrefixLen(0));
-            msg.attributes
-                .push(RuleAttribute::Priority(rule_index.saturating_sub(1)));
-            ignore_already_exists(req.execute().await)?;
-        }
-        AddressFamily::Inet6 => {
-            let mut req = handle.rule().add().v6();
-            let msg = req.message_mut();
-            msg.header.action = RuleAction::ToTable;
-            msg.attributes.push(RuleAttribute::Table(254));
-            msg.attributes.push(RuleAttribute::SuppressPrefixLen(0));
-            msg.attributes
-                .push(RuleAttribute::Priority(rule_index.saturating_sub(1)));
-            ignore_already_exists(req.execute().await)?;
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
-async fn add_rule_dport(
-    handle: &rtnetlink::Handle,
-    table_id: u32,
-    port: u16,
-    rule_index: u32,
-    family: AddressFamily,
-) -> std::io::Result<()> {
-    match family {
-        AddressFamily::Inet => {
-            let mut req = handle.rule().add().v4();
-            let msg = req.message_mut();
-            msg.header.action = RuleAction::ToTable;
-            msg.attributes.push(RuleAttribute::Table(table_id));
-            msg.attributes
-                .push(RuleAttribute::DestinationPortRange(RulePortRange {
-                    start: port,
-                    end: port,
-                }));
-            msg.attributes
-                .push(RuleAttribute::Priority(rule_index.saturating_sub(2)));
-            ignore_already_exists(req.execute().await)?;
-        }
-        AddressFamily::Inet6 => {
-            let mut req = handle.rule().add().v6();
-            let msg = req.message_mut();
-            msg.header.action = RuleAction::ToTable;
-            msg.attributes.push(RuleAttribute::Table(table_id));
-            msg.attributes
-                .push(RuleAttribute::DestinationPortRange(RulePortRange {
-                    start: port,
-                    end: port,
-                }));
-            msg.attributes
-                .push(RuleAttribute::Priority(rule_index.saturating_sub(2)));
-            ignore_already_exists(req.execute().await)?;
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
-async fn add_rule_strict_blackhole(
-    handle: &rtnetlink::Handle,
-    rule_index: u32,
-    family: AddressFamily,
-    mark_mask: Option<u32>,
-) -> std::io::Result<()> {
-    match family {
-        AddressFamily::Inet => {
-            let mut req = handle.rule().add().v4();
-            let msg = req.message_mut();
-            msg.header.action = RuleAction::Blackhole;
-            if let Some(mask) = mark_mask {
-                msg.attributes.push(RuleAttribute::FwMark(AUTO_REDIRECT_MARK));
-                msg.attributes.push(RuleAttribute::FwMask(mask));
-            }
-            msg.attributes
-                .push(RuleAttribute::Priority(rule_index.saturating_add(1)));
-            ignore_already_exists(req.execute().await)?;
-        }
-        AddressFamily::Inet6 => {
-            let mut req = handle.rule().add().v6();
-            let msg = req.message_mut();
-            msg.header.action = RuleAction::Blackhole;
-            if let Some(mask) = mark_mask {
-                msg.attributes.push(RuleAttribute::FwMark(AUTO_REDIRECT_MARK));
-                msg.attributes.push(RuleAttribute::FwMask(mask));
-            }
-            msg.attributes
-                .push(RuleAttribute::Priority(rule_index.saturating_add(1)));
-            ignore_already_exists(req.execute().await)?;
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
-// Like sing-tun, match only the bits used by active redirect mark values.
-// This changes RPDB matching, not nft's complete packet/connection mark writes.
+// Match only the bits used by active redirect marks in Linux policy routing.
 fn auto_redirect_rule_mask(cfg: &TunConfig) -> Option<u32> {
     cfg.auto_redirect.then(|| AUTO_REDIRECT_MARK | AUTO_REDIRECT_BYPASS_MARK
         | cfg.so_mark.unwrap_or(DEFAULT_SO_MARK))
-}
-
-async fn setup_policy_routing_async(
-    tun_cfg: &TunConfig,
-    via: &OutboundInterface,
-) -> std::io::Result<()> {
-    LAST_TUN_IFINDEX.store(via.index, Ordering::SeqCst);
-    // 0. Clean up any stale rules/routes for this TUN interface from a previous crashed run
-    let _ = routes_clean_up_async(tun_cfg, Some(via.index)).await;
-
-    let handle = get_rtnetlink_handle().await?;
-    let table = tun_cfg.route_table;
-    let rule_index = tun_cfg
-        .iproute2_rule_index
-        .unwrap_or(DEFAULT_IPROUTE2_RULE_INDEX);
-    let so_mark = if tun_cfg.auto_redirect { AUTO_REDIRECT_MARK }
-        else { tun_cfg.so_mark.unwrap_or(DEFAULT_SO_MARK) };
-    let enable_v6 = tun_cfg.gateway_v6.is_some();
-    let mark_mask = auto_redirect_rule_mask(tun_cfg);
-
-    // 1. Add default route in table
-    add_default_route_to_table(&handle, table, via.index, false).await?;
-    if enable_v6 {
-        add_default_route_to_table(&handle, table, via.index, true).await?;
-    }
-
-    // 2. Add rule not fwmark table
-    add_rule_fwmark(
-        &handle,
-        table,
-        so_mark,
-        rule_index,
-        AddressFamily::Inet,
-        mark_mask,
-    )
-    .await?;
-    if enable_v6 {
-        add_rule_fwmark(
-            &handle,
-            table,
-            so_mark,
-            rule_index,
-            AddressFamily::Inet6,
-            mark_mask,
-        )
-        .await?;
-    }
-
-    // 3. Add rule suppress_prefixlength 0 table main
-    if !tun_cfg.auto_redirect {
-        add_rule_suppress_prefixlength_main(&handle, rule_index, AddressFamily::Inet)
-            .await?;
-        if enable_v6 {
-            add_rule_suppress_prefixlength_main(
-                &handle,
-                rule_index,
-                AddressFamily::Inet6,
-            )
-            .await?;
-        }
-    }
-
-    // 4. Add rule dport 53 table (if dns_hijack is enabled)
-    if tun_cfg.dns_hijack.is_enabled() && !tun_cfg.auto_redirect {
-        add_rule_dport(&handle, table, 53, rule_index, AddressFamily::Inet)
-            .await?;
-        if enable_v6 {
-            add_rule_dport(&handle, table, 53, rule_index, AddressFamily::Inet6)
-                .await?;
-        }
-    }
-
-    // 5. Add strict route blackhole rule (if strict_route is enabled)
-    if tun_cfg.strict_route {
-        warn!(
-            "strict_route is enabled, adding blackhole rule to prevent direct \
-             route leaks"
-        );
-        add_rule_strict_blackhole(&handle, rule_index, AddressFamily::Inet, mark_mask).await?;
-        if enable_v6 {
-            add_rule_strict_blackhole(&handle, rule_index, AddressFamily::Inet6, mark_mask)
-                .await?;
-        }
-    }
-
-    Ok(())
-}
-
-pub fn setup_policy_routing(
-    tun_cfg: &TunConfig,
-    via: &OutboundInterface,
-) -> std::io::Result<()> {
-    info!("setting up policy routing via netlink for {}", via.name);
-    run_netlink_async(setup_policy_routing_async(tun_cfg, via))
-}
-
-async fn cleanup_rules_for_family(
-    handle: &rtnetlink::Handle,
-    family: IpVersion,
-    table_id: u32,
-    so_mark: u32,
-    rule_index: u32,
-    has_dns_hijack: bool,
-    strict_route: bool,
-    mark_mask: Option<u32>,
-) -> std::io::Result<()> {
-    let auto_redirect = mark_mask.is_some();
-    let mut rules_stream = handle.rule().get(family).execute();
-    let mut to_delete = Vec::new();
-
-    while let Some(msg) = rules_stream.try_next().await.map_err(new_io_error)? {
-        let is_invert = msg.header.flags.contains(FIB_RULE_INVERT);
-        let mut table = None;
-        let mut fwmark = None;
-        let mut fwmask = None;
-        let mut suppress_prefixlen = None;
-        let mut dport_range = None;
-        let mut priority = None;
-
-        for nla in &msg.attributes {
-            match nla {
-                RuleAttribute::Table(t) => table = Some(*t),
-                RuleAttribute::FwMark(m) => fwmark = Some(*m),
-                RuleAttribute::FwMask(m) => fwmask = Some(*m),
-                RuleAttribute::SuppressPrefixLen(l) => {
-                    suppress_prefixlen = Some(*l)
-                }
-                RuleAttribute::DestinationPortRange(r) => {
-                    dport_range = Some((r.start, r.end))
-                }
-                RuleAttribute::Priority(p) => priority = Some(*p),
-                _ => {}
-            }
-        }
-
-        let is_our_not_fwmark = is_invert != auto_redirect
-            && fwmark == Some(so_mark)
-            && (!auto_redirect || fwmask == mark_mask)
-            && table == Some(table_id)
-            && priority == Some(rule_index);
-
-        let is_our_suppress = !auto_redirect && suppress_prefixlen == Some(0)
-            && (table == Some(254) || msg.header.table == 254)
-            && priority == Some(rule_index.saturating_sub(1));
-
-        let is_our_dport = has_dns_hijack
-            && dport_range == Some((53, 53))
-            && table == Some(table_id)
-            && priority == Some(rule_index.saturating_sub(2));
-
-        let is_our_blackhole = strict_route
-            && (!auto_redirect || (fwmark == Some(AUTO_REDIRECT_MARK)
-                && fwmask == mark_mask))
-            && msg.header.action == RuleAction::Blackhole
-            && priority == Some(rule_index.saturating_add(1));
-
-        if is_our_not_fwmark || is_our_suppress || is_our_dport || is_our_blackhole {
-            to_delete.push(msg);
-        }
-    }
-
-    for msg in to_delete {
-        if let Err(e) = handle.rule().del(msg).execute().await {
-            warn!("failed to delete rule: {}", e);
-        }
-    }
-
-    Ok(())
-}
-
-fn extract_tun_name(device_id: &str) -> String {
-    match parse_device_id(device_id) {
-        Ok(TunDevice::Interface { name, .. }) => name,
-        _ => device_id.to_owned(),
-    }
-}
-
-async fn cleanup_routes_for_table(
-    handle: &rtnetlink::Handle,
-    table_id: u32,
-    family: IpVersion,
-    expected_ifindex: Option<u32>,
-) -> std::io::Result<()> {
-    // If expected_ifindex is None, NEVER delete routes blindly to avoid deleting other programs' default routes
-    let Some(expected_index) = expected_ifindex else {
-        warn!(
-            "skipping route deletion in table {}: TUN interface index unknown, preserving existing default routes",
-            table_id
-        );
-        return Ok(());
-    };
-
-    let req = match family {
-        IpVersion::V4 => {
-            let route = RouteMessageBuilder::<Ipv4Addr>::new().build();
-            handle.route().get(route)
-        }
-        IpVersion::V6 => {
-            let route = RouteMessageBuilder::<Ipv6Addr>::new().build();
-            handle.route().get(route)
-        }
-    };
-
-    let mut routes_stream = req.execute();
-    let mut to_delete = Vec::new();
-
-    while let Some(msg) = routes_stream.try_next().await.map_err(new_io_error)? {
-        let mut table = None;
-        let mut oif = None;
-        for nla in &msg.attributes {
-            match nla {
-                RouteAttribute::Table(t) => {
-                    table = Some(*t);
-                }
-                RouteAttribute::Oif(i) => {
-                    oif = Some(*i);
-                }
-                _ => {}
-            }
-        }
-        let in_table = table == Some(table_id)
-            || (table.is_none() && msg.header.table as u32 == table_id);
-        if !in_table {
-            continue;
-        }
-
-        // Only clean up default routes (prefix length 0) added by clash for TUN
-        if msg.header.destination_prefix_length != 0 {
-            continue;
-        }
-
-        // Only delete routes pointing to this TUN interface
-        if oif != Some(expected_index) {
-            continue;
-        }
-
-        to_delete.push(msg);
-    }
-
-    for msg in to_delete {
-        if let Err(e) = handle.route().del(msg).execute().await {
-            warn!("failed to delete route in table {}: {}", table_id, e);
-        }
-    }
-
-    Ok(())
-}
-
-async fn routes_clean_up_async(
-    tun_cfg: &TunConfig,
-    expected_ifindex: Option<u32>,
-) -> std::io::Result<()> {
-    let handle = get_rtnetlink_handle().await?;
-    let table = tun_cfg.route_table;
-    let rule_index = tun_cfg
-        .iproute2_rule_index
-        .unwrap_or(DEFAULT_IPROUTE2_RULE_INDEX);
-    let so_mark = if tun_cfg.auto_redirect { AUTO_REDIRECT_MARK }
-        else { tun_cfg.so_mark.unwrap_or(DEFAULT_SO_MARK) };
-    let enable_v6 = tun_cfg.gateway_v6.is_some();
-    let mark_mask = auto_redirect_rule_mask(tun_cfg);
-    let has_dns_hijack = tun_cfg.dns_hijack.is_enabled() && !tun_cfg.auto_redirect;
-    let strict_route = tun_cfg.strict_route;
-
-    // Clean up rules
-    cleanup_rules_for_family(
-        &handle,
-        IpVersion::V4,
-        table,
-        so_mark,
-        rule_index,
-        has_dns_hijack,
-        strict_route,
-        mark_mask,
-    )
-    .await?;
-
-    if enable_v6 {
-        cleanup_rules_for_family(
-            &handle,
-            IpVersion::V6,
-            table,
-            so_mark,
-            rule_index,
-            has_dns_hijack,
-            strict_route,
-            mark_mask,
-        )
-        .await?;
-    }
-
-    // Clean up default routes in table for TUN
-    cleanup_routes_for_table(&handle, table, IpVersion::V4, expected_ifindex).await?;
-    if enable_v6 {
-        cleanup_routes_for_table(&handle, table, IpVersion::V6, expected_ifindex).await?;
-    }
-
-    Ok(())
-}
-
-pub fn maybe_routes_clean_up(tun_cfg: &TunConfig) -> std::io::Result<()> {
-    if !(tun_cfg.enable && tun_cfg.route_all) {
-        return Ok(());
-    }
-
-    info!("cleaning up policy routing via netlink");
-    let tun_name = extract_tun_name(&tun_cfg.device_id);
-    let mut ifindex = crate::app::net::get_interface_by_name(&tun_name).map(|i| i.index);
-    if ifindex.is_none() {
-        let recorded = LAST_TUN_IFINDEX.load(Ordering::SeqCst);
-        if recorded != 0 {
-            ifindex = Some(recorded);
-        }
-    }
-    run_netlink_async(routes_clean_up_async(tun_cfg, ifindex))
 }
 
 #[cfg(test)]
@@ -749,7 +395,6 @@ mod tests {
     use std::process::Command;
 
     use super::*;
-    use crate::app::net::get_interface_by_name;
 
     #[test]
     fn auto_redirect_routing_mask_combines_active_marks() {
@@ -761,15 +406,16 @@ mod tests {
         assert_eq!(auto_redirect_rule_mask(&cfg), None);
     }
 
+    fn ip(args: &[&str]) -> String {
+        let output = Command::new("ip").args(args).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8(output.stdout).unwrap()
+    }
+
     // Must run in a fresh user/network namespace, separate from the host routes.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "requires an isolated network namespace"]
     async fn auto_redirect_policy_routing_and_cleanup() {
-        fn ip(args: &[&str]) -> String {
-            let output = Command::new("ip").args(args).output().unwrap();
-            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-            String::from_utf8(output.stdout).unwrap()
-        }
         ip(&["link", "set", "lo", "up"]);
         ip(&["link", "add", "tun-test", "type", "dummy"]);
         ip(&["addr", "add", "198.18.0.1/30", "dev", "tun-test"]);
@@ -778,8 +424,7 @@ mod tests {
         let cfg = TunConfig { enable: true, auto_redirect: true, route_all: true,
             strict_route: true, device_id: "tun-test".into(), route_table: 2022,
             ..Default::default() };
-        let interface = get_interface_by_name("tun-test").unwrap();
-        setup_policy_routing(&cfg, &interface).unwrap();
+        let mut routes = Routes::install(&cfg, "tun-test").unwrap();
         assert!(ip(&["route", "get", "203.0.113.1", "mark", "0x163"])
             .contains("dev tun-test"));
         assert!(ip(&["route", "get", "203.0.113.1", "mark", "0x80000163"])
@@ -788,9 +433,138 @@ mod tests {
             .contains("dev lo"));
         assert!(ip(&["rule", "show"]).contains("0x163/0x167"));
         assert!(ip(&["route", "get", "203.0.113.1"]).contains("dev lo"));
-        maybe_routes_clean_up(&cfg).unwrap();
+        routes.close().unwrap();
         assert!(!ip(&["rule", "show"]).contains("9000:"));
         assert!(!ip(&["rule", "show"]).contains("9001:"));
         assert!(ip(&["route", "show", "table", "2022"]).is_empty());
     }
+
+    #[tokio::test]
+    #[ignore = "requires an isolated network namespace"]
+    async fn policy_cleanup_preserves_preexisting_default_and_rule() {
+        ip(&["link", "add", "tun-test", "type", "dummy"]);
+        ip(&["link", "set", "tun-test", "up"]);
+        ip(&["route", "add", "default", "dev", "tun-test", "table", "2022"]);
+        ip(&["rule", "add", "pref", "9000", "fwmark", "0x163/0x167", "lookup", "2022"]);
+        let cfg = TunConfig { enable: true, auto_redirect: true, route_all: true,
+            strict_route: true, device_id: "tun-test".into(), route_table: 2022,
+            ..Default::default() };
+        let mut routes = Routes::install(&cfg, "tun-test").unwrap();
+        assert!(ip(&["rule", "show"]).contains("9001:"));
+        routes.close().unwrap();
+        let rules = ip(&["rule", "show"]);
+        assert_eq!(rules.matches("9000:").count(), 1);
+        assert!(!rules.contains("9001:"));
+        assert!(ip(&["route", "show", "table", "2022"]).contains("default dev tun-test"));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires nftables and an isolated network namespace"]
+    async fn startup_recovers_owned_rules_after_unsafe_exit_and_config_change() {
+        fn nft(args: &[&str]) -> String {
+            let output = Command::new("nft").args(args).output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            String::from_utf8(output.stdout).unwrap()
+        }
+
+        ip(&["link", "add", "tun-test", "type", "dummy"]);
+        ip(&["link", "set", "tun-test", "up"]);
+        let previous = TunConfig { route_all: true, auto_redirect: true, strict_route: true,
+            route_table: 2022, gateway_v6: Some("fd00::1/64".parse().unwrap()),
+            ..Default::default() };
+        let mut routes = Routes::install(&previous, "tun-test").unwrap();
+        // Leave both IPv4 and IPv6 policy rules installed as a killed process would.
+        routes.leave_installed();
+        drop(routes);
+        nft(&["add", "table", "inet", "clash_tun_1234_0"]);
+        nft(&["add", "table", "inet", "clash_tun_external"]);
+        ip(&["rule", "add", "pref", "9001", "fwmark", "0x163/0x167",
+            "protocol", "99", "blackhole"]);
+
+        for family in ["-4", "-6"] {
+            let rules = ip(&["-N", family, "rule", "show"]);
+            let managed: Vec<_> = rules.lines().filter(|line| line.contains("proto 242")).collect();
+            assert!(managed.iter().any(|line| line.starts_with("9000:")), "{rules}");
+            assert!(managed.iter().any(|line| line.starts_with("9001:")), "{rules}");
+        }
+
+        // Each named device startup recovers this namespace's previous policy,
+        // including when auto-redirect and route-all are now disabled.
+        let mut routes = Routes::install(&TunConfig::default(), "tun-test").unwrap();
+        routes.close().unwrap();
+        for family in ["-4", "-6"] {
+            assert!(!ip(&["-N", family, "rule", "show"]).contains("proto 242"));
+            assert!(ip(&[family, "route", "show", "table", "2022", "proto", "242"]).is_empty());
+        }
+        let remaining = ip(&["-N", "-4", "rule", "show"]);
+        assert!(remaining.lines().any(|line| line.starts_with("9001:")
+            && line.contains("proto 99")), "{remaining}");
+        let tables = nft(&["list", "tables"]);
+        assert!(!tables.contains("clash_tun_1234_0"));
+        assert!(tables.contains("clash_tun_external"));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an isolated network namespace"]
+    async fn explicit_routes_clean_up_owned_prefixes_and_roll_back_partial_setup() {
+        ip(&["link", "add", "tun-test", "type", "dummy"]);
+        ip(&["link", "add", "eth-test", "type", "dummy"]);
+        ip(&["addr", "add", "192.0.2.1/24", "dev", "eth-test"]);
+        ip(&["link", "set", "tun-test", "up"]);
+        ip(&["link", "set", "eth-test", "up"]);
+        ip(&["route", "add", "198.51.100.0/26", "dev", "tun-test"]);
+        ip(&["route", "add", "198.51.100.128/26", "dev", "eth-test"]);
+
+        let mut cfg = TunConfig {
+            enable: true,
+            routes: ["198.51.100.0/26", "198.51.100.64/26"].map(|net| net.parse().unwrap()).to_vec(),
+            route_exclude_address: vec!["203.0.113.0/24".parse().unwrap()],
+            ..Default::default()
+        };
+        let mut routes = Routes::install(&cfg, "tun-test").unwrap();
+        let table = ip(&["route", "show"]);
+        assert!(table.contains("198.51.100.64/26 dev tun-test"));
+        assert!(table.contains("203.0.113.0/24 dev eth-test"));
+        routes.close().unwrap();
+
+        cfg.routes.push("198.51.100.128/26".parse().unwrap());
+        assert!(Routes::install(&cfg, "tun-test").is_err());
+        let table = ip(&["route", "show"]);
+        assert!(!table.contains("198.51.100.64/26"));
+        assert!(!table.contains("203.0.113.0/24"));
+        assert!(table.contains("198.51.100.0/26 dev tun-test"));
+        assert!(table.contains("198.51.100.128/26 dev eth-test"));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an isolated network namespace"]
+    async fn cleanup_uses_protocol_tag_for_replacement_routes() {
+        ip(&["link", "add", "tun-test", "type", "dummy"]);
+        ip(&["link", "set", "tun-test", "up"]);
+        ip(&["-4", "addr", "add", "192.0.2.1/24", "dev", "tun-test"]);
+        ip(&["-6", "addr", "add", "2001:db8::1/64", "dev", "tun-test", "nodad"]);
+        let cases = [
+            ("-4", "198.51.100.0/26", "198.51.100.64/26", "198.51.100.128/26", "192.0.2.2"),
+            ("-6", "2001:db8:1::/64", "2001:db8:2::/64", "2001:db8:3::/64", "2001:db8::2"),
+        ];
+        let cfg = TunConfig {
+            routes: cases.iter().flat_map(|(_, gateway, external, owned, _)|
+                [gateway, external, owned].map(|net| net.parse().unwrap())).collect(),
+            ..Default::default()
+        };
+        let mut routes = Routes::install(&cfg, "tun-test").unwrap();
+        for (family, gateway, external, _, hop) in cases {
+            // The protocol tag still owns this route after a gateway is added.
+            ip(&[family, "route", "replace", gateway, "via", hop, "dev", "tun-test", "proto", "242"]);
+            ip(&[family, "route", "replace", external, "dev", "tun-test", "proto", "static"]);
+        }
+        routes.close().unwrap();
+        for (family, gateway, external, owned, _) in cases {
+            let table = ip(&[family, "route", "show"]);
+            assert!(!table.contains(gateway), "{table}");
+            assert!(table.contains(&format!("{external} dev tun-test proto static")), "{table}");
+            assert!(!table.contains(owned), "{table}");
+        }
+    }
+
 }

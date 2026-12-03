@@ -7,7 +7,7 @@ use smoltcp::wire::IpProtocol;
 use tokio::{sync::OwnedSemaphorePermit, task::consume_budget, time::Instant};
 use tracing::warn;
 use clash_netstack::{Packet, PacketHeaders, TcpDriver, UdpDevice, UdpPacket,
-    udp_payload_segments, UdpPayloadSegments};
+    UdpPayloadSegments};
 use crate::{Error, app::dispatcher::udp::association::direct::{engine::Engine as UdpEngine},
     proxy::datagram::batch::{MAX_BATCH_PACKETS, MAX_BATCH_BYTES}};
 use super::{device_io::{DEVICE_BATCH, recoverable_write_error}, packet::{Dispatch, UdpIngress}, packet_queue};
@@ -154,8 +154,8 @@ impl<I: PacketIo, F: Fn(&[u8]) -> bool> DeviceLoop<I, F> {
             }
             match self.packets.prepare_udp(packet, now) {
                 Dispatch::Drop => {},
-                Dispatch::Split(packet) => {
-                    let mut segments = udp_payload_segments(packet)?;
+                Dispatch::Split(packet, parsed) => {
+                    let mut segments = UdpPayloadSegments::from_parsed(packet, parsed)?;
                     if let Some(packet) = segments.next() {
                         self.udp_uploads.push(packet);
                     }

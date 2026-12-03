@@ -100,7 +100,7 @@ impl Peer {
     }
 }
 
-async fn setup() -> (AsyncDevice, TunConfig, Peer) {
+async fn setup() -> (AsyncDevice, TunConfig, Peer, routes::Routes) {
     for (path, value) in [("/proc/sys/net/ipv4/ip_forward", "1"),
         ("/proc/sys/net/ipv6/conf/all/forwarding", "1"),
         ("/proc/sys/net/ipv6/conf/all/accept_dad", "0"),
@@ -131,11 +131,11 @@ async fn setup() -> (AsyncDevice, TunConfig, Peer) {
         gateway_v6: Some("fdfe:dcba:9876::1/126".parse().unwrap()),
         auto_redirect_dns_address: (Some("172.18.0.2".parse().unwrap()), Some("fdfe:dcba:9876::2".parse().unwrap())),
         dns_hijack: DnsHijack::All, ..Default::default() };
-    routes::maybe_add_routes(&cfg, "tun0").unwrap();
+    let route_guard = routes::Routes::install(&cfg, "tun0").unwrap();
     let peer = Peer::new().await;
     ip(&["route", "add", "198.51.100.2/32", "via", "10.23.0.2", "dev", "wan-test"]);
     ip(&["-6", "route", "add", "2001:db8:ffff::2/128", "via", "fd00:23::2", "dev", "wan-test"]);
-    (tun, cfg, peer)
+    (tun, cfg, peer, route_guard)
 }
 
 async fn receive(tun: &AsyncDevice) -> (Vec<u8>, IpAddr) {
@@ -171,7 +171,7 @@ async fn echo(tun: &AsyncDevice, mut packet: Vec<u8>) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires TUN, python3 and an isolated network namespace"]
 async fn auto_redirect_dns_uses_real_tun_and_policy_routes() {
-    let (tun, cfg, mut peer) = setup().await;
+    let (tun, cfg, mut peer, mut route_guard) = setup().await;
     let guard = AutoRedirect::start(&cfg, "tun0", None).unwrap().unwrap();
     for (source, destination) in [("192.0.2.1:0", "203.0.113.53:53"),
         ("[2001:db8:1::1]:0", "[2001:db8:53::53]:53")] {
@@ -194,13 +194,13 @@ async fn auto_redirect_dns_uses_real_tun_and_policy_routes() {
         peer.expect("reply").await; // connected peer only accepts the original DNS endpoint.
     }
     guard.close().unwrap();
-    routes::maybe_routes_clean_up(&cfg).unwrap();
+    route_guard.close().unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires TUN, python3 and an isolated network namespace"]
 async fn auto_redirect_dns_preserves_host_services_and_exclusions() {
-    let (tun, cfg, mut peer) = setup().await;
+    let (tun, cfg, mut peer, mut route_guard) = setup().await;
     let redirect = tcp::bind(&cfg).unwrap().unwrap();
     let guard = AutoRedirect::start(&cfg, "tun0", Some(redirect.local_addr().unwrap().port())).unwrap().unwrap();
     for address in ["192.0.2.1", "10.23.0.1", "172.17.0.1", "2001:db8:1::1"] {
@@ -239,7 +239,7 @@ async fn auto_redirect_dns_preserves_host_services_and_exclusions() {
         assert!(timeout(Duration::from_millis(100), receive(&tun)).await.is_err(), "case {case}");
         guard.close().unwrap();
     }
-    routes::maybe_routes_clean_up(&cfg).unwrap();
+    route_guard.close().unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -248,7 +248,7 @@ async fn auto_redirect_lan_gateway_dns_enters_tun_with_fw4_drop_policy() {
     use crate::proxy::utils::{ToCanonical, get_original_destination_addr};
     use super::super::{nft, openwrt::Firewall};
 
-    let (tun, mut cfg, mut peer) = setup().await;
+    let (tun, mut cfg, mut peer, mut route_guard) = setup().await;
     cfg.route_exclude_address = vec!["10.23.0.0/24".parse().unwrap(), "fd00:23::/64".parse().unwrap()];
     let redirect = tcp::bind(&cfg).unwrap().unwrap();
     let guard = AutoRedirect::start(&cfg, "tun0", Some(redirect.local_addr().unwrap().port())).unwrap().unwrap();
@@ -289,5 +289,5 @@ async fn auto_redirect_lan_gateway_dns_enters_tun_with_fw4_drop_policy() {
     let policy = Command::new("nft").args(["list", "chain", "inet", "fw4", "forward"]).output().unwrap();
     assert!(String::from_utf8(policy.stdout).unwrap().contains("policy drop"));
     guard.close().unwrap();
-    routes::maybe_routes_clean_up(&cfg).unwrap();
+    route_guard.close().unwrap();
 }

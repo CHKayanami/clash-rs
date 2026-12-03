@@ -50,7 +50,7 @@ async fn auto_redirect_full_marks_and_conntrack_cache() {
         device_id: "tun0".into(), route_table: 2022,
         route_address_set: vec!["networks".into()],
         routes: vec!["203.0.113.0/24".parse().unwrap()], ..Default::default() };
-    routes::maybe_add_routes(&cfg, "tun0").unwrap();
+    let mut route_guard = routes::Routes::install(&cfg, "tun0").unwrap();
     let guard = AutoRedirect::start(&cfg, "tun0", None).unwrap().unwrap();
     nft(&format!(
         "add table inet mark_probe\n\
@@ -102,7 +102,7 @@ async fn auto_redirect_full_marks_and_conntrack_cache() {
     assert_eq!(timeout(Duration::from_secs(2), receive(&device)).await.unwrap(), b"foreign-selected");
     assert_eq!(count("mark_probe", "foreign-selected"), 1);
     guard.close().unwrap();
-    routes::maybe_routes_clean_up(&cfg).unwrap();
+    route_guard.close().unwrap();
 }
 
 async fn receive_icmp(device: &AsyncDevice, ipv6: bool) {
@@ -135,7 +135,7 @@ async fn auto_redirect_icmp_is_classified_per_packet() {
         route_address_set: vec!["networks".into()],
         routes: vec!["203.0.113.0/24".parse().unwrap(), "2001:db8:1::/64".parse().unwrap()],
         ..Default::default() };
-    routes::maybe_add_routes(&cfg, "tun0").unwrap();
+    let mut route_guard = routes::Routes::install(&cfg, "tun0").unwrap();
     let guard = AutoRedirect::start(&cfg, "tun0", None).unwrap().unwrap();
     // Force an existing selected ct mark: ICMP must neither consult this cached
     // decision nor overwrite it when a refreshed set bypasses the next packet.
@@ -176,5 +176,5 @@ async fn auto_redirect_icmp_is_classified_per_packet() {
     }
     assert_eq!(count("icmp_probe", "uncached"), 6);
     guard.close().unwrap();
-    routes::maybe_routes_clean_up(&cfg).unwrap();
+    route_guard.close().unwrap();
 }

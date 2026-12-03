@@ -1,5 +1,5 @@
 //! UDP aggregate materialization at explicit routing/transport boundaries.
-use std::net::SocketAddr;
+use std::{net::SocketAddr, ops::Range};
 use crate::udp::socket::UdpPacket as PayloadPacket;
 use bytes::Bytes;
 use std::io;
@@ -99,13 +99,22 @@ pub struct UdpPayloadSegments {
     source: SocketAddr, destination: SocketAddr,
 }
 pub fn udp_payload_segments(packet: Packet) -> io::Result<UdpPayloadSegments> {
-    let (source, destination, range) = parse_udp_packet(&packet)
+    let parsed = parse_udp_packet(&packet)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid UDP aggregate"))?;
-    let size = packet.udp_segmentation().map(usize::from)
-        .filter(|size| *size > 0 && !range.is_empty() && range.len().div_ceil(*size) <= 128)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid UDP segment count"))?;
-    let backing = packet.backing_capacity();
-    Ok(UdpPayloadSegments { data: packet.into_bytes().slice(range), offset: 0, size, backing, source, destination })
+    UdpPayloadSegments::from_parsed(packet, parsed)
+}
+
+impl UdpPayloadSegments {
+    /// Use the addresses and payload range already checked by parse_udp_packet.
+    pub fn from_parsed(packet: Packet, (source, destination, range):
+        (SocketAddr, SocketAddr, Range<usize>)) -> io::Result<Self> {
+        let size = packet.udp_segmentation().map(usize::from)
+            .filter(|size| *size > 0 && !range.is_empty() && range.end <= packet.len()
+                && range.len().div_ceil(*size) <= 128)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid UDP segment count"))?;
+        let backing = packet.backing_capacity();
+        Ok(Self { data: packet.into_bytes().slice(range), offset: 0, size, backing, source, destination })
+    }
 }
 impl Iterator for UdpPayloadSegments {
     type Item = PayloadPacket;

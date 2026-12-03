@@ -15,11 +15,13 @@ use crate::{
         dispatcher::{Dispatcher, udp::association::direct::DirectPath},
         dns::ThreadSafeDNSResolver,
     },
-    config::{config::TunConfig, internal::tun::{TunDevice, parse_device_id}},
+    config::config::TunConfig,
     proxy::tun::datagram::handle_inbound_datagram,
     runner::{AsyncService, ServiceContext},
 };
 use async_trait::async_trait;
+#[cfg(not(target_os = "android"))]
+use crate::config::internal::tun::{TunDevice, parse_device_id};
 #[cfg(any(target_os = "android", target_os = "linux"))]
 use super::icmp;
 #[cfg(target_os = "linux")]
@@ -53,12 +55,43 @@ const TUN_VISIBILITY_MAX_ATTEMPTS: u32 = 40;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 const TUN_VISIBILITY_POLL_INTERVAL_MS: u64 = 50;
 
-#[derive(Default)]
-struct TunInitializationConfig {
-    fd: Option<u32>,
-    tun_name: Option<String>,
-    #[cfg(target_os = "windows")]
-    guid: Option<u128>,
+struct PreparedDevice {
+    #[cfg(not(any(target_os = "macos", target_os = "android")))]
+    routes: routes::Routes,
+    device: AsyncDevice,
+    manage_network: bool,
+    frame_size: usize,
+}
+
+#[cfg(target_os = "linux")]
+struct LinuxNetwork {
+    redirect: Option<Arc<AutoRedirect>>,
+    routes: routes::Routes,
+    _device: Arc<AsyncDevice>,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxNetwork {
+    fn close(&mut self) -> std::io::Result<()> {
+        if let Some(guard) = self.redirect.take()
+            && let Err(error) = guard.close()
+        {
+            // Packets can still be marked while the nft table exists.
+            self.routes.leave_installed();
+            warn!("failed to remove TUN nftables rules; retaining policy routes: {error}");
+            return Err(error);
+        }
+        self.routes.close()
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for LinuxNetwork {
+    fn drop(&mut self) {
+        if let Err(error) = self.close() {
+            warn!("failed to clean up Linux TUN network: {error}");
+        }
+    }
 }
 
 pub struct TunRunner {
@@ -87,201 +120,205 @@ impl TunRunner {
         })
     }
 
-    async fn new_internal(
-        cfg: &TunConfig,
-    ) -> Result<(AsyncDevice, bool), Error> {
-        #[cfg(target_os = "android")]
-        super::mobile::validate(cfg)?;
-        let mut tun_init_config = TunInitializationConfig::default();
+    #[cfg(target_os = "android")]
+    async fn new_internal(cfg: &TunConfig) -> Result<PreparedDevice, Error> {
+        let (fd, mtu) = super::mobile::validate(cfg)?;
+        Ok(PreparedDevice {
+            device: Self::open_fd(fd)?,
+            manage_network: false,
+            frame_size: usize::from(mtu),
+        })
+    }
+
+    #[cfg(not(target_os = "android"))]
+    async fn new_internal(cfg: &TunConfig) -> Result<PreparedDevice, Error> {
         let device = parse_device_id(&cfg.device_id)?;
         let manage_network = matches!(device, TunDevice::Interface { .. });
-        match device {
-            TunDevice::FileDescriptor(fd) => tun_init_config.fd = Some(fd),
+        let device = match device {
+            TunDevice::FileDescriptor(fd) => Self::open_fd(fd)?,
             TunDevice::Interface { name, #[cfg(windows)] guid } => {
-                if cfg!(target_os = "macos") && !name.starts_with("utun") {
-                    warn!(
-                        "tun device id '{}' is not supported on macOS (must start with 'utun'), falling back to 'utun1989'",
-                        name
-                    );
-                    tun_init_config.tun_name = Some("utun1989".to_string());
-                } else {
-                    tun_init_config.tun_name = Some(name);
+                #[cfg(not(target_os = "ios"))]
+                {
+                    Self::open_interface(cfg, name, #[cfg(windows)] guid).await?
                 }
-                #[cfg(windows)]
-                { tun_init_config.guid = guid; }
+                #[cfg(target_os = "ios")]
+                {
+                    let _ = name;
+                    return Err(Error::InvalidConfig(
+                        "only fd is supported on mobile platforms".into(),
+                    ));
+                }
             }
         };
+        let frame_size = usize::from(device.mtu()?);
+        #[cfg(not(any(target_os = "macos", target_os = "android")))]
+        let routes = if manage_network {
+            routes::Routes::install(cfg, &device.name()?)?
+        } else { routes::Routes::default() };
 
-        let tun = if let Some(fd) = tun_init_config.fd {
-            #[cfg(target_os = "android")]
-            let fd = {
-                use std::os::fd::IntoRawFd;
-                use crate::android::take_registered_tun_fd;
-                match take_registered_tun_fd(fd as i32)? {
-                    Some(owned) => owned.into_raw_fd() as u32,
-                    None => fd,
-                }
-            };
-            #[cfg(target_family = "unix")]
-            {
-                info!("tun started with fd {}", fd);
-                unsafe { tun_rs::AsyncDevice::from_fd(fd as _)? }
-            }
+        Ok(PreparedDevice {
+            #[cfg(not(any(target_os = "macos", target_os = "android")))]
+            routes,
+            device,
+            manage_network,
+            frame_size,
+        })
+    }
 
-            #[cfg(not(target_family = "unix"))]
-            {
-                return Err(Error::InvalidConfig(format!(
-                    "tun fd({fd}) is only supported on Unix-like systems"
-                )));
+    fn open_fd(fd: u32) -> Result<AsyncDevice, Error> {
+        #[cfg(target_os = "android")]
+        let fd = {
+            use std::os::fd::IntoRawFd;
+            use crate::android::take_registered_tun_fd;
+            match take_registered_tun_fd(fd as i32)? {
+                Some(owned) => owned.into_raw_fd() as u32,
+                None => fd,
             }
+        };
+        #[cfg(target_family = "unix")]
+        {
+            info!("tun started with fd {}", fd);
+            // SAFETY: the host transfers ownership of a valid TUN descriptor.
+            // Registered Android descriptors are removed from the owner registry above.
+            Ok(unsafe { AsyncDevice::from_fd(fd as _)? })
+        }
+        #[cfg(not(target_family = "unix"))]
+        Err(Error::InvalidConfig(format!(
+            "tun fd({fd}) is only supported on Unix-like systems"
+        )))
+    }
+
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    async fn open_interface(cfg: &TunConfig, tun_name: String,
+        #[cfg(windows)] guid: Option<u128>) -> Result<AsyncDevice, Error> {
+        use network_interface::{NetworkInterface, NetworkInterfaceConfig};
+        use tun_rs::DeviceBuilder;
+
+        let tun_name = if cfg!(target_os = "macos") && !tun_name.starts_with("utun") {
+            warn!("tun device id '{}' is not supported on macOS (must start with 'utun'), falling back to 'utun1989'", tun_name);
+            "utun1989".to_owned()
+        } else { tun_name };
+        let tun_exist = NetworkInterface::show()
+            .map(|ifs| ifs.into_iter().any(|x| x.name == tun_name))
+            .unwrap_or_default();
+
+        if tun_exist {
+            info!("tun device {} already exists, using it.", &tun_name);
         } else {
-            #[cfg(not(any(target_os = "ios", target_os = "android")))]
-            {
-                #[cfg(not(any(target_os = "macos", target_os = "android")))]
-                use crate::proxy::tun::routes::maybe_add_routes;
-                use network_interface::NetworkInterfaceConfig;
-                use tun_rs::DeviceBuilder;
+            info!("tun device {} does not exist, creating.", &tun_name);
+        }
 
-                let tun_name =
-                    tun_init_config.tun_name.expect("tun name must be provided");
-                let tun_exist = network_interface::NetworkInterface::show()
-                    .map(|ifs| ifs.into_iter().any(|x| x.name == tun_name))
-                    .unwrap_or_default();
+        let mut tun_builder = DeviceBuilder::new();
+        #[cfg(not(target_os = "linux"))]
+        let gso_enabled = {
+            if cfg.gso.unwrap_or(false) {
+                warn!(
+                    "GSO is only supported on Linux, ignoring on this platform"
+                );
+            }
+            false
+        };
+        #[cfg(target_os = "linux")]
+        let gso_enabled = cfg.gso.unwrap_or(false);
 
-                if tun_exist {
-                    info!("tun device {} already exists, using it.", &tun_name);
-                } else {
-                    info!("tun device {} does not exist, creating.", &tun_name);
-                }
+        // GSO frames carry segmentation metadata and may exceed the
+        // link MTU; enabling offload must not change the configured MTU.
+        let mtu = cfg.mtu
+            .unwrap_or(if cfg!(windows) { 65535u16 } else { 1500u16 });
+        if gso_enabled {
+            info!("TUN GSO enabled (MTU: {})", mtu);
+        }
 
-                let mut tun_builder = DeviceBuilder::new();
-                #[cfg(not(target_os = "linux"))]
-                let gso_enabled = {
-                    if cfg.gso.unwrap_or(false) {
-                        warn!(
-                            "GSO is only supported on Linux, ignoring on this platform"
-                        );
-                    }
-                    false
-                };
-                #[cfg(target_os = "linux")]
-                let gso_enabled = cfg.gso.unwrap_or(false);
+        tun_builder = tun_builder.name(&tun_name).mtu(mtu);
 
-                // GSO frames carry segmentation metadata and may exceed the
-                // link MTU; enabling offload must not change the configured MTU.
-                let mtu = cfg.mtu
-                    .unwrap_or(if cfg!(windows) { 65535u16 } else { 1500u16 });
-                if gso_enabled {
-                    info!("TUN GSO enabled (MTU: {})", mtu);
-                }
+        #[cfg(target_os = "linux")]
+        if gso_enabled {
+            tun_builder = tun_builder.offload(true);
+        }
 
-                tun_builder = tun_builder.name(&tun_name).mtu(mtu);
+        if !tun_exist {
+            debug!("setting tun ipv4 addr: {:?}", cfg.gateway);
+            tun_builder = tun_builder.ipv4(
+                cfg.gateway.addr(),
+                cfg.gateway.netmask(),
+                None,
+            );
 
-                #[cfg(target_os = "linux")]
-                if gso_enabled {
-                    tun_builder = tun_builder.offload(true);
-                }
+            if let Some(gateway_v6) = cfg.gateway_v6 {
+                debug!("setting tun ipv6 addr: {:?}", cfg.gateway_v6);
+                tun_builder = tun_builder
+                    .ipv6(gateway_v6.addr(), gateway_v6.netmask());
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            // Use the explicitly configured GUID, or derive a
+            // deterministic one from the device name so that the
+            // same adapter is reused across restarts instead of
+            // creating a new one every time.
+            let guid = guid.unwrap_or_else(|| {
+                uuid::Uuid::new_v5(
+                    &uuid::Uuid::NAMESPACE_DNS,
+                    tun_name.as_bytes(),
+                )
+                .as_u128()
+            });
+            tun_builder = tun_builder.device_guid(guid);
+        }
 
-                if !tun_exist {
-                    debug!("setting tun ipv4 addr: {:?}", cfg.gateway);
-                    tun_builder = tun_builder.ipv4(
-                        cfg.gateway.addr(),
-                        cfg.gateway.netmask(),
-                        None,
-                    );
+        let dev = tun_builder.build_async()?;
 
-                    if let Some(gateway_v6) = cfg.gateway_v6 {
-                        debug!("setting tun ipv6 addr: {:?}", cfg.gateway_v6);
-                        tun_builder = tun_builder
-                            .ipv6(gateway_v6.addr(), gateway_v6.netmask());
-                    }
-                }
-                #[cfg(target_os = "windows")]
-                {
-                    // Use the explicitly configured GUID, or derive a
-                    // deterministic one from the device name so that the
-                    // same adapter is reused across restarts instead of
-                    // creating a new one every time.
-                    let guid = tun_init_config.guid.unwrap_or_else(|| {
-                        uuid::Uuid::new_v5(
-                            &uuid::Uuid::NAMESPACE_DNS,
-                            tun_name.as_bytes(),
-                        )
-                        .as_u128()
-                    });
-                    tun_builder = tun_builder.device_guid(guid);
-                }
-
-                let dev = tun_builder.build_async()?;
-
-                if !tun_exist {
-                    // After build_async(), the new TUN interface may not be
-                    // immediately visible via NetworkInterface::show(). Poll up
-                    // to TUN_VISIBILITY_MAX_ATTEMPTS times (≈2 s) before
-                    // setting up routes, but never sleep after the final check.
-                    let mut tun_visible = false;
-                    let mut last_show_err: Option<String> = None;
-                    let mut attempt = 0u32;
-                    loop {
-                        match network_interface::NetworkInterface::show() {
-                            Ok(ifs) => {
-                                if ifs.into_iter().any(|x| x.name == tun_name) {
-                                    tun_visible = true;
-                                    break;
-                                }
-                            }
-                            Err(e) => {
-                                last_show_err = Some(e.to_string());
-                            }
-                        }
-                        attempt += 1;
-                        if attempt >= TUN_VISIBILITY_MAX_ATTEMPTS {
+        if !tun_exist {
+            // After build_async(), the new TUN interface may not be
+            // immediately visible via NetworkInterface::show(). Poll up
+            // to TUN_VISIBILITY_MAX_ATTEMPTS times (≈2 s) before
+            // setting up routes, but never sleep after the final check.
+            let mut tun_visible = false;
+            let mut last_show_err: Option<String> = None;
+            let mut attempt = 0u32;
+            loop {
+                match NetworkInterface::show() {
+                    Ok(ifs) => {
+                        if ifs.into_iter().any(|x| x.name == tun_name) {
+                            tun_visible = true;
                             break;
                         }
-                        tokio::time::sleep(Duration::from_millis(
-                            TUN_VISIBILITY_POLL_INTERVAL_MS,
-                        ))
-                        .await;
                     }
-
-                    if !tun_visible {
-                        let total_ms = TUN_VISIBILITY_MAX_ATTEMPTS as u64
-                            * TUN_VISIBILITY_POLL_INTERVAL_MS;
-                        let err_msg = match last_show_err {
-                            Some(e) => format!(
-                                "tun device {} not visible after waiting {}ms \
-                                     (last error: {})",
-                                tun_name, total_ms, e
-                            ),
-                            None => format!(
-                                "tun device {} not visible after waiting {}ms",
-                                tun_name, total_ms
-                            ),
-                        };
-                        return Err(Error::Operation(err_msg));
+                    Err(e) => {
+                        last_show_err = Some(e.to_string());
                     }
                 }
-
-                info!("setting up routes for tun {}", &tun_name);
-                #[cfg(not(any(target_os = "macos", target_os = "android")))]
-                maybe_add_routes(cfg, &tun_name).inspect_err(|_| {
-                    if let Err(error) = routes::maybe_routes_clean_up(cfg) {
-                        warn!("failed to roll back TUN routes: {error}");
-                    }
-                })?;
-
-                dev
+                attempt += 1;
+                if attempt >= TUN_VISIBILITY_MAX_ATTEMPTS {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(
+                    TUN_VISIBILITY_POLL_INTERVAL_MS,
+                ))
+                .await;
             }
-            #[cfg(any(target_os = "ios", target_os = "android"))]
-            {
-                return Err(Error::InvalidConfig(
-                    "only fd is supported on mobile platforms".to_string(),
-                ));
-            }
-        };
 
-        Ok((tun, manage_network))
+            if !tun_visible {
+                let total_ms = TUN_VISIBILITY_MAX_ATTEMPTS as u64
+                    * TUN_VISIBILITY_POLL_INTERVAL_MS;
+                let err_msg = match last_show_err {
+                    Some(e) => format!(
+                        "tun device {} not visible after waiting {}ms \
+                             (last error: {})",
+                        tun_name, total_ms, e
+                    ),
+                    None => format!(
+                        "tun device {} not visible after waiting {}ms",
+                        tun_name, total_ms
+                    ),
+                };
+                return Err(Error::Operation(err_msg));
+            }
+        }
+
+        Ok(dev)
     }
+
 }
 
 #[async_trait]
@@ -307,7 +344,13 @@ impl AsyncService for TunRunner {
         let dns_hijack = super::auto_redirect::dns::hijack_config(&cfg, dns_hijack);
         let cancellation_token = ctx.cancellation_token().clone();
 
-        let (tun, manage_network) = TunRunner::new_internal(&cfg)
+        let PreparedDevice {
+            device: tun,
+            #[cfg(not(any(target_os = "macos", target_os = "android")))]
+            routes: route_guard,
+            frame_size,
+            manage_network,
+        } = TunRunner::new_internal(&cfg)
             .await
             .inspect_err(|e| match e {
                 Error::Io(e) => {
@@ -327,27 +370,11 @@ impl AsyncService for TunRunner {
                 }
             })?;
 
-        // Roll back routes if protocol or device initialization fails.
-        let rollback_routes = || {
-            #[cfg(not(any(target_os = "macos", target_os = "android")))]
-            if manage_network {
-                if let Err(error) = routes::maybe_routes_clean_up(&cfg) {
-                    warn!("failed to roll back TUN routes after initialization failure: {error}");
-                }
-            }
-        };
         #[cfg(target_os = "linux")]
-        let redirect_listener = redirect_tcp::bind(&cfg)
-            .inspect_err(|_| rollback_routes())?;
-
-        #[cfg(target_os = "android")]
-        let frame_size = usize::from(super::mobile::validate(&cfg).inspect_err(|_| rollback_routes())?);
-        #[cfg(not(target_os = "android"))]
-        let frame_size = usize::from(tun.mtu().inspect_err(|_| rollback_routes())?);
+        let redirect_listener = redirect_tcp::bind(&cfg)?;
 
         let (tcp_driver, tcp_listener) = if cfg.enable_tcp {
-            let (driver, listener) = TcpDriver::new(frame_size, 32)
-                .inspect_err(|_| rollback_routes())?;
+            let (driver, listener) = TcpDriver::new(frame_size, 32)?;
             #[cfg(target_os = "linux")]
             let driver = {
                 let mut driver = driver;
@@ -357,8 +384,7 @@ impl AsyncService for TunRunner {
             };
             (Some(driver), Some(listener))
         } else { (None, None) };
-        let (udp_device, udp_socket) = UdpDevice::new(frame_size)
-            .inspect_err(|_| rollback_routes())?;
+        let (udp_device, udp_socket) = UdpDevice::new(frame_size)?;
 
         #[cfg(target_os = "linux")]
         let udp_socket = {
@@ -380,29 +406,31 @@ impl AsyncService for TunRunner {
                 manage_network, ctx, &cancellation_token).await?)
         } else { None };
 
-        let (device_reader, device_writer) = device_io::split(
-            &tun, frame_size, manage_network,
-        ).inspect_err(|_| rollback_routes())?;
+        let (device_reader, device_writer) =
+            device_io::split(&tun, frame_size, manage_network)?;
         #[cfg(target_os = "linux")]
         let address_sets = self.address_sets.clone();
         #[cfg(target_os = "linux")]
         let address_set_updates = address_sets.subscribe();
         #[cfg(target_os = "linux")]
-        let auto_redirect = if cfg.auto_redirect {
-            let name = tun.name().inspect_err(|_| rollback_routes())?;
+        let network = LinuxNetwork { redirect: None, routes: route_guard, _device: tun.clone() };
+        #[cfg(target_os = "linux")]
+        let network = if cfg.auto_redirect {
+            let name = tun.name()?;
             let port = redirect_listener.as_ref()
                 .map(|listener| listener.local_addr().map(|addr| addr.port()))
-                .transpose().inspect_err(|_| rollback_routes())?;
+                .transpose()?;
             let cfg = cfg.clone();
             let sets = address_sets.clone();
             tokio::task::spawn_blocking(move || {
-                AutoRedirect::start(&sets.snapshot(&cfg), &name, port)
-                    .map(|guard| guard.map(Arc::new))
+                let mut network = network;
+                network.redirect = AutoRedirect::start(&sets.snapshot(&cfg), &name, port)?
+                    .map(Arc::new);
+                Ok::<_, std::io::Error>(network)
             }).await.map_err(|error| Error::Operation(format!(
                 "TUN auto-redirect initialization task failed: {error}",
-            ))).inspect_err(|_| rollback_routes())?
-                .inspect_err(|_| rollback_routes())?
-        } else { None };
+            )))??
+        } else { network };
 
         #[cfg(not(any(target_os = "macos", target_os = "android")))]
         let auto_detect_cancel = cancellation_token.clone();
@@ -435,16 +463,15 @@ impl AsyncService for TunRunner {
         let task = ctx.spawn_critical("tun_packet_pipeline", async move {
             #[cfg(target_os = "macos")]
             let _platform = platform;
-            #[cfg(target_os = "linux")]
-            let auto_redirect_guard = auto_redirect.clone();
             let mut pipeline = PacketPipeline::default();
             #[cfg(target_os = "linux")]
-            if let Some(guard) = auto_redirect
+            if let Some(guard) = &network.redirect
                 && (!cfg.route_address_set.is_empty()
                     || !cfg.route_exclude_address_set.is_empty()
                     || cfg.dns_hijack.is_enabled())
             {
                 let cfg = cfg.clone();
+                let guard = guard.clone();
                 pipeline.spawn("route_address_sets", async move {
                     address_sets.run(cfg, guard, address_set_updates).await
                 });
@@ -535,26 +562,22 @@ impl AsyncService for TunRunner {
                 error!("tun runner error: {}", e);
             }
             #[cfg(target_os = "linux")]
-            if let Some(guard) = auto_redirect_guard {
-                match tokio::task::spawn_blocking(move || guard.close()).await {
-                    Ok(Ok(())) => {}
-                    // Keep the policy/blackhole rules if nft removal failed.
-                    // Removing them while packets are still marked can leak.
-                    Ok(Err(error)) => {
-                        warn!("failed to remove TUN nftables rules; retaining policy routes: {error}");
-                        return Err(error.into());
-                    }
-                    Err(error) => {
-                        warn!("TUN nftables cleanup task failed; retaining policy routes: {error}");
-                        return Err(Error::Operation(format!("TUN auto-redirect cleanup task failed: {error}")));
-                    }
-                }
-            }
+            let cleanup = tokio::task::spawn_blocking(move || {
+                let mut network = network;
+                network.close()
+            }).await.map_err(|error| Error::Operation(format!(
+                "TUN network cleanup task failed: {error}",
+            )))?.map_err(Error::Io);
+
+            #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android")))]
+            let cleanup = {
+                let mut route_guard = route_guard;
+                route_guard.close().map_err(Error::Io)
+            };
             #[cfg(not(any(target_os = "macos", target_os = "android")))]
-            if manage_network {
-                if let Err(e) = routes::maybe_routes_clean_up(&cfg) {
-                    warn!("error cleaning up routes during tun runner shutdown: {}", e);
-                }
+            if let Err(error) = cleanup {
+                warn!("error cleaning up routes during tun runner shutdown: {error}");
+                return run_res.and(Err(error));
             }
             // Keep the device alive until children stop and routes are cleaned up.
             drop(tun);
@@ -647,7 +670,7 @@ mod shutdown_tests {
         let cfg = TunConfig { enable: true, route_all: true, auto_redirect: true,
             strict_route: true, device_id: "tun0".into(), route_table: 2022,
             ..Default::default() };
-        routes::maybe_add_routes(&cfg, "tun0").unwrap();
+        let mut routes = routes::Routes::install(&cfg, "tun0").unwrap();
         let guard = AutoRedirect::start(&cfg, "tun0", None).unwrap().unwrap();
         let resolver: ThreadSafeDNSResolver = Arc::new(MockClashResolver::new());
         let router = Arc::new(Router::new(Vec::new(), HashMap::new(), resolver.clone(),
@@ -667,7 +690,7 @@ mod shutdown_tests {
             release_rx.await.unwrap();
             tokio::task::spawn_blocking(move || {
                 guard.close()?;
-                routes::maybe_routes_clean_up(&cfg)
+                routes.close()
             }).await.unwrap().map_err(Error::Io)
         });
         *runner.pipeline_task.lock().await = Some(task);

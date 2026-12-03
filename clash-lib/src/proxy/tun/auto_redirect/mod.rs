@@ -55,6 +55,31 @@ pub(super) struct AutoRedirect {
 }
 
 impl AutoRedirect {
+    #[cfg(target_os = "linux")]
+    pub fn remove_stale_tables() -> io::Result<()> {
+        use std::fmt::Write as _;
+
+        let output = Command::new("nft").args(["list", "tables"]).output()?;
+        if !output.status.success() {
+            return Err(io::Error::other(format!("TUN auto-redirect list tables: {}",
+                String::from_utf8_lossy(&output.stderr).trim())));
+        }
+
+        let mut script = String::new();
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            let Some(name) = line.trim().strip_prefix("table inet ") else { continue; };
+            let Some((pid, sequence)) = name.strip_prefix("clash_tun_")
+                .and_then(|suffix| suffix.split_once('_')) else { continue; };
+            if pid.parse::<u32>().is_ok() && sequence.parse::<u64>().is_ok()
+                && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            {
+                writeln!(script, "delete table inet {name}").unwrap();
+            }
+        }
+        if script.is_empty() { return Ok(()); }
+        nft(&script)
+    }
+
     pub fn start(cfg: &TunConfig, device: &str, tcp_port: Option<u16>) -> io::Result<Option<Self>> {
         if !cfg.auto_redirect { return Ok(None); }
         let table = format!("clash_tun_{}_{}", id(),

@@ -1,4 +1,4 @@
-use std::{net::{Ipv4Addr, SocketAddr}, sync::Arc};
+use std::{net::{Ipv4Addr, SocketAddr}, ops::Range, sync::Arc};
 
 use ipnet::Ipv4Net;
 use tokio::time::Instant;
@@ -19,7 +19,7 @@ pub(super) struct UdpIngress {
 pub(super) enum Dispatch {
     Udp(UdpPacket),
     Direct(Upload),
-    Split(Packet),
+    Split(Packet, (SocketAddr, SocketAddr, Range<usize>)),
     Drop,
 }
 
@@ -42,7 +42,7 @@ impl UdpIngress {
         match self.direct.upload_parsed(packet, udp.clone(), &mut self.uploads, now) {
             Ok(Some(upload)) => Dispatch::Direct(upload),
             Ok(None) => Dispatch::Drop,
-            Err(packet) if packet.udp_segmentation().is_some() => Dispatch::Split(packet),
+            Err(packet) if packet.udp_segmentation().is_some() => Dispatch::Split(packet, udp),
             Err(packet) => Dispatch::Udp(UdpPacket {
                 data: Packet::new(packet.into_payload(udp.2)),
                 local_addr: udp.0,
