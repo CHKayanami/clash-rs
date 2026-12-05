@@ -1,13 +1,13 @@
 //! Connection-handling logic for the AnyTLS inbound listener.
 
-use super::{datagram::InboundDatagramAnytls, session::run_session};
+use super::{InboundStream, datagram::InboundDatagramAnytls, session::run_session};
 use crate::{
     Dispatcher,
     proxy::{AnyStream, transport::uot::{UDP_OVER_TCP_V2_MAGIC_HOST, read_uot_request}},
     session::{Network, Session, SocksAddr, Type},
 };
 use std::{collections::HashMap, net::SocketAddr, sync::Arc};
-use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
@@ -189,7 +189,7 @@ pub(super) async fn handle_connection(
 }
 
 async fn dispatch_udp(
-    mut stream: DuplexStream,
+    mut stream: InboundStream,
     dispatcher: &Dispatcher,
     mut sess: Session,
     cancel: CancellationToken,

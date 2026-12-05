@@ -209,64 +209,66 @@ impl SessionPool {
     /// Returns None if a new session needs to be dialed.
     pub async fn get_available_session(&self) -> Option<Arc<AnyTlsClientSession>> {
         let guard = self.inner.sessions.read();
-        let mut selected = None;
-        let mut minimum = usize::MAX;
-        for session in guard.iter().filter(|session| !session.is_closed()) {
-            let count = session.total_streams_count();
-            if count < minimum
-                && count < self.inner.config.max_streams_per_connection
-            {
-                minimum = count;
-                selected = Some(session);
-            }
-        }
-        if let Some(session) = selected {
-            if session.try_reserve_stream(self.inner.config.max_streams_per_connection)
-            {
+        let limit = self.inner.config.max_streams_per_connection;
+        let (mut live, mut best) = Self::least_loaded(&guard);
+        if let Some((session, count)) = best
+            && count < limit
+        {
+            if session.try_reserve_stream(limit) {
                 return Some(Arc::clone(session));
             }
-            // Another caller won the reservation; try the remaining sessions.
-            for session in guard.iter().filter(|session| !session.is_closed()) {
-                if session.try_reserve_stream(self.inner.config.max_streams_per_connection)
-                {
-                    return Some(Arc::clone(session));
-                }
+
+            // Slot reservations can race under the pool read lock.
+            if let Some(session) = guard.iter().find(|session| session.try_reserve_stream(limit)) {
+                return Some(Arc::clone(session));
             }
+            (live, best) = Self::least_loaded(&guard);
         }
 
-        // 若连接池已达到最大连接数限制，回退到全局负载最小的会话并强制分配
-        if guard.iter().filter(|session| !session.is_closed()).count()
-            >= self.inner.config.max_connections
+        if live >= self.inner.config.max_connections
+            && let Some((session, _)) = best
+            && session.force_reserve_stream()
         {
-            if let Some(session) = guard.iter()
-                .filter(|session| !session.is_closed())
-                .min_by_key(|session| session.total_streams_count())
-            {
-                if session.force_reserve_stream() {
-                    return Some(Arc::clone(session));
-                }
-            }
+            return Some(Arc::clone(session));
         }
 
         None
     }
 
+    fn least_loaded(
+        sessions: &[Arc<AnyTlsClientSession>],
+    ) -> (usize, Option<(&Arc<AnyTlsClientSession>, usize)>) {
+        let mut live = 0;
+        let mut best = None;
+        for session in sessions {
+            if let Some(count) = session.available_stream_count() {
+                live += 1;
+                if best.is_none_or(|(_, minimum)| count < minimum) {
+                    best = Some((session, count));
+                }
+            }
+        }
+        (live, best)
+    }
+
     /// Add a newly created session to the pool
     pub async fn add_session(&self, session: Arc<AnyTlsClientSession>) {
         self.inner.prune_sessions();
-        session.attach_pool(Arc::downgrade(&self.inner));
         {
             let mut guard = self.inner.sessions.write();
             // Backstop for the cap. `get_available_session` enforces it on the read
             // path, but nothing stopped concurrent creators from pushing past it.
             if guard.len() >= self.inner.config.max_connections {
                 tracing::debug!(
-                    "anytls session pool at capacity ({}), dropping the extra \
-                     session",
+                    "anytls session pool at capacity ({}), retiring the extra \
+                     session when idle",
                     self.inner.config.max_connections
                 );
+                drop(guard);
+                session.retire_when_idle();
                 return;
             }
+            session.attach_pool(Arc::downgrade(&self.inner));
             guard.push(session);
         }
         self.ensure_cleanup_task();
@@ -577,12 +579,24 @@ mod tests {
 
     #[tokio::test]
     async fn test_graceful_close_drains_queued_data_and_fin() {
-        use crate::proxy::anytls::types::{Command, FrameCodec};
-
         let pool = SessionPool::new(SessionPoolConfig::default());
         pool.set_keep_idle(false);
+        assert_graceful_drain(&pool).await;
+    }
 
-        let (client, mut server) = duplex(65536);
+    #[tokio::test]
+    async fn test_session_declined_by_pool_drains_queued_data_and_fin() {
+        let pool = SessionPool::new(SessionPoolConfig {
+            max_connections: 0,
+            ..Default::default()
+        });
+        assert_graceful_drain(&pool).await;
+    }
+
+    async fn assert_graceful_drain(pool: &SessionPool) {
+        use crate::proxy::anytls::types::{Command, FrameCodec};
+
+        let (client, mut server) = duplex(128);
         let session = AnyTlsClientSession::new(
             AnyStream::new(client),
             "secret",
@@ -596,8 +610,9 @@ mod tests {
         let dest = SocksAddr::try_from(("example.com".to_owned(), 80)).unwrap();
         let mut stream = session.open_stream(&dest).await.unwrap();
 
-        let payload = b"queued-payload-before-shutdown-and-drop";
-        stream.write_all(payload).await.unwrap();
+        let payload = [b'x'; 512];
+        stream.write_all(&payload).await.unwrap();
+        tokio::task::yield_now().await;
         stream.shutdown().await.unwrap();
         // Immediately drop both the last stream and our local Arc so only the
         // graceful-drain keepalive holds the session until the writer flushes.
@@ -630,7 +645,7 @@ mod tests {
             }
         }
         assert!(
-            received_payload.ends_with(payload),
+            received_payload.ends_with(&payload),
             "expected queued payload to be flushed before session teardown"
         );
         assert!(saw_fin, "expected FIN frame to be flushed before session teardown");

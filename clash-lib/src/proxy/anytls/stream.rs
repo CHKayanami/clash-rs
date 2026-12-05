@@ -3,7 +3,7 @@
 //! A Stream represents a single multiplexed connection within an AnyTLS Session.
 //! It implements AsyncRead and AsyncWrite for transparent integration into clash-rs.
 
-use bytes::{Bytes, BytesMut};
+use bytes::{Buf, Bytes};
 use std::io::{self, IoSlice};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -14,38 +14,50 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::PollSender;
 
 use super::session::{AnyTlsClientSession, OutgoingMessage};
-use super::types::MAX_FRAME_DATA_SIZE;
+use super::types::{Frame, MAX_FRAME_DATA_SIZE};
 
 /// Buffer size for bounded channels (number of messages, not bytes)
 pub const STREAM_CHANNEL_BUFFER: usize = 16;
+
+pub(super) fn write_len(slices: &[IoSlice<'_>], limit: usize) -> usize {
+    let mut len = 0;
+    for slice in slices {
+        len += slice.len().min(limit - len);
+        if len == limit {
+            break;
+        }
+    }
+    len
+}
+
+pub(super) fn read_data(data: &mut Bytes, buf: &mut ReadBuf<'_>) {
+    let len = buf.remaining().min(data.len());
+    buf.put_slice(&data[..len]);
+    if len == data.len() {
+        *data = Bytes::new();
+    } else {
+        data.advance(len);
+    }
+}
 
 /// AnyTlsStream represents a multiplexed stream within an AnyTLS session
 pub struct AnyTlsStream {
     /// Stream ID (unique within session)
     id: u32,
 
-    /// Receiver for incoming data/errors from session (bounded for backpressure)
-    data_rx: mpsc::Receiver<io::Result<Bytes>>,
+    /// Receiver for incoming data from session (bounded for backpressure)
+    data_rx: mpsc::Receiver<Bytes>,
 
     /// Buffer for partial reads
     read_buffer: Bytes,
-
-    /// Offset into read_buffer for partial consumption
-    read_offset: usize,
 
     /// Poll-based sender for outgoing messages to the session writer.
     /// Wraps the session's bounded channel to provide poll-compatible
     /// backpressure without an intermediate forwarder task.
     outgoing_tx: PollSender<OutgoingMessage>,
 
-    /// Shared flag indicating session closure
-    session_closed: Arc<AtomicBool>,
-
     /// Local stream write side closed flag
     write_closed: bool,
-
-    /// Local stream read side closed flag
-    read_closed: bool,
 
     /// Flag indicating shutdown is in progress (FIN being sent)
     shutdown_in_progress: bool,
@@ -80,9 +92,8 @@ impl AnyTlsStream {
     /// Create a new AnyTlsStream with a session reference
     pub(super) fn new(
         id: u32,
-        data_rx: mpsc::Receiver<io::Result<Bytes>>,
+        data_rx: mpsc::Receiver<Bytes>,
         outgoing_tx: mpsc::Sender<OutgoingMessage>,
-        session_closed: Arc<AtomicBool>,
         session: Arc<AnyTlsClientSession>,
         err_rx: oneshot::Receiver<String>,
         peer_closed: Arc<AtomicBool>,
@@ -91,11 +102,8 @@ impl AnyTlsStream {
             id,
             data_rx,
             read_buffer: Bytes::new(),
-            read_offset: 0,
             outgoing_tx: PollSender::new(outgoing_tx),
-            session_closed,
             write_closed: false,
-            read_closed: false,
             shutdown_in_progress: false,
             eof: false,
             session,
@@ -141,28 +149,19 @@ impl AnyTlsStream {
             )));
         }
 
-        if self.session_closed.load(Ordering::Relaxed) {
+        if self.session.is_transport_closed() {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "session closed",
             )));
         }
 
-        let write_len = buffers.iter().fold(0usize, |len, buffer| {
-            len.saturating_add(buffer.len()).min(MAX_FRAME_DATA_SIZE)
-        });
+        let write_len = write_len(buffers, MAX_FRAME_DATA_SIZE);
         if write_len == 0 { return Poll::Ready(Ok(0)); }
         match self.outgoing_tx.poll_reserve(cx) {
             Poll::Ready(Ok(())) => {
-                let mut data = BytesMut::with_capacity(write_len);
-                for buffer in buffers {
-                    let len = buffer.len().min(write_len - data.len());
-                    data.extend_from_slice(&buffer[..len]);
-                    if data.len() == write_len { break; }
-                }
-                match self.outgoing_tx.send_item(OutgoingMessage::Data {
-                    stream_id: self.id, data: data.freeze(),
-                }) {
+                let data = Frame::encode_data_slices(self.id, write_len, buffers);
+                match self.outgoing_tx.send_item(OutgoingMessage::Buffered { data }) {
                     Ok(()) => Poll::Ready(Ok(write_len)),
                     Err(_) => Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::BrokenPipe, "session channel closed",
@@ -204,31 +203,14 @@ impl AsyncRead for AnyTlsStream {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         // 1. 如果缓冲区中还有未消费的数据，必须优先交给应用，绝不能被任何后续错误或断开连接遮蔽！
-        let remaining_in_buffer = self.read_buffer.len() - self.read_offset;
-        if remaining_in_buffer > 0 {
-            let n = std::cmp::min(remaining_in_buffer, buf.remaining());
-            buf.put_slice(&self.read_buffer[self.read_offset..self.read_offset + n]);
-            self.read_offset += n;
-
-            if self.read_offset >= self.read_buffer.len() {
-                self.read_buffer = Bytes::new();
-                self.read_offset = 0;
-            }
-
+        if !self.read_buffer.is_empty() {
+            read_data(&mut self.read_buffer, buf);
             return Poll::Ready(Ok(()));
         }
 
         // 2. 缓冲区排空后，检查远端是否有拒绝错误
         if let Some(err) = self.check_stream_error() {
-            self.read_closed = true;
             return Poll::Ready(Err(err));
-        }
-
-        if self.read_closed {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "stream read side closed",
-            )));
         }
 
         if self.eof {
@@ -237,37 +219,19 @@ impl AsyncRead for AnyTlsStream {
 
         // 3. 从 data_rx 正常异步读取
         match Pin::new(&mut self.data_rx).poll_recv(cx) {
-            Poll::Ready(Some(Ok(data))) => {
-                if data.is_empty() {
-                    self.eof = true;
-                    return Poll::Ready(Ok(()));
-                }
-
-                let n = std::cmp::min(data.len(), buf.remaining());
-                buf.put_slice(&data[..n]);
-
-                if n < data.len() {
-                    self.read_buffer = data;
-                    self.read_offset = n;
-                }
-
+            Poll::Ready(Some(mut data)) => {
+                read_data(&mut data, buf);
+                self.read_buffer = data;
                 Poll::Ready(Ok(()))
-            }
-            Poll::Ready(Some(Err(e))) => {
-                let err_clone = io::Error::new(e.kind(), e.to_string());
-                self.cached_error = Some(io::Error::new(e.kind(), e.to_string()));
-                self.read_closed = true;
-                Poll::Ready(Err(err_clone))
             }
             Poll::Ready(None) => {
                 if let Some(err) = self.check_stream_error() {
-                    self.read_closed = true;
                     return Poll::Ready(Err(err));
                 }
                 if self.eof || self.peer_closed.load(Ordering::Acquire) {
                     self.eof = true;
                     Poll::Ready(Ok(()))
-                } else if self.session_closed.load(Ordering::Relaxed) {
+                } else if self.session.is_transport_closed() {
                     Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::BrokenPipe,
                         "session closed",
@@ -279,10 +243,9 @@ impl AsyncRead for AnyTlsStream {
             }
             Poll::Pending => {
                 if let Some(err) = self.check_stream_error() {
-                    self.read_closed = true;
                     return Poll::Ready(Err(err));
                 }
-                if self.session_closed.load(Ordering::Relaxed) {
+                if self.session.is_transport_closed() {
                     Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::BrokenPipe,
                         "session closed",
@@ -343,7 +306,7 @@ impl AsyncWrite for AnyTlsStream {
             return Poll::Ready(Ok(()));
         }
 
-        if self.session_closed.load(Ordering::Relaxed)
+        if self.session.is_transport_closed()
             || self.peer_closed.load(Ordering::Acquire)
             || self.eof
         {
@@ -390,7 +353,7 @@ impl AsyncWrite for AnyTlsStream {
 impl Drop for AnyTlsStream {
     fn drop(&mut self) {
         let send_fin = !self.write_closed
-            && !self.session_closed.load(Ordering::Relaxed)
+            && !self.session.is_transport_closed()
             && !self.peer_closed.load(Ordering::Acquire);
         if send_fin {
             self.write_closed = true;

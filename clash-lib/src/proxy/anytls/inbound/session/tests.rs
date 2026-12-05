@@ -4,11 +4,11 @@ use crate::proxy::{
     anytls::{padding::PaddingFactory, session::AnyTlsClientSession},
 };
 use futures::future::join_all;
-use tokio::{spawn, time::{Duration, timeout}};
+use tokio::{io::{DuplexStream, duplex}, spawn, time::{Duration, timeout}};
 
 async fn echo(
     _dest: SocksAddr,
-    mut stream: DuplexStream,
+    mut stream: InboundStream,
     cancel: CancellationToken,
 ) {
     let mut buffer = vec![0u8; 8192];
@@ -91,7 +91,7 @@ async fn multiplexed_streams_survive_fin_and_reuse_session() {
 async fn server_fin_drains_response_and_keeps_session_open() {
     timeout(Duration::from_secs(5), async {
         let (mut client, server) = duplex(65536);
-        let respond = |_, mut app: DuplexStream, cancel: CancellationToken| async move {
+        let respond = |_, mut app: InboundStream, cancel: CancellationToken| async move {
 
             let response = vec![b'x'; 100_000];
             tokio::select! {
@@ -189,6 +189,46 @@ async fn disconnect_cancels_active_streams() {
         let cancel = opened_rx.recv().await.unwrap();
         drop(client);
         server.await.unwrap().unwrap();
+        cancel.cancelled().await;
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn writer_failure_interrupts_a_full_stream_queue() {
+    use std::sync::Arc;
+    use tokio::{io::join, sync::Notify};
+
+    timeout(Duration::from_secs(5), async {
+        let (mut requests, session_read) = duplex(1);
+        let (responses, session_write) = duplex(64);
+        let mut responses = FrameReader::new(responses);
+        let (opened, mut opened_rx) = mpsc::channel(1);
+        let respond = Arc::new(Notify::new());
+        let signal = Arc::clone(&respond);
+        let session = spawn(run_session(join(session_read, session_write), move |_, mut app, cancel| {
+            let opened = opened.clone();
+            let signal = Arc::clone(&signal);
+            async move {
+                opened.send(cancel.clone()).await.unwrap();
+                signal.notified().await;
+                let _ = app.write_all(b"response").await;
+                cancel.cancelled().await;
+            }
+        }));
+        assert_eq!(responses.read().await.unwrap().unwrap().cmd, Command::ServerSettings);
+        send(&mut requests, &open_frames(1, b"")).await;
+        let cancel = opened_rx.recv().await.unwrap();
+
+        let frames = vec![Frame::data(1, Bytes::from_static(b"x")); STREAM_CHANNEL_BUFFER + 1];
+        send(&mut requests, &frames).await;
+        // The one-byte transport must deliver the final PSH byte before
+        // accepting another byte. Keep the request transport open.
+        requests.write_u8(Command::Waste as u8).await.unwrap();
+        drop(responses);
+        respond.notify_one();
+
+        let err = session.await.unwrap().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
         cancel.cancelled().await;
     }).await.unwrap();
 }
@@ -317,7 +357,7 @@ async fn inbound_small_frame_uses_one_tls_record() {
     };
     let TlsPair { mut client, server, server_writes, .. } = tls_pair().await;
     let (sender, receiver) = mpsc::channel(1);
-    sender.send(Frame::data(1, Bytes::from_static(b"hello"))).await.unwrap();
+    sender.send(Frame::data(1, Bytes::from_static(b"hello")).encode()).await.unwrap();
     drop(sender);
     let writer = spawn(write_frames(server, receiver));
     let mut frame = [0u8; 12];

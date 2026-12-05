@@ -10,7 +10,7 @@ use super::datagram::batch::{DatagramBatch, PacketBatch, BatchResult};
 use super::{
     OutboundDatagram, ProxyStream,
     datagram::DatagramReadError,
-    anytls::stream::AnyTlsStream,
+    anytls::{inbound::InboundStream, stream::AnyTlsStream},
     datagram::UdpPacket,
     direct::{datagram::OutboundDatagramImpl, native::NativeDatagram, pool::PooledDirectDatagram},
     hysteria2::{HystStream, HysteriaDatagramOutbound},
@@ -160,6 +160,7 @@ define_transport!($, AnyStream, DynamicStream, [ProxyStream + Sync], dispatch_st
     VlessEncryption(EncryptionStream),
     Vision(VisionStream),
     AnyTls(AnyTlsStream),
+    AnyTlsInbound(InboundStream),
     Prefixed(PrefixedStream<AnyStream>),
     #[cfg(feature = "shadowsocks")]
     Shadowsocks(ShadowSocksStream),

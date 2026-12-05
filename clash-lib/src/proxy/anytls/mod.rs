@@ -21,6 +21,7 @@ pub mod pool;
 pub mod session;
 pub mod stream;
 pub mod types;
+mod writer;
 
 #[cfg(test)]
 mod tls_records_tests;
@@ -780,7 +781,10 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn test_v2_synack_error_propagated_to_caller() {
+        use tokio::{sync::oneshot, time::{Duration, timeout}};
+
         let (client, mut server) = duplex(65536);
+        let (done, server_done) = oneshot::channel();
         let session = session::AnyTlsClientSession::new(
             AnyStream::new(client),
             "secret",
@@ -790,7 +794,7 @@ pub(crate) mod tests {
         .unwrap();
 
         // 服务端任务：模拟 v2 AnyTLS 服务端，回复 ServerSettings(v=2) 以及带错误的 SynAck
-        tokio::spawn(async move {
+        let server_task = tokio::spawn(async move {
             let mut hash_buf = [0u8; 32];
             server.read_exact(&mut hash_buf).await.unwrap();
             let pad_len = server.read_u16().await.unwrap() as usize;
@@ -815,6 +819,7 @@ pub(crate) mod tests {
             let mut buf = BytesMut::new();
             ss_frame.encode_into(&mut buf);
             ack1.encode_into(&mut buf);
+            types::Frame::data(1, Bytes::from_static(b"ready")).encode_into(&mut buf);
             server.write_all(&buf).await.unwrap();
 
             // 等待第二个流（stream 2）的打开请求
@@ -831,30 +836,16 @@ pub(crate) mod tests {
             let mut buf2 = BytesMut::new();
             ack2.encode_into(&mut buf2);
             server.write_all(&buf2).await.unwrap();
+            let _ = server_done.await;
         });
 
         let dst = SocksAddr::try_from(("1.2.3.4".to_owned(), 80)).unwrap();
-        // 第一个流成功
-        let _stream1 = session.open_stream(&dst).await.unwrap();
-
-        // 等待 reader_loop 处理服务端的 ServerSettings 并将协议版本确认为 v2
-        let mut v2_confirmed = false;
-        for _ in 0..50 {
-            if session.total_streams_count() >= 1 {
-                // 读取一小段数据确保 reader 已经消费了 ServerSettings
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-            // 尝试读取 stream1 接收通道（此时没有数据，仅仅让出调度给 reader）
-            tokio::task::yield_now().await;
-            // 检查 session 的 peer_version
-            if session.peer_version() >= 2 {
-                // 已处理帧
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                v2_confirmed = true;
-                break;
-            }
-        }
-        assert!(v2_confirmed);
+        let mut first = session.open_stream(&dst).await.unwrap();
+        let mut ready = [0; 5];
+        timeout(Duration::from_secs(1), first.read_exact(&mut ready))
+            .await.unwrap().unwrap();
+        assert_eq!(&ready, b"ready");
+        assert_eq!(session.peer_version(), 2);
 
         // 第二个流（此时已确认为 v2）：服务端拒绝目标连接，应当返回错误
         let res = session.open_stream(&dst).await;
@@ -863,6 +854,8 @@ pub(crate) mod tests {
         assert!(err.to_string().contains("target host unreachable"));
         // 且活跃计数必须已回滚，不残留孤儿记录
         assert_eq!(session.total_streams_count(), 1); // 仅剩 stream 1
+        done.send(()).unwrap();
+        server_task.await.unwrap();
     }
 
     #[tokio::test]
@@ -1160,6 +1153,43 @@ pub(crate) mod tests {
             elapsed
         );
         assert_eq!(session.total_streams_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_remote_fin_does_not_wait_for_a_full_receive_queue() {
+        use tokio::time::{Duration, timeout};
+
+        use super::{
+            stream::STREAM_CHANNEL_BUFFER,
+            types::{Command, Frame},
+        };
+
+        let (client, mut peer) = duplex(4096);
+        let padding = Arc::new(PaddingFactory::new(b"stop=0").unwrap());
+        let session = AnyTlsClientSession::new(AnyStream::new(client), "test", padding)
+            .await.unwrap();
+        let dest = SocksAddr::try_from(("1.2.3.4".to_owned(), 80)).unwrap();
+        let mut stalled = session.open_stream(&dest).await.unwrap();
+        let mut other = session.open_stream(&dest).await.unwrap();
+
+        let mut frames = BytesMut::new();
+        for _ in 0..STREAM_CHANNEL_BUFFER {
+            Frame::encode_parts(Command::Psh, stalled.id(), b"x", &mut frames);
+        }
+        Frame::control(Command::Fin, stalled.id()).encode_into(&mut frames);
+        Frame::encode_parts(Command::Psh, other.id(), b"ready", &mut frames);
+        peer.write_all(&frames).await.unwrap();
+
+        let mut reply = [0; 5];
+        timeout(Duration::from_secs(1), other.read_exact(&mut reply))
+            .await.unwrap().unwrap();
+        assert_eq!(&reply, b"ready");
+        assert_eq!(session.total_streams_count(), 1);
+
+        let mut queued = Vec::new();
+        timeout(Duration::from_secs(1), stalled.read_to_end(&mut queued))
+            .await.unwrap().unwrap();
+        assert_eq!(queued, vec![b'x'; STREAM_CHANNEL_BUFFER]);
     }
 
     #[tokio::test]

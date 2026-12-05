@@ -3,6 +3,7 @@
 //! Based on the AnyTLS protocol specification v2.
 
 use bytes::{Buf, Bytes, BytesMut};
+use std::io::IoSlice;
 use std::io;
 
 /// Frame header size: 1 (cmd) + 4 (stream_id) + 2 (data_len) = 7 bytes
@@ -73,6 +74,31 @@ pub struct Frame {
 }
 
 impl Frame {
+    pub(super) fn encode_data_slices(
+        stream_id: u32, data_len: usize, slices: &[IoSlice<'_>],
+    ) -> Bytes {
+        let mut buf = BytesMut::with_capacity(FRAME_HEADER_SIZE + data_len);
+        buf.extend_from_slice(&Self::encode_header(
+            Command::Psh, stream_id, data_len as u16,
+        ));
+        let mut remaining = data_len;
+        for slice in slices {
+            let len = remaining.min(slice.len());
+            buf.extend_from_slice(&slice[..len]);
+            remaining -= len;
+            if remaining == 0 {
+                break;
+            }
+        }
+        buf.freeze()
+    }
+
+    pub(super) fn encode(self) -> Bytes {
+        let mut buffer = BytesMut::with_capacity(FRAME_HEADER_SIZE + self.data.len());
+        self.encode_into(&mut buffer);
+        buffer.freeze()
+    }
+
     /// Create a new control frame (no data)
     pub fn control(cmd: Command, stream_id: u32) -> Self {
         Self {
@@ -92,6 +118,7 @@ impl Frame {
     }
 
     /// Create a data (PSH) frame
+    #[cfg(test)]
     pub fn data(stream_id: u32, data: Bytes) -> Self {
         Self::with_data(Command::Psh, stream_id, data)
     }

@@ -416,6 +416,7 @@ impl NativeDatagram {
     pub(crate) fn poll_send_slices(&mut self, cx: &mut Context<'_>, slices: &[DatagramSlice<'_>]) -> Poll<BatchResult> {
         self.poll_send_slices_inner(cx, slices, None)
     }
+    #[cfg(any(feature = "tun", all(test, target_os = "linux")))]
     pub(crate) fn poll_send_slices_with(&mut self, cx: &mut Context<'_>, slices: &[DatagramSlice<'_>], workspace: &mut SendWorkspace) -> Poll<BatchResult> {
         self.poll_send_slices_inner(cx, slices, Some(workspace))
     }

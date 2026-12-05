@@ -6,10 +6,12 @@ mod datagram;
 mod framing;
 mod handler;
 mod session;
+mod stream;
 mod tls;
 mod user;
 
 pub use user::build_user_map;
+pub use stream::InboundStream;
 
 use crate::{
     Dispatcher,
