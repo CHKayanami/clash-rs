@@ -14,13 +14,17 @@ pub(crate) struct SendWorkspace {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     descriptors: udp_batch::SendWorkspace,
 }
-impl SendWorkspace {
-    fn poll_plain(&mut self, socket: &UdpSocket, ipv6: bool, cx: &mut Context<'_>, slices: &[DatagramSlice<'_>]) -> Poll<BatchResult> {
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        { udp_batch::poll_send_with(socket, ipv6, cx, slices, &mut self.descriptors) }
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        { udp_batch::poll_send_batch(socket, ipv6, cx, slices) }
+fn poll_plain(
+    socket: &UdpSocket, ipv6: bool, cx: &mut Context<'_>, slices: &[DatagramSlice<'_>],
+    workspace: Option<&mut SendWorkspace>,
+) -> Poll<BatchResult> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if let Some(workspace) = workspace {
+        return udp_batch::poll_send_with(socket, ipv6, cx, slices, &mut workspace.descriptors);
     }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let _ = workspace;
+    udp_batch::poll_send_batch(socket, ipv6, cx, slices)
 }
 
 const MAX_CONSECUTIVE_RECV_ERRORS: usize = 32;
@@ -91,15 +95,24 @@ impl NativeDatagram {
     #[cfg(feature = "tun")]
     pub(crate) fn poll_send_segments_slice(&mut self, cx: &mut Context<'_>, remaining: &[u8],
         destination: SocketAddr, size: usize) -> Poll<SegmentSendResult> {
-        self.poll_send_segments_with(cx, remaining, destination, size, &mut SendWorkspace::default())
+        self.poll_send_segments_inner(cx, remaining, destination, size, None)
     }
 
     #[cfg(feature = "tun")]
     pub(crate) fn poll_send_segments_with(&mut self, cx: &mut Context<'_>, remaining: &[u8],
         destination: SocketAddr, size: usize, workspace: &mut SendWorkspace) -> Poll<SegmentSendResult> {
+        self.poll_send_segments_inner(cx, remaining, destination, size, Some(workspace))
+    }
+
+    #[cfg(feature = "tun")]
+    fn poll_send_segments_inner(&mut self, cx: &mut Context<'_>, remaining: &[u8],
+        destination: SocketAddr, size: usize, workspace: Option<&mut SendWorkspace>) -> Poll<SegmentSendResult> {
+        #[cfg(target_os = "linux")]
+        let mut workspace = workspace;
         #[cfg(target_os = "linux")]
         if let Some(result) = super::offload::poll_send_segments(&self.inner, self.local_is_ipv6, cx,
-            DatagramSlice { header: &[], payload: remaining, destination }, size, &mut self.gso, &mut workspace.descriptors) {
+            DatagramSlice { header: &[], payload: remaining, destination }, size, &mut self.gso,
+            workspace.as_deref_mut().map(|workspace| &mut workspace.descriptors)) {
             return result.map(|result| SegmentSendResult { bytes: if result.sent > 0 { remaining.len() } else { 0 },
                 failed: size.min(remaining.len()), error: result.error, fatal: result.fatal });
         }
@@ -112,7 +125,7 @@ impl NativeDatagram {
         for chunk in remaining.chunks(size).take(MAX_DIRECT_BATCH_PACKETS) {
             slices[count].payload = chunk; count += 1;
         }
-        workspace.poll_plain(&self.inner, self.local_is_ipv6, cx, &slices[..count]).map(|result| {
+        poll_plain(&self.inner, self.local_is_ipv6, cx, &slices[..count], workspace).map(|result| {
             SegmentSendResult { bytes: slices[..result.sent].iter().map(|packet| packet.payload.len()).sum(),
                 failed: if result.error.is_some() { slices[result.sent].payload.len() } else { 0 },
                 error: result.error, fatal: result.fatal }
@@ -401,13 +414,21 @@ impl NativeDatagram {
 
 impl NativeDatagram {
     pub(crate) fn poll_send_slices(&mut self, cx: &mut Context<'_>, slices: &[DatagramSlice<'_>]) -> Poll<BatchResult> {
-        self.poll_send_slices_with(cx, slices, &mut SendWorkspace::default())
+        self.poll_send_slices_inner(cx, slices, None)
     }
     pub(crate) fn poll_send_slices_with(&mut self, cx: &mut Context<'_>, slices: &[DatagramSlice<'_>], workspace: &mut SendWorkspace) -> Poll<BatchResult> {
+        self.poll_send_slices_inner(cx, slices, Some(workspace))
+    }
+
+    fn poll_send_slices_inner(&mut self, cx: &mut Context<'_>, slices: &[DatagramSlice<'_>],
+        workspace: Option<&mut SendWorkspace>) -> Poll<BatchResult> {
         #[cfg(target_os = "linux")]
-        if let Some(result) = super::offload::poll_send(&self.inner, self.local_is_ipv6, cx, slices, &mut self.gso, &mut workspace.descriptors) {
+        let mut workspace = workspace;
+        #[cfg(target_os = "linux")]
+        if let Some(result) = super::offload::poll_send(&self.inner, self.local_is_ipv6, cx, slices,
+            &mut self.gso, workspace.as_deref_mut().map(|workspace| &mut workspace.descriptors)) {
             return result;
         }
-        workspace.poll_plain(&self.inner, self.local_is_ipv6, cx, slices)
+        poll_plain(&self.inner, self.local_is_ipv6, cx, slices, workspace)
     }
 }

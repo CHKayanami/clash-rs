@@ -67,6 +67,8 @@ pub struct ServerUser {
     key: Bytes,
     identity_hash: Bytes,
     #[cfg(feature = "aead-cipher-2022")]
+    key_hash: [u8; 32],
+    #[cfg(feature = "aead-cipher-2022")]
     udp_header_cipher: OnceLock<Box<AesHeaderCipher>>,
 }
 
@@ -98,6 +100,8 @@ impl ServerUser {
             key,
             identity_hash,
             #[cfg(feature = "aead-cipher-2022")]
+            key_hash: *hash.as_bytes(),
+            #[cfg(feature = "aead-cipher-2022")]
             udp_header_cipher: OnceLock::new(),
         }
     }
@@ -124,6 +128,11 @@ impl ServerUser {
     #[cfg(feature = "aead-cipher-2022")]
     pub(crate) fn udp_header_cipher(&self, method: CipherKind) -> &AesHeaderCipher {
         self.udp_header_cipher.get_or_init(|| Box::new(AesHeaderCipher::new(method, self.key())))
+    }
+
+    #[cfg(feature = "aead-cipher-2022")]
+    pub(crate) fn key_hash(&self) -> &[u8; 32] {
+        &self.key_hash
     }
 
     /// User's identity hash

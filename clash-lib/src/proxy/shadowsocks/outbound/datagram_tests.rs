@@ -428,7 +428,7 @@ async fn physical_batch_roundtrip(wrapped: bool, cached_read: bool) {
             assert_eq!(&buffer[..len], *expected);
             let mut control = control.unwrap();
             assert_eq!(control.packet_id, id as u64);
-            control.server_session_id = 1;
+            control.server_session_id = [1, 2, 1][id];
             let encrypted = server.encode_packet(&address, &control, expected).unwrap();
             if id == 0 { server.get_ref().send_to(b"invalid", peer).await.unwrap(); }
             server.get_ref().send_to(&encrypted, peer).await.unwrap();

@@ -1,9 +1,7 @@
 //! Reusable syscall descriptors. Payload owners are borrowed only while a send
 //! is polled; no descriptor is submitted before its active prefix is rebuilt.
 use super::*;
-use std::{array::from_fn, mem::MaybeUninit};
-#[cfg(all(target_os = "linux", any(feature = "tproxy", feature = "ebpf")))]
-use std::cell::RefCell;
+use std::{array::from_fn, cell::RefCell, mem::MaybeUninit};
 #[cfg(all(target_os = "linux", any(feature = "tproxy", feature = "ebpf")))]
 use crate::{proxy::datagram::UdpPacket, session::SocksAddr};
 
@@ -31,23 +29,42 @@ unsafe impl Send for SendWorkspace {}
 
 pub(crate) fn poll_send(socket: &UdpSocket, ipv6: bool, cx: &mut Context<'_>,
     packets: &[DatagramSlice<'_>], workspace: &mut SendWorkspace) -> Poll<BatchResult> {
+    poll_writable(socket, cx, || send(socket, ipv6, packets.iter().copied(), workspace))
+}
+
+pub(crate) fn poll_send_cached(socket: &UdpSocket, ipv6: bool, cx: &mut Context<'_>,
+    packets: &[DatagramSlice<'_>]) -> Poll<BatchResult> {
+    poll_writable(socket, cx, || with_send_workspace(None, |workspace| {
+        send(socket, ipv6, packets.iter().copied(), workspace)
+    }))
+}
+
+fn poll_writable(socket: &UdpSocket, cx: &mut Context<'_>,
+    mut send: impl FnMut() -> io::Result<BatchResult>) -> Poll<BatchResult> {
     loop {
         match ready!(socket.poll_send_ready(cx)) {
             Ok(()) => {},
             Err(error) => return Poll::Ready(BatchResult::failed(error)),
         }
-        let result = socket.try_io(Interest::WRITABLE, || {
-            send(socket, ipv6, packets.iter().copied(), workspace)
-        });
+        let result = socket.try_io(Interest::WRITABLE, &mut send);
         if let Poll::Ready(result) = send_status(result) {
             return Poll::Ready(result);
         }
     }
 }
 
-#[cfg(all(target_os = "linux", any(feature = "tproxy", feature = "ebpf")))]
+// The borrow only spans the synchronous syscall. Each send rebuilds its active descriptors.
 thread_local! {
-    static REPLY_WORKSPACE: RefCell<SendWorkspace> = RefCell::new(SendWorkspace::default());
+    static SEND_WORKSPACE: RefCell<SendWorkspace> = RefCell::new(SendWorkspace::default());
+}
+
+pub(crate) fn with_send_workspace<T>(
+    workspace: Option<&mut SendWorkspace>, f: impl FnOnce(&mut SendWorkspace) -> T,
+) -> T {
+    match workspace {
+        Some(workspace) => f(workspace),
+        None => SEND_WORKSPACE.with_borrow_mut(f),
+    }
 }
 
 /// Shared sockets use independent writable() futures after this immediate
@@ -56,7 +73,7 @@ thread_local! {
 pub(crate) fn try_send_replies(socket: &UdpSocket, ipv6: bool, packets: &[UdpPacket])
     -> Poll<BatchResult>
 {
-    let send_replies = || REPLY_WORKSPACE.with_borrow_mut(|workspace| {
+    let send_replies = || with_send_workspace(None, |workspace| {
         let slices = packets.iter().map(|packet| {
             let SocksAddr::Ip(destination) = packet.dst_addr else {
                 unreachable!("validated reply destination");

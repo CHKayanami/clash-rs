@@ -18,6 +18,10 @@ mod send;
 pub(crate) use send::SendWorkspace;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) use send::poll_send as poll_send_with;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use send::poll_send_cached;
+#[cfg(target_os = "linux")]
+pub(crate) use send::with_send_workspace;
 #[cfg(all(target_os = "linux", any(feature = "tproxy", feature = "ebpf")))]
 pub(crate) use send::try_send_replies;
 
@@ -34,7 +38,7 @@ pub(crate) fn poll_send_batch(
     assert!(!packets.is_empty() && packets.len() <= MAX_DIRECT_BATCH_PACKETS);
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
-        poll_send_with(socket, local_is_ipv6, cx, packets, &mut SendWorkspace::default())
+        poll_send_cached(socket, local_is_ipv6, cx, packets)
     }
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {

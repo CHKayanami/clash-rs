@@ -38,12 +38,9 @@ use super::{
         decrypt_client_payload_range, decrypt_server_payload_range, encrypt_server_payload,
     },
 };
-#[cfg(not(feature = "aead-cipher-2022"))]
-use super::crypto_io::encrypt_client_payload;
+use super::crypto_io::encrypt_client_payload_impl;
 #[cfg(feature = "aead-cipher-2022")]
-use super::crypto_io::encrypt_client_payload_cached;
-#[cfg(feature = "aead-cipher-2022")]
-use super::aead_2022::{UdpCipherCache, encrypt_server_payload_aead_2022};
+use super::aead_2022::{ClientCipher, UdpCipherCache, encrypt_server_payload_aead_2022};
 
 /// UDP socket type, defining whether the socket is used in Client or Server
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,19 +102,53 @@ struct ClientSendControl {
 /// UDP client for communicating with ShadowSocks' server
 #[derive(Debug)]
 pub struct ProxySocket<S> {
-    socket_type: UdpSocketType,
     io: S,
-    method: CipherKind,
-    key: Box<[u8]>,
+    codec: UdpPacketCodec,
     send_timeout: Option<Duration>,
     recv_timeout: Option<Duration>,
+    #[cfg(feature = "aead-cipher-2022")]
+    client_send_control: OnceLock<ClientSendControl>,
+}
+
+/// Packet codec borrowed separately from its transport during batch I/O.
+#[derive(Debug)]
+pub struct UdpPacketCodec {
+    config: PacketConfig,
+    #[cfg(feature = "aead-cipher-2022")]
+    cipher_cache: UdpCipherCache,
+}
+
+#[derive(Debug)]
+struct PacketConfig {
+    socket_type: UdpSocketType,
+    method: CipherKind,
+    key: Box<[u8]>,
     context: SharedContext,
     identity_keys: Arc<Vec<Bytes>>,
     user_manager: Option<Arc<ServerUserManager>>,
-    #[cfg(feature = "aead-cipher-2022")]
-    cipher_cache: UdpCipherCache,
-    #[cfg(feature = "aead-cipher-2022")]
-    client_send_control: OnceLock<ClientSendControl>,
+}
+
+#[cfg(feature = "aead-cipher-2022")]
+enum CacheAccess<'a> {
+    Shared(&'a UdpCipherCache),
+    Exclusive(&'a mut UdpCipherCache),
+}
+
+#[cfg(feature = "aead-cipher-2022")]
+impl<'a> CacheAccess<'a> {
+    fn client(self, send: bool) -> ClientCipher<'a> {
+        match self {
+            Self::Shared(cache) => cache.client(send),
+            Self::Exclusive(cache) => cache.client_mut(send),
+        }
+    }
+
+    fn shared(self) -> &'a UdpCipherCache {
+        match self {
+            Self::Shared(cache) => cache,
+            Self::Exclusive(cache) => cache,
+        }
+    }
 }
 
 impl<S> ProxySocket<S> {
@@ -133,20 +164,24 @@ impl<S> ProxySocket<S> {
         #[cfg(feature = "aead-cipher-2022")]
         let cipher_cache = UdpCipherCache::new(method, &key, &identity_keys);
         Self {
-            socket_type,
             io: socket,
-            method,
-            key,
+            codec: UdpPacketCodec {
+                config: PacketConfig {
+                    socket_type,
+                    method,
+                    key,
+                    context,
+                    identity_keys,
+                    user_manager: match socket_type {
+                        UdpSocketType::Client => None,
+                        UdpSocketType::Server => svr_cfg.clone_user_manager(),
+                    },
+                },
+                #[cfg(feature = "aead-cipher-2022")]
+                cipher_cache,
+            },
             send_timeout: None,
             recv_timeout: None,
-            context,
-            identity_keys,
-            user_manager: match socket_type {
-                UdpSocketType::Client => None,
-                UdpSocketType::Server => svr_cfg.clone_user_manager(),
-            },
-            #[cfg(feature = "aead-cipher-2022")]
-            cipher_cache,
             #[cfg(feature = "aead-cipher-2022")]
             client_send_control: OnceLock::new(),
         }
@@ -154,6 +189,11 @@ impl<S> ProxySocket<S> {
 
     /// Borrow the underlying packet transport.
     pub fn get_ref(&self) -> &S { &self.io }
+
+    /// Borrow the transport and packet codec independently.
+    pub fn split_mut(&mut self) -> (&mut S, &mut UdpPacketCodec) {
+        (&mut self.io, &mut self.codec)
+    }
 
     /// Set `send` timeout, `None` will clear timeout
     pub fn set_send_timeout(&mut self, t: Option<Duration>) {
@@ -166,47 +206,25 @@ impl<S> ProxySocket<S> {
     }
 }
 
-impl<S> ProxySocket<S>
-where
-    S: DatagramSend,
-{
+impl PacketConfig {
     fn encrypt_send_buffer(
         &self,
         addr: &Address,
         control: &UdpSocketControlData,
         payload: &[u8],
         send_buf: &mut BytesMut,
+        #[cfg(feature = "aead-cipher-2022")]
+        cache: CacheAccess<'_>,
     ) {
         match self.socket_type {
-            UdpSocketType::Client => {
+            UdpSocketType::Client => encrypt_client_payload_impl(
+                &self.context, self.method, &self.key, addr, control,
+                &self.identity_keys, payload, send_buf,
                 #[cfg(feature = "aead-cipher-2022")]
-                encrypt_client_payload_cached(
-                    &self.context,
-                    self.method,
-                    &self.key,
-                    addr,
-                    control,
-                    &self.identity_keys,
-                    payload,
-                    send_buf,
-                    Some(&self.cipher_cache),
-                );
-
-                #[cfg(not(feature = "aead-cipher-2022"))]
-                encrypt_client_payload(
-                    &self.context,
-                    self.method,
-                    &self.key,
-                    addr,
-                    control,
-                    &self.identity_keys,
-                    payload,
-                    send_buf,
-                );
-            }
+                Some(cache.client(true)),
+            ),
             UdpSocketType::Server => {
                 let mut key = self.key.as_ref();
-
                 if let Some(ref user) = control.user {
                     trace!("udp encrypt with {:?} identity", user);
                     key = user.key();
@@ -214,11 +232,9 @@ where
 
                 #[cfg(feature = "aead-cipher-2022")]
                 if self.method.is_aead_2022() {
-                    let aes_header = self.cipher_cache.aes_header().map(|aes| {
-                        control.user.as_ref().map_or(aes, |user| user.udp_header_cipher(self.method))
-                    });
                     encrypt_server_payload_aead_2022(
-                        &self.context, self.method, key, addr, control, payload, send_buf, aes_header,
+                        &self.context, self.method, key, addr, control, payload, send_buf,
+                        Some(cache.shared()),
                     );
                     return;
                 }
@@ -227,11 +243,10 @@ where
         }
     }
 
-    /// Encode exactly one independent encrypted datagram. Retain the returned
-    /// bytes across transport Pending; never reuse a control packet ID for a
-    /// different payload, even when the encoded packet is later discarded.
-    pub fn encode_packet(&self, addr: &Address, control: &UdpSocketControlData,
-        payload: &[u8]) -> ProxySocketResult<Bytes> {
+    fn encode_packet(
+        &self, addr: &Address, control: &UdpSocketControlData, payload: &[u8],
+        #[cfg(feature = "aead-cipher-2022")] cache: CacheAccess<'_>,
+    ) -> ProxySocketResult<Bytes> {
         if payload.len() > u16::MAX as usize {
             return Err(io::Error::new(ErrorKind::InvalidInput, "UDP payload too large").into());
         }
@@ -241,20 +256,83 @@ where
             }
         }
         let mut buffer = BytesMut::new();
-        self.encrypt_send_buffer(addr, control, payload, &mut buffer);
+        self.encrypt_send_buffer(
+            addr, control, payload, &mut buffer,
+            #[cfg(feature = "aead-cipher-2022")]
+            cache,
+        );
         Ok(buffer.freeze())
+    }
+
+    fn decode_packet_range(
+        &self, recv_buf: &mut [u8],
+        #[cfg(feature = "aead-cipher-2022")] cache: CacheAccess<'_>,
+    ) -> ProtocolResult<DecodedPacket> {
+        match self.socket_type {
+            UdpSocketType::Client => decrypt_server_payload_range(
+                &self.context, self.method, &self.key, recv_buf,
+                #[cfg(feature = "aead-cipher-2022")]
+                Some(cache.client(false)),
+            ),
+            UdpSocketType::Server => decrypt_client_payload_range(
+                &self.context, self.method, &self.key, recv_buf, self.user_manager.as_deref(),
+                #[cfg(feature = "aead-cipher-2022")]
+                Some(cache.shared()),
+            ),
+        }
+    }
+}
+
+fn reserve_packet_id(
+    control: &mut UdpSocketControlData,
+    encode: impl FnOnce(&UdpSocketControlData) -> ProxySocketResult<Bytes>,
+) -> ProxySocketResult<Bytes> {
+    let next_id = control.packet_id.checked_add(1)
+        .ok_or_else(|| io::Error::other("packet_id overflow"))?;
+    let packet = encode(control);
+    control.packet_id = next_id;
+    packet
+}
+
+impl UdpPacketCodec {
+    /// Reserve a packet ID and encode with exclusive access to the cipher cache.
+    pub fn encode_next_packet(
+        &mut self, addr: &Address, control: &mut UdpSocketControlData, payload: &[u8],
+    ) -> ProxySocketResult<Bytes> {
+        reserve_packet_id(control, |control| self.config.encode_packet(
+            addr, control, payload,
+            #[cfg(feature = "aead-cipher-2022")]
+            CacheAccess::Exclusive(&mut self.cipher_cache),
+        ))
+    }
+
+    /// Decode in place with exclusive access to the cipher cache.
+    pub fn decode_packet_range(&mut self, packet: &mut [u8]) -> ProxySocketResult<DecodedPacket> {
+        self.config.decode_packet_range(
+            packet,
+            #[cfg(feature = "aead-cipher-2022")]
+            CacheAccess::Exclusive(&mut self.cipher_cache),
+        ).map_err(ProxySocketError::ProtocolError)
+    }
+}
+
+impl<S: DatagramSend> ProxySocket<S> {
+    /// Encode one independent datagram. Retain these bytes across transport Pending.
+    /// Each newly encoded AEAD-2022 packet requires a fresh control packet ID.
+    pub fn encode_packet(&self, addr: &Address, control: &UdpSocketControlData,
+        payload: &[u8]) -> ProxySocketResult<Bytes> {
+        self.codec.config.encode_packet(
+            addr, control, payload,
+            #[cfg(feature = "aead-cipher-2022")]
+            CacheAccess::Shared(&self.codec.cipher_cache),
+        )
     }
 
     /// Reserve the next packet ID and encode the datagram once.
     pub fn encode_next_packet(
         &self, addr: &Address, control: &mut UdpSocketControlData, payload: &[u8],
     ) -> ProxySocketResult<Bytes> {
-        let packet_id = control.packet_id;
-        let next_id = packet_id.checked_add(1)
-            .ok_or_else(|| io::Error::other("packet_id overflow"))?;
-        let packet = self.encode_packet(addr, control, payload);
-        control.packet_id = next_id;
-        packet
+        reserve_packet_id(control, |control| self.encode_packet(addr, control, payload))
     }
 
     /// Poll a send of an already encoded datagram. Keep its bytes across Pending.
@@ -287,8 +365,8 @@ where
         #[allow(unused_mut)]
         let mut control = UdpSocketControlData::default();
         #[cfg(feature = "aead-cipher-2022")]
-        if self.method.is_aead_2022() {
-            if self.socket_type != UdpSocketType::Client {
+        if self.codec.config.method.is_aead_2022() {
+            if self.codec.config.socket_type != UdpSocketType::Client {
                 return Err(io::Error::new(
                     ErrorKind::InvalidInput, "AEAD-2022 server send requires session control",
                 ).into());
@@ -311,18 +389,11 @@ where
     S: DatagramReceive,
 {
     fn decrypt_recv_buffer(&self, recv_buf: &mut [u8]) -> ProtocolResult<DecodedPacket> {
-        match self.socket_type {
-            UdpSocketType::Client => decrypt_server_payload_range(
-                &self.context, self.method, &self.key, recv_buf,
-                #[cfg(feature = "aead-cipher-2022")]
-                Some(&self.cipher_cache),
-            ),
-            UdpSocketType::Server => decrypt_client_payload_range(
-                &self.context, self.method, &self.key, recv_buf, self.user_manager.as_deref(),
-                #[cfg(feature = "aead-cipher-2022")]
-                self.cipher_cache.aes_header(),
-            ),
-        }
+        self.codec.config.decode_packet_range(
+            recv_buf,
+            #[cfg(feature = "aead-cipher-2022")]
+            CacheAccess::Shared(&self.codec.cipher_cache),
+        )
     }
 
     /// Authenticate and decrypt a datagram in place, leaving payload at its wire offset.

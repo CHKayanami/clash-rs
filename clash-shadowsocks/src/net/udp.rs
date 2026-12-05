@@ -20,12 +20,13 @@ fn make_mtu_error(packet_size: usize, mtu: usize) -> io::Error {
 pub struct UdpSocket {
     socket: tokio::net::UdpSocket,
     mtu: Option<usize>,
+    local_is_ipv6: Option<bool>,
 }
 
 impl UdpSocket {
     /// Create a new `UdpSocket` from a `tokio::net::UdpSocket`
     pub fn new(socket: tokio::net::UdpSocket, mtu: Option<usize>) -> Self {
-        Self { socket, mtu }
+        Self { socket, mtu, local_is_ipv6: None }
     }
 
     /// Set MTU
@@ -36,6 +37,16 @@ impl UdpSocket {
     /// Get MTU
     pub fn mtu(&self) -> Option<usize> {
         self.mtu
+    }
+
+    /// Return the bound socket family, caching successful lookups.
+    pub fn local_is_ipv6(&mut self) -> io::Result<bool> {
+        if let Some(ipv6) = self.local_is_ipv6 {
+            return Ok(ipv6);
+        }
+        let ipv6 = self.socket.local_addr()?.is_ipv6();
+        self.local_is_ipv6 = Some(ipv6);
+        Ok(ipv6)
     }
 
     /// Wrapper of `UdpSocket::poll_send_to`
@@ -89,13 +100,14 @@ impl Deref for UdpSocket {
 
 impl DerefMut for UdpSocket {
     fn deref_mut(&mut self) -> &mut Self::Target {
+        self.local_is_ipv6 = None;
         &mut self.socket
     }
 }
 
 impl From<tokio::net::UdpSocket> for UdpSocket {
     fn from(socket: tokio::net::UdpSocket) -> Self {
-        Self { socket, mtu: None }
+        Self::new(socket, None)
     }
 }
 

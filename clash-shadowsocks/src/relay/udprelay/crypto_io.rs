@@ -34,7 +34,7 @@ use crate::{
 use super::aead::{decrypt_payload_aead, encrypt_payload_aead};
 #[cfg(feature = "aead-cipher-2022")]
 use super::aead_2022::{
-    AesHeaderCipher, UdpCipherCache, decrypt_client_payload_aead_2022, decrypt_server_payload_aead_2022_cached,
+    ClientCipher, UdpCipherCache, decrypt_client_payload_aead_2022, decrypt_server_payload_aead_2022_cached,
     encrypt_client_payload_aead_2022_cached, encrypt_server_payload_aead_2022,
 };
 use super::options::UdpSocketControlData;
@@ -115,6 +115,26 @@ pub fn encrypt_client_payload_cached(
     #[cfg(feature = "aead-cipher-2022")]
     cipher_cache: Option<&UdpCipherCache>,
 ) {
+    encrypt_client_payload_impl(
+        context, method, key, addr, control, identity_keys, payload, dst,
+        #[cfg(feature = "aead-cipher-2022")]
+        cipher_cache.map(|cache| cache.client(true)),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn encrypt_client_payload_impl(
+    context: &Context,
+    method: CipherKind,
+    key: &[u8],
+    addr: &Address,
+    control: &UdpSocketControlData,
+    identity_keys: &[Bytes],
+    payload: &[u8],
+    dst: &mut BytesMut,
+    #[cfg(feature = "aead-cipher-2022")]
+    client_cipher: Option<ClientCipher<'_>>,
+) {
     match method.category() {
         CipherCategory::None => {
             let _ = context;
@@ -139,7 +159,7 @@ pub fn encrypt_client_payload_cached(
         }
         #[cfg(feature = "aead-cipher-2022")]
         CipherCategory::Aead2022 => {
-            encrypt_client_payload_aead_2022_cached(context, method, key, addr, control, identity_keys, payload, dst, cipher_cache)
+            encrypt_client_payload_aead_2022_cached(context, method, key, addr, control, identity_keys, payload, dst, client_cipher)
         }
     }
 }
@@ -201,7 +221,7 @@ pub(super) fn decrypt_client_payload_range(
     payload: &mut [u8],
     user_manager: Option<&ServerUserManager>,
     #[cfg(feature = "aead-cipher-2022")]
-    aes_header: Option<&AesHeaderCipher>,
+    server_cache: Option<&UdpCipherCache>,
 ) -> ProtocolResult<DecodedPacket> {
     match method.category() {
         CipherCategory::None => {
@@ -234,7 +254,7 @@ pub(super) fn decrypt_client_payload_range(
         #[cfg(feature = "aead-cipher-2022")]
         CipherCategory::Aead2022 => {
             let _ = context;
-            decrypt_client_payload_aead_2022(method, key, payload, user_manager, aes_header)
+            decrypt_client_payload_aead_2022(method, key, payload, user_manager, server_cache)
                 .map(|(range, addr, control)| (range, addr, Some(control)))
                 .map_err(Into::into)
         }
@@ -267,7 +287,7 @@ pub fn decrypt_server_payload_cached(
     let decoded = decrypt_server_payload_range(
         context, method, key, payload,
         #[cfg(feature = "aead-cipher-2022")]
-        cipher_cache,
+        cipher_cache.map(|cache| cache.client(false)),
     )?;
     Ok(compact_payload(payload, decoded))
 }
@@ -278,7 +298,7 @@ pub(super) fn decrypt_server_payload_range(
     key: &[u8],
     payload: &mut [u8],
     #[cfg(feature = "aead-cipher-2022")]
-    cipher_cache: Option<&UdpCipherCache>,
+    client_cipher: Option<ClientCipher<'_>>,
 ) -> ProtocolResult<DecodedPacket> {
     match method.category() {
         CipherCategory::None => {
@@ -305,7 +325,7 @@ pub(super) fn decrypt_server_payload_range(
         #[cfg(feature = "aead-cipher-2022")]
         CipherCategory::Aead2022 => {
             let _ = context;
-            decrypt_server_payload_aead_2022_cached(method, key, payload, cipher_cache)
+            decrypt_server_payload_aead_2022_cached(method, key, payload, client_cipher)
                 .map(|(range, addr, control)| (range, addr, Some(control)))
                 .map_err(Into::into)
         }

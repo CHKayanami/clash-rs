@@ -48,7 +48,7 @@ use std::{
     cell::RefCell,
     io::{self, Cursor},
     ops::Range,
-    sync::{Arc, LazyLock},
+    sync::{Arc, LazyLock, Mutex},
     time::SystemTime,
 };
 
@@ -110,10 +110,10 @@ struct CipherKey {
 
 impl CipherKey {
     #[inline]
-    fn new(method: CipherKind, key: &[u8], session_id: u64) -> Self {
+    fn new(method: CipherKind, key_hash: [u8; 32], session_id: u64) -> Self {
         Self {
             method,
-            key_hash: *blake3::hash(key).as_bytes(),
+            key_hash,
             session_id: cache_session_id(method, session_id),
         }
     }
@@ -174,20 +174,23 @@ struct UdpIdentity {
 struct PreparedUdpAes {
     header: AesHeaderCipher,
     identities: Vec<UdpIdentity>,
+    key_hash: [u8; 32],
 }
 
 impl PreparedUdpAes {
     fn new(method: CipherKind, key: &[u8], identity_keys: &[Bytes]) -> Self {
-        let identities = identity_keys.iter()
-            .zip(identity_keys.iter().map(Bytes::as_ref).skip(1).chain([key]))
-            .map(|(identity_key, next_key)| UdpIdentity {
+        let key_hash = *blake3::hash(key).as_bytes();
+        let next_hashes = identity_keys.iter().skip(1)
+            .map(|key| *blake3::hash(key).as_bytes())
+            .chain([key_hash]);
+        let identities = identity_keys.iter().zip(next_hashes)
+            .map(|(identity_key, hash)| UdpIdentity {
                 cipher: AesHeaderCipher::new(method, identity_key),
-                next_key_hash: blake3::hash(next_key).as_bytes()[..16].try_into()
-                    .expect("fixed identity hash"),
+                next_key_hash: hash[..16].try_into().expect("fixed identity hash"),
             })
             .collect();
 
-        Self { header: AesHeaderCipher::new(method, key), identities }
+        Self { header: AesHeaderCipher::new(method, key), identities, key_hash }
     }
 
     fn request_header(&self) -> &AesHeaderCipher {
@@ -195,12 +198,40 @@ impl PreparedUdpAes {
     }
 }
 
-/// Per-socket / Per-outbound cache for AEAD 2022 UdpCipher
-#[derive(Default)]
+struct FixedUdpCipher {
+    cipher: UdpCipher,
+    #[cfg(debug_assertions)]
+    key_hash: blake3::Hash,
+}
+
+impl FixedUdpCipher {
+    fn new(method: CipherKind, key: &[u8]) -> Self {
+        Self {
+            cipher: UdpCipher::new(method, key, 0),
+            #[cfg(debug_assertions)]
+            key_hash: blake3::hash(key),
+        }
+    }
+
+    fn cipher(&self, key: &[u8]) -> &UdpCipher {
+        #[cfg(debug_assertions)]
+        debug_assert!(blake3::hash(key) == self.key_hash, "fixed UDP cipher key mismatch");
+        #[cfg(not(debug_assertions))]
+        let _ = key;
+        &self.cipher
+    }
+}
+
+type SessionCipher = Option<(u64, Arc<UdpCipher>)>;
+
+/// Ciphers for a socket whose method and key are fixed at construction.
+/// Callers must use the same method and socket key for all cached operations.
+/// Authenticated server users carry their own body key and hash.
 pub struct UdpCipherCache {
     aes: Option<Box<PreparedUdpAes>>,
-    send: std::sync::Mutex<Option<(u64, Arc<UdpCipher>)>>,
-    recv: std::sync::Mutex<Option<(u64, Arc<UdpCipher>)>>,
+    fixed: Option<Box<FixedUdpCipher>>,
+    send: Mutex<SessionCipher>,
+    recv: Mutex<SessionCipher>,
 }
 
 impl std::fmt::Debug for UdpCipherCache {
@@ -211,36 +242,77 @@ impl std::fmt::Debug for UdpCipherCache {
 
 impl UdpCipherCache {
     pub(super) fn new(method: CipherKind, key: &[u8], identity_keys: &[Bytes]) -> Self {
+        let aes = method_support_eih(method);
         Self {
-            aes: method_support_eih(method)
-                .then(|| Box::new(PreparedUdpAes::new(method, key, identity_keys))),
-            ..Self::default()
+            aes: aes.then(|| Box::new(PreparedUdpAes::new(method, key, identity_keys))),
+            fixed: (method.is_aead_2022() && !aes)
+                .then(|| Box::new(FixedUdpCipher::new(method, key))),
+            send: Mutex::default(),
+            recv: Mutex::default(),
         }
     }
 
-    pub(super) fn aes_header(&self) -> Option<&AesHeaderCipher> {
+    fn aes_header(&self) -> Option<&AesHeaderCipher> {
         self.aes.as_deref().map(|aes| &aes.header)
     }
 
-    #[inline]
-    pub fn get_or_create(&self, is_send: bool, method: CipherKind, key: &[u8], session_id: u64) -> Arc<UdpCipher> {
-        let session_id = cache_session_id(method, session_id);
-        let slot = if is_send { &self.send } else { &self.recv };
-        {
-            if let Ok(guard) = slot.lock()
-                && let Some((s_id, ref cipher)) = *guard
-                && s_id == session_id
-            {
-                return cipher.clone();
+    pub(super) fn client(&self, send: bool) -> ClientCipher<'_> {
+        ClientCipher {
+            aes: self.aes.as_deref(),
+            fixed: self.fixed.as_deref(),
+            slot: ClientSlot::Shared(if send { &self.send } else { &self.recv }),
+        }
+    }
+
+    pub(super) fn client_mut(&mut self, send: bool) -> ClientCipher<'_> {
+        let slot = if send { &mut self.send } else { &mut self.recv };
+        ClientCipher {
+            aes: self.aes.as_deref(),
+            fixed: self.fixed.as_deref(),
+            slot: ClientSlot::Exclusive(slot.get_mut().unwrap_or_else(|error| error.into_inner())),
+        }
+    }
+}
+
+enum ClientSlot<'a> {
+    Shared(&'a Mutex<SessionCipher>),
+    Exclusive(&'a mut SessionCipher),
+}
+
+pub(super) struct ClientCipher<'a> {
+    aes: Option<&'a PreparedUdpAes>,
+    fixed: Option<&'a FixedUdpCipher>,
+    slot: ClientSlot<'a>,
+}
+
+impl ClientSlot<'_> {
+    fn with_cipher<T>(
+        self, method: CipherKind, key: &[u8], session_id: u64,
+        f: impl FnOnce(&UdpCipher) -> T,
+    ) -> T {
+        let create = || (session_id, Arc::new(UdpCipher::new(method, key, session_id)));
+        match self {
+            Self::Exclusive(slot) => {
+                if slot.as_ref().is_none_or(|(id, _)| *id != session_id) {
+                    *slot = Some(create());
+                }
+                f(&slot.as_ref().expect("initialized UDP cipher").1)
+            }
+            Self::Shared(slot) => {
+                let cached = {
+                    let guard = slot.lock().unwrap_or_else(|error| error.into_inner());
+                    guard.as_ref().filter(|(id, _)| *id == session_id)
+                        .map(|(_, cipher)| Arc::clone(cipher))
+                };
+                let cipher = cached.unwrap_or_else(|| {
+                    let entry = create();
+                    let cipher = Arc::clone(&entry.1);
+                    *slot.lock().unwrap_or_else(|error| error.into_inner()) = Some(entry);
+                    cipher
+                });
+                f(&cipher)
             }
         }
-        // A ProxySocket owns this cache and its method/key never change. Avoid
-        // the global multi-session cache on a local one-slot cache miss.
-        let cipher = Arc::new(UdpCipher::new(method, key, session_id));
-        if let Ok(mut guard) = slot.lock() {
-            *guard = Some((session_id, cipher.clone()));
-        }
-        cipher
     }
 }
 
@@ -260,39 +332,70 @@ pub fn get_now_timestamp() -> u64 {
     }
 }
 
-fn get_cipher(method: CipherKind, key: &[u8], session_id: u64) -> Arc<UdpCipher> {
-    let cache_key = CipherKey::new(method, key, session_id);
+fn with_global_cipher<T>(
+    method: CipherKind, key: &[u8], session_id: u64, key_hash: Option<&[u8; 32]>,
+    f: impl FnOnce(&UdpCipher) -> T,
+) -> T {
+    let key_hash = match key_hash {
+        Some(hash) => {
+            debug_assert!(blake3::hash(key).as_bytes() == hash, "UDP cipher cache key hash mismatch");
+            *hash
+        }
+        None => *blake3::hash(key).as_bytes(),
+    };
+    let cache_key = CipherKey::new(method, key_hash, session_id);
 
-    FAST_PATH.with(|fast| {
-        let mut fast = fast.borrow_mut();
-
-        if let Some((ref k, ref cipher)) = *fast
-            && *k == cache_key
+    FAST_PATH.with_borrow_mut(|fast| {
+        if let Some((cached_key, cipher)) = fast
+            && *cached_key == cache_key
         {
-            return cipher.clone();
+            return f(cipher);
         }
 
         let cipher = CIPHER_CACHE
-            .get_or_insert_with(&cache_key, || Ok::<_, std::convert::Infallible>(Arc::new(UdpCipher::new(method, key, session_id))))
+            .get_or_insert_with(&cache_key, || {
+                Ok::<_, std::convert::Infallible>(Arc::new(UdpCipher::new(method, key, session_id)))
+            })
             .unwrap();
-        *fast = Some((cache_key, cipher.clone()));
-        cipher
+        let (_, cipher) = fast.insert((cache_key, cipher));
+        f(cipher)
     })
 }
 
+enum BodyCipher<'a> {
+    Client(ClientCipher<'a>),
+    Shared(Option<&'a UdpCipherCache>, Option<&'a ServerUser>),
+}
+
+impl BodyCipher<'_> {
+    fn with_cipher<T>(
+        self, method: CipherKind, key: &[u8], session_id: u64,
+        f: impl FnOnce(&UdpCipher) -> T,
+    ) -> T {
+        match self {
+            Self::Client(cipher) => match cipher.fixed {
+                Some(fixed) => f(fixed.cipher(key)),
+                None => cipher.slot.with_cipher(method, key, session_id, f),
+            },
+            Self::Shared(cache, user) => {
+                let hash = if let Some(user) = user {
+                    Some(user.key_hash())
+                } else {
+                    if let Some(fixed) = cache.and_then(|cache| cache.fixed.as_deref()) {
+                        return f(fixed.cipher(key));
+                    }
+                    cache.and_then(|cache| cache.aes.as_deref()).map(|aes| &aes.key_hash)
+                };
+                with_global_cipher(method, key, session_id, hash, f)
+            }
+        }
+    }
+}
+
 fn encrypt_message(
-    method: CipherKind,
-    key: &[u8],
-    packet: &mut [u8],
-    session_id: u64,
-    eih_len: usize,
+    method: CipherKind, cipher: &UdpCipher, packet: &mut [u8], eih_len: usize,
     aes_header: Option<&AesHeaderCipher>,
-    cipher_cache: Option<&UdpCipherCache>,
 ) {
-    let cipher = match cipher_cache {
-        Some(cache) => cache.get_or_create(true, method, key, session_id),
-        None => get_cipher(method, key, session_id),
-    };
     if let Some(aes_header) = aes_header {
         let (header, message) = packet.split_at_mut(16);
         cipher.encrypt_packet(&header[4..], &mut message[eih_len..]);
@@ -309,7 +412,8 @@ fn decrypt_message(
     packet: &mut [u8],
     user_manager: Option<&ServerUserManager>,
     aes_header: Option<&AesHeaderCipher>,
-    cipher_cache: Option<&UdpCipherCache>,
+    client_cipher: Option<ClientCipher<'_>>,
+    server_cache: Option<&UdpCipherCache>,
 ) -> ProtocolResult<Option<Arc<ServerUser>>> {
     let (session_id, nonce, message, user) = if method_support_eih(method) {
         let fallback;
@@ -343,11 +447,13 @@ fn decrypt_message(
         (0, &*nonce, message, None)
     };
     let payload_key = user.as_ref().map_or(key, |user| user.key());
-    let cipher = match cipher_cache {
-        Some(cache) => cache.get_or_create(false, method, payload_key, session_id),
-        None => get_cipher(method, payload_key, session_id),
+    let cipher = match client_cipher {
+        Some(cipher) => BodyCipher::Client(cipher),
+        None => BodyCipher::Shared(server_cache, user.as_deref()),
     };
-    if !cipher.decrypt_packet(nonce, message) {
+    if !cipher.with_cipher(method, payload_key, session_id, |cipher| {
+        cipher.decrypt_packet(nonce, message)
+    }) {
         return Err(ProtocolError::DecryptPayloadError);
     }
     Ok(user)
@@ -366,7 +472,7 @@ fn get_nonce_len(method: CipherKind) -> usize {
 
 /// Encrypt `Client -> Server` UDP AEAD protocol packet with optional per-socket cipher cache
 #[allow(clippy::too_many_arguments)]
-pub fn encrypt_client_payload_aead_2022_cached(
+pub(super) fn encrypt_client_payload_aead_2022_cached(
     context: &Context,
     method: CipherKind,
     key: &[u8],
@@ -375,12 +481,12 @@ pub fn encrypt_client_payload_aead_2022_cached(
     identity_keys: &[Bytes],
     payload: &[u8],
     dst: &mut BytesMut,
-    cipher_cache: Option<&UdpCipherCache>,
+    client_cipher: Option<ClientCipher<'_>>,
 ) {
     let padding_size = get_aead_2022_padding_size(payload);
     let nonce_size = get_nonce_len(method);
     let fallback;
-    let aes = if let Some(prepared) = cipher_cache.and_then(|cache| cache.aes.as_deref()) {
+    let aes = if let Some(prepared) = client_cipher.as_ref().and_then(|cipher| cipher.aes) {
         Some(prepared)
     } else if method_support_eih(method) {
         fallback = PreparedUdpAes::new(method, key, identity_keys);
@@ -437,8 +543,11 @@ pub fn encrypt_client_payload_aead_2022_cached(
     dst.put_slice(payload);
 
     dst.resize(dst.len() + method.tag_len(), 0);
-    encrypt_message(method, key, &mut dst[start..], control.client_session_id,
-        eih_size, aes.map(PreparedUdpAes::request_header), cipher_cache);
+    let aes_header = aes.map(PreparedUdpAes::request_header);
+    let cipher = client_cipher.map_or(BodyCipher::Shared(None, None), BodyCipher::Client);
+    cipher.with_cipher(method, key, control.client_session_id, |cipher| {
+        encrypt_message(method, cipher, &mut dst[start..], eih_size, aes_header);
+    });
 }
 
 /// Decrypt `Client -> Server` UDP AEAD protocol packet
@@ -447,7 +556,7 @@ pub(super) fn decrypt_client_payload_aead_2022(
     key: &[u8],
     payload: &mut [u8],
     user_manager: Option<&ServerUserManager>,
-    aes_header: Option<&AesHeaderCipher>,
+    server_cache: Option<&UdpCipherCache>,
 ) -> ProtocolResult<(Range<usize>, Address, UdpSocketControlData)> {
     let nonce_len = get_nonce_len(method);
     let tag_len = method.tag_len();
@@ -459,7 +568,8 @@ pub(super) fn decrypt_client_payload_aead_2022(
         return Err(ProtocolError::PacketTooShort(header_len, payload.len()));
     }
 
-    let user = decrypt_message(method, key, payload, user_manager, aes_header, None)?;
+    let aes_header = server_cache.and_then(UdpCipherCache::aes_header);
+    let user = decrypt_message(method, key, payload, user_manager, aes_header, None, server_cache)?;
 
     let data = &payload[nonce_len..payload.len() - tag_len];
     let mut cursor = Cursor::new(data);
@@ -513,7 +623,7 @@ pub(super) fn encrypt_server_payload_aead_2022(
     control: &UdpSocketControlData,
     payload: &[u8],
     dst: &mut BytesMut,
-    aes_header: Option<&AesHeaderCipher>,
+    server_cache: Option<&UdpCipherCache>,
 ) {
     let padding_size = get_aead_2022_padding_size(payload);
     let nonce_size = get_nonce_len(method);
@@ -543,6 +653,9 @@ pub(super) fn encrypt_server_payload_aead_2022(
     addr.write_to_buf(dst);
     dst.put_slice(payload);
 
+    let aes_header = server_cache.and_then(UdpCipherCache::aes_header).map(|aes| {
+        control.user.as_ref().map_or(aes, |user| user.udp_header_cipher(method))
+    });
     let fallback;
     let aes_header = if aes_header.is_none() && method_support_eih(method) {
         fallback = AesHeaderCipher::new(method, key);
@@ -551,15 +664,18 @@ pub(super) fn encrypt_server_payload_aead_2022(
         aes_header
     };
     dst.resize(dst.len() + method.tag_len(), 0);
-    encrypt_message(method, key, &mut dst[start..], control.server_session_id, 0, aes_header, None);
+    let user = server_cache.and(control.user.as_deref());
+    BodyCipher::Shared(server_cache, user).with_cipher(method, key, control.server_session_id, |cipher| {
+        encrypt_message(method, cipher, &mut dst[start..], 0, aes_header);
+    });
 }
 
 /// Decrypt `Server -> Client` UDP AEAD protocol packet with optional per-socket cipher cache
-pub fn decrypt_server_payload_aead_2022_cached(
+pub(super) fn decrypt_server_payload_aead_2022_cached(
     method: CipherKind,
     key: &[u8],
     payload: &mut [u8],
-    cipher_cache: Option<&UdpCipherCache>,
+    client_cipher: Option<ClientCipher<'_>>,
 ) -> ProtocolResult<(Range<usize>, Address, UdpSocketControlData)> {
     let nonce_len = get_nonce_len(method);
     let tag_len = method.tag_len();
@@ -568,8 +684,8 @@ pub fn decrypt_server_payload_aead_2022_cached(
         return Err(ProtocolError::PacketTooShort(header_len, payload.len()));
     }
 
-    let user = decrypt_message(method, key, payload, None,
-        cipher_cache.and_then(UdpCipherCache::aes_header), cipher_cache)?;
+    let aes_header = client_cipher.as_ref().and_then(|cipher| cipher.aes.map(|aes| &aes.header));
+    let user = decrypt_message(method, key, payload, None, aes_header, client_cipher, None)?;
     debug_assert!(user.is_none(), "server respond packet shouldn't have EIH");
 
     let data = &payload[nonce_len..payload.len() - tag_len];
@@ -655,25 +771,53 @@ mod tests {
         let same_contents_different_allocation = first.clone();
         let different = vec![8_u8; 32];
 
-        let first_key = CipherKey::new(METHOD, &first, 42);
-        assert_eq!(first_key, CipherKey::new(METHOD, &same_contents_different_allocation, 42));
-        assert_ne!(first_key, CipherKey::new(METHOD, &different, 42));
+        let cache_key = |key| CipherKey::new(METHOD, *blake3::hash(key).as_bytes(), 42);
+        assert_eq!(cache_key(&first[..]), cache_key(&same_contents_different_allocation));
+        assert_ne!(cache_key(&first), cache_key(&different));
     }
 
     #[test]
-    fn chacha_cache_reuses_cipher_across_sessions() {
-        let cache = UdpCipherCache::default();
+    fn poisoned_shared_slot_keeps_caching_session_ciphers() {
+        use std::{panic::catch_unwind, ptr::eq};
+
+        let method = CipherKind::AEAD2022_BLAKE3_AES_256_GCM;
         let key = [9_u8; 32];
+        let cache = UdpCipherCache::new(method, &key, &[]);
+        let slot = &cache.send;
 
-        let first = cache.get_or_create(true, METHOD, &key, 1);
-        let reused = cache.get_or_create(true, METHOD, &key, 1);
-        let next_session = cache.get_or_create(true, METHOD, &key, 2);
+        assert!(catch_unwind(|| {
+            let _guard = slot.lock().unwrap();
+            panic!("poison UDP cipher slot");
+        }).is_err());
 
-        assert!(Arc::ptr_eq(&first, &reused));
-        assert!(Arc::ptr_eq(&first, &next_session));
+        cache.client(true).slot.with_cipher(method, &key, 1, |_| ());
+        let guard = slot.lock().unwrap_or_else(|error| error.into_inner());
+        let cached = Arc::clone(&guard.as_ref().unwrap().1);
+        drop(guard);
+
+        cache.client(true).slot.with_cipher(method, &key, 1, |cipher| {
+            assert!(eq(cipher, Arc::as_ptr(&cached)));
+        });
+    }
+
+    #[test]
+    fn mixed_client_cache_access_reuses_fixed_and_session_ciphers() {
+        let key = [9_u8; 32];
+        let mut cache = UdpCipherCache::new(METHOD, &key, &[]);
+        assert!(std::ptr::eq(cache.client(true).fixed.unwrap(), cache.client(false).fixed.unwrap()));
+        assert!(cache.client_mut(false).fixed.is_some());
+
         let aes = CipherKind::AEAD2022_BLAKE3_AES_256_GCM;
-        let first = cache.get_or_create(false, aes, &key, 1);
-        let next = cache.get_or_create(false, aes, &key, 2);
-        assert!(!Arc::ptr_eq(&first, &next));
+        let mut cache = UdpCipherCache::new(aes, &key, &[]);
+        cache.client(true).slot.with_cipher(aes, &key, 1, |_| ());
+        let first = Arc::clone(&cache.send.get_mut().unwrap().as_ref().unwrap().1);
+        cache.client_mut(true).slot.with_cipher(aes, &key, 1, |cipher| {
+            assert!(std::ptr::eq(cipher, Arc::as_ptr(&first)));
+            assert_eq!(Arc::strong_count(&first), 2);
+        });
+        cache.client_mut(true).slot.with_cipher(aes, &key, 2, |cipher| {
+            assert!(!std::ptr::eq(cipher, Arc::as_ptr(&first)));
+        });
+        assert_eq!(Arc::strong_count(&first), 1);
     }
 }
