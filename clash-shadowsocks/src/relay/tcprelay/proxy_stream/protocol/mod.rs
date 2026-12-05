@@ -1,14 +1,8 @@
 //! Shadowsocks TCP protocol
 
-use std::io;
-
 use bytes::BufMut;
-use tokio::io::AsyncRead;
 
-use crate::{
-    crypto::{CipherCategory, CipherKind},
-    relay::socks5::Address,
-};
+use crate::relay::socks5::Address;
 
 pub use self::v1::{StreamTcpRequestHeader, StreamTcpRequestHeaderRef};
 #[cfg(feature = "aead-cipher-2022")]
@@ -26,18 +20,6 @@ pub enum TcpRequestHeader {
 }
 
 impl TcpRequestHeader {
-    pub async fn read_from<R: AsyncRead + Unpin>(method: CipherKind, reader: &mut R) -> io::Result<Self> {
-        match method.category() {
-            CipherCategory::None => Ok(Self::Stream(StreamTcpRequestHeader::read_from(reader).await?)),
-            #[cfg(feature = "aead-cipher")]
-            CipherCategory::Aead => Ok(Self::Stream(StreamTcpRequestHeader::read_from(reader).await?)),
-            #[cfg(feature = "stream-cipher")]
-            CipherCategory::Stream => Ok(Self::Stream(StreamTcpRequestHeader::read_from(reader).await?)),
-            #[cfg(feature = "aead-cipher-2022")]
-            CipherCategory::Aead2022 => Ok(Self::Aead2022(Aead2022TcpRequestHeader::read_from(reader).await?)),
-        }
-    }
-
     pub fn write_to_buf<B: BufMut>(&self, buf: &mut B) {
         match *self {
             Self::Stream(ref h) => h.write_to_buf(buf),

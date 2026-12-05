@@ -19,7 +19,7 @@
 //! | Fixed  | Variable  |   Fixed   |
 //! +--------+-----------+-----------+
 //! ```
-use std::io::Cursor;
+use std::{io::Cursor, ops::Range};
 
 use bytes::{BufMut, Bytes, BytesMut};
 
@@ -34,7 +34,7 @@ use crate::{
 use super::aead::{decrypt_payload_aead, encrypt_payload_aead};
 #[cfg(feature = "aead-cipher-2022")]
 use super::aead_2022::{
-    UdpCipherCache, decrypt_client_payload_aead_2022, decrypt_server_payload_aead_2022_cached,
+    AesHeaderCipher, UdpCipherCache, decrypt_client_payload_aead_2022, decrypt_server_payload_aead_2022_cached,
     encrypt_client_payload_aead_2022_cached, encrypt_server_payload_aead_2022,
 };
 use super::options::UdpSocketControlData;
@@ -71,6 +71,16 @@ pub enum ProtocolError {
 
 /// UDP shadowsocks protocol errors
 pub type ProtocolResult<T> = Result<T, ProtocolError>;
+
+/// The decrypted payload range within the packet, its address and session control.
+pub type DecodedPacket = (Range<usize>, Address, Option<UdpSocketControlData>);
+
+pub(super) fn compact_payload(packet: &mut [u8], (range, addr, control): DecodedPacket)
+    -> (usize, Address, Option<UdpSocketControlData>) {
+    let len = range.len();
+    packet.copy_within(range, 0);
+    (len, addr, control)
+}
 
 /// Encrypt `Client -> Server` payload into ShadowSocks UDP encrypted packet
 #[allow(clippy::too_many_arguments)]
@@ -164,7 +174,7 @@ pub fn encrypt_server_payload(
             encrypt_payload_aead(context, method, key, addr, payload, dst)
         }
         #[cfg(feature = "aead-cipher-2022")]
-        CipherCategory::Aead2022 => encrypt_server_payload_aead_2022(context, method, key, addr, control, payload, dst),
+        CipherCategory::Aead2022 => encrypt_server_payload_aead_2022(context, method, key, addr, control, payload, dst, None),
     }
 }
 
@@ -176,6 +186,23 @@ pub fn decrypt_client_payload(
     payload: &mut [u8],
     user_manager: Option<&ServerUserManager>,
 ) -> ProtocolResult<(usize, Address, Option<UdpSocketControlData>)> {
+    let decoded = decrypt_client_payload_range(
+        context, method, key, payload, user_manager,
+        #[cfg(feature = "aead-cipher-2022")]
+        None,
+    )?;
+    Ok(compact_payload(payload, decoded))
+}
+
+pub(super) fn decrypt_client_payload_range(
+    context: &Context,
+    method: CipherKind,
+    key: &[u8],
+    payload: &mut [u8],
+    user_manager: Option<&ServerUserManager>,
+    #[cfg(feature = "aead-cipher-2022")]
+    aes_header: Option<&AesHeaderCipher>,
+) -> ProtocolResult<DecodedPacket> {
     match method.category() {
         CipherCategory::None => {
             let _ = context;
@@ -185,9 +212,7 @@ pub fn decrypt_client_payload(
             match Address::read_cursor(&mut cur) {
                 Ok(address) => {
                     let pos = cur.position() as usize;
-                    let payload = cur.into_inner();
-                    payload.copy_within(pos.., 0);
-                    Ok((payload.len() - pos, address, None))
+                    Ok((pos..cur.get_ref().len(), address, None))
                 }
                 Err(err) => Err(ProtocolError::InvalidAddress(err)),
             }
@@ -207,9 +232,12 @@ pub fn decrypt_client_payload(
                 .map_err(Into::into)
         }
         #[cfg(feature = "aead-cipher-2022")]
-        CipherCategory::Aead2022 => decrypt_client_payload_aead_2022(context, method, key, payload, user_manager)
-            .map(|(n, a, c)| (n, a, Some(c)))
-            .map_err(Into::into),
+        CipherCategory::Aead2022 => {
+            let _ = context;
+            decrypt_client_payload_aead_2022(method, key, payload, user_manager, aes_header)
+                .map(|(range, addr, control)| (range, addr, Some(control)))
+                .map_err(Into::into)
+        }
     }
 }
 
@@ -236,6 +264,22 @@ pub fn decrypt_server_payload_cached(
     #[cfg(feature = "aead-cipher-2022")]
     cipher_cache: Option<&UdpCipherCache>,
 ) -> ProtocolResult<(usize, Address, Option<UdpSocketControlData>)> {
+    let decoded = decrypt_server_payload_range(
+        context, method, key, payload,
+        #[cfg(feature = "aead-cipher-2022")]
+        cipher_cache,
+    )?;
+    Ok(compact_payload(payload, decoded))
+}
+
+pub(super) fn decrypt_server_payload_range(
+    context: &Context,
+    method: CipherKind,
+    key: &[u8],
+    payload: &mut [u8],
+    #[cfg(feature = "aead-cipher-2022")]
+    cipher_cache: Option<&UdpCipherCache>,
+) -> ProtocolResult<DecodedPacket> {
     match method.category() {
         CipherCategory::None => {
             let _ = context;
@@ -245,9 +289,7 @@ pub fn decrypt_server_payload_cached(
             match Address::read_cursor(&mut cur) {
                 Ok(address) => {
                     let pos = cur.position() as usize;
-                    let payload = cur.into_inner();
-                    payload.copy_within(pos.., 0);
-                    Ok((payload.len() - pos, address, None))
+                    Ok((pos..cur.get_ref().len(), address, None))
                 }
                 Err(err) => Err(ProtocolError::InvalidAddress(err)),
             }
@@ -261,8 +303,11 @@ pub fn decrypt_server_payload_cached(
             .map(|(n, a)| (n, a, None))
             .map_err(Into::into),
         #[cfg(feature = "aead-cipher-2022")]
-        CipherCategory::Aead2022 => decrypt_server_payload_aead_2022_cached(context, method, key, payload, cipher_cache)
-            .map(|(n, a, c)| (n, a, Some(c)))
-            .map_err(Into::into),
+        CipherCategory::Aead2022 => {
+            let _ = context;
+            decrypt_server_payload_aead_2022_cached(method, key, payload, cipher_cache)
+                .map(|(range, addr, control)| (range, addr, Some(control)))
+                .map_err(Into::into)
+        }
     }
 }

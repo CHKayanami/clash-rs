@@ -1,9 +1,8 @@
 //! Shadowsocks AEAD 2022 header protocol
 
-use std::io;
+use std::io::{self, Cursor};
 
-use bytes::BufMut;
-use tokio::io::{AsyncRead, AsyncReadExt};
+use bytes::{Buf, BufMut};
 
 use crate::relay::{Address, write_aead_2022_padding};
 
@@ -27,26 +26,30 @@ pub struct Aead2022TcpRequestHeader {
 }
 
 impl Aead2022TcpRequestHeader {
-    pub async fn read_from<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Self> {
-        let addr = Address::read_from(reader).await?;
-
-        let mut padding_size_buffer = [0u8; 2];
-        reader.read_exact(&mut padding_size_buffer).await?;
-
-        let padding_size = u16::from_be_bytes(padding_size_buffer);
-        if padding_size > 0 {
-            let mut take_reader = reader.take(padding_size as u64);
-            let mut buffer = [0u8; 64];
-            loop {
-                match take_reader.read(&mut buffer).await {
-                    Ok(0) => break,
-                    Ok(..) => continue,
-                    Err(err) => return Err(err),
-                }
-            }
+    pub(crate) fn read_chunk(chunk: &[u8]) -> io::Result<(Self, usize)> {
+        let mut cursor = Cursor::new(chunk);
+        let addr = Address::read_cursor(&mut cursor)?;
+        if cursor.remaining() < 2 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
         }
+        let padding_size = cursor.get_u16();
+        Self::check_padding_size(padding_size)?;
+        let remaining = cursor.remaining();
+        let padding = usize::from(padding_size);
+        if remaining < padding {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        if remaining == 0 {
+            return Err(io::Error::other("no payload in first data chunk, and padding is 0"));
+        }
+        Ok((Self { addr, padding_size }, cursor.position() as usize + padding))
+    }
 
-        Ok(Self { addr, padding_size })
+    fn check_padding_size(padding_size: u16) -> io::Result<()> {
+        if usize::from(padding_size) > MAX_PADDING_SIZE {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid AEAD-2022 TCP padding length"));
+        }
+        Ok(())
     }
 
     pub fn write_to_buf<B: BufMut>(&self, buf: &mut B) {
@@ -93,8 +96,8 @@ impl Aead2022TcpRequestHeaderRef<'_> {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn request_header_roundtrip_initializes_padding() {
+    #[test]
+    fn request_header_roundtrip_initializes_padding() {
         let addr: Address = ("example.test".to_owned(), 443).into();
         for padding_size in [0, 1, MAX_PADDING_SIZE as u16] {
             let header = Aead2022TcpRequestHeader { addr: addr.clone(), padding_size };
@@ -106,11 +109,15 @@ mod tests {
             if padding_size as usize == MAX_PADDING_SIZE {
                 assert!(storage[addr.serialized_len() + 2..len].iter().any(|&b| b != 0xff));
             }
-            let mut input = &storage[..len];
-            let decoded = Aead2022TcpRequestHeader::read_from(&mut input).await.unwrap();
+            // A header without padding must share the chunk with payload.
+            let payload = if padding_size == 0 { &b"payload"[..] } else { &[] };
+            storage[len..len + payload.len()].copy_from_slice(payload);
+            let chunk = &storage[..len + payload.len()];
+            let (decoded, consumed) = Aead2022TcpRequestHeader::read_chunk(chunk).unwrap();
             assert_eq!(decoded.addr, addr);
             assert_eq!(decoded.padding_size, padding_size);
-            assert!(input.is_empty());
+            assert_eq!(consumed, len);
+            assert_eq!(&chunk[consumed..], payload);
         }
     }
 }

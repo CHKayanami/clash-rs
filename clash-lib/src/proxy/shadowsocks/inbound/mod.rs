@@ -427,7 +427,7 @@ mod tests {
     async fn test_aead2022_udp_packets_share_authenticated_user()
     -> anyhow::Result<()> {
         use crate::proxy::shadowsocks::inbound::datagram::InboundShadowsocksDatagram;
-        use futures::{StreamExt, future::poll_fn};
+        use futures::StreamExt;
         use shadowsocks::{
             config::ServerType,
             context::Context,
@@ -469,12 +469,7 @@ mod tests {
         let mut first_user = None;
         for packet_id in 0..2 {
             control.packet_id = packet_id;
-            poll_fn(|cx| {
-                client.poll_send_to_with_ctrl(
-                    address, &target, &control, b"request", cx,
-                )
-            })
-            .await?;
+            client.send_to_with_ctrl(address, &target, &control, b"request").await?;
             let packet = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
                 inbound.next(),
@@ -550,26 +545,8 @@ mod tests {
         control1.client_session_id = 101;
         let mut control2 = UdpSocketControlData::default();
         control2.client_session_id = 202;
-        poll_fn(|cx| {
-            client1.poll_send_to_with_ctrl(
-                server_addr,
-                &target,
-                &control1,
-                b"client one",
-                cx,
-            )
-        })
-        .await?;
-        poll_fn(|cx| {
-            client2.poll_send_to_with_ctrl(
-                server_addr,
-                &target,
-                &control2,
-                b"client two",
-                cx,
-            )
-        })
-        .await?;
+        client1.send_to_with_ctrl(server_addr, &target, &control1, b"client one").await?;
+        client2.send_to_with_ctrl(server_addr, &target, &control2, b"client two").await?;
 
         let request1 = inbound.next().await.unwrap();
         let request2 = inbound.next().await.unwrap();
@@ -626,16 +603,8 @@ mod tests {
                 migrated_socket.into(),
             );
         control1.packet_id = 1;
-        poll_fn(|cx| {
-            migrated.poll_send_to_with_ctrl(
-                server_addr,
-                &target,
-                &control1,
-                b"migrated",
-                cx,
-            )
-        })
-        .await?;
+        let migrated_packet = migrated.encode_packet(&target, &control1, b"migrated")?;
+        poll_fn(|cx| migrated.poll_send_encoded(server_addr, &migrated_packet, cx)).await?;
         let migrated_request = inbound.next().await.unwrap();
         assert_eq!(migrated_request.data.as_ref(), b"migrated");
         inbound
@@ -660,28 +629,10 @@ mod tests {
         // Invalid datagrams are per-packet failures. Even more than the socket
         // error threshold must not terminate the inbound UDP service.
         for _ in 0..64 {
-            poll_fn(|cx| {
-                migrated.poll_send_to_with_ctrl(
-                    server_addr,
-                    &target,
-                    &control1,
-                    b"duplicate",
-                    cx,
-                )
-            })
-            .await?;
+            poll_fn(|cx| migrated.poll_send_encoded(server_addr, &migrated_packet, cx)).await?;
         }
         control1.packet_id = 2;
-        poll_fn(|cx| {
-            migrated.poll_send_to_with_ctrl(
-                server_addr,
-                &target,
-                &control1,
-                b"after replay",
-                cx,
-            )
-        })
-        .await?;
+        migrated.send_to_with_ctrl(server_addr, &target, &control1, b"after replay").await?;
         let after_replay = inbound.next().await.unwrap();
         assert_eq!(after_replay.data.as_ref(), b"after replay");
 

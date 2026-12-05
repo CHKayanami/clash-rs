@@ -8,14 +8,20 @@ use std::{
     future::poll_fn,
     io::{self, ErrorKind},
     net::SocketAddr,
-    sync::{Arc, LazyLock},
+    sync::Arc,
     task::{Context, Poll, ready},
     time::Duration,
 };
 
+#[cfg(feature = "aead-cipher-2022")]
+use std::sync::{
+    OnceLock,
+    atomic::{AtomicU64, Ordering},
+};
+
 use byte_string::ByteStr;
 use bytes::{Bytes, BytesMut};
-use log::{info, trace};
+use log::trace;
 use tokio::{io::ReadBuf, time};
 
 use crate::{
@@ -28,15 +34,16 @@ use crate::{
 use super::{
     compat::{DatagramReceive, DatagramSend, DatagramSocket},
     crypto_io::{
-        ProtocolError, ProtocolResult, decrypt_client_payload, encrypt_server_payload,
+        DecodedPacket, ProtocolError, ProtocolResult, compact_payload,
+        decrypt_client_payload_range, decrypt_server_payload_range, encrypt_server_payload,
     },
 };
 #[cfg(not(feature = "aead-cipher-2022"))]
-use super::crypto_io::{decrypt_server_payload, encrypt_client_payload};
+use super::crypto_io::encrypt_client_payload;
 #[cfg(feature = "aead-cipher-2022")]
-use super::crypto_io::{decrypt_server_payload_cached, encrypt_client_payload_cached};
+use super::crypto_io::encrypt_client_payload_cached;
 #[cfg(feature = "aead-cipher-2022")]
-use super::aead_2022::UdpCipherCache;
+use super::aead_2022::{UdpCipherCache, encrypt_server_payload_aead_2022};
 
 /// UDP socket type, defining whether the socket is used in Client or Server
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,7 +95,12 @@ impl From<ProxySocketError> for io::Error {
 /// `ProxySocket` result type
 pub type ProxySocketResult<T> = Result<T, ProxySocketError>;
 
-static DEFAULT_SOCKET_CONTROL: LazyLock<UdpSocketControlData> = LazyLock::new(UdpSocketControlData::default);
+#[cfg(feature = "aead-cipher-2022")]
+#[derive(Debug)]
+struct ClientSendControl {
+    session_id: u64,
+    next_packet_id: AtomicU64,
+}
 
 /// UDP client for communicating with ShadowSocks' server
 #[derive(Debug)]
@@ -104,6 +116,8 @@ pub struct ProxySocket<S> {
     user_manager: Option<Arc<ServerUserManager>>,
     #[cfg(feature = "aead-cipher-2022")]
     cipher_cache: UdpCipherCache,
+    #[cfg(feature = "aead-cipher-2022")]
+    client_send_control: OnceLock<ClientSendControl>,
 }
 
 impl<S> ProxySocket<S> {
@@ -112,6 +126,12 @@ impl<S> ProxySocket<S> {
         let key = svr_cfg.key().to_vec().into_boxed_slice();
         let method = svr_cfg.method();
 
+        let identity_keys = match socket_type {
+            UdpSocketType::Client => svr_cfg.clone_identity_keys(),
+            UdpSocketType::Server => Arc::new(Vec::new()),
+        };
+        #[cfg(feature = "aead-cipher-2022")]
+        let cipher_cache = UdpCipherCache::new(method, &key, &identity_keys);
         Self {
             socket_type,
             io: socket,
@@ -120,16 +140,15 @@ impl<S> ProxySocket<S> {
             send_timeout: None,
             recv_timeout: None,
             context,
-            identity_keys: match socket_type {
-                UdpSocketType::Client => svr_cfg.clone_identity_keys(),
-                UdpSocketType::Server => Arc::new(Vec::new()),
-            },
+            identity_keys,
             user_manager: match socket_type {
                 UdpSocketType::Client => None,
                 UdpSocketType::Server => svr_cfg.clone_user_manager(),
             },
             #[cfg(feature = "aead-cipher-2022")]
-            cipher_cache: UdpCipherCache::new(),
+            cipher_cache,
+            #[cfg(feature = "aead-cipher-2022")]
+            client_send_control: OnceLock::new(),
         }
     }
 
@@ -155,10 +174,9 @@ where
         &self,
         addr: &Address,
         control: &UdpSocketControlData,
-        identity_keys: &[Bytes],
         payload: &[u8],
         send_buf: &mut BytesMut,
-    ) -> ProxySocketResult<()> {
+    ) {
         match self.socket_type {
             UdpSocketType::Client => {
                 #[cfg(feature = "aead-cipher-2022")]
@@ -168,7 +186,7 @@ where
                     &self.key,
                     addr,
                     control,
-                    identity_keys,
+                    &self.identity_keys,
                     payload,
                     send_buf,
                     Some(&self.cipher_cache),
@@ -181,7 +199,7 @@ where
                     &self.key,
                     addr,
                     control,
-                    identity_keys,
+                    &self.identity_keys,
                     payload,
                     send_buf,
                 );
@@ -194,11 +212,19 @@ where
                     key = user.key();
                 }
 
+                #[cfg(feature = "aead-cipher-2022")]
+                if self.method.is_aead_2022() {
+                    let aes_header = self.cipher_cache.aes_header().map(|aes| {
+                        control.user.as_ref().map_or(aes, |user| user.udp_header_cipher(self.method))
+                    });
+                    encrypt_server_payload_aead_2022(
+                        &self.context, self.method, key, addr, control, payload, send_buf, aes_header,
+                    );
+                    return;
+                }
                 encrypt_server_payload(&self.context, self.method, key, addr, control, payload, send_buf)
             }
         }
-
-        Ok(())
     }
 
     /// Encode exactly one independent encrypted datagram. Retain the returned
@@ -214,54 +240,69 @@ where
                 return Err(io::Error::new(ErrorKind::InvalidInput, "invalid UDP domain length").into());
             }
         }
-        let mut buffer = BytesMut::with_capacity(payload.len() + 256);
-        self.encrypt_send_buffer(addr, control, &self.identity_keys, payload, &mut buffer)?;
+        let mut buffer = BytesMut::new();
+        self.encrypt_send_buffer(addr, control, payload, &mut buffer);
         Ok(buffer.freeze())
     }
 
-    /// Send a UDP packet to addr through proxy `target` with `ControlData`
-    pub fn poll_send_to_with_ctrl(
-        &self,
-        target: SocketAddr,
-        addr: &Address,
-        control: &UdpSocketControlData,
-        payload: &[u8],
-        cx: &mut Context<'_>,
-    ) -> Poll<ProxySocketResult<usize>> {
-        let mut send_buf = BytesMut::with_capacity(payload.len() + 256);
-
-        self.encrypt_send_buffer(addr, control, &self.identity_keys, payload, &mut send_buf)?;
-
-        info!(
-            "UDP server client poll_send_to to {}, payload length {} bytes, packet length {} bytes",
-            target,
-            payload.len(),
-            send_buf.len()
-        );
-
-        let n_send_buf = send_buf.len();
-        match self.io.poll_send_to(cx, &send_buf, target).map_err(|x| x.into()) {
-            Poll::Ready(Ok(l)) => {
-                if l == n_send_buf {
-                    Poll::Ready(Ok(payload.len()))
-                } else {
-                    Poll::Ready(Err(io::Error::from(ErrorKind::WriteZero).into()))
-                }
-            }
-            x => x,
-        }
+    /// Reserve the next packet ID and encode the datagram once.
+    pub fn encode_next_packet(
+        &self, addr: &Address, control: &mut UdpSocketControlData, payload: &[u8],
+    ) -> ProxySocketResult<Bytes> {
+        let packet_id = control.packet_id;
+        let next_id = packet_id.checked_add(1)
+            .ok_or_else(|| io::Error::other("packet_id overflow"))?;
+        let packet = self.encode_packet(addr, control, payload);
+        control.packet_id = next_id;
+        packet
     }
 
-    /// Send a UDP packet to target through proxy `target`
-    pub async fn send_to(&self, target: SocketAddr, addr: &Address, payload: &[u8]) -> ProxySocketResult<usize> {
-        let fut = poll_fn(|cx| self.poll_send_to_with_ctrl(target, addr, &DEFAULT_SOCKET_CONTROL, payload, cx));
-        match self.send_timeout {
-            None => fut.await,
-            Some(d) => match time::timeout(d, fut).await {
-                Ok(res) => res,
-                Err(..) => Err(io::Error::from(ErrorKind::TimedOut).into()),
-            },
+    /// Poll a send of an already encoded datagram. Keep its bytes across Pending.
+    pub fn poll_send_encoded(
+        &self, target: SocketAddr, packet: &[u8], cx: &mut Context<'_>,
+    ) -> Poll<ProxySocketResult<()>> {
+        let sent = ready!(self.io.poll_send_to(cx, packet, target))?;
+        if sent != packet.len() {
+            return Poll::Ready(Err(io::Error::from(ErrorKind::WriteZero).into()));
         }
+        Poll::Ready(Ok(()))
+    }
+
+    /// Send using caller-managed control. Each newly encoded packet requires a fresh ID.
+    pub async fn send_to_with_ctrl(
+        &self, target: SocketAddr, addr: &Address, control: &UdpSocketControlData, payload: &[u8],
+    ) -> ProxySocketResult<usize> {
+        let packet = self.encode_packet(addr, control, payload)?;
+        let fut = poll_fn(|cx| self.poll_send_encoded(target, &packet, cx));
+        match self.send_timeout {
+            None => fut.await?,
+            Some(d) => time::timeout(d, fut).await
+                .map_err(|_| io::Error::from(ErrorKind::TimedOut))??,
+        }
+        Ok(payload.len())
+    }
+
+    /// Send a client datagram, assigning control automatically for AEAD 2022.
+    pub async fn send_to(&self, target: SocketAddr, addr: &Address, payload: &[u8]) -> ProxySocketResult<usize> {
+        #[allow(unused_mut)]
+        let mut control = UdpSocketControlData::default();
+        #[cfg(feature = "aead-cipher-2022")]
+        if self.method.is_aead_2022() {
+            if self.socket_type != UdpSocketType::Client {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidInput, "AEAD-2022 server send requires session control",
+                ).into());
+            }
+            let state = self.client_send_control.get_or_init(|| ClientSendControl {
+                session_id: rand::random(),
+                next_packet_id: AtomicU64::new(0),
+            });
+            control.client_session_id = state.session_id;
+            control.packet_id = state.next_packet_id
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+                .map_err(|_| io::Error::other("packet_id overflow"))?;
+        }
+        self.send_to_with_ctrl(target, addr, &control, payload).await
     }
 }
 
@@ -269,46 +310,49 @@ impl<S> ProxySocket<S>
 where
     S: DatagramReceive,
 {
-    fn decrypt_recv_buffer(
-        &self,
-        recv_buf: &mut [u8],
-        user_manager: Option<&ServerUserManager>,
-    ) -> ProtocolResult<(usize, Address, Option<UdpSocketControlData>)> {
+    fn decrypt_recv_buffer(&self, recv_buf: &mut [u8]) -> ProtocolResult<DecodedPacket> {
         match self.socket_type {
-            UdpSocketType::Client => {
+            UdpSocketType::Client => decrypt_server_payload_range(
+                &self.context, self.method, &self.key, recv_buf,
                 #[cfg(feature = "aead-cipher-2022")]
-                {
-                    decrypt_server_payload_cached(
-                        &self.context,
-                        self.method,
-                        &self.key,
-                        recv_buf,
-                        Some(&self.cipher_cache),
-                    )
-                }
-
-                #[cfg(not(feature = "aead-cipher-2022"))]
-                {
-                    decrypt_server_payload(
-                        &self.context,
-                        self.method,
-                        &self.key,
-                        recv_buf,
-                    )
-                }
-            }
-            UdpSocketType::Server => {
-                decrypt_client_payload(&self.context, self.method, &self.key, recv_buf, user_manager)
-            }
+                Some(&self.cipher_cache),
+            ),
+            UdpSocketType::Server => decrypt_client_payload_range(
+                &self.context, self.method, &self.key, recv_buf, self.user_manager.as_deref(),
+                #[cfg(feature = "aead-cipher-2022")]
+                self.cipher_cache.aes_header(),
+            ),
         }
     }
 
-    /// Authenticate and decrypt one complete datagram in place using the same
-    /// user policy as the socket receive APIs. The plaintext starts at offset 0.
+    /// Authenticate and decrypt a datagram in place, leaving payload at its wire offset.
+    pub fn decode_packet_range(&self, packet: &mut [u8]) -> ProxySocketResult<DecodedPacket> {
+        self.decrypt_recv_buffer(packet).map_err(ProxySocketError::ProtocolError)
+    }
+
+    /// Authenticate and decrypt a datagram in place, moving plaintext to offset 0.
     pub fn decode_packet(&self, packet: &mut [u8])
         -> ProxySocketResult<(usize, Address, Option<UdpSocketControlData>)> {
-        self.decrypt_recv_buffer(packet, self.user_manager.as_deref())
-            .map_err(ProxySocketError::ProtocolError)
+        let decoded = self.decode_packet_range(packet)?;
+        Ok(compact_payload(packet, decoded))
+    }
+
+    /// Poll for a datagram and return the decrypted payload range in the filled buffer.
+    pub fn poll_recv_range(
+        &self, cx: &mut Context<'_>, recv_buf: &mut ReadBuf<'_>,
+    ) -> Poll<ProxySocketResult<DecodedPacket>> {
+        ready!(self.io.poll_recv(cx, recv_buf))?;
+        Poll::Ready(self.decode_packet_range(recv_buf.filled_mut()))
+    }
+
+    /// Poll for a datagram with its source and decrypted payload range in the filled buffer.
+    pub fn poll_recv_from_range(
+        &self, cx: &mut Context<'_>, recv_buf: &mut ReadBuf<'_>,
+    ) -> Poll<ProxySocketResult<(SocketAddr, DecodedPacket)>> {
+        let src = ready!(self.io.poll_recv_from(cx, recv_buf))?;
+        let decoded = self.decrypt_recv_buffer(recv_buf.filled_mut())
+            .map_err(|error| ProxySocketError::ProtocolErrorWithPeer(src, error))?;
+        Poll::Ready(Ok((src, decoded)))
     }
 
     /// Poll family function to receive decrypted packet from Shadowsocks' UDP server with control
@@ -318,14 +362,11 @@ where
         cx: &mut Context<'_>,
         recv_buf: &mut ReadBuf<'_>,
     ) -> Poll<ProxySocketResult<(usize, Address, usize, Option<UdpSocketControlData>)>> {
-        ready!(self.io.poll_recv(cx, recv_buf))?;
-
-        let n_recv = recv_buf.filled().len();
-
-        match self.decrypt_recv_buffer(recv_buf.filled_mut(), self.user_manager.as_deref()) {
-            Ok(x) => Poll::Ready(Ok((x.0, x.1, n_recv, x.2))),
-            Err(err) => Poll::Ready(Err(ProxySocketError::ProtocolError(err))),
-        }
+        let decoded = ready!(self.poll_recv_range(cx, recv_buf))?;
+        let received = recv_buf.filled_mut();
+        let n_recv = received.len();
+        let (len, addr, control) = compact_payload(received, decoded);
+        Poll::Ready(Ok((len, addr, n_recv, control)))
     }
 
     /// Poll family function to receive decrypted packet from Shadowsocks' UDP server
@@ -346,13 +387,11 @@ where
         cx: &mut Context<'_>,
         recv_buf: &mut ReadBuf<'_>,
     ) -> Poll<ProxySocketResult<(usize, SocketAddr, Address, usize, Option<UdpSocketControlData>)>> {
-        let src = ready!(self.io.poll_recv_from(cx, recv_buf))?;
-
-        let n_recv = recv_buf.filled().len();
-        match self.decrypt_recv_buffer(recv_buf.filled_mut(), self.user_manager.as_deref()) {
-            Ok(x) => Poll::Ready(Ok((x.0, src, x.1, n_recv, x.2))),
-            Err(err) => Poll::Ready(Err(ProxySocketError::ProtocolErrorWithPeer(src, err))),
-        }
+        let (src, decoded) = ready!(self.poll_recv_from_range(cx, recv_buf))?;
+        let received = recv_buf.filled_mut();
+        let n_recv = received.len();
+        let (len, addr, control) = compact_payload(received, decoded);
+        Poll::Ready(Ok((len, src, addr, n_recv, control)))
     }
 
     /// Receive packet from Shadowsocks' UDP server with source address
@@ -424,5 +463,73 @@ where
 {
     fn as_socket(&self) -> BorrowedSocket<'_> {
         self.io.as_socket()
+    }
+}
+
+
+#[cfg(all(test, feature = "aead-cipher-2022"))]
+mod tests {
+    use super::*;
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use crate::{config::{ServerType, ServerUser}, context::Context as SsContext, net::UdpSocket};
+
+    #[tokio::test]
+    async fn aead2022_socket_send_assigns_ids_and_round_trips_with_prepared_aes() {
+        for (method, len) in [
+            (CipherKind::AEAD2022_BLAKE3_AES_128_GCM, 16),
+            (CipherKind::AEAD2022_BLAKE3_AES_256_GCM, 32),
+        ] {
+            for multi_user in [false, true] {
+                let server_io = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let server_addr = server_io.local_addr().unwrap();
+                let server_key = STANDARD.encode(vec![1; len]);
+                let mut server_config = ServerConfig::new(server_addr, &server_key, method).unwrap();
+
+                let client_password = if multi_user {
+                    let user_key = STANDARD.encode(vec![2; len]);
+                    let mut users = ServerUserManager::new();
+                    users.add_user(ServerUser::with_encoded_key("test", &user_key).unwrap());
+                    server_config.set_user_manager(users);
+                    format!("{server_key}:{user_key}")
+                } else {
+                    server_key
+                };
+                let client_config = ServerConfig::new(server_addr, client_password, method).unwrap();
+                let client_io = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let server = ProxySocket::from_socket(
+                    UdpSocketType::Server, SsContext::new_shared(ServerType::Server),
+                    &server_config, UdpSocket::from(server_io),
+                );
+                let client = ProxySocket::from_socket(
+                    UdpSocketType::Client, SsContext::new_shared(ServerType::Local),
+                    &client_config, UdpSocket::from(client_io),
+                );
+
+                let target = Address::from(("example.test".to_owned(), 53));
+                let mut session = None;
+                let mut wire = [0; 2048];
+                for (id, payload) in [&b"test"[..], &b""[..]].into_iter().enumerate() {
+                    client.send_to(server_addr, &target, payload).await.unwrap();
+                    let (peer, (range, addr, control)) = poll_fn(|cx| {
+                        server.poll_recv_from_range(cx, &mut ReadBuf::new(&mut wire))
+                    }).await.unwrap();
+                    let mut control = control.unwrap();
+                    assert_eq!(addr, target);
+                    assert_eq!(&wire[range], payload);
+                    assert_eq!(control.packet_id, id as u64);
+                    assert_eq!(control.user.is_some(), multi_user);
+                    assert_eq!(control.client_session_id, *session.get_or_insert(control.client_session_id));
+
+                    control.server_session_id = 101;
+                    server.send_to_with_ctrl(peer, &target, &control, payload).await.unwrap();
+                    let (range, addr, response) = poll_fn(|cx| {
+                        client.poll_recv_from_range(cx, &mut ReadBuf::new(&mut wire))
+                    }).await.unwrap().1;
+                    assert_eq!(addr, target);
+                    assert_eq!(&wire[range], payload);
+                    assert_eq!(response.unwrap().client_session_id, control.client_session_id);
+                }
+            }
+        }
     }
 }

@@ -1,9 +1,9 @@
-use std::array::from_fn;
+use std::{array::from_fn, ops::Range};
 use super::*;
 use tokio::net::UdpSocket;
 use crate::proxy::{direct::recv::recv_batch_map, utils::udp_batch::{self, DatagramSlice}};
 
-type PacketDecoder<'a> = dyn FnMut(&mut [u8]) -> Option<(usize, SocksAddr)> + 'a;
+type PacketDecoder<'a> = dyn FnMut(&mut [u8]) -> Option<(Range<usize>, SocksAddr)> + 'a;
 
 fn poll_recv_decoded(socket: &UdpSocket, mtu: Option<usize>, cx: &mut Context<'_>,
     packets: &mut Vec<UdpPacket>, decode: &mut PacketDecoder<'_>) -> Poll<io::Result<()>> {
@@ -44,9 +44,8 @@ impl EncryptedTransport for ShadowsocksUdpIo {
         for packet in encrypted.drain(..) {
             let mut data = packet.data.try_into_mut()
                 .unwrap_or_else(|data| BytesMut::from(data.as_ref()));
-            let Some((len, source)) = decode(&mut data) else { continue; };
-            data.truncate(len);
-            packets.push(UdpPacket { data: data.freeze(), src_addr: source, ..Default::default() });
+            let Some((range, source)) = decode(&mut data) else { continue; };
+            packets.push(UdpPacket { data: data.freeze().slice(range), src_addr: source, ..Default::default() });
         }
         Poll::Ready(Ok(()))
     }
@@ -95,14 +94,10 @@ impl<S: EncryptedTransport> DatagramBatch for OutboundDatagramShadowsocks<S> {
                 packets.next().expect("deferred ciphertext belongs to the first pending packet");
             }
             for packet in packets {
-                let Some(next_id) = self.ss_control.packet_id.checked_add(1) else {
-                    self.preparation_error = Some(io::Error::other("packet_id overflow")); break;
-                };
                 let address = Address::from(&packet.dst_addr);
                 // Reserve once, including for packets subsequently rejected by
                 // the byte budget or the transport. Pending retains ciphertext.
-                let encoded = self.inner.encode_packet(&address, &self.ss_control, &packet.data);
-                self.ss_control.packet_id = next_id;
+                let encoded = self.inner.encode_next_packet(&address, &mut self.ss_control, &packet.data);
                 match encoded {
                     Ok(data) => {
                         if let Err(packet) = self.encrypted.push(UdpPacket { data, dst_addr: self.remote_addr.into(),
@@ -152,8 +147,8 @@ impl<S: EncryptedTransport> DatagramBatch for OutboundDatagramShadowsocks<S> {
 }
 
 fn decode_response<S: DatagramReceive>(inner: &ProxySocket<S>, client_session_id: u64,
-    sessions: &mut ServerSessions, data: &mut [u8]) -> Option<(usize, SocksAddr)> {
-    let (len, address, control) = match inner.decode_packet(data) {
+    sessions: &mut ServerSessions, data: &mut [u8]) -> Option<(Range<usize>, SocksAddr)> {
+    let (range, address, control) = match inner.decode_packet_range(data) {
         Ok(decoded) => decoded,
         Err(error) => { debug!(%error, "dropping invalid shadowsocks UDP packet"); return None; }
     };
@@ -162,5 +157,5 @@ fn decode_response<S: DatagramReceive>(inner: &ProxySocket<S>, client_session_id
         Address::SocketAddress(address) => address.into(),
         Address::DomainNameAddress(host, port) => SocksAddr::Domain(host.into(), port),
     };
-    Some((len, source))
+    Some((range, source))
 }

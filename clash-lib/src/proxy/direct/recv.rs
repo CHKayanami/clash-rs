@@ -1,4 +1,4 @@
-use std::{cell::RefCell, io, net::SocketAddr, num::NonZeroU16};
+use std::{cell::RefCell, io, net::SocketAddr, num::NonZeroU16, ops::Range};
 
 use bytes::{Bytes, BytesMut};
 use tokio::net::UdpSocket;
@@ -42,17 +42,17 @@ pub(crate) fn recv_batch(
     limit: usize,
     mut on_packet: impl FnMut(Bytes, SocketAddr),
 ) -> io::Result<usize> {
-    recv_batch_map(socket, limit, |data, _| Some((data.len(), ())),
+    recv_batch_map(socket, limit, |data, _| Some((0..data.len(), ())),
         |data, address, ()| on_packet(data, address))
 }
 
 /// Transform initialized packets before compacting their accepted output. The
 /// callback runs synchronously, cannot retain the scratch borrow, and must not
-/// re-enter this receive helper. A returned length must fit the received packet.
+/// re-enter this receive helper. A returned range must fit the received packet.
 pub(crate) fn recv_batch_map<M>(
     socket: &UdpSocket,
     limit: usize,
-    transform: impl FnMut(&mut [u8], SocketAddr) -> Option<(usize, M)>,
+    transform: impl FnMut(&mut [u8], SocketAddr) -> Option<(Range<usize>, M)>,
     on_packet: impl FnMut(Bytes, SocketAddr, M),
 ) -> io::Result<usize> {
     recv_batch_map_impl(socket, limit, transform, on_packet)
@@ -65,7 +65,7 @@ pub(super) const MAX_GRO_PACKETS: usize = 32;
 
 
 fn recv_batch_map_impl<M>(socket: &UdpSocket, limit: usize,
-    mut transform: impl FnMut(&mut [u8], SocketAddr) -> Option<(usize, M)>,
+    mut transform: impl FnMut(&mut [u8], SocketAddr) -> Option<(Range<usize>, M)>,
     mut on_packet: impl FnMut(Bytes, SocketAddr, M),
 ) -> io::Result<usize> {
     let limit = limit.min(MAX_RECV_BATCH);
@@ -116,9 +116,11 @@ fn recv_batch_map_impl<M>(socket: &UdpSocket, limit: usize,
             };
             #[cfg(not(any(target_os = "linux", target_os = "android")))]
             let data = &mut buffer[offset..offset + len];
-            if let Some((output_len, value)) = transform(data, address) {
-                assert!(output_len <= len, "packet transform exceeded its initialized range");
-                packets[i] = Some((offset, output_len, address, segment));
+            if let Some((range, value)) = transform(data, address) {
+                assert!(range.start <= range.end && range.end <= len,
+                    "packet transform exceeded its initialized range");
+                let output_len = range.len();
+                packets[i] = Some((offset + range.start, output_len, address, segment));
                 metadata[i] = Some(value);
                 total_len += output_len;
             } else { packets[i] = None; }

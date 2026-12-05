@@ -71,6 +71,40 @@ mod tests {
         ).await;
     }
 
+    #[cfg(feature = "aead-cipher-2022")]
+    #[tokio::test]
+    async fn aead2022_request_header_is_bounded_by_first_chunk() {
+        use std::{future::poll_fn, pin::Pin};
+
+        use clash_shadowsocks::relay::tcprelay::crypto_io::{CryptoStream, CryptoWrite, StreamType};
+
+        let method = CipherKind::AEAD2022_BLAKE3_AES_128_GCM;
+        let key = [7; 16];
+        let target = Address::from(("example.test".to_owned(), 443));
+        let mut header = bytes::BytesMut::new();
+        target.write_to_buf(&mut header);
+        header.extend_from_slice(&[0, 2, 0, 0]);
+
+        for (split, continued) in [(1, true), (header.len() - 1, true), (header.len() - 1, false)] {
+            let (client, server) = tokio::io::duplex(4096);
+            let client_context = Context::new_shared(ServerType::Local);
+            let mut client = CryptoStream::from_stream(&client_context, client, StreamType::Client, method, &key);
+            poll_fn(|cx| Pin::new(&mut client).poll_write_encrypted(cx, &header[..split]))
+                .await.unwrap();
+            if continued {
+                poll_fn(|cx| Pin::new(&mut client).poll_write_encrypted(cx, &header[split..]))
+                    .await.unwrap();
+            } else {
+                client.get_mut().shutdown().await.unwrap();
+            }
+
+            let mut server = ProxyServerStream::from_stream(
+                Context::new_shared(ServerType::Server), server, method, &key,
+            );
+            assert!(server.handshake().await.is_err());
+        }
+    }
+
     async fn read_first_allows_server_greeting(method: CipherKind, password: &str) {
         let cfg = ServerConfig::new(
             ("127.0.0.1", 8388), password.to_owned(), method,

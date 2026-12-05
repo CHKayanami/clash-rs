@@ -7,6 +7,9 @@ use std::{
     sync::Arc,
 };
 
+#[cfg(feature = "aead-cipher-2022")]
+use std::sync::OnceLock;
+
 use base64::Engine as _;
 use byte_string::ByteStr;
 use bytes::Bytes;
@@ -16,6 +19,8 @@ use thiserror::Error;
 
 #[cfg(any(feature = "stream-cipher", feature = "aead-cipher"))]
 use crate::crypto::v1::openssl_bytes_to_key;
+#[cfg(feature = "aead-cipher-2022")]
+use crate::relay::udprelay::AesHeaderCipher;
 use crate::{crypto::CipherKind, relay::socks5::Address};
 
 const USER_KEY_BASE64_ENGINE: base64::engine::GeneralPurpose = base64::engine::GeneralPurpose::new(
@@ -61,6 +66,8 @@ pub struct ServerUser {
     name: String,
     key: Bytes,
     identity_hash: Bytes,
+    #[cfg(feature = "aead-cipher-2022")]
+    udp_header_cipher: OnceLock<Box<AesHeaderCipher>>,
 }
 
 impl Debug for ServerUser {
@@ -90,6 +97,8 @@ impl ServerUser {
             name,
             key,
             identity_hash,
+            #[cfg(feature = "aead-cipher-2022")]
+            udp_header_cipher: OnceLock::new(),
         }
     }
 
@@ -110,6 +119,11 @@ impl ServerUser {
     /// Encryption key of user
     pub fn key(&self) -> &[u8] {
         self.key.as_ref()
+    }
+
+    #[cfg(feature = "aead-cipher-2022")]
+    pub(crate) fn udp_header_cipher(&self, method: CipherKind) -> &AesHeaderCipher {
+        self.udp_header_cipher.get_or_init(|| Box::new(AesHeaderCipher::new(method, self.key())))
     }
 
     /// User's identity hash

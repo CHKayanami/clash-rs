@@ -165,6 +165,19 @@ fn cancelled_send_flushes_before_new_destination_or_length() {
 }
 
 #[test]
+fn cancelled_send_preserves_replacement_at_same_destination_and_length() {
+    let (io, probe, target) = fixture();
+    let mut cx = Context::from_waker(noop_waker_ref());
+    probe.lock().flush_pending = true;
+    assert!(io.poll_send_to(&mut cx, b"first", target).is_pending());
+    probe.lock().flush_pending = false;
+    assert_sent(io.poll_send_to(&mut cx, b"other", target), 5);
+    let state = probe.lock();
+    assert_eq!(state.sent.len(), 2);
+    assert_eq!(state.sent[1].data.as_ref(), b"other");
+}
+
+#[test]
 fn send_errors_clear_state_and_allow_retry() {
     for phase in ["ready", "send", "flush", "pending_flush"] {
         let (io, probe, target) = fixture();
@@ -279,6 +292,46 @@ fn chained_shadowsocks_receives_can_lease_nested_buffers() {
 }
 
 impl DatagramBatch for TestDatagram {}
+
+#[test]
+fn single_send_retains_ciphertext_across_pending() {
+    #[derive(Default)]
+    struct PendingSend(Mutex<Vec<Bytes>>);
+
+    impl DatagramSend for PendingSend {
+        fn poll_send_to(
+            &self, _: &mut Context<'_>, data: &[u8], _: SocketAddr,
+        ) -> Poll<io::Result<usize>> {
+            let mut attempts = self.0.lock();
+            attempts.push(Bytes::copy_from_slice(data));
+            if attempts.len() == 1 {
+                Poll::Pending
+            } else {
+                Poll::Ready(Ok(data.len()))
+            }
+        }
+    }
+
+    let server = SocketAddr::from(([127, 0, 0, 1], 8388));
+    let method = CipherKind::AEAD2022_BLAKE3_CHACHA20_POLY1305;
+    let config = ServerConfig::new(server, STANDARD.encode([7; 32]), method).unwrap();
+    let mut outbound = OutboundDatagramShadowsocks::new(ProxySocket::from_socket(
+        UdpSocketType::Client, SsContext::new_shared(ServerType::Local),
+        &config, PendingSend::default(),
+    ), server);
+    let mut cx = Context::from_waker(noop_waker_ref());
+    Pin::new(&mut outbound).start_send(UdpPacket {
+        data: Bytes::from_static(b"request"),
+        dst_addr: server.into(),
+        ..Default::default()
+    }).unwrap();
+    assert!(Pin::new(&mut outbound).poll_flush(&mut cx).is_pending());
+    assert_eq!(outbound.ss_control.packet_id, 1);
+    assert!(matches!(Pin::new(&mut outbound).poll_flush(&mut cx), Poll::Ready(Ok(()))));
+    let attempts = outbound.inner.get_ref().0.lock();
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[0], attempts[1]);
+}
 
 #[test]
 fn batch_pending_keeps_ciphertext_and_reserves_distinct_packet_ids() {

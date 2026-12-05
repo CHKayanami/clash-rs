@@ -11,7 +11,7 @@
 //! +--------+-----------+-----------+
 //! ```
 
-use std::io::Cursor;
+use std::{io::Cursor, ops::Range};
 
 use byte_string::ByteStr;
 use bytes::{BufMut, BytesMut};
@@ -82,7 +82,7 @@ pub fn decrypt_payload_aead(
     method: CipherKind,
     key: &[u8],
     payload: &mut [u8],
-) -> ProtocolResult<(usize, Address)> {
+) -> ProtocolResult<(Range<usize>, Address)> {
     let plen = payload.len();
     let salt_len = method.salt_len();
     if plen < salt_len {
@@ -111,13 +111,7 @@ pub fn decrypt_payload_aead(
 
     let (dn, addr) = parse_packet(data)?;
 
-    let data_length = data_len - dn;
-    let data_start_idx = salt_len + dn;
-    let data_end_idx = data_start_idx + data_length;
-
-    payload.copy_within(data_start_idx..data_end_idx, 0);
-
-    Ok((data_length, addr))
+    Ok((salt_len + dn..plen - tag_len, addr))
 }
 
 #[inline]

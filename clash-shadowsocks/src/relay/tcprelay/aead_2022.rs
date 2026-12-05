@@ -63,7 +63,10 @@ use futures::ready;
 use log::{error, trace};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use super::{crypto_io::StreamType, proxy_stream::protocol::v2::SERVER_STREAM_TIMESTAMP_MAX_DIFF};
+use super::{
+    crypto_io::StreamType,
+    proxy_stream::protocol::v2::{Aead2022TcpRequestHeader, SERVER_STREAM_TIMESTAMP_MAX_DIFF},
+};
 use crate::{
     config::{ServerUserManager, method_support_eih},
     context::Context,
@@ -205,55 +208,63 @@ impl DecryptedReader {
     where
         S: AsyncRead + Unpin + ?Sized,
     {
+        while ready!(self.poll_read_chunk(cx, context, stream))? {
+            let DecryptReadState::BufferedData { ref mut pos } = self.state else {
+                unreachable!("completed read must buffer a data chunk");
+            };
+            if *pos < self.buffer.len() {
+                let consumed = (self.buffer.len() - *pos).min(buf.remaining());
+                buf.put_slice(&self.buffer[*pos..*pos + consumed]);
+                *pos += consumed;
+                return Ok(()).into();
+            }
+
+            self.buffer.clear();
+            self.state = DecryptReadState::ReadLength;
+        }
+        Ok(()).into()
+    }
+
+    pub(super) fn poll_read_request<S>(
+        &mut self, cx: &mut task::Context<'_>, context: &Context, stream: &mut S,
+    ) -> Poll<ProtocolResult<Aead2022TcpRequestHeader>>
+    where
+        S: AsyncRead + Unpin + ?Sized,
+    {
+        if !ready!(self.poll_read_chunk(cx, context, stream))? {
+            return Err(io::Error::from(ErrorKind::UnexpectedEof).into()).into();
+        }
+        let (header, consumed) = Aead2022TcpRequestHeader::read_chunk(&self.buffer)?;
+        self.state = DecryptReadState::BufferedData { pos: consumed };
+        Ok(header).into()
+    }
+
+    fn poll_read_chunk<S>(
+        &mut self, cx: &mut task::Context<'_>, context: &Context, stream: &mut S,
+    ) -> Poll<ProtocolResult<bool>>
+    where
+        S: AsyncRead + Unpin + ?Sized,
+    {
         loop {
-            match self.state {
+            let length = match self.state {
                 DecryptReadState::ReadHeader { ref key } => {
-                    let key = unsafe { &*(key.as_ref() as *const _) };
-                    match ready!(self.poll_read_header(cx, context, stream, key))? {
-                        None => {
-                            return Ok(()).into();
-                        }
-                        Some(length) => {
-                            self.buffer.clear();
-                            self.state = DecryptReadState::ReadData { length };
-                            self.buffer.reserve(length + self.method.tag_len());
-                            self.has_handshaked = true;
-                        }
-                    }
+                    let key = key.clone();
+                    let length = ready!(self.poll_read_header(cx, context, stream, &key))?;
+                    self.has_handshaked = length.is_some();
+                    length
                 }
-                DecryptReadState::ReadLength => match ready!(self.poll_read_length(cx, stream))? {
-                    None => {
-                        return Ok(()).into();
-                    }
-                    Some(length) => {
-                        self.buffer.clear();
-                        self.state = DecryptReadState::ReadData { length };
-                        self.buffer.reserve(length + self.method.tag_len());
-                    }
-                },
+                DecryptReadState::ReadLength => ready!(self.poll_read_length(cx, stream))?,
                 DecryptReadState::ReadData { length } => {
                     ready!(self.poll_read_data(cx, stream, length))?;
-
                     self.state = DecryptReadState::BufferedData { pos: 0 };
                     self.data_chunk_count = self.data_chunk_count.wrapping_add(1);
+                    return Ok(true).into();
                 }
-                DecryptReadState::BufferedData { ref mut pos } => {
-                    if *pos < self.buffer.len() {
-                        let buffered = &self.buffer[*pos..];
-
-                        let consumed = usize::min(buffered.len(), buf.remaining());
-                        buf.put_slice(&buffered[..consumed]);
-
-                        *pos += consumed;
-
-                        return Ok(()).into();
-                    }
-
-                    self.buffer.clear();
-                    self.state = DecryptReadState::ReadLength;
-                    self.buffer.reserve(2 + self.method.tag_len());
-                }
-            }
+                DecryptReadState::BufferedData { .. } => return Ok(true).into(),
+            };
+            let Some(length) = length else { return Ok(false).into(); };
+            self.buffer.clear();
+            self.state = DecryptReadState::ReadData { length };
         }
     }
 
@@ -459,6 +470,7 @@ impl DecryptedReader {
         S: AsyncRead + Unpin + ?Sized,
     {
         assert!(size != 0);
+        self.buffer.reserve(size.saturating_sub(self.buffer.len()));
 
         while self.buffer.len() < size {
             let remaining = size - self.buffer.len();
@@ -642,6 +654,11 @@ impl EncryptedWriter {
         self.cipher = TcpCipher::new(self.method, key, &self.salt);
     }
 
+    fn encrypt_chunk(&mut self, start: usize) {
+        self.buffer.resize(self.buffer.len() + self.cipher.tag_len(), 0);
+        self.cipher.encrypt_packet(&mut self.buffer[start..]);
+    }
+
     /// Attempt to write encrypted data into the writer
     pub fn poll_write_encrypted<S>(
         &mut self,
@@ -658,70 +675,35 @@ impl EncryptedWriter {
 
         loop {
             match self.state {
-                EncryptWriteState::AssembleHeader => {
-                    // Step 1. AEAD(TYPE + TIMESTAMP [+ REQUEST_SALT] + LENGTH)
-                    let request_salt_len = match self.request_salt {
-                        None => 0,
-                        Some(ref salt) => salt.len(),
+                EncryptWriteState::AssembleHeader | EncryptWriteState::AssemblePacket => {
+                    let first = matches!(self.state, EncryptWriteState::AssembleHeader);
+                    let tag_len = self.cipher.tag_len();
+                    let header_len = if first {
+                        1 + 8 + self.request_salt.as_ref().map_or(0, Bytes::len)
+                    } else {
+                        0
                     };
-                    let header_len = 1 + 8 + request_salt_len + 2 + self.cipher.tag_len();
-                    self.buffer.reserve(header_len);
+                    self.buffer.reserve(header_len + 2 + buf.len() + 2 * tag_len);
 
-                    let mbuf = &mut self.buffer.chunk_mut()[..header_len];
-                    let mbuf = unsafe { slice::from_raw_parts_mut(mbuf.as_mut_ptr(), mbuf.len()) };
-
-                    let stream_ty = match self.stream_ty {
-                        StreamType::Client => 0,
-                        StreamType::Server => 1,
-                    };
-                    self.buffer.put_u8(stream_ty);
-                    self.buffer.put_u64(get_now_timestamp());
-                    if let Some(ref salt) = self.request_salt {
-                        self.buffer.put_slice(salt);
+                    let start = self.buffer.len();
+                    if first {
+                        let stream_ty = match self.stream_ty {
+                            StreamType::Client => 0,
+                            StreamType::Server => 1,
+                        };
+                        self.buffer.put_u8(stream_ty);
+                        self.buffer.put_u64(get_now_timestamp());
+                        if let Some(ref salt) = self.request_salt {
+                            self.buffer.put_slice(salt);
+                        }
                     }
                     self.buffer.put_u16(buf.len() as u16);
-                    self.cipher.encrypt_packet(mbuf);
-                    unsafe { self.buffer.advance_mut(self.cipher.tag_len()) };
+                    self.encrypt_chunk(start);
 
-                    // Step 2. Data Chunk
-                    let data_size = buf.len() + self.cipher.tag_len();
-                    self.buffer.reserve(data_size);
-
-                    let mbuf = &mut self.buffer.chunk_mut()[..data_size];
-                    let mbuf = unsafe { slice::from_raw_parts_mut(mbuf.as_mut_ptr(), mbuf.len()) };
-
+                    let start = self.buffer.len();
                     self.buffer.put_slice(buf);
-                    self.cipher.encrypt_packet(mbuf);
-                    unsafe { self.buffer.advance_mut(self.cipher.tag_len()) };
+                    self.encrypt_chunk(start);
 
-                    // Step 3. Write all
-                    self.state = EncryptWriteState::Writing { pos: 0, plaintext_len: buf.len() };
-                }
-
-                EncryptWriteState::AssemblePacket => {
-                    // Step 1. Append Length
-                    let length_size = 2 + self.cipher.tag_len();
-                    self.buffer.reserve(length_size);
-
-                    let mbuf = &mut self.buffer.chunk_mut()[..length_size];
-                    let mbuf = unsafe { slice::from_raw_parts_mut(mbuf.as_mut_ptr(), mbuf.len()) };
-
-                    self.buffer.put_u16(buf.len() as u16);
-                    self.cipher.encrypt_packet(mbuf);
-                    unsafe { self.buffer.advance_mut(self.cipher.tag_len()) };
-
-                    // Step 2. Append data
-                    let data_size = buf.len() + self.cipher.tag_len();
-                    self.buffer.reserve(data_size);
-
-                    let mbuf = &mut self.buffer.chunk_mut()[..data_size];
-                    let mbuf = unsafe { slice::from_raw_parts_mut(mbuf.as_mut_ptr(), mbuf.len()) };
-
-                    self.buffer.put_slice(buf);
-                    self.cipher.encrypt_packet(mbuf);
-                    unsafe { self.buffer.advance_mut(self.cipher.tag_len()) };
-
-                    // Step 3. Write all
                     self.state = EncryptWriteState::Writing { pos: 0, plaintext_len: buf.len() };
                 }
                 EncryptWriteState::Writing { ref mut pos, plaintext_len } => {

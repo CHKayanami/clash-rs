@@ -16,6 +16,8 @@ use futures::ready;
 use log::trace;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+#[cfg(feature = "aead-cipher-2022")]
+use crate::relay::socks5::Address;
 use crate::{
     config::ServerUserManager,
     context::Context,
@@ -527,6 +529,29 @@ impl<S> CryptoStream<S> {
     }
 }
 
+impl<S: AsyncRead + Unpin> CryptoStream<S> {
+    #[cfg(feature = "aead-cipher-2022")]
+    pub(super) fn poll_read_aead2022_request(
+        &mut self, cx: &mut task::Context<'_>, context: &Context,
+    ) -> Poll<ProtocolResult<Address>> {
+        let DecryptedReader::Aead2022(ref mut reader) = self.dec else {
+            unreachable!("AEAD-2022 request requires an AEAD-2022 reader");
+        };
+        let header = ready!(reader.poll_read_request(cx, context, &mut self.stream))?;
+        self.finish_handshake();
+        Ok(header.addr).into()
+    }
+
+    fn finish_handshake(&mut self) {
+        if !self.has_handshaked && self.dec.handshaked() {
+            self.has_handshaked = true;
+            if let Some(user_key) = self.dec.user_key() {
+                self.enc.reset_cipher_with_key(user_key);
+            }
+        }
+    }
+}
+
 impl<S> CryptoRead for CryptoStream<S>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -539,23 +564,9 @@ where
         context: &Context,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<ProtocolResult<()>> {
-        let Self {
-            ref mut dec,
-            ref mut enc,
-            ref mut stream,
-            ref mut has_handshaked,
-            ..
-        } = *self;
-        ready!(dec.poll_read_decrypted(cx, context, stream, buf))?;
-
-        if !*has_handshaked && dec.handshaked() {
-            *has_handshaked = true;
-
-            // Reset writer cipher with authenticated user key
-            if let Some(user_key) = dec.user_key() {
-                enc.reset_cipher_with_key(user_key);
-            }
-        }
+        let this = &mut *self;
+        ready!(this.dec.poll_read_decrypted(cx, context, &mut this.stream, buf))?;
+        this.finish_handshake();
 
         Ok(()).into()
     }

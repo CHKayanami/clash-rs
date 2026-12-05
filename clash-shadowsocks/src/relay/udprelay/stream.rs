@@ -9,7 +9,7 @@
 //! +-------+----------+
 //! ```
 
-use std::io::Cursor;
+use std::{io::Cursor, ops::Range};
 
 use byte_string::ByteStr;
 use bytes::{BufMut, BytesMut};
@@ -71,7 +71,7 @@ pub fn decrypt_payload_stream(
     method: CipherKind,
     key: &[u8],
     payload: &mut [u8],
-) -> ProtocolResult<(usize, Address)> {
+) -> ProtocolResult<(Range<usize>, Address)> {
     let plen = payload.len();
     let iv_len = method.iv_len();
 
@@ -90,10 +90,7 @@ pub fn decrypt_payload_stream(
     let (dn, addr) = parse_packet(data)?;
 
     let data_start_idx = iv_len + dn;
-    let data_length = payload.len() - data_start_idx;
-    payload.copy_within(data_start_idx.., 0);
-
-    Ok((data_length, addr))
+    Ok((data_start_idx..payload.len(), addr))
 }
 
 #[inline]

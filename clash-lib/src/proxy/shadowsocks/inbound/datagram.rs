@@ -4,6 +4,7 @@ use crate::{
     proxy::{datagram::UdpPacket, utils::ToCanonical},
     session::SocksAddr,
 };
+use bytes::{Bytes, BytesMut};
 use futures::ready;
 use shadowsocks::{
     ProxySocket, net::UdpSocket as SsUdpSocket,
@@ -45,12 +46,17 @@ pub(crate) struct InboundShadowsocksDatagram {
     socket: ProxySocket<SsUdpSocket>,
 
     // for Sink
-    flushed: bool,
-    pkt: Option<UdpPacket>,
+    pending_send: Option<PendingResponse>,
 
     // for Stream
-    buf: bytes::BytesMut,
+    buf: BytesMut,
     consecutive_recv_errors: usize,
+}
+
+struct PendingResponse {
+    packet: Bytes,
+    session: ClientSessionKey,
+    server_session_id: u64,
 }
 
 /// A client's control block and its idle expiration timer.
@@ -112,7 +118,7 @@ impl InboundShadowsocksDatagram {
             Some(HashSet::from([local_ip]))
         };
         Ok(Self {
-            buf: bytes::BytesMut::with_capacity(65535),
+            buf: BytesMut::with_capacity(65535),
             socket,
             client_controls: HashMap::new(),
             address_sessions: HashMap::new(),
@@ -121,8 +127,7 @@ impl InboundShadowsocksDatagram {
             allowed_sources,
             consecutive_recv_errors: 0,
 
-            flushed: true,
-            pkt: None,
+            pending_send: None,
         })
     }
 
@@ -197,11 +202,11 @@ impl futures::Stream for InboundShadowsocksDatagram {
             buf.resize(buf.capacity(), 0);
             let mut read_buf = ReadBuf::new(buf);
 
-            let rv = ready!(socket.poll_recv_from_with_ctrl(cx, &mut read_buf));
+            let rv = ready!(socket.poll_recv_from_range(cx, &mut read_buf));
             debug!("recv udp packet from inbound: {:?}", rv);
 
             match rv {
-                Ok((n, src, target, _, ctrl)) => {
+                Ok((src, (range, target, ctrl))) => {
                     *consecutive_recv_errors = 0;
                     // Canonicalize IPv4-mapped IPv6 source addresses (e.g.
                     // ::ffff:x.x.x.x → x.x.x.x) so the key stored here
@@ -286,7 +291,7 @@ impl futures::Stream for InboundShadowsocksDatagram {
                     let logical_addr = entry.logical_addr;
 
                     return Poll::Ready(Some(UdpPacket {
-                        data: bytes::Bytes::copy_from_slice(&read_buf.filled()[..n]),
+                        data: Bytes::copy_from_slice(&read_buf.filled()[range]),
                         src_addr: logical_addr.into(),
                         dst_addr: match target {
                             shadowsocks::relay::Address::SocketAddress(a) => {
@@ -342,121 +347,46 @@ impl futures::Sink<UdpPacket> for InboundShadowsocksDatagram {
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Result<(), Self::Error>> {
-        if !self.flushed {
-            match self.poll_flush(cx)? {
-                Poll::Ready(()) => {}
-                Poll::Pending => return Poll::Pending,
-            }
-        }
-
-        Poll::Ready(Ok(()))
+        self.poll_flush(cx)
     }
 
     fn start_send(self: Pin<&mut Self>, item: UdpPacket) -> Result<(), Self::Error> {
-        let pin = self.get_mut();
-        pin.pkt = Some(item);
-        pin.flushed = false;
-        debug!("start sending udp packet: {:?}", pin.pkt);
+        let this = self.get_mut();
+        let Some(logical_addr) = item.dst_addr.clone().try_into_socket_addr() else {
+            debug!("dropping Shadowsocks UDP response to non-IP destination {}", item.dst_addr);
+            return Ok(());
+        };
+        let Some(&session) = this.address_sessions.get(&logical_addr) else {
+            debug!("dropping Shadowsocks UDP response to expired session {logical_addr}");
+            return Ok(());
+        };
+        let client = this.client_controls.get_mut(&session)
+            .expect("logical address indexes an active client");
+        let addr = Address::from(&item.src_addr);
+        let packet = this.socket.encode_next_packet(&addr, &mut client.ctrl, &item.data)?;
+        this.pending_send = Some(PendingResponse {
+            packet,
+            session,
+            server_session_id: client.ctrl.server_session_id,
+        });
         Ok(())
     }
 
     fn poll_flush(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Result<(), Self::Error>> {
-        if self.flushed {
-            return Poll::Ready(Ok(()));
-        }
-
-        let Self {
-            ref mut socket,
-            ref mut pkt,
-            ref mut flushed,
-            ref mut client_controls,
-            ref address_sessions,
-            ..
-        } = *self;
-
-        let pkt_container = pkt;
-
-        if let Some(pkt) = pkt_container {
-            let addr = Address::from(&pkt.src_addr);
-
-            // Look up the per-client control for this response's destination.
-            // This entry must already exist: a response can only arrive after
-            // poll_next() has received and dispatched the corresponding request
-            // from this client, which is what populates client_controls.
-            // A missing entry would mean we have no user key, so we'd silently
-            // encrypt with iPSK and the client would get a MAC failure --
-            // exactly the bug we are fixing. Error out loudly instead.
-            // Responses are always addressed to a concrete client socket, but
-            // drop rather than panic if that ever stops holding.
-            let Some(client_addr) = pkt.dst_addr.clone().try_into_socket_addr()
-            else {
-                error!(
-                    "shadowsocks udp response to non-ip destination {} - \
-                     dropping",
-                    pkt.dst_addr
-                );
-                *pkt_container = None;
-                *flushed = true;
-                return Poll::Ready(Ok(()));
-            };
-            let control_key = address_sessions.get(&client_addr).copied();
-            let client = match control_key
-                .as_ref()
-                .and_then(|key| client_controls.get_mut(key))
-            {
-                Some(c) => c,
-                None => {
-                    error!(
-                        "no control entry for client {client_addr} - dropping \
-                         response to avoid iPSK fallback"
-                    );
-                    *pkt_container = None;
-                    *flushed = true;
-                    return Poll::Ready(Ok(()));
-                }
-            };
-            let target_addr = client.client_addr;
-            let control = &mut client.ctrl;
-
-            let n = ready!(socket.poll_send_to_with_ctrl(
-                target_addr,
-                &addr,
-                control,
-                pkt.data.as_ref(),
-                cx
-            ))?;
-
-            debug!("send udp packet to client {}", pkt);
-
-            control.packet_id = match control.packet_id.checked_add(1) {
-                Some(id) => id,
-                None => {
-                    error!("packet_id overflow, closing socket");
-                    return Poll::Ready(Err(std::io::Error::other(
-                        "packet_id overflow",
-                    )));
-                }
-            };
-
-            let wrote_all = n == pkt.data.len();
-            *pkt_container = None;
-            *flushed = true;
-
-            let res = if wrote_all {
-                Ok(())
-            } else {
-                Err(new_io_error(format!(
-                    "failed to write entire datagram, written: {n}"
-                )))
-            };
-            Poll::Ready(res)
-        } else {
-            debug!("no udp packet to send");
-            Poll::Ready(Err(std::io::Error::other("no packet to send")))
-        }
+        let this = self.get_mut();
+        let Some(pending) = &this.pending_send else { return Poll::Ready(Ok(())); };
+        // A validated packet may move an active session while a response is pending.
+        let result = match this.client_controls.get(&pending.session) {
+            Some(client) if client.ctrl.server_session_id == pending.server_session_id => {
+                ready!(this.socket.poll_send_encoded(client.client_addr, &pending.packet, cx))
+            }
+            _ => Ok(()),
+        };
+        this.pending_send = None;
+        Poll::Ready(result.map_err(Into::into))
     }
 
     fn poll_close(

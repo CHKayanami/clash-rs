@@ -7,6 +7,9 @@ use std::{
     task::{self, Poll},
 };
 
+#[cfg(feature = "aead-cipher-2022")]
+use std::future::poll_fn;
+
 use bytes::Bytes;
 use futures::ready;
 use pin_project::pin_project;
@@ -20,7 +23,7 @@ use crate::{
         socks5::Address,
         tcprelay::{
             crypto_io::{CryptoRead, CryptoStream, CryptoWrite, StreamType},
-            proxy_stream::protocol::TcpRequestHeader,
+            proxy_stream::protocol::StreamTcpRequestHeader,
         },
     },
 };
@@ -121,32 +124,18 @@ where
         }
 
         self.has_handshaked = true;
-        let header = TcpRequestHeader::read_from(self.stream.method(), self).await?;
-
         #[cfg(feature = "aead-cipher-2022")]
-        if let TcpRequestHeader::Aead2022(ref header) = header {
-            use log::warn;
-
-            // AEAD-2022 SPEC
-            //
-            // Padding: If the client is not sending payload along with the header, a random padding MUST be added.
-            //
-            // Check here preventing security risk causing by misimplementation clients.
-            if header.padding_size == 0 {
-                let (chunk_count, chunk_remaining) = self.stream.current_data_chunk_remaining();
-                if chunk_count == 1 && chunk_remaining == 0 {
-                    // Header is the end of the data chunk, so no payload is in the first chunk, and padding == 0.
-                    // REJECT insecure clients.
-                    return Err(io::Error::other("no payload in first data chunk, and padding is 0"));
-                } else if chunk_count > 1 {
-                    warn!(
-                        "tcp header is separated in {} chunks, client is not following the AEAD-2022 spec",
-                        chunk_count,
-                    );
-                }
+        if self.stream.method().is_aead_2022() {
+            let addr = poll_fn(|cx| self.stream.poll_read_aead2022_request(cx, &self.context)).await?;
+            if let ProxyServerStreamWriteState::PrepareHeader(waker) = &mut self.writer_state
+                && let Some(waker) = waker.take()
+            {
+                waker.wake();
             }
+            return Ok(addr);
         }
-        Ok(header.addr())
+
+        Ok(StreamTcpRequestHeader::read_from(self).await?.addr)
     }
 }
 

@@ -72,8 +72,7 @@ pub struct OutboundDatagramShadowsocks<S> {
     remote_addr: SocketAddr,
 
     // for Sink
-    flushed: bool,
-    pkt: Option<UdpPacket>,
+    pending_send: Option<Bytes>,
 
     // for Stream
     consecutive_recv_errors: usize,
@@ -93,8 +92,7 @@ impl<S> OutboundDatagramShadowsocks<S> {
             deferred_encrypted: None,
             encrypted_recv: Vec::new(),
             preparation_error: None,
-            flushed: true,
-            pkt: None,
+            pending_send: None,
             remote_addr,
             consecutive_recv_errors: 0,
 
@@ -114,87 +112,25 @@ where
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Result<(), Self::Error>> {
-        if !self.flushed {
-            match self.poll_flush(cx)? {
-                Poll::Ready(()) => {}
-                Poll::Pending => return Poll::Pending,
-            }
-        }
-
-        Poll::Ready(Ok(()))
+        self.poll_flush(cx)
     }
 
     fn start_send(self: Pin<&mut Self>, item: UdpPacket) -> Result<(), Self::Error> {
-        let pin = self.get_mut();
-        pin.pkt = Some(item);
-        pin.flushed = false;
+        let this = self.get_mut();
+        let addr = Address::from(&item.dst_addr);
+        this.pending_send = Some(this.inner.encode_next_packet(&addr, &mut this.ss_control, &item.data)?);
         Ok(())
     }
 
-    #[instrument(skip(self, cx))]
     fn poll_flush(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Result<(), Self::Error>> {
-        if self.flushed {
-            return Poll::Ready(Ok(()));
-        }
-
-        let Self {
-            ref mut inner,
-            ref mut pkt,
-            ref remote_addr,
-            ref mut flushed,
-
-            ref mut ss_control,
-            ..
-        } = *self;
-
-        let pkt_container = pkt;
-
-        if let Some(pkt) = pkt_container {
-            let data = pkt.data.as_ref();
-            let addr: shadowsocks::relay::Address =
-                (&pkt.dst_addr).into();
-
-            let n = ready!(inner.poll_send_to_with_ctrl(
-                *remote_addr,
-                &addr,
-                ss_control,
-                data,
-                cx
-            ))?;
-
-            debug!(
-                "send udp packet to remote ss server, len: {}, remote_addr: {}, \
-                 dst_addr: {}",
-                n, remote_addr, addr
-            );
-
-            ss_control.packet_id = match ss_control.packet_id.checked_add(1) {
-                Some(id) => id,
-                None => {
-                    error!("packet_id overflow, closing socket");
-                    return Poll::Ready(Err(io::Error::other("packet_id overflow")));
-                }
-            };
-
-            let wrote_all = n == data.len();
-            *pkt_container = None;
-            *flushed = true;
-
-            let res = if wrote_all {
-                Ok(())
-            } else {
-                Err(new_io_error(format!(
-                    "failed to write entire datagram, written: {n}"
-                )))
-            };
-            Poll::Ready(res)
-        } else {
-            debug!("no udp packet to send");
-            Poll::Ready(Err(io::Error::other("no packet to send")))
-        }
+        let this = self.get_mut();
+        let Some(packet) = &this.pending_send else { return Poll::Ready(Ok(())); };
+        let result = ready!(this.inner.poll_send_encoded(this.remote_addr, packet, cx));
+        this.pending_send = None;
+        Poll::Ready(result.map_err(Into::into))
     }
 
     fn poll_close(
@@ -224,14 +160,14 @@ where
         loop {
             let mut read_buf = ReadBuf::new(recv_buf.as_mut());
 
-            let rv = ready!(me.inner.poll_recv_with_ctrl(cx, &mut read_buf));
+            let rv = ready!(me.inner.poll_recv_range(cx, &mut read_buf));
             debug!("recv udp packet from remote ss server: {:?}", rv);
 
             match rv {
-                Ok((n, src, _dst, ctrl)) => {
+                Ok((range, src, ctrl)) => {
                     me.consecutive_recv_errors = 0;
                     if !accept_response(ctrl, me.ss_control.client_session_id, &mut me.server_sessions) { continue; }
-                    let data = Bytes::copy_from_slice(&recv_buf[..n]);
+                    let data = Bytes::copy_from_slice(&read_buf.filled()[range]);
                     return Poll::Ready(Some(UdpPacket {
                         data,
                         src_addr: match src {
@@ -300,9 +236,8 @@ pub struct ShadowsocksUdpIo {
 
 struct UdpIoState {
     inner: AnyOutboundDatagram,
-    /// A caller must retry Pending sends with the same packet. Keep its length
-    /// and destination until flush completes, including zero-length datagrams.
-    queued: Option<(usize, SocketAddr)>,
+    /// A new send can follow a cancelled one with the same length and destination.
+    queued: Option<(Bytes, SocketAddr)>,
 }
 
 impl ShadowsocksUdpIo {
@@ -324,23 +259,24 @@ impl DatagramSend for ShadowsocksUdpIo {
         target: SocketAddr,
     ) -> Poll<io::Result<usize>> {
         let mut state = self.state.lock();
-        if let Some((len, destination)) = state.queued {
+        if state.queued.is_some() {
             let result = ready!(state.inner.poll_flush_unpin(cx));
-            state.queued = None;
+            let (queued, destination) = state.queued.take().expect("pending datagram");
             result?;
-            if len == buf.len() && destination == target {
-                return Poll::Ready(Ok(len));
+            if destination == target && queued.as_ref() == buf {
+                return Poll::Ready(Ok(buf.len()));
             }
         }
 
         ready!(state.inner.poll_ready_unpin(cx))?;
+        let data = Bytes::copy_from_slice(buf);
         state.inner.start_send_unpin(UdpPacket {
-            data: Bytes::copy_from_slice(buf),
+            data: data.clone(),
             src_addr: SocksAddr::any_ipv4(),
             dst_addr: target.into(),
             inbound_user: None,
         })?;
-        state.queued = Some((buf.len(), target));
+        state.queued = Some((data, target));
 
         let result = ready!(state.inner.poll_flush_unpin(cx));
         state.queued = None;
