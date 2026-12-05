@@ -1,10 +1,11 @@
 use super::*;
+use std::mem::take;
 use crate::proxy::datagram::batch::{DatagramBatch, PacketBatch, BatchResult};
 
 impl DatagramBatch for XudpChildDatagram {
     fn poll_send_batch(&mut self, cx: &mut Context<'_>, batch: &mut PacketBatch) -> Poll<BatchResult> {
         let mut sent = 0;
-        for packet in batch.packets() {
+        for packet in batch.packets_mut() {
             let result = Pin::new(&mut *self).poll_ready(cx);
             match result {
                 Poll::Pending => break,
@@ -17,13 +18,19 @@ impl DatagramBatch for XudpChildDatagram {
                     error: Some(io::Error::new(io::ErrorKind::BrokenPipe, "XUDP carrier writer closed")) }),
                 Poll::Ready(Ok(())) => {}
             }
-            let frame = match XudpFrame::encode_data_frame(self.session_id, self.first_packet,
-                Some(&packet.dst_addr), &packet.data) {
-                Ok(frame) => frame,
+            let payload_len = match XudpFrame::payload_len(&packet.data) {
+                Ok(length) => length,
                 Err(error) => {
                     self.writer_tx.abort_send();
                     return Poll::Ready(BatchResult { sent, fatal: false, error: Some(error) });
                 }
+            };
+            let frame = OutgoingFrame::Data {
+                session_id: self.session_id,
+                first: self.first_packet,
+                destination: packet.dst_addr.clone(),
+                payload_len,
+                payload: take(&mut packet.data),
             };
             if self.writer_tx.send_item(frame).is_err() {
                 return Poll::Ready(BatchResult { sent, fatal: true,
@@ -39,7 +46,9 @@ impl DatagramBatch for XudpChildDatagram {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::duplex;
+    use super::super::super::frame::{SessionStatus, decode_xudp_frame_from_buf};
+    use bytes::{Bytes, BytesMut};
+    use tokio::io::{AsyncReadExt, duplex};
     use tokio::time::{timeout, Duration};
     use futures::future::poll_fn;
 

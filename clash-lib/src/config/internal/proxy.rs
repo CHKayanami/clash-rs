@@ -482,7 +482,7 @@ pub struct OutboundVmess {
 pub struct OutboundVless {
     #[serde(flatten)]
     pub common_opts: CommonConfigOptions,
-    pub uuid: String,
+    pub uuid: Uuid,
     /// Xray VLESS Encryption string; omitted or `none` disables encryption.
     pub encryption: Option<String>,
     pub udp: Option<bool>,

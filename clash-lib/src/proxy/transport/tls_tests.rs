@@ -6,7 +6,6 @@ use std::net::TcpListener;
 use std::{thread, time::Duration};
 use tokio::{io::{duplex, AsyncReadExt, AsyncWriteExt}, net::TcpStream, time::timeout};
 use tokio_boring::accept;
-use std::sync::atomic::Ordering;
 use crate::setup_default_crypto_provider;
 
 #[test]
@@ -91,11 +90,11 @@ async fn test_vision_tls_switches_both_directions_to_raw() {
             let mut reply = [0; 4];
             stream.read_exact(&mut reply).await.unwrap();
             assert_eq!(&reply, b"pong");
-            flags.read_flag.store(true, Ordering::Release);
+            flags.enable_read_direct();
             let mut raw = [0; 9];
             stream.read_exact(&mut raw).await.unwrap();
             assert_eq!(&raw, b"\x17\x03\x03\x00\x04raw!");
-            flags.write_flag.store(true, Ordering::Release);
+            flags.enable_write_direct();
             stream.write_all(b"raw?").await.unwrap();
             stream.flush().await.unwrap();
             stream.shutdown().await.unwrap();

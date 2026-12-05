@@ -1,21 +1,23 @@
 use std::{
     io,
-    net::SocketAddr,
     pin::Pin,
     task::{Context, Poll},
 };
 
 use bytes::{Buf, BufMut, BytesMut};
+use futures::ready;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tracing::{debug, error};
+use uuid::Uuid;
 
 use crate::{
-    common::io::{ReadExactSlideBase, ReadExactSlideExt, SlideBuffer},
     proxy::{AnyStream, ProxyStream},
     session::SocksAddr,
 };
 
 const VLESS_VERSION: u8 = 0;
+// Protobuf field 1 (length-delimited), followed by the fixed flow name.
+const VISION_ADDON: &[u8] = b"\x0a\x10xtls-rprx-vision";
 
 /// Largest partial ClientHello we will hold before sending the handshake
 /// anyway: a maximum-size TLS record (16384) plus its 5-byte header.
@@ -24,25 +26,24 @@ pub(crate) const VLESS_COMMAND_TCP: u8 = 1;
 pub(crate) const VLESS_COMMAND_UDP: u8 = 2;
 pub(crate) const VLESS_COMMAND_MUX: u8 = 3;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ResponseState {
-    WaitingHeader,
-    WaitingPayload(usize),
+    Header([u8; 2]),
+    Addon(Box<[u8]>),
     Done,
 }
 
 pub struct VlessStream {
     inner: AnyStream,
     handshake_sent: bool,
-    uuid: uuid::Uuid,
+    uuid: Uuid,
     destination: SocksAddr,
     command: u8,
-    addon_bytes: Option<Vec<u8>>,
-    response_buf: Option<SlideBuffer>,
+    vision: bool,
     response_state: ResponseState,
+    response_read: usize,
     write_buf: BytesMut,
     first_write_len: Option<usize>,
-    pending_first_payload: BytesMut,
+    client_hello_remaining: usize,
 }
 
 impl ProxyStream for VlessStream {
@@ -67,51 +68,34 @@ impl VlessStream {
         }
     }
 
-    pub fn new(
-        stream: AnyStream,
-        uuid: &str,
-        destination: &SocksAddr,
-        command: u8,
-        flow: Option<&str>,
-    ) -> io::Result<Self> {
-        let uuid = uuid::Uuid::parse_str(uuid).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidInput, "invalid UUID format")
-        })?;
-
+    pub(super) fn new(
+        stream: AnyStream, uuid: Uuid, destination: &SocksAddr, command: u8, vision: bool,
+    ) -> Self {
         debug!("VLESS stream created for destination: {}", destination);
 
-        Ok(Self {
+        Self {
             inner: stream,
             handshake_sent: false,
             uuid,
             destination: destination.clone(),
             command,
-            addon_bytes: flow.map(build_addon_bytes),
-            response_buf: None,
-            response_state: ResponseState::WaitingHeader,
+            vision,
+            response_state: ResponseState::Header([0; 2]),
+            response_read: 0,
             write_buf: BytesMut::new(),
             first_write_len: None,
-            pending_first_payload: BytesMut::new(),
-        })
+            client_hello_remaining: 0,
+        }
     }
 
     fn build_handshake_header(&self, payload_len: usize) -> BytesMut {
         let destination_len = if self.command == VLESS_COMMAND_MUX {
             0
         } else {
-            match &self.destination {
-                SocksAddr::Ip(SocketAddr::V4(_)) => 7,
-                SocksAddr::Ip(SocketAddr::V6(_)) => 19,
-                SocksAddr::Domain(domain, _) => 4 + domain.len(),
-            }
+            self.destination.size()
         };
-        let estimated_len = 1
-            + 16
-            + 1
-            + self.addon_bytes.as_ref().map_or(0, |a| a.len())
-            + 1
-            + destination_len
-            + payload_len;
+        let addon = if self.vision { VISION_ADDON } else { &[] };
+        let estimated_len = 1 + 16 + 1 + addon.len() + 1 + destination_len + payload_len;
         let mut buf = BytesMut::with_capacity(estimated_len);
 
         // VLESS request header:
@@ -121,12 +105,8 @@ impl VlessStream {
         buf.put_u8(VLESS_VERSION);
         buf.put_slice(self.uuid.as_bytes());
 
-        if let Some(ref addon) = self.addon_bytes {
-            buf.put_u8(addon.len() as u8);
-            buf.extend_from_slice(addon);
-        } else {
-            buf.put_u8(0); // No addon
-        }
+        buf.put_u8(addon.len() as u8);
+        buf.put_slice(addon);
 
         buf.put_u8(self.command);
 
@@ -137,35 +117,26 @@ impl VlessStream {
     }
 
     fn prepare_first_write(&mut self, buf: &[u8]) -> bool {
-        if !self.pending_first_payload.is_empty() {
-            self.pending_first_payload.extend_from_slice(buf);
-        }
-        let payload = if self.pending_first_payload.is_empty() {
-            buf
-        } else {
-            &self.pending_first_payload
-        };
-        if payload.len() >= 5 && payload[..2] == [0x16, 0x03] {
-            let expected = 5 + u16::from_be_bytes([payload[3], payload[4]]) as usize;
-            if payload.len() < expected && expected <= MAX_BUFFERED_CLIENT_HELLO {
-                if self.pending_first_payload.is_empty() {
-                    self.pending_first_payload.extend_from_slice(buf);
+        if self.client_hello_remaining == 0 {
+            let mut payload_capacity = buf.len();
+            if buf.len() >= 5 && buf[..2] == [0x16, 0x03] {
+                let expected = 5 + u16::from_be_bytes([buf[3], buf[4]]) as usize;
+                if buf.len() < expected && expected <= MAX_BUFFERED_CLIENT_HELLO {
+                    self.client_hello_remaining = expected;
+                    payload_capacity = expected;
                 }
-                debug!(
-                    "VLESS buffering partial TLS ClientHello ({}/{} bytes) for destination: {}",
-                    self.pending_first_payload.len(), expected, self.destination,
-                );
-                return false;
             }
+            self.write_buf = self.build_handshake_header(payload_capacity);
         }
-
-        // Complete first writes go directly into the request buffer, without
-        // first copying the same payload into pending_first_payload.
-        let mut header = self.build_handshake_header(payload.len());
-        header.put_slice(payload);
-        self.write_buf = header;
-        self.pending_first_payload = BytesMut::new();
-        true
+        self.write_buf.put_slice(buf);
+        self.client_hello_remaining = self.client_hello_remaining.saturating_sub(buf.len());
+        if self.client_hello_remaining != 0 {
+            debug!(
+                "VLESS buffering partial TLS ClientHello ({} bytes remaining) for destination: {}",
+                self.client_hello_remaining, self.destination,
+            );
+        }
+        self.client_hello_remaining == 0
     }
 
     fn poll_send_pending_handshake(
@@ -177,11 +148,9 @@ impl VlessStream {
         }
 
         if self.write_buf.is_empty() {
-            let payload = std::mem::take(&mut self.pending_first_payload);
-            let mut header = self.build_handshake_header(payload.len());
-            header.put_slice(&payload);
-            self.write_buf = header;
+            self.write_buf = self.build_handshake_header(0);
         }
+        self.client_hello_remaining = 0;
 
         let Self {
             inner, write_buf, ..
@@ -200,19 +169,23 @@ impl VlessStream {
         *write_buf = BytesMut::new();
 
         self.handshake_sent = true;
-        self.addon_bytes = None;
         debug!("VLESS handshake sent");
         Poll::Ready(Ok(()))
     }
 }
 
-impl ReadExactSlideBase for VlessStream {
-    type I = AnyStream;
-
-    fn decompose(&mut self) -> (&mut Self::I, &mut SlideBuffer) {
-        let response = self.response_buf.get_or_insert_with(|| SlideBuffer::new(2));
-        (&mut self.inner, response)
+fn poll_response_bytes(
+    inner: &mut AnyStream, cx: &mut Context<'_>, bytes: &mut [u8], read: &mut usize,
+) -> Poll<io::Result<()>> {
+    while *read < bytes.len() {
+        let mut buf = ReadBuf::new(&mut bytes[*read..]);
+        ready!(Pin::new(&mut *inner).poll_read(cx, &mut buf))?;
+        if buf.filled().is_empty() {
+            return Poll::Ready(Err(io::Error::new(io::ErrorKind::UnexpectedEof, "unexpected eof")));
+        }
+        *read += buf.filled().len();
     }
+    Poll::Ready(Ok(()))
 }
 
 impl AsyncRead for VlessStream {
@@ -226,54 +199,33 @@ impl AsyncRead for VlessStream {
             return Poll::Ready(Ok(()));
         }
 
-        // Must receive response before reading
-        if this.response_state != ResponseState::Done {
-            loop {
-                match this.response_state {
-                    ResponseState::WaitingHeader => {
-                        futures::ready!(this.poll_read_exact(cx, 2))?;
-                        let response = this.response_buf.as_mut().expect("response header buffered");
-                        let version = response[0];
-                        if version != VLESS_VERSION {
-                            error!("Invalid VLESS response version: {}", version);
-                            return Poll::Ready(Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                format!(
-                                    "invalid VLESS response version: {}",
-                                    version
-                                ),
-                            )));
-                        }
-                        let additional_info_len = response[1] as usize;
-                        response.consume(2);
-                        if additional_info_len > 0 {
-                            this.response_state =
-                                ResponseState::WaitingPayload(additional_info_len);
-                        } else {
-                            this.response_state = ResponseState::Done;
-                            this.response_buf = None;
-                            debug!("VLESS handshake completed successfully");
-                            break;
-                        }
-                    }
-                    ResponseState::WaitingPayload(len) => {
-                        futures::ready!(this.poll_read_exact(cx, len))?;
-                        let response = this.response_buf.as_ref().expect("response addon buffered");
-                        debug!(
-                            "VLESS additional info received: {} bytes: {:02x?}",
-                            len,
-                            &response[..len.min(32)],
-                        );
-                        this.response_buf = None;
-                        this.response_state = ResponseState::Done;
-                        debug!("VLESS handshake completed successfully");
-                        break;
-                    }
-                    ResponseState::Done => {
-                        break;
-                    }
-                }
+        if let ResponseState::Header(header) = &mut this.response_state {
+            ready!(poll_response_bytes(&mut this.inner, cx, header, &mut this.response_read))?;
+            let [version, addon_len] = *header;
+            if version != VLESS_VERSION {
+                error!("Invalid VLESS response version: {}", version);
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid VLESS response version: {}", version),
+                )));
             }
+            this.response_read = 0;
+            this.response_state = if addon_len == 0 {
+                debug!("VLESS handshake completed successfully");
+                ResponseState::Done
+            } else {
+                ResponseState::Addon(vec![0; usize::from(addon_len)].into_boxed_slice())
+            };
+        }
+        if let ResponseState::Addon(addon) = &mut this.response_state {
+            ready!(poll_response_bytes(&mut this.inner, cx, addon, &mut this.response_read))?;
+            debug!(
+                "VLESS additional info received: {} bytes: {:02x?}",
+                addon.len(),
+                &addon[..addon.len().min(32)],
+            );
+            this.response_state = ResponseState::Done;
+            debug!("VLESS handshake completed successfully");
         }
 
         Pin::new(&mut this.inner).poll_read(cx, buf)
@@ -299,7 +251,7 @@ impl AsyncWrite for VlessStream {
 
         // An explicit handshake or flush may have started sending a request
         // without consuming any bytes from this write.
-        if !this.write_buf.is_empty() {
+        if !this.write_buf.is_empty() && this.client_hello_remaining == 0 {
             futures::ready!(this.poll_send_pending_handshake(cx))?;
         }
 
@@ -334,7 +286,7 @@ impl AsyncWrite for VlessStream {
         let this = self.get_mut();
         // Flush accepted payload, but keep an idle request available for
         // coalescing with the first write (e.g. an HTTP probe).
-        if !this.write_buf.is_empty() || !this.pending_first_payload.is_empty() {
+        if !this.write_buf.is_empty() {
             return this.poll_handshake(cx);
         }
         Pin::new(&mut this.inner).poll_flush(cx)
@@ -350,16 +302,6 @@ impl AsyncWrite for VlessStream {
     }
 }
 
-/// Encode the flow field as a Protobuf field-1 length-delimited value.
-/// Format: [0x0A][varint len][bytes]
-pub(crate) fn build_addon_bytes(flow: &str) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(2 + flow.len());
-    buf.push(0x0A); // field 1, wire type 2 (length-delimited)
-    buf.push(flow.len() as u8); // single-byte varint (flow strings are short)
-    buf.extend_from_slice(flow.as_bytes());
-    buf
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -369,6 +311,8 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
     };
     use tokio::io::{AsyncRead, AsyncWrite, BufStream, DuplexStream, ReadBuf};
+
+    const TEST_UUID: Uuid = Uuid::from_u128(0x5415d8e0_df92_3655_afa4_b79de66413f5);
 
     struct BufferedTransport(BufStream<DuplexStream>);
 
@@ -414,26 +358,27 @@ mod tests {
         let (client_io, mut server) = duplex(1024);
         let mut client = VlessStream::new(
             AnyStream::new(client_io),
-            "5415d8e0-df92-3655-afa4-b79de66413f5",
-            &tcp_dest(), VLESS_COMMAND_TCP, Some("xtls-rprx-vision"),
-        ).unwrap();
+            TEST_UUID,
+            &tcp_dest(), VLESS_COMMAND_TCP, true,
+        );
         let mut hello = vec![0x16, 0x03, 0x01, 0x00, 0x20];
         hello.resize(37, 0x42);
         client.write_all(&hello[..10]).await.unwrap();
-        client.write_all(&hello[10..]).await.unwrap();
+        client.write_all(&hello[10..19]).await.unwrap();
+        assert_eq!(&client.write_buf[44..], &hello[..19]);
+        client.write_all(&hello[19..]).await.unwrap();
         let mut request = [0; 81]; // Header (44) + complete TLS record (37).
         server.read_exact(&mut request).await.unwrap();
         assert_eq!(&request[44..], hello);
         assert_eq!(client.write_buf.capacity(), 0);
-        assert_eq!(client.pending_first_payload.capacity(), 0);
-        assert!(client.addon_bytes.is_none());
+        assert_eq!(client.client_hello_remaining, 0);
 
         server.write_all(&[0, 3, 1, 2, 3]).await.unwrap();
         server.write_all(b"reply").await.unwrap();
         let mut reply = [0; 5];
         client.read_exact(&mut reply).await.unwrap();
         assert_eq!(&reply, b"reply");
-        assert!(client.response_buf.is_none());
+        assert!(matches!(client.response_state, ResponseState::Done));
     }
 
     // A mock stream that limits the first write to 10 bytes and then returns Pending,
@@ -492,37 +437,17 @@ mod tests {
         }
     }
 
-    // --- build_addon_bytes ---
-
-    #[test]
-    fn test_build_addon_bytes_empty_flow() {
-        let addon = build_addon_bytes("");
-        // tag(1) + len(0) = 2 bytes, no payload
-        assert_eq!(addon, vec![0x0A, 0x00]);
-    }
-
-    #[test]
-    fn test_build_addon_bytes_vision_flow() {
-        let flow = "xtls-rprx-vision";
-        let addon = build_addon_bytes(flow);
-        assert_eq!(addon.len(), 2 + flow.len()); // 18 bytes
-        assert_eq!(addon[0], 0x0A); // field-1, wire-type-2 tag
-        assert_eq!(addon[1], flow.len() as u8); // 0x10 = 16
-        assert_eq!(&addon[2..], flow.as_bytes());
-    }
-
     // --- build_handshake_header ---
 
     #[test]
     fn test_handshake_header_no_flow() {
         let s = VlessStream::new(
             dummy_stream(),
-            "5415d8e0-df92-3655-afa4-b79de66413f5",
+            TEST_UUID,
             &tcp_dest(),
             VLESS_COMMAND_TCP,
-            None,
-        )
-        .unwrap();
+            false,
+        );
         let hdr = s.build_handshake_header(0);
         // byte 17 (0-indexed) is the addon-length byte
         assert_eq!(hdr[17], 0); // no addon
@@ -533,12 +458,11 @@ mod tests {
         let flow = "xtls-rprx-vision";
         let s = VlessStream::new(
             dummy_stream(),
-            "5415d8e0-df92-3655-afa4-b79de66413f5",
+            TEST_UUID,
             &tcp_dest(),
             VLESS_COMMAND_TCP,
-            Some(flow),
-        )
-        .unwrap();
+            true,
+        );
         let hdr = s.build_handshake_header(0);
         let addon_len = hdr[17] as usize;
         assert_eq!(addon_len, 2 + flow.len()); // 18
@@ -548,20 +472,6 @@ mod tests {
         assert_eq!(&addon[2..], flow.as_bytes());
     }
 
-    // --- new() ---
-
-    #[test]
-    fn test_new_invalid_uuid() {
-        let result = VlessStream::new(
-            dummy_stream(),
-            "not-a-uuid",
-            &tcp_dest(),
-            VLESS_COMMAND_TCP,
-            None,
-        );
-        assert!(result.is_err());
-    }
-
     #[tokio::test]
     async fn test_handshake_flow_success() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -569,12 +479,11 @@ mod tests {
         let (client_raw, mut server_raw) = tokio::io::duplex(1024);
         let mut client = VlessStream::new(
             AnyStream::new(client_raw),
-            "5415d8e0-df92-3655-afa4-b79de66413f5",
+            TEST_UUID,
             &tcp_dest(),
             VLESS_COMMAND_TCP,
-            None,
-        )
-        .unwrap();
+            false,
+        );
 
         // 1. Client writes first data
         let test_data = b"hello world";
@@ -622,12 +531,11 @@ mod tests {
         let (client_raw, mut server_raw) = tokio::io::duplex(1024);
         let mut client = VlessStream::new(
             AnyStream::dynamic(BufferedTransport(BufStream::new(client_raw))),
-            "5415d8e0-df92-3655-afa4-b79de66413f5",
+            TEST_UUID,
             &tcp_dest(),
             VLESS_COMMAND_TCP,
-            None,
-        )
-        .unwrap();
+            false,
+        );
 
         let banner = b"SSH-2.0-OpenSSH_9";
 
@@ -671,12 +579,11 @@ mod tests {
 
         let mut client = VlessStream::new(
             AnyStream::dynamic(mock),
-            "5415d8e0-df92-3655-afa4-b79de66413f5",
+            TEST_UUID,
             &tcp_dest(),
             VLESS_COMMAND_TCP,
-            None,
-        )
-        .unwrap();
+            false,
+        );
 
         let first_payload = b"FIRST_PAYLOAD_TEST_DATA";
 
@@ -727,9 +634,9 @@ mod tests {
                     resp_offset: 0,
                 };
                 let mut client = VlessStream::new(
-                    AnyStream::dynamic(transport), "5415d8e0-df92-3655-afa4-b79de66413f5",
-                    &tcp_dest(), VLESS_COMMAND_TCP, None,
-                ).unwrap();
+                    AnyStream::dynamic(transport), TEST_UUID,
+                    &tcp_dest(), VLESS_COMMAND_TCP, false,
+                );
                 let header = client.build_handshake_header(0);
                 let waker = futures::task::noop_waker();
                 let mut cx = Context::from_waker(&waker);
@@ -762,9 +669,9 @@ mod tests {
 
         let (raw, mut peer) = tokio::io::duplex(1024);
         let mut client = VlessStream::new(
-            AnyStream::new(raw), "5415d8e0-df92-3655-afa4-b79de66413f5",
-            &tcp_dest(), VLESS_COMMAND_TCP, None,
-        ).unwrap();
+            AnyStream::new(raw), TEST_UUID,
+            &tcp_dest(), VLESS_COMMAND_TCP, false,
+        );
         let waker = futures::task::noop_waker();
         let mut cx = Context::from_waker(&waker);
         let mut byte = [0; 1];
@@ -785,12 +692,11 @@ mod tests {
         let (client_raw, mut server_raw) = tokio::io::duplex(1024);
         let mut client = VlessStream::new(
             AnyStream::new(client_raw),
-            "5415d8e0-df92-3655-afa4-b79de66413f5",
+            TEST_UUID,
             &tcp_dest(),
             VLESS_COMMAND_TCP,
-            None,
-        )
-        .unwrap();
+            false,
+        );
 
         // Partial TLS record: indicates 32 bytes of record data (total 37 bytes), but we only write 10 bytes
         let mut partial_tls = vec![0x16, 0x03, 0x01, 0x00, 0x20];
@@ -826,12 +732,11 @@ mod tests {
 
         let mut client = VlessStream::new(
             AnyStream::dynamic(mock),
-            "5415d8e0-df92-3655-afa4-b79de66413f5",
+            TEST_UUID,
             &tcp_dest(),
             VLESS_COMMAND_TCP,
-            None,
-        )
-        .unwrap();
+            false,
+        );
 
         let waker = futures::task::noop_waker();
         let mut cx = Context::from_waker(&waker);

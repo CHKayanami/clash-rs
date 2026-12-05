@@ -14,26 +14,39 @@ use tracing::debug;
 
 use crate::proxy::{AnyStream, ProxyStream};
 
-/// Options passed to `VisionStream` when XTLS-splice mode is active.
-pub struct VisionOptions {
-    pub read_flag: Arc<AtomicBool>,
-    pub write_flag: Arc<AtomicBool>,
+/// Shares independent Direct signals between Vision and its transport.
+#[derive(Clone, Default)]
+pub struct VisionOptions(Arc<VisionFlags>);
+
+#[derive(Default)]
+struct VisionFlags {
+    read: AtomicBool,
+    write: AtomicBool,
 }
 
-/// Splicable TLS stream wrapping BoringSSL's SslStream.
-///
-/// Switches from TLS-decrypted IO to raw underlying IO when signalled via
-/// shared `Arc<AtomicBool>` flags. This allows XTLS-Vision to bypass outer TLS
-/// once CMD_PADDING_DIRECT is negotiated.
+impl VisionOptions {
+    pub(crate) fn read_direct(&self) -> bool {
+        self.0.read.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn write_direct(&self) -> bool {
+        self.0.write.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn enable_read_direct(&self) {
+        self.0.read.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn enable_write_direct(&self) {
+        self.0.write.store(true, Ordering::Release);
+    }
+}
+
+/// Switches from TLS-decrypted I/O to raw I/O when Vision sends a Direct signal.
 pub struct SplicableTlsStream {
     inner: TransportState,
-
-    // Shared with VisionStream: set when CMD_DIRECT is received from server.
-    read_flag: Arc<AtomicBool>,
+    vision: VisionOptions,
     read_spliced: bool,
-
-    // Shared with VisionStream: set when CMD_DIRECT is sent to server.
-    write_flag: Arc<AtomicBool>,
     write_spliced: bool,
 }
 
@@ -81,14 +94,12 @@ impl AsyncWrite for DetachedStream {
 impl SplicableTlsStream {
     pub fn new(
         tls: tokio_boring::SslStream<AnyStream>,
-        read_flag: Arc<AtomicBool>,
-        write_flag: Arc<AtomicBool>,
+        vision: VisionOptions,
     ) -> Self {
         Self {
             inner: TransportState::Tls(tls),
-            read_flag,
+            vision,
             read_spliced: false,
-            write_flag,
             write_spliced: false,
         }
     }
@@ -131,7 +142,7 @@ impl SplicableTlsStream {
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<()>> {
-        if self.write_spliced || !self.write_flag.load(Ordering::Acquire) {
+        if self.write_spliced || !self.vision.write_direct() {
             return Poll::Ready(Ok(()));
         }
         // The final Vision frame must reach the transport before raw writes
@@ -154,7 +165,7 @@ impl AsyncRead for SplicableTlsStream {
             return Poll::Ready(Ok(()));
         }
         let this = self.get_mut();
-        if !this.read_spliced && this.read_flag.load(Ordering::Acquire) {
+        if !this.read_spliced && this.vision.read_direct() {
             // SSL_read may have only returned part of the last decrypted
             // record. Drain that plaintext before bypassing the TLS layer.
             if this.tls_mut().ssl().pending() > 0 {
@@ -232,10 +243,9 @@ mod tests {
             connector.connect("localhost", AnyStream::new(client_io)),
             accept(&acceptor, server_io),
         );
-        let read_flag = Arc::new(AtomicBool::new(false));
-        let write_flag = Arc::new(AtomicBool::new(false));
-        let client = SplicableTlsStream::new(client.unwrap(), read_flag.clone(), write_flag.clone());
-        (client, server.unwrap(), VisionOptions { read_flag, write_flag })
+        let flags = VisionOptions::default();
+        let client = SplicableTlsStream::new(client.unwrap(), flags.clone());
+        (client, server.unwrap(), flags)
     }
 
     #[tokio::test]
@@ -250,7 +260,7 @@ mod tests {
         client.read_exact(&mut head).await.unwrap();
         assert_eq!(&head, b"head");
         assert_eq!(client.tls_mut().ssl().pending(), 4);
-        flags.read_flag.store(true, Ordering::Release);
+        flags.enable_read_direct();
         let mut rest = Vec::new();
         client.read_to_end(&mut rest).await.unwrap();
         assert_eq!(rest, b"tailraw");
@@ -260,7 +270,7 @@ mod tests {
     async fn shutdown_after_direct_does_not_send_tls_alert() {
         let (mut client, mut server, flags) = tls_pair().await;
         client.write_all(b"last-frame").await.unwrap();
-        flags.write_flag.store(true, Ordering::Release);
+        flags.enable_write_direct();
         client.shutdown().await.unwrap();
 
         let mut last_frame = [0; 10];
@@ -282,12 +292,12 @@ mod tests {
             assert_eq!(&data, b"head");
 
             if write_first {
-                flags.write_flag.store(true, Ordering::Release);
+                flags.enable_write_direct();
                 client.write_all(b"craw").await.unwrap();
                 server.get_mut().read_exact(&mut data).await.unwrap();
                 assert_eq!(&data, b"craw");
             }
-            flags.read_flag.store(true, Ordering::Release);
+            flags.enable_read_direct();
             client.read_exact(&mut data).await.unwrap();
             assert_eq!(&data, b"tail");
             assert!(matches!(client.inner, TransportState::Tls(_)));
@@ -301,7 +311,7 @@ mod tests {
                 client.write_all(b"tls!").await.unwrap();
                 server.read_exact(&mut data).await.unwrap();
                 assert_eq!(&data, b"tls!");
-                flags.write_flag.store(true, Ordering::Release);
+                flags.enable_write_direct();
                 client.write_all(b"craw").await.unwrap();
                 server.get_mut().read_exact(&mut data).await.unwrap();
                 assert_eq!(&data, b"craw");

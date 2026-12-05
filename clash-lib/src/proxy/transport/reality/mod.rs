@@ -7,10 +7,7 @@ mod handshake;
 
 use std::{
     io,
-    sync::{
-        Arc,
-        atomic::AtomicBool,
-    },
+    sync::Arc,
 };
 
 
@@ -96,17 +93,8 @@ impl Transport for Client {
         stream: AnyStream,
     ) -> io::Result<(AnyStream, Option<VisionOptions>)> {
         let tls = reality_connect(stream, &self.0.config, self.0.chrome).await?;
-        let read_flag = Arc::new(AtomicBool::new(false));
-        let write_flag = Arc::new(AtomicBool::new(false));
-        let splicable = SplicableTlsStream::new(
-            tls,
-            Arc::clone(&read_flag),
-            Arc::clone(&write_flag),
-        );
-        let opts = VisionOptions {
-            read_flag,
-            write_flag,
-        };
-        Ok((AnyStream::new(splicable), Some(opts)))
+        let flags = VisionOptions::default();
+        let splicable = SplicableTlsStream::new(tls, flags.clone());
+        Ok((AnyStream::new(splicable), Some(flags)))
     }
 }

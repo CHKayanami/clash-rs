@@ -1,5 +1,5 @@
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use std::io::{self, Error, ErrorKind};
+use std::{io::{self, Cursor, Error, ErrorKind}, str::from_utf8};
 
 use crate::session::SocksAddr;
 
@@ -49,13 +49,21 @@ pub struct IncomingFrame {
 pub struct XudpFrame;
 
 impl XudpFrame {
+    #[cfg(test)]
     pub fn encode_data_frame(
         session_id: u16,
         is_first: bool,
         dst_addr: Option<&SocksAddr>,
         payload: &[u8],
     ) -> io::Result<Bytes> {
-        let payload_len = u16::try_from(payload.len()).map_err(|_| {
+        let payload_len = Self::payload_len(payload)?;
+        let mut buf = BytesMut::with_capacity(Self::data_len(is_first, dst_addr, payload_len));
+        Self::write_data(&mut buf, session_id, is_first, dst_addr, payload_len, payload);
+        Ok(buf.freeze())
+    }
+
+    pub(super) fn payload_len(payload: &[u8]) -> io::Result<u16> {
+        u16::try_from(payload.len()).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
@@ -64,13 +72,23 @@ impl XudpFrame {
                     MAX_XUDP_PAYLOAD_LEN
                 ),
             )
-        })?;
+        })
+    }
 
-        let mut buf = BytesMut::with_capacity(128 + payload.len());
-        let frame_len_pos = buf.len();
-        buf.put_u16(0); // placeholder for metadata length
+    fn metadata_len(is_first: bool, dst_addr: Option<&SocksAddr>) -> usize {
+        4 + usize::from(is_first || dst_addr.is_some()) + dst_addr.map_or(0, SocksAddr::size)
+    }
 
-        let header_start = buf.len();
+    pub(super) fn data_len(is_first: bool, dst_addr: Option<&SocksAddr>, payload_len: u16) -> usize {
+        2 + Self::metadata_len(is_first, dst_addr) + 2 + usize::from(payload_len)
+    }
+
+    pub(super) fn write_data(
+        buf: &mut BytesMut, session_id: u16, is_first: bool, dst_addr: Option<&SocksAddr>,
+        payload_len: u16, payload: &[u8],
+    ) {
+        let has_network = is_first || dst_addr.is_some();
+        buf.put_u16(Self::metadata_len(is_first, dst_addr) as u16);
         buf.put_u16(session_id);
         buf.put_u8(if is_first {
             SessionStatus::New as u8
@@ -79,35 +97,27 @@ impl XudpFrame {
         });
         buf.put_u8(FrameOption::DATA);
 
-        if is_first || dst_addr.is_some() {
+        if has_network {
             buf.put_u8(2); // NetworkUDP = 2
             if let Some(addr) = dst_addr {
-                addr.write_to_buf_vmess(&mut buf);
+                addr.write_to_buf_vmess(buf);
             }
         }
 
-        let metadata_len = buf.len() - header_start;
-        buf[frame_len_pos..frame_len_pos + 2]
-            .copy_from_slice(&(metadata_len as u16).to_be_bytes());
-
         buf.put_u16(payload_len);
         buf.put_slice(payload);
-
-        Ok(buf.freeze())
     }
 
-    pub fn encode_end_frame(session_id: u16) -> Bytes {
-        let mut buf = BytesMut::with_capacity(8);
+    pub(super) fn write_end(buf: &mut BytesMut, session_id: u16) {
         buf.put_u16(4); // metadata length = 4
         buf.put_u16(session_id);
         buf.put_u8(SessionStatus::End as u8);
         buf.put_u8(0); // option = 0 (no data)
-        buf.freeze()
     }
 }
 
 pub fn read_addr_port_vmess_sync(
-    buf: &mut std::io::Cursor<&[u8]>,
+    buf: &mut Cursor<&[u8]>,
 ) -> io::Result<SocksAddr> {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
@@ -159,13 +169,13 @@ pub fn read_addr_port_vmess_sync(
                     "too short for domain name",
                 ));
             }
-            let mut name_buf = [0u8; 255];
-            buf.copy_to_slice(&mut name_buf[..len]);
-            let domain = std::str::from_utf8(&name_buf[..len])
+            let start = buf.position() as usize;
+            let name = &buf.get_ref()[start..start + len];
+            buf.advance(len);
+            let domain = from_utf8(name)
                 .map_err(|_| {
                     io::Error::new(io::ErrorKind::InvalidData, "invalid domain")
-                })?
-                .to_string();
+                })?;
             Ok(SocksAddr::Domain(domain.into(), port))
         }
         _ => Err(io::Error::new(
@@ -183,7 +193,7 @@ pub fn parse_peer_addr_vmess(metadata: &[u8]) -> io::Result<SocksAddr> {
         ));
     }
     // metadata[0..2] is session_id, [2] is status, [3] is option, [4] is network (2 for UDP)
-    let mut cursor = std::io::Cursor::new(&metadata[5..]);
+    let mut cursor = Cursor::new(&metadata[5..]);
     read_addr_port_vmess_sync(&mut cursor)
 }
 
@@ -265,6 +275,19 @@ pub fn decode_xudp_frame_from_buf(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_domain_address_decoding() {
+        let mut address: &[u8] = b"\x00\x35\x02\x03dns";
+        assert_eq!(read_addr_port_vmess_sync(&mut Cursor::new(address)).unwrap(),
+            SocksAddr::Domain("dns".into(), 53));
+        address = &address[..address.len() - 1];
+        assert_eq!(read_addr_port_vmess_sync(&mut Cursor::new(address)).unwrap_err().kind(),
+            ErrorKind::UnexpectedEof);
+        let invalid: &[u8] = b"\x00\x35\x02\x01\xff";
+        assert_eq!(read_addr_port_vmess_sync(&mut Cursor::new(invalid)).unwrap_err().kind(),
+            ErrorKind::InvalidData);
+    }
 
     #[test]
     fn test_encode_oversized_payload_rejected() {

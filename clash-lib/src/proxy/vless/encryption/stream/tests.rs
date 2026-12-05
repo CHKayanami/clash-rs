@@ -5,7 +5,7 @@ use super::super::*;
 use crate::proxy::{AnyStream, transport::VisionOptions};
 
 use super::super::client::TicketUse;
-use std::{io, pin::Pin, sync::Arc, task::{Context, Poll}, time::Duration};
+use std::{io, pin::Pin, task::{Context, Poll}, time::Duration};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use boring::mlkem::{Algorithm as MlKemAlgorithm, MlKemPublicKey};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -13,8 +13,6 @@ use super::super::crypto::{AesCtr, StreamAead, aes_gcm_hardware_available,
     encode_length, x25519, x25519_keypair};
 use super::super::crypto::derive_key;
 use super::super::options::{PaddingSpec, XorMode};
-
-use std::sync::atomic::Ordering;
 
 struct DirectReader<'a>(&'a mut EncryptionStream);
 
@@ -508,7 +506,6 @@ async fn authenticated_frames_reject_tampering() {
 
 #[tokio::test]
 async fn vision_direct_keeps_buffered_plaintext_before_raw_transport() {
-    use std::sync::atomic::AtomicBool;
     use crate::proxy::vless::{VisionStream, VlessStream};
     use crate::proxy::vless::stream::VLESS_COMMAND_TCP;
     use crate::session::SocksAddr;
@@ -516,25 +513,19 @@ async fn vision_direct_keeps_buffered_plaintext_before_raw_transport() {
 
     let (client_io, mut server_io) = tokio::io::duplex(8192);
     let mut encrypted = ready_stream(client_io, None);
-    let read_flag = Arc::new(AtomicBool::new(false));
-    let write_flag = Arc::new(AtomicBool::new(false));
-    encrypted.set_vision(VisionOptions {
-        read_flag: read_flag.clone(), write_flag: write_flag.clone(),
-    });
-    let uuid = "5415d8e0-df92-3655-afa4-b79de66413f5";
+    let flags = VisionOptions::default();
+    encrypted.set_vision(flags.clone());
+    let uuid = Uuid::from_u128(0x5415d8e0_df92_3655_afa4_b79de66413f5);
     let destination: SocksAddr = "1.2.3.4:443".parse().unwrap();
     let vless = VlessStream::new(
-        AnyStream::new(encrypted), uuid, &destination,
-        VLESS_COMMAND_TCP, Some("xtls-rprx-vision"),
-    ).unwrap();
-    let mut vision = VisionStream::new(vless, uuid, Some(VisionOptions {
-        read_flag: read_flag.clone(), write_flag,
-    })).unwrap();
+        AnyStream::new(encrypted), uuid, &destination, VLESS_COMMAND_TCP, true,
+    );
+    let mut vision = VisionStream::new(vless, uuid, Some(flags.clone()));
 
     // One authenticated Encryption frame carries the response, Vision Direct
     // command and more plaintext than the consumer's first read can hold.
     let mut plaintext = vec![0, 0];
-    plaintext.extend_from_slice(Uuid::parse_str(uuid).unwrap().as_bytes());
+    plaintext.extend_from_slice(uuid.as_bytes());
     plaintext.extend_from_slice(&[2, 0, 4, 0, 0]);
     plaintext.extend_from_slice(b"lastbuffered");
     let mut header = [23, 3, 3, 0, 0];
@@ -551,7 +542,7 @@ async fn vision_direct_keeps_buffered_plaintext_before_raw_transport() {
         if vision.read(&mut byte).await.unwrap() == 0 { break; }
         received.push(byte[0]);
     }
-    assert!(read_flag.load(Ordering::Acquire));
+    assert!(flags.read_direct());
     assert_eq!(&received, b"lastbufferedraw-tail");
 }
 

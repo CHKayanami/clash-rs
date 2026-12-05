@@ -5,7 +5,6 @@ use tokio::io::{AsyncRead, ReadBuf};
 use super::{EncryptionStream, ReadPhase};
 use super::super::{FRAME_HEADER_LEN, MAX_FRAME_CIPHERTEXT, MAX_NONCE, TAG_LEN};
 use super::super::crypto::{AesCtr, StreamAead};
-use std::sync::atomic::Ordering;
 
 impl EncryptionStream {
     pub(super) fn poll_read_inner(
@@ -13,7 +12,7 @@ impl EncryptionStream {
         cx: &mut Context<'_>,
         output: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if self.vision.as_ref().is_some_and(|opts| opts.read_flag.load(Ordering::Acquire)) {
+        if self.vision.as_ref().is_some_and(|opts| opts.read_direct()) {
             return self.poll_direct_read(cx, output);
         }
         if output.remaining() == 0 || self.copy_plaintext(output) {

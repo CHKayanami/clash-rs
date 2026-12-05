@@ -1,35 +1,32 @@
-use crate::proxy::datagram::batch::{MAX_BATCH_PACKETS, MAX_BATCH_BYTES};
 mod batch;
-use bytes::{Bytes, BytesMut};
+mod carrier_io;
+use carrier_io::OutgoingFrame;
 use futures::{Sink, Stream, ready};
 use parking_lot::{Mutex, RwLock};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, hash_map::Entry},
     future::Future,
     io,
     pin::Pin,
     sync::{
         Arc, Weak,
-        atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf},
     runtime::Handle,
     sync::{
         Notify,
-        mpsc::{self, error::{TryRecvError, TrySendError}},
+        mpsc::{self, error::TrySendError},
         oneshot,
     },
-    time::{Duration, Instant, interval, timeout, timeout_at},
+    time::{Duration, Instant, interval, timeout},
 };
-use tokio_util::sync::{CancellationToken, PollSender};
-use tracing::{debug, trace};
+use tokio_util::sync::PollSender;
+use tracing::debug;
 
-use super::frame::{
-    SessionStatus, XudpFrame, decode_xudp_frame_from_buf,
-};
+use super::frame::XudpFrame;
 use crate::{
     proxy::{AnyStream, datagram::UdpPacket},
     session::SocksAddr,
@@ -50,6 +47,28 @@ struct ChildSession {
     peer: SocksAddr,
 }
 
+struct SessionTable {
+    children: HashMap<u16, ChildSession>,
+    next_id: u16,
+}
+
+impl SessionTable {
+    fn insert(&mut self, session: ChildSession) -> io::Result<u16> {
+        for _ in 0..u16::MAX {
+            let id = self.next_id;
+            self.next_id = if id == u16::MAX { 1 } else { id + 1 };
+            if let Entry::Vacant(entry) = self.children.entry(id) {
+                entry.insert(session);
+                return Ok(id);
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::OutOfMemory,
+            "no free XUDP session id on carrier",
+        ))
+    }
+}
+
 struct XudpStreamLease {
     carrier: Arc<XudpCarrier>,
 }
@@ -62,12 +81,11 @@ impl Drop for XudpStreamLease {
 
 pub struct XudpCarrier {
     carrier_id: u64,
-    sessions: Arc<RwLock<HashMap<u16, ChildSession>>>,
-    writer_tx: mpsc::Sender<Bytes>,
+    sessions: Arc<RwLock<SessionTable>>,
+    writer_tx: mpsc::Sender<OutgoingFrame>,
     active_streams: Arc<AtomicUsize>,
     clock_origin: Instant,
     idle_since_ms: Arc<AtomicU64>,
-    next_session_id: AtomicU16,
     max_streams: usize,
     keep_idle: Arc<AtomicBool>,
     pool: Weak<XudpPoolInner>,
@@ -100,10 +118,9 @@ impl XudpCarrier {
         pool: Weak<XudpPoolInner>,
         idle_timeout_ms: u64,
     ) -> Arc<Self> {
-        let (read_half, write_half) = tokio::io::split(stream);
         let (writer_tx, writer_rx) = mpsc::channel(WRITER_QUEUE_CAPACITY);
 
-        let sessions = Arc::new(RwLock::new(HashMap::new()));
+        let sessions = Arc::new(RwLock::new(SessionTable { children: HashMap::new(), next_id: 1 }));
         let active_streams = Arc::new(AtomicUsize::new(0));
         let clock_origin = Instant::now();
         let idle_since_ms = Arc::new(AtomicU64::new(0));
@@ -119,7 +136,6 @@ impl XudpCarrier {
             active_streams: active_streams.clone(),
             clock_origin,
             idle_since_ms: idle_since_ms.clone(),
-            next_session_id: AtomicU16::new(1),
             max_streams,
             keep_idle,
             pool: pool.clone(),
@@ -131,52 +147,16 @@ impl XudpCarrier {
             before_remove_hook: Mutex::new(None),
         });
 
-        // Spawn coalescing writer task
-        let cancel = CancellationToken::new();
-        let cancel_w = cancel.clone();
-        let sessions_w = sessions.clone();
-        let active_w = active_streams.clone();
-        let pool_w = pool.clone();
         tokio::spawn(async move {
-            tokio::select! {
-                _ = cancel_w.cancelled() => {}
-                result = Self::writer_loop(
-                    write_half,
-                    writer_rx,
-                    drain_rx,
-                    drain_timeout_ms,
-                ) => {
-                    if let Err(e) = result {
-                        debug!("XUDP carrier [{}] writer error: {}", carrier_id, e);
-                    }
-                }
+            let result = carrier_io::run(stream, carrier_id, &sessions, writer_rx, drain_rx, || {
+                Duration::from_millis(drain_timeout_ms.load(Ordering::Relaxed))
+            }).await;
+            active_streams.fetch_or(XUDP_CLOSING_BIT, Ordering::SeqCst);
+            sessions.write().children.clear();
+            if let Err(error) = result {
+                debug!("XUDP carrier [{}] I/O ended: {}", carrier_id, error);
             }
-            active_w.fetch_or(XUDP_CLOSING_BIT, Ordering::SeqCst);
-            sessions_w.write().clear();
-            cancel_w.cancel();
-            if let Some(pool) = pool_w.upgrade() {
-                pool.remove_carrier(carrier_id);
-            }
-        });
-
-        // Spawn zero-allocation reader task
-        let sessions_r = sessions.clone();
-        let active_r = active_streams;
-        let pool_r = pool;
-        tokio::spawn(async move {
-            tokio::select! {
-                _ = cancel.cancelled() => {}
-                result = Self::reader_loop(carrier_id, read_half, sessions_r.clone()) => {
-                    if let Err(e) = result {
-                        debug!("XUDP carrier [{}] reader error/EOF: {}", carrier_id, e);
-                    }
-                }
-            }
-            active_r.fetch_or(XUDP_CLOSING_BIT, Ordering::SeqCst);
-            // Drop all senders to notify active child datagrams of stream closure
-            sessions_r.write().clear();
-            cancel.cancel();
-            if let Some(pool) = pool_r.upgrade() {
+            if let Some(pool) = pool.upgrade() {
                 pool.remove_carrier(carrier_id);
             }
         });
@@ -204,153 +184,6 @@ impl XudpCarrier {
         let hook = self.before_remove_hook.lock().take();
         if let Some(hook) = hook {
             hook();
-        }
-    }
-
-    async fn write_batch(
-        writer: &mut WriteHalf<AnyStream>,
-        data: &[u8],
-    ) -> io::Result<()> {
-        writer.write_all(data).await?;
-        writer.flush().await
-    }
-
-    async fn writer_loop(
-        mut writer: WriteHalf<AnyStream>,
-        mut rx: mpsc::Receiver<Bytes>,
-        mut drain_rx: oneshot::Receiver<()>,
-        drain_timeout_ms: Arc<AtomicU64>,
-    ) -> io::Result<()> {
-        let mut buffer = BytesMut::new();
-        let mut deferred = None;
-        let mut drain_deadline: Option<Instant> = None;
-        let current_drain_timeout =
-            || Duration::from_millis(drain_timeout_ms.load(Ordering::Relaxed));
-
-        loop {
-            let frame = match deferred.take() {
-                Some(frame) => Some(frame),
-                None => match drain_deadline {
-                    Some(_) => match rx.try_recv() {
-                        Ok(frame) => Some(frame),
-                        Err(TryRecvError::Empty | TryRecvError::Disconnected) => None,
-                    },
-                    None => {
-                        tokio::select! {
-                            biased;
-                            _ = &mut drain_rx => {
-                                drain_deadline = Some(Instant::now() + current_drain_timeout());
-                                continue;
-                            }
-                            frame = rx.recv() => match frame {
-                                Some(frame) => Some(frame),
-                                None => {
-                                    drain_deadline = Some(Instant::now() + current_drain_timeout());
-                                    None
-                                }
-                            },
-                        }
-                    }
-                },
-            };
-
-            let Some(frame) = frame else {
-                let deadline =
-                    drain_deadline.unwrap_or_else(|| Instant::now() + current_drain_timeout());
-                let _ = timeout_at(deadline, writer.shutdown()).await;
-                break;
-            };
-
-            buffer.clear();
-            for _ in 1..MAX_BATCH_PACKETS {
-                let size = if buffer.is_empty() { frame.len() } else { buffer.len() };
-                if size >= MAX_BATCH_BYTES { break; }
-                let Ok(next) = rx.try_recv() else { break; };
-                if size + next.len() > MAX_BATCH_BYTES {
-                    deferred = Some(next);
-                    break;
-                }
-                if buffer.is_empty() { buffer.extend_from_slice(&frame); }
-                buffer.extend_from_slice(&next);
-            }
-            // Avoid a copy and buffer allocation on an idle carrier.
-            let data = if buffer.is_empty() { &frame[..] } else { &buffer[..] };
-            let write_fut = Self::write_batch(&mut writer, data);
-            if let Some(deadline) = drain_deadline {
-                timeout_at(deadline, write_fut)
-                    .await
-                    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "XUDP drain timed out"))??;
-            } else {
-                tokio::pin!(write_fut);
-                tokio::select! {
-                    biased;
-                    _ = &mut drain_rx => {
-                        let deadline = Instant::now() + current_drain_timeout();
-                        drain_deadline = Some(deadline);
-                        timeout_at(deadline, &mut write_fut)
-                            .await
-                            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "XUDP drain timed out"))??;
-                    }
-                    res = &mut write_fut => res?,
-                }
-            }
-        }
-        Ok(())
-    }
-
-    async fn reader_loop(
-        carrier_id: u64,
-        mut reader: ReadHalf<AnyStream>,
-        sessions: Arc<RwLock<HashMap<u16, ChildSession>>>,
-    ) -> io::Result<()> {
-        let mut recv_buf = BytesMut::with_capacity(RECV_BUFFER_INITIAL_CAPACITY);
-
-        loop {
-            // Drain and decode all fully received frames in buffer
-            loop {
-                match decode_xudp_frame_from_buf(&mut recv_buf) {
-                    Ok(Some(frame)) => {
-                        let session_id = frame.session_id;
-
-                        if let Some(payload) = frame.payload {
-                            let tx_and_peer = {
-                                let map = sessions.read();
-                                map.get(&session_id).map(|s| (s.tx.clone(), s.peer.clone()))
-                            };
-
-                            if let Some((tx, default_peer)) = tx_and_peer {
-                                let peer = frame.peer_addr.unwrap_or(default_peer);
-                                let packet = UdpPacket {
-                                    data: payload,
-                                    src_addr: peer,
-                                    dst_addr: SocksAddr::any_ipv4(),
-                                    inbound_user: None,
-                                };
-                                if let Err(e) = tx.try_send(packet) {
-                                    trace!("XUDP carrier [{}] dropped packet for session {}: {}", carrier_id, session_id, e);
-                                }
-                            }
-                        }
-
-                        if frame.status == SessionStatus::End {
-                            trace!("XUDP carrier [{}] session {} ended by server", carrier_id, session_id);
-                            sessions.write().remove(&session_id);
-                        }
-                    }
-                    Ok(None) => break, // Need more data from wire
-                    Err(e) => {
-                        debug!("XUDP carrier [{}] invalid frame: {}", carrier_id, e);
-                        return Err(e);
-                    }
-                }
-            }
-
-            // Read more data into buffer from TCP stream
-            let n = reader.read_buf(&mut recv_buf).await?;
-            if n == 0 {
-                trace!("XUDP carrier [{}] closed gracefully (EOF)", carrier_id);
-                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "EOF"));
-            }
         }
     }
 
@@ -437,20 +270,6 @@ impl XudpCarrier {
         }
     }
 
-    fn allocate_session_id(&self) -> io::Result<u16> {
-        let sessions = self.sessions.read();
-        for _ in 0..=u16::MAX as u32 {
-            let id = self.next_session_id.fetch_add(1, Ordering::SeqCst);
-            if id != 0 && !sessions.contains_key(&id) {
-                return Ok(id);
-            }
-        }
-        Err(io::Error::new(
-            io::ErrorKind::OutOfMemory,
-            "no free XUDP session id on carrier",
-        ))
-    }
-
     pub fn open_child(
         self: &Arc<Self>,
         target: SocksAddr,
@@ -490,10 +309,8 @@ impl XudpCarrier {
             })?;
         let lease = XudpStreamLease { carrier: self.clone() };
 
-        let session_id = self.allocate_session_id()?;
         let (tx, rx) = mpsc::channel(UDP_BUFFER_CAPACITY);
-
-        {
+        let session_id = {
             let mut sessions = self.sessions.write();
             if self.is_closed() {
                 return Err(io::Error::new(
@@ -501,8 +318,8 @@ impl XudpCarrier {
                     "XUDP carrier is closed",
                 ));
             }
-            sessions.insert(session_id, ChildSession { tx, peer: target });
-        }
+            sessions.insert(ChildSession { tx, peer: target })?
+        };
 
         Ok(XudpChildDatagram {
             session_id,
@@ -517,7 +334,7 @@ impl XudpCarrier {
     }
 
     fn remove_child(&self, session_id: u16) {
-        self.sessions.write().remove(&session_id);
+        self.sessions.write().children.remove(&session_id);
     }
 }
 
@@ -525,11 +342,11 @@ pub struct XudpChildDatagram {
     session_id: u16,
     carrier: Arc<XudpCarrier>,
     lease: Option<XudpStreamLease>,
-    writer_tx: PollSender<Bytes>,
+    writer_tx: PollSender<OutgoingFrame>,
     rx: mpsc::Receiver<UdpPacket>,
     first_packet: bool,
     ended: bool,
-    pending_frame: Option<Bytes>,
+    pending_frame: Option<OutgoingFrame>,
 }
 
 impl Stream for XudpChildDatagram {
@@ -578,12 +395,13 @@ impl Sink<UdpPacket> for XudpChildDatagram {
                 "XUDP session is already closed",
             ));
         }
-        let frame = XudpFrame::encode_data_frame(
-            self.session_id,
-            self.first_packet,
-            Some(&item.dst_addr),
-            &item.data,
-        )?;
+        let frame = OutgoingFrame::Data {
+            session_id: self.session_id,
+            first: self.first_packet,
+            destination: item.dst_addr,
+            payload_len: XudpFrame::payload_len(&item.data)?,
+            payload: item.data,
+        };
         self.first_packet = false;
         self.pending_frame = Some(frame);
         Ok(())
@@ -626,8 +444,7 @@ impl Sink<UdpPacket> for XudpChildDatagram {
         }
 
         if !self.ended {
-            let end_frame = XudpFrame::encode_end_frame(self.session_id);
-            self.pending_frame = Some(end_frame);
+            self.pending_frame = Some(OutgoingFrame::End(self.session_id));
             self.ended = true;
             self.carrier.remove_child(self.session_id);
         }
@@ -649,56 +466,41 @@ impl Drop for XudpChildDatagram {
             self.carrier.remove_child(self.session_id);
             (
                 self.pending_frame.take(),
-                Some(XudpFrame::encode_end_frame(self.session_id)),
+                Some(OutgoingFrame::End(self.session_id)),
             )
         } else {
             (None, self.pending_frame.take())
         };
         let lease = self.lease.take();
 
-        let frames_to_send: Vec<Bytes> = pending_data.into_iter().chain(end_frame).collect();
-        if frames_to_send.is_empty() {
-            drop(lease);
+        let Some(tx) = self.writer_tx.get_ref() else {
             return;
-        }
+        };
 
-        if let Some(tx) = self.writer_tx.get_ref().cloned() {
-            let mut it = frames_to_send.into_iter();
-            let mut remaining = Vec::new();
-            while let Some(frame) = it.next() {
-                match tx.try_send(frame) {
-                    Ok(()) => {}
-                    Err(TrySendError::Full(f)) => {
-                        remaining.push(f);
-                        remaining.extend(it);
-                        break;
-                    }
-                    Err(TrySendError::Closed(_)) => {
-                        drop(lease);
-                        return;
-                    }
+        let mut frames = pending_data.into_iter().chain(end_frame);
+        while let Some(frame) = frames.next() {
+            match tx.try_send(frame) {
+                Ok(()) => {}
+                Err(TrySendError::Closed(_)) => return,
+                Err(TrySendError::Full(frame)) => {
+                    let tx = tx.clone();
+                    let drain_timeout = self.carrier.drain_timeout();
+                    let runtime = self.carrier.runtime.clone();
+                    let handle = Handle::try_current().unwrap_or(runtime);
+                    handle.spawn(async move {
+                        let _lease = lease;
+                        let _ = timeout(drain_timeout, async move {
+                            for frame in Some(frame).into_iter().chain(frames) {
+                                if tx.send(frame).await.is_err() {
+                                    break;
+                                }
+                            }
+                        })
+                        .await;
+                    });
+                    return;
                 }
             }
-            if !remaining.is_empty() {
-                let drain_timeout = self.carrier.drain_timeout();
-                let runtime = self.carrier.runtime.clone();
-                let handle = Handle::try_current().unwrap_or(runtime);
-                handle.spawn(async move {
-                    let _lease = lease;
-                    let _ = timeout(drain_timeout, async move {
-                        for frame in remaining {
-                            if tx.send(frame).await.is_err() {
-                                break;
-                            }
-                        }
-                    })
-                    .await;
-                });
-            } else {
-                drop(lease);
-            }
-        } else {
-            drop(lease);
         }
     }
 }
@@ -1062,15 +864,55 @@ impl XudpPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::frame::{SessionStatus, decode_xudp_frame_from_buf};
+    use bytes::{Bytes, BytesMut};
+    use crate::proxy::datagram::batch::{MAX_BATCH_BYTES, MAX_BATCH_PACKETS};
     use futures::{SinkExt, StreamExt};
     use std::collections::VecDeque;
     use tokio::{
-        io::{AsyncRead, AsyncWrite, ReadBuf, duplex},
+        io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, duplex},
         task::yield_now,
         time::advance,
     };
     use tokio::time::{Duration, timeout};
     use crate::proxy::ProxyStream;
+
+    #[tokio::test]
+    async fn test_xudp_session_ids_skip_zero_and_live_ids_after_wrap() {
+        let (client, _server) = duplex(32);
+        let carrier = XudpCarrier::new(AnyStream::new(client), 1, 4);
+        let target: SocksAddr = "1.1.1.1:53".parse().unwrap();
+        let first = carrier.open_child(target.clone()).unwrap();
+        assert_eq!(first.session_id, 1);
+
+        carrier.sessions.write().next_id = u16::MAX;
+        let last = carrier.open_child(target.clone()).unwrap();
+        let wrapped = carrier.open_child(target).unwrap();
+        assert_eq!(last.session_id, u16::MAX);
+        assert_eq!(wrapped.session_id, 2);
+        assert_eq!(carrier.sessions.read().children.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn test_xudp_reads_while_carrier_write_is_blocked() {
+        timeout(Duration::from_secs(2), async {
+            let (client, mut server) = duplex(32);
+            let carrier = XudpCarrier::new(AnyStream::new(client), 1, 4);
+            let target: SocksAddr = "1.1.1.1:53".parse().unwrap();
+            let mut child = carrier.open_child(target.clone()).unwrap();
+            child.send(UdpPacket {
+                data: Bytes::from(vec![0; 512]),
+                dst_addr: target,
+                ..Default::default()
+            }).await.unwrap();
+
+            // Read one byte to confirm the writer started, then leave it blocked.
+            server.read_u8().await.unwrap();
+            let reply = XudpFrame::encode_data_frame(child.session_id, false, None, b"reply").unwrap();
+            server.write_all(&reply).await.unwrap();
+            assert_eq!(child.next().await.unwrap().data, b"reply"[..]);
+        }).await.unwrap();
+    }
 
     struct FailedWriter(Arc<Notify>);
 
@@ -1447,8 +1289,7 @@ mod tests {
 
         // Fill writer_tx capacity (WRITER_QUEUE_CAPACITY is 256)
         let tx = carrier.writer_tx.clone();
-        let dummy_frame = XudpFrame::encode_end_frame(999);
-        while tx.try_send(dummy_frame.clone()).is_ok() {}
+        while tx.try_send(OutgoingFrame::End(999)).is_ok() {}
 
         // Dropping dgram2 while channel is full: must spawn background send and eventually deliver
         drop(dgram2);
@@ -1959,7 +1800,7 @@ mod tests {
         })
         .await
         .unwrap();
-        // Let writer_loop pick up the batch and block in `write_batch`.
+        // Let the carrier pick up the batch and block on the write.
         tokio::task::yield_now().await;
 
         // Start dialing a second carrier while carrier1 is full (max_streams=1).
@@ -1988,7 +1829,7 @@ mod tests {
         started.notified().await;
 
         // While carrier2 is dialing, carrier1 becomes idle and exceeds idle_timeout
-        // while its writer is still blocked in `write_batch`.
+        // while its writer is still blocked.
         drop(c1);
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(carrier1.is_idle_expired());
@@ -2195,6 +2036,7 @@ mod tests {
 
     struct ScriptedDrainWriter {
         steps: VecDeque<WriteStep>,
+        frame_len: usize,
         pending_flush_hook: Option<Box<dyn FnOnce() + Send + Sync>>,
         writes_completed: Arc<AtomicUsize>,
         dropped: Option<oneshot::Sender<()>>,
@@ -2218,6 +2060,12 @@ mod tests {
             cx: &mut Context<'_>,
             buf: &[u8],
         ) -> Poll<io::Result<usize>> {
+            let frames = if self.writes_completed.load(Ordering::SeqCst) == 0 {
+                1
+            } else {
+                MAX_BATCH_PACKETS
+            };
+            assert_eq!(buf.len(), self.frame_len * frames);
             let Some(step) = self.steps.front_mut() else {
                 return Poll::Pending;
             };
@@ -2285,7 +2133,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn test_xudp_drain_deadline_starts_on_signal_during_ready_backlog() {
         let target: SocksAddr = "1.1.1.1:53".parse().unwrap();
-        let batch_frame = Bytes::from(vec![0u8; MAX_BATCH_BYTES]);
+        // A full packet batch must stay together even above the shared byte limit.
+        let frame = Bytes::from(vec![0u8; MAX_BATCH_BYTES / MAX_BATCH_PACKETS + 1]);
 
         // Case 1: drain arrives while the write select! is ready to resume.
         // The write select! must poll drain_rx before write_fut, capturing the
@@ -2305,6 +2154,7 @@ mod tests {
 
             let stream = Arc::new(Mutex::new(Some(AnyStream::Dynamic(Box::new(
                 ScriptedDrainWriter {
+                    frame_len: frame.len(),
                     steps: VecDeque::from([
                         WriteStep::Gated {
                             entered: Some(entered0_tx),
@@ -2342,11 +2192,11 @@ mod tests {
             carrier.set_drain_timeout_for_test(Duration::from_millis(100));
             *timeout_slot.lock() = Some(carrier.drain_timeout_ms.clone());
 
-            carrier.writer_tx.send(batch_frame.clone()).await.unwrap();
+            carrier.writer_tx.send(OutgoingFrame::Raw(frame.clone())).await.unwrap();
             entered0_rx.await.unwrap();
 
-            for _ in 0..3 {
-                carrier.writer_tx.try_send(batch_frame.clone()).unwrap();
+            for _ in 0..3 * MAX_BATCH_PACKETS {
+                carrier.writer_tx.try_send(OutgoingFrame::Raw(frame.clone())).unwrap();
             }
             drop(carrier);
 
@@ -2398,6 +2248,7 @@ mod tests {
 
             let stream = Arc::new(Mutex::new(Some(AnyStream::Dynamic(Box::new(
                 ScriptedDrainWriter {
+                    frame_len: frame.len(),
                     steps: VecDeque::from([
                         WriteStep::Gated {
                             entered: Some(entered0_tx),
@@ -2440,11 +2291,11 @@ mod tests {
             carrier.set_drain_timeout_for_test(Duration::from_millis(100));
             *timeout_slot.lock() = Some(carrier.drain_timeout_ms.clone());
 
-            carrier.writer_tx.send(batch_frame.clone()).await.unwrap();
+            carrier.writer_tx.send(OutgoingFrame::Raw(frame.clone())).await.unwrap();
             entered0_rx.await.unwrap();
 
-            for _ in 0..3 {
-                carrier.writer_tx.try_send(batch_frame.clone()).unwrap();
+            for _ in 0..3 * MAX_BATCH_PACKETS {
+                carrier.writer_tx.try_send(OutgoingFrame::Raw(frame.clone())).unwrap();
             }
             drop(carrier);
             *child_slot.lock() = Some(child);

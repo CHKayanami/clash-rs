@@ -1,6 +1,6 @@
 //! Frame encoding, retained writes and transport flush/shutdown.
 
-use std::{io, pin::Pin, task::{Context, Poll}, sync::atomic::Ordering};
+use std::{io, pin::Pin, task::{Context, Poll}};
 use tokio::io::AsyncWrite;
 use super::{EncryptionStream, PendingWrite};
 use super::super::{FRAME_HEADER_LEN, MAX_FRAME_PLAINTEXT, MAX_NONCE, TAG_LEN};
@@ -64,7 +64,7 @@ impl EncryptionStream {
         cx: &mut Context<'_>,
         input: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if self.vision.as_ref().is_some_and(|opts| opts.write_flag.load(Ordering::Acquire)) {
+        if self.vision.as_ref().is_some_and(|opts| opts.write_direct()) {
             return self.poll_direct_write(cx, input);
         }
         if self.pending_write.is_none() {

@@ -1,18 +1,14 @@
 use std::{
-    collections::VecDeque,
     io,
     pin::Pin,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
     task::{Context, Poll},
 };
 
-use bytes::{Buf, BufMut, Bytes, BytesMut};
+use bytes::{Buf, BufMut, BytesMut};
 use futures::ready;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_util::io::poll_read_buf;
+use uuid::Uuid;
 
 use super::VlessStream;
 use crate::proxy::{ProxyStream, transport::VisionOptions};
@@ -297,6 +293,19 @@ impl ReadState {
     }
 }
 
+#[derive(Clone, Copy)]
+#[repr(u8)]
+enum WriteCommand {
+    Continue = CMD_PADDING_CONTINUE,
+    End = CMD_PADDING_END,
+    Direct = CMD_PADDING_DIRECT,
+}
+
+struct ReadFrame {
+    content_len: usize,
+    padding_len: usize,
+}
+
 /// Wraps a VLESS stream with Vision framing (xtls-rprx-vision flow).
 ///
 /// ## Wire format (Xray-core `XtlsPadding`)
@@ -312,13 +321,13 @@ impl ReadState {
 ///
 /// ## Commands
 /// - `0x00` `PaddingContinue`: more Vision frames follow.
-/// - `0x01` `PaddingEnd`:      last Vision frame; stay in framed mode.
+/// - `0x01` `PaddingEnd`:      last Vision frame; stay on the current transport.
 /// - `0x02` `PaddingDirect`:   last Vision frame; enter XTLS-splice (raw) mode.
 ///
 /// ## XTLS-splice mode
 /// When CMD_PADDING_DIRECT (0x02) is sent or received, both peers must bypass
 /// the outer Reality TLS layer and communicate over raw TCP.  VisionStream
-/// signals this via optional `Arc<AtomicBool>` flags shared with the
+/// signals this via optional flags shared with the
 /// `SplicableTlsStream` that sits below VlessStream in the stack.
 pub struct VisionStream<S = VlessStream> {
     inner: S,
@@ -326,25 +335,18 @@ pub struct VisionStream<S = VlessStream> {
     // --- write state ---
     /// User UUID to prepend to the very first Vision frame, then `None`.
     user_uuid: Option<[u8; 16]>,
-    /// True once we have sent the first TLS ApplicationData record as a
-    /// Vision `0x02` frame; subsequent writes are raw.
-    write_direct: bool,
+    /// True once an End or Direct frame has been fully written.
+    write_unframed: bool,
     /// Buffered Vision-framed bytes for the in-progress write.
     write_buf: BytesMut,
-    /// How many bytes of the caller's buffer `write_buf` was built from, so a
-    /// re-poll reports what was actually consumed rather than the length of
-    /// whatever buffer it happens to be handed.
-    write_buf_consumed: usize,
-    /// True when the pending `write_buf` was built from an ApplicationData
-    /// payload, so we flip `write_direct` once the buffer is drained.
-    write_buf_app_data: bool,
+    pending_command: Option<WriteCommand>,
 
     // --- read state ---
     /// Whether the server's 16-byte UUID prefix has been consumed.
     server_uuid_consumed: bool,
-    /// Fully decoded payload bytes ready to be returned to the caller.
-    decoded: VecDeque<Bytes>,
-    /// Raw bytes from `inner` that have not yet been Vision-decoded.
+    /// Payload and padding remaining for the current frame in `raw`.
+    read_frame: Option<ReadFrame>,
+    /// Unconsumed bytes from `inner`.
     raw: BytesMut,
     /// Current Vision read state (framed / end / direct-splice).
     read_state: ReadState,
@@ -352,13 +354,7 @@ pub struct VisionStream<S = VlessStream> {
     /// Filter tracking inner TLS handshake records
     filter: VisionFilter,
 
-    // --- XTLS-splice signals (optional, only used with Reality transport) ---
-    /// Set when CMD_DIRECT received from server → underlying TLS must switch
-    /// to raw reads.
-    read_splice_flag: Option<Arc<AtomicBool>>,
-    /// Set when CMD_DIRECT sent to server → underlying TLS must switch to raw
-    /// writes.
-    write_splice_flag: Option<Arc<AtomicBool>>,
+    splice: Option<VisionOptions>,
 }
 
 impl<S: ProxyStream> ProxyStream for VisionStream<S> {
@@ -380,47 +376,30 @@ impl VisionStream<VlessStream> {
 
 impl<S> VisionStream<S> {
     #[cfg(test)]
-    pub(super) fn direct_flags(&self) -> (Arc<AtomicBool>, Arc<AtomicBool>) {
-        (
-            self.read_splice_flag.as_ref().unwrap().clone(),
-            self.write_splice_flag.as_ref().unwrap().clone(),
-        )
+    pub(super) fn direct_flags(&self) -> VisionOptions {
+        self.splice.as_ref().unwrap().clone()
     }
 
     /// Create a `VisionStream`.
     ///
     /// Pass `Some(VisionOptions)` when the underlying transport supports
     /// XTLS-splice: once `CMD_PADDING_DIRECT` is exchanged, the flags
-    /// inside `opts` signal `SplicableTlsStream` to bypass outer TLS and
+    /// signal `SplicableTlsStream` to bypass outer TLS and
     /// communicate over raw TCP. Pass `None` when no splice is available.
-    pub fn new(
-        inner: S,
-        uuid: &str,
-        opts: Option<VisionOptions>,
-    ) -> io::Result<Self> {
-        let uuid_bytes = uuid::Uuid::parse_str(uuid)
-            .map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidInput, "invalid UUID")
-            })?
-            .into_bytes();
-        let (read_splice_flag, write_splice_flag) = opts
-            .map(|o| (Some(o.read_flag), Some(o.write_flag)))
-            .unwrap_or((None, None));
-        Ok(Self {
+    pub(super) fn new(inner: S, uuid: Uuid, splice: Option<VisionOptions>) -> Self {
+        Self {
             inner,
-            user_uuid: Some(uuid_bytes),
-            write_direct: false,
+            user_uuid: Some(uuid.into_bytes()),
+            write_unframed: false,
             write_buf: BytesMut::new(),
-            write_buf_consumed: 0,
-            write_buf_app_data: false,
+            pending_command: None,
             server_uuid_consumed: false,
-            decoded: VecDeque::new(),
+            read_frame: None,
             raw: BytesMut::new(),
             read_state: ReadState::Framed,
             filter: VisionFilter::new(),
-            read_splice_flag,
-            write_splice_flag,
-        })
+            splice,
+        }
     }
 
     /// Build a Vision frame for `data` into `self.write_buf`.
@@ -435,12 +414,12 @@ impl<S> VisionStream<S> {
 
         let command = if is_app_data {
             if self.filter.is_tls() && self.filter.supports_xtls() {
-                CMD_PADDING_DIRECT
+                WriteCommand::Direct
             } else {
-                CMD_PADDING_END
+                WriteCommand::End
             }
         } else {
-            CMD_PADDING_CONTINUE
+            WriteCommand::Continue
         };
 
         let content_len = data.len() as u16;
@@ -461,7 +440,7 @@ impl<S> VisionStream<S> {
         if let Some(uuid) = self.user_uuid.take() {
             self.write_buf.put_slice(&uuid);
         }
-        self.write_buf.put_u8(command);
+        self.write_buf.put_u8(command as u8);
         self.write_buf.put_u16(content_len);
         self.write_buf.put_u16(padding_len);
         self.write_buf.put_slice(data);
@@ -472,25 +451,65 @@ impl<S> VisionStream<S> {
             rand::rng().fill(&mut self.write_buf[padding_start..]);
         }
 
-        if command == CMD_PADDING_DIRECT || command == CMD_PADDING_END {
-            self.write_buf_app_data = true;
-        }
+        self.pending_command = Some(command);
     }
 
-    fn finish_pending_frame(&mut self) {
-        self.write_buf_consumed = 0;
-        if self.write_buf_app_data {
-            self.write_direct = true;
-            self.write_buf_app_data = false;
+    fn prepare_read_frame(&mut self) -> bool {
+        let prefix_len = if self.server_uuid_consumed { 0 } else { 16 };
+        let header_len = prefix_len + 5;
+        if self.raw.len() < header_len {
+            return false;
+        }
+
+        let header = &self.raw[prefix_len..header_len];
+        let command = header[0];
+        let content_len = u16::from_be_bytes([header[1], header[2]]) as usize;
+        let padding_len = u16::from_be_bytes([header[3], header[4]]) as usize;
+        if self.raw.len() < header_len + content_len + padding_len {
+            return false;
+        }
+
+        self.raw.advance(header_len);
+        self.server_uuid_consumed = true;
+        self.filter.filter_server_record(&self.raw[..content_len]);
+        self.read_frame = Some(ReadFrame { content_len, padding_len });
+        match command {
+            CMD_PADDING_END => self.read_state = ReadState::End,
+            CMD_PADDING_DIRECT => {
+                self.read_state = ReadState::Direct;
+                if let Some(flags) = &self.splice {
+                    flags.enable_read_direct();
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+}
+
+impl<S: AsyncWrite + Unpin> VisionStream<S> {
+    fn poll_drain_frame(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        while !self.write_buf.is_empty() {
+            let written = ready!(Pin::new(&mut self.inner).poll_write(cx, &self.write_buf))?;
+            if written == 0 {
+                return Poll::Ready(Err(io::Error::new(io::ErrorKind::WriteZero, "broken pipe")));
+            }
+            self.write_buf.advance(written);
+        }
+
+        let command = self.pending_command.take();
+        if matches!(command, Some(WriteCommand::End | WriteCommand::Direct)) {
+            self.write_unframed = true;
             // Framing is finished permanently; an empty BytesMut still owns
             // its allocation after advance(), so release the scratch buffer.
             self.write_buf = BytesMut::new();
-            if self.filter.supports_xtls()
-                && let Some(flag) = &self.write_splice_flag
+            if matches!(command, Some(WriteCommand::Direct))
+                && let Some(flags) = &self.splice
             {
-                flag.store(true, Ordering::Release);
+                flags.enable_write_direct();
             }
         }
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -510,128 +529,45 @@ impl<S: AsyncRead + Unpin> AsyncRead for VisionStream<S> {
             return Poll::Ready(Ok(()));
         }
         loop {
-            // 1. Return already-decoded data.
-            if let Some(data) = this.decoded.front_mut() {
-                let amt = data.len().min(buf.remaining());
-                buf.put_slice(&data[..amt]);
-                data.advance(amt);
-                if data.is_empty() {
-                    this.decoded.pop_front();
-                    if this.read_state.is_done() && this.decoded.is_empty() {
-                        this.decoded = VecDeque::new();
+            if let Some(frame) = &mut this.read_frame {
+                let count = frame.content_len.min(buf.remaining());
+                buf.put_slice(&this.raw[..count]);
+                this.raw.advance(count);
+                frame.content_len -= count;
+                if frame.content_len == 0 {
+                    this.raw.advance(frame.padding_len);
+                    this.read_frame = None;
+                    if this.read_state.is_done() && this.raw.is_empty() {
+                        this.raw = BytesMut::new();
                     }
+                }
+                if count != 0 {
+                    return Poll::Ready(Ok(()));
+                }
+            }
+
+            if this.read_state.is_done() {
+                if this.raw.is_empty() {
+                    return Pin::new(&mut this.inner).poll_read(cx, buf);
+                }
+                // Bytes read past the last frame still precede the inner stream.
+                let count = this.raw.len().min(buf.remaining());
+                buf.put_slice(&this.raw[..count]);
+                this.raw.advance(count);
+                if this.raw.is_empty() {
+                    this.raw = BytesMut::new();
                 }
                 return Poll::Ready(Ok(()));
             }
 
-            // 2. Direct/splice mode: raw passthrough to inner stream.
-            if this.read_state.is_done() {
-                return Pin::new(&mut this.inner).poll_read(cx, buf);
-            }
-
-            // 3. Decode Vision frames from the raw buffer.
-            let changed = decode_vision_frames(
-                &mut this.raw,
-                &mut this.decoded,
-                &mut this.read_state,
-                &mut this.server_uuid_consumed,
-                &mut this.filter,
-            );
-
-            // Signal the underlying SplicableTlsStream to bypass TLS.
-            if this.read_state == ReadState::Direct
-                && let Some(flag) = &this.read_splice_flag
-            {
-                flag.store(true, Ordering::Release);
-            }
-            if this.read_state.is_done() {
-                // Decoded Bytes keep any remaining payload alive until it is
-                // consumed; the raw scratch buffer is no longer needed.
-                this.raw = BytesMut::new();
-            }
-
-            if changed {
-                continue;
-            }
-
-            // 4. Need more raw bytes from inner stream.
-            this.raw.reserve(8192);
-            match poll_read_buf(Pin::new(&mut this.inner), cx, &mut this.raw) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(read_bytes)) => {
-                    if read_bytes == 0 {
-                        return Poll::Ready(Ok(()));
-                    }
+            if !this.prepare_read_frame() {
+                this.raw.reserve(8192);
+                if ready!(poll_read_buf(Pin::new(&mut this.inner), cx, &mut this.raw))? == 0 {
+                    return Poll::Ready(Ok(()));
                 }
             }
         }
     }
-}
-
-/// Drain Vision frames from `raw` into `decoded`.
-///
-/// Returns `true` if any content bytes were produced or `read_state` changed.
-fn decode_vision_frames(
-    raw: &mut BytesMut,
-    decoded: &mut VecDeque<Bytes>,
-    read_state: &mut ReadState,
-    server_uuid_consumed: &mut bool,
-    filter: &mut VisionFilter,
-) -> bool {
-    let before = decoded.len();
-
-    loop {
-        // First server frame is preceded by the 16-byte server UUID.
-        if !*server_uuid_consumed {
-            if raw.len() < 16 + 5 {
-                break; // need UUID (16) + frame header (5)
-            }
-            raw.advance(16);
-            *server_uuid_consumed = true;
-        }
-
-        // Frame header: [command:1][content_len:2 BE][padding_len:2 BE]
-        if raw.len() < 5 {
-            break;
-        }
-        let command = raw[0];
-        let content_len = u16::from_be_bytes([raw[1], raw[2]]) as usize;
-        let padding_len = u16::from_be_bytes([raw[3], raw[4]]) as usize;
-
-        if raw.len() < 5 + content_len + padding_len {
-            break; // incomplete frame — wait for more data
-        }
-
-        raw.advance(5);
-        let frame_content = &raw[..content_len];
-        if *read_state == ReadState::Framed {
-            filter.filter_server_record(frame_content);
-        }
-        let content = raw.split_to(content_len).freeze();
-        if !content.is_empty() {
-            decoded.push_back(content);
-        }
-        raw.advance(padding_len);
-
-        // CMD_PADDING_END (0x01): Vision framing done, stay in TLS.
-        // CMD_PADDING_DIRECT (0x02): Vision framing done, enter XTLS-splice.
-        if command == CMD_PADDING_END {
-            *read_state = ReadState::End;
-            if !raw.is_empty() {
-                decoded.push_back(raw.split().freeze());
-            }
-            break;
-        } else if command == CMD_PADDING_DIRECT {
-            *read_state = ReadState::Direct;
-            if !raw.is_empty() {
-                decoded.push_back(raw.split().freeze());
-            }
-            break;
-        }
-    }
-
-    read_state.is_done() || decoded.len() > before
 }
 
 // ---------------------------------------------------------------------------
@@ -646,49 +582,20 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for VisionStream<S> {
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut(); // safe: VisionStream is Unpin
 
-        // After the splice transition, send raw bytes.
-        if this.write_direct {
+        if this.pending_command.is_some() {
+            ready!(this.poll_drain_frame(cx))?;
+        }
+        if this.write_unframed {
             return Pin::new(&mut this.inner).poll_write(cx, buf);
         }
 
-        // Build the Vision frame for `buf` if we don't already have one
-        // pending from a previous Pending-returning call. A pending frame keeps
-        // its own consumed count: `AsyncWrite` requires a `Pending` write to be
-        // retried with the same buffer, and reporting `buf.len()` regardless
-        // would claim bytes we never framed if that were ever violated.
-        if this.write_buf.is_empty() {
-            let consumed = buf.len().min(MAX_VISION_CONTENT);
-            this.build_vision_frame(&buf[..consumed]);
-            this.write_buf_consumed = consumed;
+        let consumed = buf.len().min(MAX_VISION_CONTENT);
+        this.build_vision_frame(&buf[..consumed]);
+        // Report ownership of the copied bytes even if the transport stalls.
+        // A later flush can then drain the frame without a caller retrying it.
+        if let Poll::Ready(Err(error)) = this.poll_drain_frame(cx) {
+            return Poll::Ready(Err(error));
         }
-        let consumed = this.write_buf_consumed;
-
-        // Write all pending framed bytes to the inner stream.
-        loop {
-            if this.write_buf.is_empty() {
-                break;
-            }
-            let n = {
-                let pending: &[u8] = &this.write_buf;
-                // `pending` borrows `this.write_buf` (field A)
-                // `&mut this.inner` borrows `this.inner` (field B) — disjoint
-                match Pin::new(&mut this.inner).poll_write(cx, pending) {
-                    Poll::Pending => return Poll::Pending,
-                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                    Poll::Ready(Ok(0)) => {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::WriteZero,
-                            "broken pipe",
-                        )));
-                    }
-                    Poll::Ready(Ok(n)) => n,
-                }
-            }; // `pending` borrow ends here
-            this.write_buf.advance(n);
-        }
-
-        // All framed bytes written.
-        this.finish_pending_frame();
         Poll::Ready(Ok(consumed))
     }
 
@@ -698,28 +605,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for VisionStream<S> {
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
 
-        // Drain any frame left over from a `Pending` write before flushing the
-        // inner stream, otherwise those bytes never reach the wire if the
-        // caller flushes instead of retrying the write.
-        while !this.write_buf.is_empty() {
-            let n = {
-                let pending: &[u8] = &this.write_buf;
-                match Pin::new(&mut this.inner).poll_write(cx, pending) {
-                    Poll::Pending => return Poll::Pending,
-                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                    Poll::Ready(Ok(0)) => {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::WriteZero,
-                            "broken pipe",
-                        )));
-                    }
-                    Poll::Ready(Ok(n)) => n,
-                }
-            };
-            this.write_buf.advance(n);
-        }
-        this.finish_pending_frame();
-
+        ready!(this.poll_drain_frame(cx))?;
         Pin::new(&mut this.inner).poll_flush(cx)
     }
 
@@ -737,7 +623,7 @@ mod tests {
     use super::*;
     use crate::proxy::AnyStream;
     use futures::task::noop_waker;
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex},
         spawn,
@@ -753,7 +639,7 @@ mod tests {
     fn make_vision_pair() -> (VisionStream<DuplexStream>, DuplexStream) {
         let (client, server) = duplex(65536);
         (
-            VisionStream::new(client, TEST_UUID_STR, None).unwrap(),
+            VisionStream::new(client, Uuid::parse_str(TEST_UUID_STR).unwrap(), None),
             server,
         )
     }
@@ -771,10 +657,10 @@ mod tests {
         for cached in [false, true] {
             let (raw, mut server) = duplex(8192);
             let vless = VlessStream::new(
-                AnyStream::new(raw), TEST_UUID_STR, &"192.0.2.1:80".parse().unwrap(),
-                VLESS_COMMAND_TCP, Some("xtls-rprx-vision"),
-            ).unwrap();
-            let vision = VisionStream::new(vless, TEST_UUID_STR, None).unwrap();
+                AnyStream::new(raw), Uuid::from_bytes(TEST_UUID),
+                &"192.0.2.1:80".parse().unwrap(), VLESS_COMMAND_TCP, true,
+            );
+            let vision = VisionStream::new(vless, Uuid::parse_str(TEST_UUID_STR).unwrap(), None);
             assert!(vision.needs_handshake());
 
             let (mut client, inbound) = duplex(1024);
@@ -823,27 +709,13 @@ mod tests {
     }
 
     fn make_vision_pair_with_splice_flags()
-    -> (VisionStream<DuplexStream>, DuplexStream, Arc<AtomicBool>) {
-        let (vs, server, read_flag, _) = make_vision_pair_with_both_splice_flags();
-        (vs, server, read_flag)
-    }
-
-    fn make_vision_pair_with_both_splice_flags()
-    -> (VisionStream<DuplexStream>, DuplexStream, Arc<AtomicBool>, Arc<AtomicBool>) {
+    -> (VisionStream<DuplexStream>, DuplexStream, VisionOptions) {
         let (client, server) = duplex(65536);
-        let read_flag = Arc::new(AtomicBool::new(false));
-        let write_flag = Arc::new(AtomicBool::new(false));
-        let opts = VisionOptions {
-            read_flag: Arc::clone(&read_flag),
-            write_flag: Arc::clone(&write_flag),
-        };
-        (
-            VisionStream::new(client, TEST_UUID_STR, Some(opts))
-                .unwrap(),
-            server,
-            read_flag,
-            write_flag,
-        )
+        let flags = VisionOptions::default();
+        let vision = VisionStream::new(
+            client, Uuid::parse_str(TEST_UUID_STR).unwrap(), Some(flags.clone()),
+        );
+        (vision, server, flags)
     }
 
     #[tokio::test]
@@ -853,7 +725,10 @@ mod tests {
         let mut wire =
             server_first_frame(&TEST_UUID, CMD_PADDING_CONTINUE, &payload, 31);
         wire.extend(server_frame(CMD_PADDING_CONTINUE, b""));
-        wire.extend(server_frame(CMD_PADDING_DIRECT, b"last"));
+        let mut direct = server_frame(CMD_PADDING_DIRECT, b"last");
+        direct[3..5].copy_from_slice(&13u16.to_be_bytes());
+        wire.extend(direct);
+        wire.extend_from_slice(&[0; 13]);
         wire.extend_from_slice(b"raw-tail");
         let writer = spawn(async move {
             for part in wire.chunks(173) {
@@ -1037,6 +912,57 @@ mod tests {
         assert_eq!(content, non_tls_app_data);
     }
 
+    #[tokio::test]
+    async fn pending_end_frame_keeps_its_command_after_server_hello() {
+        use tokio::time::{Duration, timeout};
+
+        for drain_via_flush in [false, true] {
+            let (client, mut server) = duplex(128);
+            let flags = VisionOptions::default();
+            let mut vision = VisionStream::new(
+                client, Uuid::parse_str(TEST_UUID_STR).unwrap(), Some(flags.clone()),
+            );
+            let mut app_data = [0x42; 256];
+            app_data[..5].copy_from_slice(&[TLS_APPLICATION_DATA, 3, 3, 0, 251]);
+
+            // The first write fills the pipe and leaves part of the End frame pending.
+            let waker = noop_waker();
+            let mut cx = Context::from_waker(&waker);
+            assert!(matches!(
+                Pin::new(&mut vision).poll_write(&mut cx, &app_data),
+                Poll::Ready(Ok(n)) if n == app_data.len()
+            ));
+            assert!(Pin::new(&mut vision).poll_write(&mut cx, b"tail").is_pending());
+
+            let server_hello = make_tls13_server_hello_record();
+            server
+                .write_all(&server_first_frame(&TEST_UUID, CMD_PADDING_CONTINUE, &server_hello, 0))
+                .await.unwrap();
+            let mut reply = vec![0; server_hello.len()];
+            vision.read_exact(&mut reply).await.unwrap();
+            assert_eq!(reply, server_hello);
+            assert!(vision.filter.supports_xtls());
+
+            let finish = async {
+                if drain_via_flush {
+                    vision.flush().await.unwrap();
+                }
+                vision.write_all(b"tail").await.unwrap();
+                assert!(!flags.write_direct());
+                vision.shutdown().await.unwrap();
+            };
+            let mut wire = Vec::new();
+            let (_, received) = timeout(Duration::from_secs(2), async {
+                tokio::join!(finish, server.read_to_end(&mut wire))
+            }).await.unwrap();
+            received.unwrap();
+            let (command, payload, _, next) = parse_frame(&wire, TEST_UUID.len());
+            assert_eq!(command, CMD_PADDING_END);
+            assert_eq!(payload, app_data);
+            assert_eq!(&wire[next..], b"tail");
+        }
+    }
+
     // -----------------------------------------------------------------------
     // Read-side tests
     // -----------------------------------------------------------------------
@@ -1158,7 +1084,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_read_cmd_end_does_not_trigger_splice_flag() {
-        let (mut vs, mut server, read_flag) = make_vision_pair_with_splice_flags();
+        let (mut vs, mut server, flags) = make_vision_pair_with_splice_flags();
 
         let content = b"end-frame-content";
         server
@@ -1170,14 +1096,14 @@ mod tests {
         let n = vs.read(&mut out).await.unwrap();
         assert_eq!(&out[..n], content);
         assert!(
-            !read_flag.load(Ordering::Acquire),
+            !flags.read_direct(),
             "CMD_PADDING_END must not enable XTLS splice"
         );
     }
 
     #[tokio::test]
     async fn test_read_cmd_direct_triggers_splice_flag() {
-        let (mut vs, mut server, read_flag) = make_vision_pair_with_splice_flags();
+        let (mut vs, mut server, flags) = make_vision_pair_with_splice_flags();
 
         let content = b"direct-frame-content";
         server
@@ -1194,7 +1120,7 @@ mod tests {
         let n = vs.read(&mut out).await.unwrap();
         assert_eq!(&out[..n], content);
         assert!(
-            read_flag.load(Ordering::Acquire),
+            flags.read_direct(),
             "CMD_PADDING_DIRECT must enable XTLS splice"
         );
     }
@@ -1221,8 +1147,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_flush_client_direct_does_not_enable_read_splice_flag() {
-        let (mut vs, mut server, read_flag, write_flag) =
-            make_vision_pair_with_both_splice_flags();
+        let (mut vs, mut server, flags) = make_vision_pair_with_splice_flags();
 
         // 1. Client sends ClientHello
         let client_hello = make_client_hello_record();
@@ -1254,11 +1179,11 @@ mod tests {
 
         // Write splice must be enabled, but read splice must NOT be enabled yet!
         assert!(
-            write_flag.load(Ordering::Acquire),
+            flags.write_direct(),
             "client CMD_PADDING_DIRECT must enable write splice flag"
         );
         assert!(
-            !read_flag.load(Ordering::Acquire),
+            !flags.read_direct(),
             "client CMD_PADDING_DIRECT must NOT prematurely enable read splice flag"
         );
 
@@ -1269,7 +1194,7 @@ mod tests {
             .unwrap();
         let _ = vs.read(&mut read_buf).await.unwrap();
         assert!(
-            read_flag.load(Ordering::Acquire),
+            flags.read_direct(),
             "read splice flag must only be enabled after receiving server CMD_PADDING_DIRECT"
         );
     }
@@ -1343,7 +1268,7 @@ mod tests {
         };
 
         let mut vs =
-            VisionStream::new(mock, TEST_UUID_STR, None).unwrap();
+            VisionStream::new(mock, Uuid::parse_str(TEST_UUID_STR).unwrap(), None);
 
         // 1. Initial write of 50 bytes of app data
         let payload = vec![0x42; 50];
@@ -1351,9 +1276,9 @@ mod tests {
         let mut cx = Context::from_waker(&waker);
 
         let res = Pin::new(&mut vs).poll_write(&mut cx, &payload);
-        assert!(res.is_pending());
+        assert!(matches!(res, Poll::Ready(Ok(n)) if n == payload.len()));
 
-        // At this point, only 10 bytes were accepted, remaining frame bytes are buffered in write_buf
+        // The frame owns the payload while the transport has only written 10 bytes.
         assert_eq!(written.lock().unwrap().len(), 10);
         assert!(!shutdown_called.load(Ordering::SeqCst));
 

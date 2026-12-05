@@ -1,7 +1,7 @@
 use serde::Serialize;
 use std::{
     io,
-    sync::{Arc, LazyLock, atomic::AtomicBool},
+    sync::{Arc, LazyLock},
 };
 use tracing::warn;
 
@@ -219,10 +219,9 @@ impl Transport for Client {
             ConnectorBackend::Rustls(backend) => backend.spliced_connector()?,
         };
         let tls = self.connect_boring(connector, stream).await?;
-        let read_flag = Arc::new(AtomicBool::new(false));
-        let write_flag = Arc::new(AtomicBool::new(false));
-        let tls = SplicableTlsStream::new(tls, read_flag.clone(), write_flag.clone());
-        Ok((AnyStream::new(tls), Some(VisionOptions { read_flag, write_flag })))
+        let flags = VisionOptions::default();
+        let tls = SplicableTlsStream::new(tls, flags.clone());
+        Ok((AnyStream::new(tls), Some(flags)))
     }
 
     async fn proxy_stream(&self, stream: AnyStream) -> io::Result<AnyStream> {

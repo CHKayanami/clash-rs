@@ -297,6 +297,7 @@ impl<T: ReadExactBase> ReadExt for T {
     }
 }
 
+#[cfg(any(test, feature = "shadowsocks"))]
 pub trait ReadExactSlideBase {
     /// inner stream to be polled
     type I: AsyncRead + Unpin;
@@ -304,6 +305,7 @@ pub trait ReadExactSlideBase {
     fn decompose(&mut self) -> (&mut Self::I, &mut SlideBuffer);
 }
 
+#[cfg(any(test, feature = "shadowsocks"))]
 pub trait ReadExactSlideExt: ReadExactSlideBase {
     fn poll_read_exact(
         &mut self,
@@ -312,6 +314,7 @@ pub trait ReadExactSlideExt: ReadExactSlideBase {
     ) -> Poll<std::io::Result<()>>;
 }
 
+#[cfg(any(test, feature = "shadowsocks"))]
 impl<T: ReadExactSlideBase> ReadExactSlideExt for T {
     fn poll_read_exact(
         &mut self,

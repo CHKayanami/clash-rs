@@ -15,7 +15,8 @@ use crate::{
     app::dns::ThreadSafeDNSResolver, impl_default_connector, session::Session,
 };
 use erased_serde::Serialize as ErasedSerialize;
-use std::{collections::HashMap, io, sync::{Arc, atomic::AtomicBool}};
+use uuid::Uuid;
+use std::{collections::HashMap, io, sync::Arc};
 
 pub mod encryption;
 mod stream;
@@ -37,7 +38,7 @@ pub struct HandlerOptions {
     pub common_opts: HandlerCommonOptions,
     pub server: String,
     pub port: u16,
-    pub uuid: String,
+    pub uuid: Uuid,
     pub(crate) encryption: Option<Arc<EncryptionOptions>>,
     pub udp: bool,
     pub transport: Option<TransportLayer>,
@@ -48,6 +49,7 @@ pub struct HandlerOptions {
 
 pub struct Handler {
     opts: HandlerOptions,
+    vision: bool,
     connector: Option<Arc<RemoteConnector>>,
     mux_pool: Option<Arc<H2MuxPool>>,
     xudp_pool: Arc<xudp::XudpPool>,
@@ -56,14 +58,14 @@ pub struct Handler {
 
 #[cfg(test)]
 mod config_tests {
-    use super::Handler;
+    use super::{Handler, Uuid};
     use crate::config::internal::proxy::OutboundVless;
 
     #[test]
     fn vision_udp443_normalizes_and_validates_transport() {
         crate::tests::initialize();
         let mut config = OutboundVless {
-            uuid: "00000000-0000-0000-0000-000000000000".into(),
+            uuid: Uuid::nil(),
             tls: Some(true),
             flow: Some("xtls-rprx-vision-udp443".into()),
             ..Default::default()
@@ -120,9 +122,11 @@ impl Handler {
         let xudp_pool = xudp::XudpPool::new(4, 256);
 
         let encryption = opts.encryption.clone().map(EncryptionClient::new);
+        let vision = opts.flow.as_deref() == Some("xtls-rprx-vision");
 
         Self {
             opts,
+            vision,
             connector,
             mux_pool,
             xudp_pool,
@@ -159,7 +163,7 @@ impl Handler {
         let is_udp = command == VLESS_COMMAND_UDP || command == VLESS_COMMAND_MUX;
 
         let (s, vision_opts) = if !is_udp && self.encryption.is_none()
-            && self.opts.flow.as_deref() == Some("xtls-rprx-vision")
+            && self.vision
             && self.opts.transport.is_none()
         {
             if let Some(tls) = self.opts.tls.as_ref() {
@@ -186,34 +190,21 @@ impl Handler {
     ) -> io::Result<AnyStream> {
         let s = if let Some(client) = &self.encryption {
             let mut encrypted = client.handshake(s).await?;
-            if self.opts.flow.as_deref() == Some("xtls-rprx-vision") {
-                let read_flag = Arc::new(AtomicBool::new(false));
-                let write_flag = Arc::new(AtomicBool::new(false));
-                encrypted.set_vision(VisionOptions {
-                    read_flag: read_flag.clone(),
-                    write_flag: write_flag.clone(),
-                });
-                vision_opts = Some(VisionOptions { read_flag, write_flag });
+            if self.vision {
+                let flags = VisionOptions::default();
+                encrypted.set_vision(flags.clone());
+                vision_opts = Some(flags);
             }
             AnyStream::new(encrypted)
         } else {
             s
         };
 
-        let flow = match self.opts.flow.as_deref() {
-            Some("xtls-rprx-vision") => Some("xtls-rprx-vision"),
-            _ => None,
-        };
+        let uuid = self.opts.uuid;
+        let vless_stream = VlessStream::new(s, uuid, &sess.destination, command, self.vision);
 
-        let vless_stream =
-            VlessStream::new(s, &self.opts.uuid, &sess.destination, command, flow)?;
-
-        if flow == Some("xtls-rprx-vision") {
-            Ok(AnyStream::new(VisionStream::new(
-                vless_stream,
-                &self.opts.uuid,
-                vision_opts,
-            )?))
+        if self.vision {
+            Ok(AnyStream::new(VisionStream::new(vless_stream, uuid, vision_opts)))
         } else {
             Ok(AnyStream::new(vless_stream))
         }
@@ -307,7 +298,7 @@ impl PlainProxyAPIResponse for Handler {
         let mut m = HashMap::new();
         m.insert("server".to_owned(), Box::new(self.opts.server.clone()) as _);
         m.insert("port".to_owned(), Box::new(self.opts.port) as _);
-        m.insert("uuid".to_owned(), Box::new(self.opts.uuid.clone()) as _);
+        m.insert("uuid".to_owned(), Box::new(self.opts.uuid) as _);
         if self.opts.tls.is_some() {
             m.insert("tls".to_owned(), Box::new(true) as _);
         }
@@ -466,11 +457,12 @@ mod tests {
             server: runner.container_ip().unwrap_or(LOCAL_ADDR.to_owned()),
             port: 8443,
             encryption: None,
-            uuid: "b831381d-6324-4d53-ad4f-8cda48b30811".into(),
+            uuid: UUID.parse().unwrap(),
             udp: true,
             tls: tls_client(None),
             transport: Some(TransportLayer::Ws(ws_client)),
             flow: None,
+            smux: None,
         };
         let handler = Arc::new(Handler::new(opts, None));
 

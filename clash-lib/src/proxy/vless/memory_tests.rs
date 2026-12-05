@@ -8,6 +8,7 @@ use std::{
     task::{Context, Poll},
     time::Instant,
 };
+use uuid::Uuid;
 
 use futures::task::noop_waker;
 use memory_stats::memory_stats;
@@ -82,9 +83,9 @@ fn measure_vless(payload_size: usize, connections: usize) {
     measure(payload_size, connections, false, || {
         VlessStream::new(
             AnyStream::dynamic(DiscardStream),
-            "5415d8e0-df92-3655-afa4-b79de66413f5",
-            &destination, VLESS_COMMAND_TCP, None,
-        ).unwrap()
+            Uuid::from_u128(0x5415d8e0_df92_3655_afa4_b79de66413f5),
+            &destination, VLESS_COMMAND_TCP, false,
+        )
     });
 }
 
@@ -106,7 +107,8 @@ fn vision_after_padding_end_64k() {
     measure(65535, 1024, true, || {
         VisionStream::new(
             DiscardStream,
-            "5415d8e0-df92-3655-afa4-b79de66413f5", None,
-        ).unwrap()
+            Uuid::parse_str("5415d8e0-df92-3655-afa4-b79de66413f5").unwrap(),
+            None,
+        )
     });
 }

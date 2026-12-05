@@ -90,7 +90,7 @@ pub fn build_handler(
             },
             server: s.common_opts.server.to_owned(),
             port: s.common_opts.port,
-            uuid: s.uuid.clone(),
+            uuid: s.uuid,
             encryption,
             udp: s.udp.unwrap_or(true),
             transport: s
@@ -171,6 +171,7 @@ impl TryFrom<&OutboundVless> for Handler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use uuid::Uuid;
     use crate::config::internal::proxy::CommonConfigOptions;
     use crate::proxy::transport::mux::MuxOption;
 
@@ -215,7 +216,7 @@ mod tests {
                 port: 443,
                 ..Default::default()
             },
-            uuid: "00000000-0000-0000-0000-000000000000".to_owned(),
+            uuid: Uuid::nil(),
             ..Default::default()
         };
         for value in [None, Some("none".to_owned())] {
@@ -246,7 +247,7 @@ mod tests {
                 port: 443,
                 ..Default::default()
             },
-            uuid: "test-uuid".to_string(),
+            uuid: Uuid::nil(),
             udp: Some(true),
             tls: Some(true),
             skip_cert_verify: Some(true),
@@ -276,7 +277,7 @@ mod tests {
                 port: 443,
                 ..Default::default()
             },
-            uuid: "test-uuid".to_string(),
+            uuid: Uuid::nil(),
             udp: Some(true),
             tls: Some(true),
             skip_cert_verify: Some(true),
@@ -306,7 +307,7 @@ mod tests {
                 port: 443,
                 ..Default::default()
             },
-            uuid: "test-uuid".to_string(),
+            uuid: Uuid::nil(),
             udp: Some(true),
             tls: Some(true),
             skip_cert_verify: Some(true),
@@ -336,7 +337,7 @@ mod tests {
                 port: 443,
                 ..Default::default()
             },
-            uuid: "test-uuid".to_string(),
+            uuid: Uuid::nil(),
             udp: Some(true),
             tls: Some(true),
             skip_cert_verify: Some(true),
@@ -365,7 +366,7 @@ mod tests {
                 port: 443,
                 ..Default::default()
             },
-            uuid: "00000000-0000-0000-0000-000000000000".to_string(),
+            uuid: Uuid::nil(),
             tls: Some(false),
             reality_opts: None,
             flow: Some("xtls-rprx-vision".to_string()),
@@ -399,7 +400,7 @@ mod tests {
                 port: 443,
                 ..Default::default()
             },
-            uuid: "00000000-0000-0000-0000-000000000000".to_string(),
+            uuid: Uuid::nil(),
             tls: Some(false),
             reality_opts: Some(RealityOpt {
                 public_key: "abc".to_string(), // public key format isn't fully validated here since TryInto base64-decodes it
@@ -444,7 +445,7 @@ mod tests {
                 port: 443,
                 ..Default::default()
             },
-            uuid: "00000000-0000-0000-0000-000000000000".to_string(),
+            uuid: Uuid::nil(),
             tls: Some(false),
             reality_opts: Some(RealityOpt {
                 public_key: "qpUtN9F_H6pQ4lF5Fp9G1G5eFm5eFm5eFm5eFm5eFm4"
@@ -474,7 +475,7 @@ mod tests {
                 port: 443,
                 ..Default::default()
             },
-            uuid: "00000000-0000-0000-0000-000000000000".to_string(),
+            uuid: Uuid::nil(),
             tls: Some(true),
             skip_cert_verify: Some(true),
             server_name: Some("example.com".to_string()),
@@ -509,7 +510,7 @@ mod tests {
                 port: 80,
                 ..Default::default()
             },
-            uuid: "00000000-0000-0000-0000-000000000000".to_string(),
+            uuid: Uuid::nil(),
             network: Some("http".to_string()),
             http_opts: Some(HttpOpt {
                 method: Some("GET".to_string()),
@@ -538,7 +539,7 @@ mod tests {
                 port: 443,
                 ..Default::default()
             },
-            uuid: "00000000-0000-0000-0000-000000000000".to_string(),
+            uuid: Uuid::nil(),
             network: Some("h2".to_string()),
             h2_opts: Some(H2Opt {
                 host: Some(vec!["example.com".to_string()]),
@@ -564,7 +565,7 @@ mod tests {
                 port: 443,
                 ..Default::default()
             },
-            uuid: "00000000-0000-0000-0000-000000000000".to_string(),
+            uuid: Uuid::nil(),
             network: Some("grpc".to_string()),
             grpc_opts: Some(GrpcOpt {
                 grpc_service_name: Some("   invalid service\n\0".to_string()),

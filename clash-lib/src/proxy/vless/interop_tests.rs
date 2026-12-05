@@ -1,10 +1,11 @@
-use std::{net::SocketAddr, sync::{Arc, atomic::Ordering}, time::Duration};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
 use serde::Deserialize;
 use tokio::{io::{AsyncReadExt, AsyncWriteExt}, time::timeout};
+use uuid::Uuid;
 
 use super::Handler;
 use crate::{
@@ -18,7 +19,7 @@ use crate::{
 #[derive(Deserialize)]
 struct Fixture {
     server: String,
-    uuid: String,
+    uuid: Uuid,
     tcp_target: String,
     udp_target: String,
     tls_target: String,
@@ -55,7 +56,7 @@ fn handler(fixture: &Fixture, case: &Case, resume: bool) -> Result<Handler> {
             port: case.port,
             ..Default::default()
         },
-        uuid: fixture.uuid.clone(),
+        uuid: fixture.uuid,
         encryption: Some(if resume {
             case.encryption.clone()
         } else {
@@ -154,7 +155,7 @@ async fn run_case(
     if case.vision {
         let target = session(&fixture.tls_target)?;
         let stream = client.connect_stream(&target, resolver).await?;
-        let (read_direct, write_direct) = match &stream {
+        let flags = match &stream {
             AnyStream::Vision(vision) => vision.direct_flags(),
             _ => bail!("expected Vision stream"),
         };
@@ -163,8 +164,8 @@ async fn run_case(
         )?);
         let mut stream = tls.wrap(stream).await.context("inner TLS handshake")?;
         echo(&mut stream).await.context("Vision TLS echo")?;
-        ensure!(read_direct.load(Ordering::Acquire), "Vision read Direct not entered");
-        ensure!(write_direct.load(Ordering::Acquire), "Vision write Direct not entered");
+        ensure!(flags.read_direct(), "Vision read Direct not entered");
+        ensure!(flags.write_direct(), "Vision write Direct not entered");
         stream.shutdown().await?;
     }
     Ok(())
