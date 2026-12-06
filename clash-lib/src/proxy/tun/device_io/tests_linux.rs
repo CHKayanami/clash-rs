@@ -1,12 +1,12 @@
 use super::*;
 use std::{io::Write, mem::size_of, net::{SocketAddr, TcpListener, TcpStream},
     os::fd::{AsRawFd, RawFd}, time::Duration};
-use futures::StreamExt;
+use futures::{StreamExt, future::poll_fn};
 use tokio::{io::{Interest, unix::AsyncFd}, net::UdpSocket, time::timeout};
 use super::linux::NativeReceive;
 use tun_rs::DeviceBuilder;
 use socket2::SockRef;
-use clash_netstack::{NetStack, UdpPacket, parse_udp_packet, split_udp_packet};
+use clash_netstack::{UdpDevice, UdpPacket, parse_udp_packet, split_udp_packet};
 
 fn read_descriptor(fd: RawFd, buffer: &mut [u8]) -> io::Result<usize> {
     // SAFETY: AsyncFd owns this live descriptor. The writable buffer remains
@@ -103,10 +103,9 @@ async fn kernel_udp_roundtrip(offload: bool, partial_checksum: bool) {
             assert_eq!((source, destination), (client.local_addr().unwrap(), target));
             assert_eq!(&packet[range], &[i as u8; 64]);
         }
-        let (stack, _, mut udp) = NetStack::new();
+        let (mut udp_device, mut udp) = UdpDevice::new(1500).unwrap();
         if partial_checksum { udp.enable_output_offload(); }
         else { udp.enable_output_vectored(); }
-        let (_, mut stack_read) = stack.split();
         let (_, send) = udp.split();
         let replies: Vec<_> = (0..16).map(|i| UdpPacket::from((
             Bytes::from(vec![i; if i == 15 { 0 } else { 64 }]), target, client.local_addr().unwrap(),
@@ -117,7 +116,7 @@ async fn kernel_udp_roundtrip(offload: bool, partial_checksum: bool) {
         assert!(result.error.is_none());
         let mut outbound = Vec::new();
         for _ in 0..16 {
-            let packet = stack_read.next().await.unwrap().unwrap();
+            let packet = poll_fn(|cx| udp_device.poll_output(cx)).await.unwrap();
             assert!(packet.parts().is_some());
             assert_eq!(packet.udp_checksum_partial(), partial_checksum);
             outbound.push(packet);
@@ -152,7 +151,7 @@ async fn kernel_udp_roundtrip_gso_with_full_checksum() {
 #[ignore = "requires Linux CAP_NET_ADMIN and an isolated network namespace"]
 async fn kernel_userspace_tcp_roundtrip() {
     use std::sync::Arc;
-    use clash_netstack::{TcpDriver, UdpDevice};
+    use clash_netstack::TcpDriver;
     use tokio::{io::{AsyncReadExt, AsyncWriteExt, copy, split as split_stream},
         net::TcpStream as AsyncTcpStream};
     use tokio_util::task::AbortOnDropHandle;

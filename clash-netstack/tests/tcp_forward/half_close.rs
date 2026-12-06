@@ -5,8 +5,7 @@ use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::{TcpListener, TcpStream}};
 #[tokio::test]
 async fn shutdown_handoff_drains_pending_adapter_writes_without_reading_new_downloads() {
     tokio::time::timeout(Duration::from_secs(5), async {
-        let (stack, mut listener, _udp) = NetStack::new();
-        let (mut sink, mut packets) = stack.split();
+        let (mut sink, mut packets, mut listener, _udp) = common::spawn_test_stack();
         sink.send(build_tcp_syn_packet().into()).await.unwrap();
         let syn = packets.next().await.unwrap().unwrap();
         let mut ack = parse_server_isn(syn.data()).wrapping_add(1);

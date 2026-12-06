@@ -1,16 +1,11 @@
 //! One queued wake per connection, shared by socket, stream and relay readiness.
 use std::{collections::VecDeque, sync::{Arc, Mutex, Weak, atomic::{AtomicBool, Ordering, fence}}, task::Waker};
 use futures::task::{ArcWake, AtomicWaker};
-use tokio::sync::Notify;
 
-enum WakeTarget {
-    Notify(Notify),
-    Waker(AtomicWaker),
-}
-
+#[derive(Default)]
 pub(crate) struct ReadyQueue {
     queue: Mutex<VecDeque<Arc<Ready>>>,
-    target: WakeTarget,
+    waker: AtomicWaker,
 }
 
 pub(crate) struct Ready {
@@ -47,34 +42,9 @@ impl ArcWake for Ready {
 }
 
 impl ReadyQueue {
-    pub fn with_notify() -> Self {
-        Self { queue: Mutex::new(VecDeque::new()), target: WakeTarget::Notify(Notify::new()) }
-    }
+    pub fn wake(&self) { self.waker.wake(); }
 
-    pub fn with_waker() -> Self {
-        Self { queue: Mutex::new(VecDeque::new()), target: WakeTarget::Waker(AtomicWaker::new()) }
-    }
-
-    pub fn wake(&self) {
-        match &self.target {
-            WakeTarget::Notify(notify) => notify.notify_one(),
-            WakeTarget::Waker(waker) => waker.wake(),
-        }
-    }
-
-    pub fn register_waker(&self, waker: &Waker) {
-        match &self.target {
-            WakeTarget::Waker(target) => target.register(waker),
-            WakeTarget::Notify(_) => unreachable!("register_waker requires waker-mode ReadyQueue"),
-        }
-    }
-
-    pub async fn notified(&self) {
-        match &self.target {
-            WakeTarget::Notify(notify) => notify.notified().await,
-            WakeTarget::Waker(_) => unreachable!("notified requires notify-mode ReadyQueue"),
-        }
-    }
+    pub fn register_waker(&self, waker: &Waker) { self.waker.register(waker); }
 
     pub fn take_batch(&self, batch: &mut Vec<Arc<Ready>>, limit: usize) {
         let mut queue = self.queue.lock().unwrap();
@@ -95,12 +65,10 @@ impl ReadyQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
-    use tokio::time::timeout;
 
     #[test]
     fn wakes_are_coalesced_and_can_be_rearmed() {
-        let queue = Arc::new(ReadyQueue::with_waker());
+        let queue = Arc::new(ReadyQueue::default());
         let ready = Ready::new(1, queue.clone());
         for _ in 0..100 { ready.schedule(); }
         assert_eq!(queue.pop().unwrap().id, 1);
@@ -111,7 +79,7 @@ mod tests {
 
     #[test]
     fn batch_keeps_waiting_wakes_coalesced_and_servicing_wakes_rearmed() {
-        let queue = Arc::new(ReadyQueue::with_waker());
+        let queue = Arc::new(ReadyQueue::default());
         let first = Ready::new(1, queue.clone());
         let second = Ready::new(2, queue.clone());
         first.schedule();
@@ -131,13 +99,13 @@ mod tests {
     }
 
     #[test]
-    fn waker_mode_notifies_only_once_while_queued_and_ignores_dropped_queue() {
+    fn waker_notifies_only_once_while_queued_and_ignores_dropped_queue() {
         use std::{sync::atomic::AtomicUsize, task::{Context, Wake}};
         struct Counter(AtomicUsize);
         impl Wake for Counter {
             fn wake(self: Arc<Self>) { self.0.fetch_add(1, Ordering::Relaxed); }
         }
-        let queue = Arc::new(ReadyQueue::with_waker());
+        let queue = Arc::new(ReadyQueue::default());
         let hits = Arc::new(Counter(AtomicUsize::new(0)));
         let waker = Waker::from(hits.clone());
         let cx = Context::from_waker(&waker);
@@ -153,16 +121,4 @@ mod tests {
         drop(queue);
         ready.schedule();
     }
-
-    #[tokio::test]
-    async fn notify_mode_wakes_and_coalesces_duplicates() {
-        let queue = Arc::new(ReadyQueue::with_notify());
-        let ready = Ready::new(1, queue.clone());
-        ready.schedule();
-        ready.schedule();
-        timeout(Duration::from_secs(1), queue.notified()).await.unwrap();
-        assert_eq!(queue.pop().unwrap().id, 1);
-        assert!(queue.is_empty());
-    }
-
 }

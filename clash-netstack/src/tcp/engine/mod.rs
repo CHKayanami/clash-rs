@@ -31,11 +31,7 @@ use std::{
     task::{Context, Poll},
     time::Duration,
 };
-use tokio::{
-    sync::mpsc,
-    task::consume_budget,
-    time::{Instant, sleep},
-};
+use tokio::{sync::mpsc, time::Instant};
 
 const PACKET_BUDGET: usize = 32;
 const SOCKET_BUDGET: usize = 128;
@@ -70,87 +66,16 @@ pub(crate) struct Engine {
 }
 
 impl Engine {
-    pub fn new(outbound: mpsc::Sender<Packet>, mtu: usize) -> Self {
-        Self::with_device(NetstackDevice::new(outbound), Arc::new(ReadyQueue::with_notify()), mtu)
-    }
-
-    pub(super) fn local(output_packets: usize, mtu: usize) -> Self {
-        Self::with_device(NetstackDevice::local(output_packets), Arc::new(ReadyQueue::with_waker()), mtu)
-    }
-
-    fn with_device(
-        device: NetstackDevice,
-        ready: Arc<ReadyQueue>,
-        mtu: usize,
-    ) -> Self {
-        let driver = Driver::new(mtu);
+    fn new(output_packets: usize, mtu: usize) -> Self {
         Self {
-            driver,
-            device,
+            driver: Driver::new(mtu),
+            device: NetstackDevice::new(output_packets),
             sockets: SocketTable::new(),
             entries: HashMap::new(),
-            ready,
+            ready: Arc::default(),
             buffer_timers: Timers::default(),
             clock_origin: Instant::now(),
         }
-    }
-
-    pub async fn run(
-        mut self,
-        mut inbound: mpsc::Receiver<Packet>,
-        streams: mpsc::Sender<TcpStream>,
-    ) -> io::Result<()> {
-        let mut packet = None;
-        let mut ready_batch = Vec::with_capacity(SOCKET_BUDGET);
-        let output = self.device.output().clone();
-        let mut timer = Box::pin(sleep(Duration::ZERO));
-        loop {
-            // Keep the local device queue bounded to one ingress batch. Socket
-            // registration and SYN injection happen together in admit().
-            if self.device.is_empty() {
-                for _ in 0..PACKET_BUDGET {
-                    let frame = packet.take().or_else(|| inbound.try_recv().ok());
-                    let Some(frame) = frame else {
-                        break;
-                    };
-                    self.admit(frame, &streams)?;
-                }
-            }
-            let (work, delay) = self.step(&mut ready_batch);
-            let blocked_output = !self.device.output_available();
-            if streams.is_closed() || output.is_closed() {
-                return Ok(());
-            }
-            if work || (self.device.is_empty() && !inbound.is_empty()) {
-                consume_budget().await;
-                continue;
-            }
-            let timer_enabled = delay.is_some();
-            if let Some(delay) = delay {
-                timer.as_mut().reset(Instant::now() + Duration::from(delay));
-            }
-            tokio::select! {
-                value = inbound.recv(), if self.device.is_empty() => {
-                    packet = value;
-                    if packet.is_none() { return Ok(()); }
-                }
-                _ = self.ready.notified() => {}
-                // None means no protocol timer, not a request for a busy poll.
-                _ = timer.as_mut(), if timer_enabled => {}
-                permit = output.reserve(), if blocked_output => {
-                    drop(permit.map_err(|_| io::ErrorKind::BrokenPipe)?);
-                }
-                _ = streams.closed() => return Ok(()),
-                _ = output.closed() => return Ok(()),
-            }
-        }
-    }
-
-    fn step(
-        &mut self,
-        ready_batch: &mut Vec<Arc<Ready>>,
-    ) -> (bool, Option<StackDuration>) {
-        self.step_with_output(ready_batch, &mut |_, _, _| false)
     }
 
     fn step_with_output(
@@ -617,10 +542,8 @@ mod tests {
         TcpStream,
         Arc<ReadyQueue>,
         SocketHandle,
-        mpsc::Receiver<Packet>,
     ) {
-        let (output, receiver) = mpsc::channel(1);
-        let mut engine = Engine::new(output, 1500);
+        let mut engine = Engine::new(1, 1500);
         let ready = engine.ready.clone();
         let (buffers, mut socket) = Buffers::new();
         let flow = (
@@ -644,12 +567,12 @@ mod tests {
                 forward: None,
             },
         );
-        (engine, stream, ready, handle, receiver)
+        (engine, stream, ready, handle)
     }
 
     #[test]
     fn buffer_deadline_wakes_service_without_protocol_traffic() {
-        let (mut engine, _stream, ready, handle, _receiver) = half_open();
+        let (mut engine, _stream, ready, handle) = half_open();
         let deadline = Instant::now() + Duration::from_secs(30);
         engine.buffer_timers.set(handle, deadline);
         engine.expire_buffers(deadline - Duration::from_millis(1));
@@ -662,7 +585,7 @@ mod tests {
     #[test]
     fn local_close_and_abort_do_not_self_wake_and_rearm_protocol_wakers() {
         for abort in [false, true] {
-            let (mut engine, stream, ready, handle, _receiver) = half_open();
+            let (mut engine, stream, ready, handle) = half_open();
             if abort {
                 stream.handle.abort.store(true, Ordering::Release);
             } else {
@@ -687,7 +610,7 @@ mod tests {
 
     #[test]
     fn deferred_reset_completion_is_reaped_without_protocol_wakers() {
-        let (mut engine, stream, ready, handle, mut receiver) = half_open();
+        let (mut engine, stream, ready, handle) = half_open();
         stream.handle.abort.store(true, Ordering::Release);
         assert!(engine.service(handle.0));
         engine
@@ -695,8 +618,8 @@ mod tests {
             .refresh(StackInstant::ZERO, handle, &mut engine.sockets);
         engine
             .device
-            .output()
-            .try_send(Packet::new(&b"busy"[..]))
+            .split().1
+            .send(Packet::new(&b"busy"[..]))
             .unwrap();
         engine.driver.poll_egress(
             StackInstant::ZERO,
@@ -706,13 +629,13 @@ mod tests {
         assert!(engine.entries.contains_key(&handle.0));
         // Simulate a consumed one-shot wake before output capacity returns.
         engine.sockets.get_mut(handle).clear_wakers();
-        receiver.try_recv().unwrap();
+        engine.device.pop_output().unwrap();
         engine.driver.poll_egress(
             StackInstant::ZERO,
             &mut engine.device,
             &mut engine.sockets,
         );
-        assert!(receiver.try_recv().is_ok());
+        assert!(engine.device.pop_output().is_some());
         assert!(ready.is_empty());
         engine.reap_completed();
         assert!(!engine.entries.contains_key(&handle.0));
@@ -761,7 +684,7 @@ mod tests {
         };
         socket.process(&mut cx, &ip, &synack);
         assert_eq!(socket.state(), tcp::State::Established);
-        let ready = Arc::new(ReadyQueue::with_waker());
+        let ready = Arc::new(ReadyQueue::default());
         let wake = Ready::new(1, ready.clone());
         let (_stream, handle) = new_stream(local, remote, wake);
         assert_eq!(handle.send().enqueue_slice(&[b'x'; 64]), 64);
@@ -783,7 +706,7 @@ mod tests {
 
     fn interleaved_engine(window: u16, shift: u8, queued: usize)
         -> (Engine, TcpStream, Arc<TcpStreamHandle>, Arc<ReadyQueue>, SocketHandle) {
-        let mut engine = Engine::local(32, 1500);
+        let mut engine = Engine::new(32, 1500);
         let ready = engine.ready.clone();
         engine.driver.enable_tcp_gso();
         let (buffers, mut socket) = Buffers::new();

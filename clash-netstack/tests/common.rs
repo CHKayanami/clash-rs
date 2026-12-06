@@ -1,3 +1,6 @@
+use std::{future::poll_fn, io, task::Poll};
+use clash_netstack::{Packet, TcpDriver, TcpListener, UdpDevice, UdpPacket, UdpSocket, parse_udp_packet};
+use futures::{SinkExt, StreamExt, channel::mpsc};
 use bytes::{BufMut, Bytes, BytesMut};
 
 pub fn init() {
@@ -256,4 +259,62 @@ pub fn is_syn_ack(packet: &[u8]) -> bool {
     // TCP flags are at offset 13 in TCP header (relative to TCP header start)
     let flags = packet[tcp_offset + 13];
     (flags & 0x12) == 0x12 // SYN and ACK bits set
+}
+
+/// Drive the same TCP and UDP entry points as a TUN owner, using channels
+/// only to connect the simulated client to the test task.
+pub fn spawn_test_stack() -> (
+    mpsc::Sender<Packet>,
+    mpsc::Receiver<io::Result<Packet>>,
+    TcpListener,
+    UdpSocket,
+) {
+    let (mut tcp, listener) = TcpDriver::new(1500, 32).unwrap();
+    let (mut udp, socket) = UdpDevice::new(1500).unwrap();
+    let (ingress, mut input) = mpsc::channel::<Packet>(32);
+    let (mut output, egress) = mpsc::channel(32);
+    tokio::spawn(async move {
+        while let Some(result) = poll_fn(|cx| {
+            if let Some(packet) = tcp.take_output() {
+                return Poll::Ready(Some(Ok(packet)));
+            }
+            let mut received = 0;
+            for _ in 0..32 {
+                let packet = match input.poll_next_unpin(cx) {
+                    Poll::Ready(Some(packet)) => packet,
+                    Poll::Ready(None) => return Poll::Ready(None),
+                    Poll::Pending => break,
+                };
+                received += 1;
+                match tcp.receive(packet) {
+                    Ok(Some(packet)) => {
+                        if let Some((source, target, payload)) = parse_udp_packet(packet.data()) {
+                            udp.send_payloads([UdpPacket::from((
+                                packet.into_payload(payload), source, target,
+                            ))].into_iter());
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => return Poll::Ready(Some(Err(error))),
+                }
+            }
+            let progress = match tcp.poll(cx) {
+                Poll::Ready(Ok(())) => true,
+                Poll::Ready(Err(error)) => return Poll::Ready(Some(Err(error))),
+                Poll::Pending => false,
+            };
+            if let Some(packet) = tcp.take_output() {
+                return Poll::Ready(Some(Ok(packet)));
+            }
+            if let Poll::Ready(Some(packet)) = udp.poll_output(cx) {
+                return Poll::Ready(Some(Ok(packet)));
+            }
+            if progress || received == 32 { cx.waker().wake_by_ref(); }
+            Poll::Pending
+        }).await {
+            let failed = result.is_err();
+            if output.send(result).await.is_err() || failed { break; }
+        }
+    });
+    (ingress, egress, listener, socket)
 }

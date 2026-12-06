@@ -5,18 +5,15 @@ use smoltcp::{
     phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken},
     time::Instant,
 };
-use tokio::sync::mpsc;
 
 pub struct NetstackDevice {
     rx_queue: VecDeque<Packet>,
-
-    tx_sender: Output,
-
+    output: Output,
 }
 
 impl NetstackDevice {
-    pub fn new(tx_sender: mpsc::Sender<Packet>) -> Self {
-        Self { rx_queue: VecDeque::with_capacity(32), tx_sender: Output::Channel(tx_sender) }
+    pub(crate) fn new(limit: usize) -> Self {
+        Self { rx_queue: VecDeque::with_capacity(32), output: Output::new(limit) }
     }
 
     pub fn inject(&mut self, packet: Packet) { self.rx_queue.push_back(packet); }
@@ -26,21 +23,13 @@ impl NetstackDevice {
     pub(crate) fn queue_len(&self) -> usize { self.rx_queue.len() }
 
 
-    pub fn output_available(&self) -> bool { self.tx_sender.capacity() > 0 }
-
-    pub fn output(&self) -> &mpsc::Sender<Packet> {
-        match &self.tx_sender { Output::Channel(sender) => sender, _ => unreachable!("local output") }
-    }
-
-    pub(crate) fn local(limit: usize) -> Self {
-        Self { rx_queue: VecDeque::with_capacity(32), tx_sender: Output::local(limit) }
-    }
+    pub fn output_available(&self) -> bool { self.output.capacity() > 0 }
 
     pub(crate) fn split(&mut self) -> (&mut VecDeque<Packet>, &mut Output) {
-        (&mut self.rx_queue, &mut self.tx_sender)
+        (&mut self.rx_queue, &mut self.output)
     }
 
-    pub(crate) fn pop_output(&mut self) -> Option<Packet> { self.tx_sender.pop() }
+    pub(crate) fn pop_output(&mut self) -> Option<Packet> { self.output.pop() }
 }
 
 /// One synchronous ICMP exchange. The packet never enters an unbounded queue;
@@ -85,9 +74,8 @@ mod tests {
 
     #[test]
     fn full_output_does_not_block_input() {
-        let (sender, _receiver) = mpsc::channel(1);
-        sender.try_send(Packet::new(&b"busy"[..])).unwrap();
-        let mut device = NetstackDevice::new(sender);
+        let mut device = NetstackDevice::new(1);
+        device.split().1.send(Packet::new(&b"busy"[..])).unwrap();
         device.inject(Packet::new(&b"input"[..]));
         let packet = device.split().0.pop_front().expect("ingress must not reserve an output slot");
         assert_eq!(packet.data(), b"input");

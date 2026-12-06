@@ -1,6 +1,4 @@
 use super::*;
-use tokio::sync::mpsc;
-use crate::link::output::Output;
 use super::super::protocol::{CongestionControl, SocketBuffer, State};
 use smoltcp::wire::{Ipv6Address, TcpSeqNumber};
 
@@ -23,9 +21,7 @@ fn syn(ipv6: bool) -> Packet {
         window_len: 16384, window_scale: Some(0), max_seg_size: Some(1460),
         sack_permitted: true, sack_ranges: [None; 3], timestamp: None, payload: &[],
     };
-    let (output, mut input) = mpsc::channel(1);
-    emit(Output::Channel(output).reserve().unwrap(), ip, tcp, None);
-    input.try_recv().unwrap()
+    build_packet(ip, tcp, None)
 }
 
 fn listener(ipv6: bool) -> (SocketTable, SocketHandle) {
@@ -44,14 +40,13 @@ fn listener(ipv6: bool) -> (SocketTable, SocketHandle) {
 #[test]
 fn both_ip_families_handshake_with_valid_reply_checksums() {
     for ipv6 in [false, true] {
-        let (output, mut input) = mpsc::channel(8);
-        let mut device = NetstackDevice::new(output);
+        let mut device = NetstackDevice::new(8);
         let mut driver = Driver::new(1400);
         let (mut sockets, handle) = listener(ipv6);
         device.inject(syn(ipv6));
         driver.poll(Instant::ZERO, &mut device, &mut sockets);
         assert_eq!(sockets.get_mut(handle).state(), State::SynReceived);
-        let packet = input.try_recv().unwrap();
+        let packet = device.pop_output().unwrap();
         let (ip, payload) = parse_ip(packet.data()).unwrap();
         let tcp = TcpPacket::new_checked(payload).unwrap();
         let repr = TcpRepr::parse(&tcp, &ip.src_addr(), &ip.dst_addr(),
@@ -65,8 +60,7 @@ fn both_ip_families_handshake_with_valid_reply_checksums() {
 #[test]
 fn invalid_tcp_checksum_does_not_change_socket_state() {
     for ipv6 in [false, true] {
-        let (output, mut input) = mpsc::channel(8);
-        let mut device = NetstackDevice::new(output);
+        let mut device = NetstackDevice::new(8);
         let mut driver = Driver::new(1500);
         let (mut sockets, handle) = listener(ipv6);
         let mut bytes = syn(ipv6).data().to_vec();
@@ -74,7 +68,7 @@ fn invalid_tcp_checksum_does_not_change_socket_state() {
         device.inject(Packet::new(bytes));
         driver.poll(Instant::ZERO, &mut device, &mut sockets);
         assert_eq!(sockets.get_mut(handle).state(), State::Listen);
-        assert!(input.try_recv().is_err());
+        assert!(device.pop_output().is_none());
     }
 }
 
@@ -93,9 +87,7 @@ fn client_packet(port: u16, ack: Option<TcpSeqNumber>) -> Packet {
         repr.window_scale = None;
         repr.sack_permitted = false;
     }
-    let (output, mut input) = mpsc::channel(1);
-    emit(Output::Channel(output).reserve().unwrap(), ip, repr, None);
-    input.try_recv().unwrap()
+    build_packet(ip, repr, None)
 }
 
 fn established(driver: &mut Driver, sockets: &mut SocketTable, port: u16)
@@ -141,15 +133,14 @@ fn established_with_data(driver: &mut Driver, sockets: &mut SocketTable, port: u
 
 #[test]
 fn busy_flows_rotate_after_small_bursts_with_a_global_packet_budget() {
-    let (output, mut input) = mpsc::channel(512);
-    let mut device = NetstackDevice::new(output);
+    let mut device = NetstackDevice::new(512);
     let mut driver = Driver::new(1500);
     let mut sockets = SocketTable::new();
     established(&mut driver, &mut sockets, 49152);
     established(&mut driver, &mut sockets, 49153);
     driver.poll_egress(Instant::ZERO, &mut device, &mut sockets);
     let mut count = 0;
-    while let Ok(packet) = input.try_recv() {
+    while let Some(packet) = device.pop_output() {
         let (_, payload) = parse_ip(packet.data()).unwrap();
         let tcp = TcpPacket::new_checked(payload).unwrap();
         assert_eq!(tcp.dst_port(), 49152 + ((count / OUTPUT_BURST) % 2) as u16);
@@ -162,8 +153,7 @@ fn busy_flows_rotate_after_small_bursts_with_a_global_packet_budget() {
 
 #[test]
 fn byte_budget_preserves_unsent_data_and_resumes_on_the_next_poll() {
-    let (output, mut input) = mpsc::channel(512);
-    let mut device = NetstackDevice::new(output);
+    let mut device = NetstackDevice::new(512);
     let mut driver = Driver::new(9000);
     let mut sockets = SocketTable::new();
     established(&mut driver, &mut sockets, 49152);
@@ -171,7 +161,7 @@ fn byte_budget_preserves_unsent_data_and_resumes_on_the_next_poll() {
     for _ in 0..2 {
         driver.poll_egress(Instant::ZERO, &mut device, &mut sockets);
         let mut bytes = 0;
-        while let Ok(packet) = input.try_recv() {
+        while let Some(packet) = device.pop_output() {
             bytes += packet.data().len();
             let (_, payload) = parse_ip(packet.data()).unwrap();
             let tcp = TcpPacket::new_checked(payload).unwrap();
@@ -184,8 +174,7 @@ fn byte_budget_preserves_unsent_data_and_resumes_on_the_next_poll() {
 
 #[test]
 fn repeated_ingress_updates_keep_first_seen_order_and_final_deadlines() {
-    let (output, mut input) = mpsc::channel(512);
-    let mut device = NetstackDevice::new(output);
+    let mut device = NetstackDevice::new(512);
     let mut driver = Driver::new(1500);
     let mut sockets = SocketTable::new();
     let (first, first_ack) = established(&mut driver, &mut sockets, 49152);
@@ -200,14 +189,14 @@ fn repeated_ingress_updates_keep_first_seen_order_and_final_deadlines() {
     assert_eq!(driver.schedule.pop_ready(), Some(first));
     assert_eq!(driver.schedule.pop_ready(), Some(second));
     assert_eq!(driver.schedule.pop_ready(), None);
-    assert!(input.try_recv().is_err());
+    assert!(device.pop_output().is_none());
     driver.refresh(Instant::ZERO, first, &mut sockets);
     driver.refresh(Instant::ZERO, second, &mut sockets);
     driver.poll_egress(Instant::ZERO, &mut device, &mut sockets);
-    assert!(input.try_recv().is_ok());
+    assert!(device.pop_output().is_some());
     for _ in 0..16 {
         if !driver.has_ready() { break; }
-        while input.try_recv().is_ok() {}
+        while device.pop_output().is_some() {}
         driver.poll_egress(Instant::ZERO, &mut device, &mut sockets);
     }
     assert!(!driver.has_ready());
@@ -216,8 +205,7 @@ fn repeated_ingress_updates_keep_first_seen_order_and_final_deadlines() {
 
 #[test]
 fn one_packet_output_capacity_preserves_round_robin_across_busy_flows() {
-    let (output, mut input) = mpsc::channel(1);
-    let mut device = NetstackDevice::new(output);
+    let mut device = NetstackDevice::new(1);
     let mut driver = Driver::new(1500);
     let (mut sockets, first) = listener(false);
     let template = syn(false);
@@ -232,14 +220,14 @@ fn one_packet_output_capacity_preserves_round_robin_across_busy_flows() {
     device.inject(client_packet(49153, None));
     for port in [49152, 49153] {
         driver.poll(Instant::ZERO, &mut device, &mut sockets);
-        let packet = input.try_recv().unwrap();
+        let packet = device.pop_output().unwrap();
         let (_, payload) = parse_ip(packet.data()).unwrap();
         let tcp = TcpPacket::new_checked(payload).unwrap();
         assert_eq!(tcp.dst_port(), port);
         device.inject(client_packet(port, Some(tcp.seq_number() + 1)));
     }
     driver.poll(Instant::ZERO, &mut device, &mut sockets);
-    assert!(input.try_recv().is_err());
+    assert!(device.pop_output().is_none());
     for handle in [first, second] {
         let socket = sockets.get_mut(handle);
         assert_eq!(socket.state(), State::Established);
@@ -250,7 +238,7 @@ fn one_packet_output_capacity_preserves_round_robin_across_busy_flows() {
     }
     for port in [49152, 49153, 49152, 49153] {
         driver.poll(Instant::ZERO, &mut device, &mut sockets);
-        let packet = input.try_recv().unwrap();
+        let packet = device.pop_output().unwrap();
         let (_, payload) = parse_ip(packet.data()).unwrap();
         let tcp = TcpPacket::new_checked(payload).unwrap();
         assert_eq!(tcp.dst_port(), port);
@@ -260,27 +248,25 @@ fn one_packet_output_capacity_preserves_round_robin_across_busy_flows() {
 
 #[test]
 fn retransmission_deadline_wakes_protocol_without_application_io() {
-    let (output, mut input) = mpsc::channel(8);
-    let mut device = NetstackDevice::new(output);
+    let mut device = NetstackDevice::new(8);
     let mut driver = Driver::new(1500);
     let (mut sockets, _) = listener(false);
     device.inject(syn(false));
     driver.poll(Instant::ZERO, &mut device, &mut sockets);
-    let first = input.try_recv().unwrap();
+    let first = device.pop_output().unwrap();
     let delay = driver.poll_delay(Instant::ZERO).unwrap();
     assert!(delay > Duration::ZERO);
     driver.poll(Instant::ZERO + delay - Duration::from_millis(1), &mut device, &mut sockets);
-    assert!(input.try_recv().is_err());
+    assert!(device.pop_output().is_none());
     driver.poll(Instant::ZERO + delay, &mut device, &mut sockets);
-    let retransmission = input.try_recv().unwrap();
+    let retransmission = device.pop_output().unwrap();
     assert_eq!(retransmission.data(), first.data());
     assert!(driver.poll_delay(Instant::ZERO + delay).unwrap() >= delay);
 }
 
 #[test]
 fn expired_timer_waits_for_output_capacity_without_zero_delay_spin() {
-    let (output, mut input) = mpsc::channel(1);
-    let mut device = NetstackDevice::new(output);
+    let mut device = NetstackDevice::new(1);
     let mut driver = Driver::new(1500);
     let (mut sockets, _) = listener(false);
     device.inject(syn(false));
@@ -289,22 +275,21 @@ fn expired_timer_waits_for_output_capacity_without_zero_delay_spin() {
     driver.poll(Instant::ZERO + delay, &mut device, &mut sockets);
     assert!(driver.has_ready());
     assert_eq!(driver.poll_delay(Instant::ZERO + delay), None);
-    let first = input.try_recv().unwrap();
+    let first = device.pop_output().unwrap();
     driver.poll(Instant::ZERO + delay, &mut device, &mut sockets);
-    assert_eq!(input.try_recv().unwrap().data(), first.data());
+    assert_eq!(device.pop_output().unwrap().data(), first.data());
     assert!(!driver.has_ready());
     assert!(driver.poll_delay(Instant::ZERO + delay).unwrap() >= delay);
 }
 
 #[test]
 fn removal_cancels_deadline_before_reusing_the_flow() {
-    let (output, mut input) = mpsc::channel(8);
-    let mut device = NetstackDevice::new(output);
+    let mut device = NetstackDevice::new(8);
     let mut driver = Driver::new(1500);
     let (mut sockets, old) = listener(false);
     device.inject(syn(false));
     driver.poll(Instant::ZERO, &mut device, &mut sockets);
-    input.try_recv().unwrap();
+    device.pop_output().unwrap();
     assert!(driver.poll_delay(Instant::ZERO).is_some());
     driver.remove(old, &mut sockets);
     assert_eq!(driver.poll_delay(Instant::ZERO), None);
@@ -319,14 +304,14 @@ fn removal_cancels_deadline_before_reusing_the_flow() {
     assert_ne!(old, new);
     driver.poll(Instant::from_secs(60), &mut device, &mut sockets);
     assert_eq!(sockets.get_mut(new).state(), State::Listen);
-    assert!(input.try_recv().is_err());
+    assert!(device.pop_output().is_none());
 }
 
 mod ingress;
 
 #[test]
 fn native_gso_preserves_link_mss_and_emits_large_frames_with_checksum_seeds() {
-    let mut device = NetstackDevice::local(8);
+    let mut device = NetstackDevice::new(8);
     let mut driver = Driver::new(1500);
     driver.enable_tcp_gso();
     let mut sockets = SocketTable::new();
@@ -362,7 +347,7 @@ fn kernel_verified_checksum_is_explicit_and_does_not_disable_ip_validation() {
 
 #[test]
 fn borrowed_gso_output_preserves_headers_and_queues_only_after_backpressure() {
-    let mut device = NetstackDevice::local(8);
+    let mut device = NetstackDevice::new(8);
     let mut driver = Driver::new(1500);
     driver.enable_tcp_gso();
     let mut sockets = SocketTable::new();
@@ -387,7 +372,7 @@ fn borrowed_gso_output_preserves_headers_and_queues_only_after_backpressure() {
     assert!(device.pop_output().is_none());
     assert!(sockets.get_mut(handle).send_queue() > 0, "unacknowledged payload remains owned by TCP");
 
-    let mut device = NetstackDevice::local(8);
+    let mut device = NetstackDevice::new(8);
     let mut driver = Driver::new(1500);
     driver.enable_tcp_gso();
     let mut sockets = SocketTable::new();
@@ -407,7 +392,7 @@ fn borrowed_gso_output_preserves_headers_and_queues_only_after_backpressure() {
 #[test]
 fn borrowed_plain_output_completes_checksum_and_reuses_it_when_queued() {
     for writable in [true, false] {
-        let mut device = NetstackDevice::local(8);
+        let mut device = NetstackDevice::new(8);
         let mut driver = Driver::new(1500);
         driver.enable_plain_tcp_output();
         let mut sockets = SocketTable::new();
@@ -435,7 +420,7 @@ fn borrowed_plain_output_completes_checksum_and_reuses_it_when_queued() {
 
 #[test]
 fn full_output_preserves_fifo_and_direct_write_resumes_after_drain() {
-    let mut device = NetstackDevice::local(1);
+    let mut device = NetstackDevice::new(1);
     let mut driver = Driver::new(1500);
     driver.enable_tcp_gso();
     let mut sockets = SocketTable::new();
@@ -478,7 +463,7 @@ fn full_output_preserves_fifo_and_direct_write_resumes_after_drain() {
 
 #[test]
 fn inline_flush_cannot_bypass_an_older_protocol_ready_connection() {
-    let mut device = NetstackDevice::local(8);
+    let mut device = NetstackDevice::new(8);
     let mut driver = Driver::new(1500);
     driver.enable_tcp_gso();
     let mut sockets = SocketTable::new();
@@ -515,7 +500,7 @@ mod readiness;
 
 #[test]
 fn exhausted_inline_budget_does_not_change_protocol_time_or_readiness() {
-    let mut device = NetstackDevice::local(1);
+    let mut device = NetstackDevice::new(1);
     let mut driver = Driver::new(1500);
     let mut sockets = SocketTable::new();
     let (handle, _) = established(&mut driver, &mut sockets, 49152);

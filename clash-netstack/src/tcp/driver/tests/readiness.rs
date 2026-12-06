@@ -25,7 +25,7 @@ fn pure_window_growth_wakes_a_reader_without_acknowledging_new_data() {
     let (handle, ack) = established_with_data(&mut driver, &mut sockets, 49152, 80 * 1024);
     window(&mut driver, &mut sockets, handle, ack, 0);
     assert_eq!(Buffers::read_budget(sockets.get_mut(handle)), 0);
-    let queue = Arc::new(ReadyQueue::with_waker());
+    let queue = Arc::new(ReadyQueue::default());
     arm(&mut sockets, handle, &queue);
     window(&mut driver, &mut sockets, handle, ack, 1024);
     assert!(Buffers::read_budget(sockets.get_mut(handle)) > 0);
@@ -44,12 +44,11 @@ fn egress_resumes_read_ahead_after_sending_unsent_bytes_without_an_ack() {
     let (handle, ack) = established_with_data(&mut driver, &mut sockets, 49152, 80 * 1024);
     window(&mut driver, &mut sockets, handle, ack, 256);
     assert_eq!(Buffers::read_budget(sockets.get_mut(handle)), 0);
-    let queue = Arc::new(ReadyQueue::with_waker());
+    let queue = Arc::new(ReadyQueue::default());
     arm(&mut sockets, handle, &queue);
-    let (output, mut received) = mpsc::channel(512);
-    let mut device = NetstackDevice::new(output);
+    let mut device = NetstackDevice::new(512);
     driver.poll_egress(Instant::ZERO, &mut device, &mut sockets);
-    assert!(received.try_recv().is_ok());
+    assert!(device.pop_output().is_some());
     assert_eq!(sockets.get_mut(handle).send_queue(), 80 * 1024);
     assert!(Buffers::read_budget(sockets.get_mut(handle)) > 0);
     assert_eq!(queue.pop().unwrap().id, handle.0);

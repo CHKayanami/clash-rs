@@ -1,5 +1,5 @@
 use futures::{SinkExt, StreamExt};
-use clash_netstack::{NetStack, Packet};
+use clash_netstack::Packet;
 
 mod common;
 mod mock_tun;
@@ -17,10 +17,9 @@ async fn test_stack_with_mock_tun_real_tcp_udp() {
     init();
 
     let (mut mock_tun, tun_in, _) = MockTun::new();
-    let (stack, mut tcp_listener, udp_socket) = NetStack::new();
-    let (mut stack_sink, mut stack_stream) = stack.split();
+    let (mut stack_sink, mut stack_stream, mut tcp_listener, udp_socket) = common::spawn_test_stack();
 
-    // Forward packets from mock_tun to stack_sink (TUN -> NetStack)
+    // Forward packets from mock_tun to stack_sink (TUN -> protocol driver)
     tokio::spawn(async move {
         while let Some(pkt) = mock_tun.next().await {
             let packet = Packet::new(pkt);
@@ -61,12 +60,12 @@ async fn test_stack_with_mock_tun_real_tcp_udp() {
 
 /// Verifies that a relay can sustain a 16 MB bulk TCP transfer through the
 /// netstack without stalling. A relay task writes into the netstack TcpStream
-/// while a simulated client reads segments from StackSplitStream and sends
+/// while a simulated client reads segments from the driver output and sends
 /// cumulative ACKs back. The test fails if throughput stalls for more than
 /// 5 seconds or the whole transfer exceeds 30 s.
 ///
 /// This catches the regression where poll_sockets runs in a tight loop and
-/// starves StackSplitStream, blocking the consumer from draining the tx channel
+/// starves the driver output, blocking the consumer from draining the tx channel
 /// and sending ACKs — which fills smoltcp's send window and triggers RTO.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_speedtest_bulk_download() {
@@ -75,8 +74,7 @@ async fn test_speedtest_bulk_download() {
     const TRANSFER_BYTES: usize = 16 * 1024 * 1024; // 16 MB
 
     let (mut mock_tun, tun_in, _) = MockTun::new();
-    let (stack, mut tcp_listener, _udp) = NetStack::new();
-    let (mut stack_sink, mut stack_stream) = stack.split();
+    let (mut stack_sink, mut stack_stream, mut tcp_listener, _udp) = common::spawn_test_stack();
 
     // Forward packets from the mock TUN into the netstack.
     tokio::spawn(async move {
@@ -86,7 +84,7 @@ async fn test_speedtest_bulk_download() {
     });
 
     // Client simulation task: performs the TCP handshake, reads data segments
-    // from StackSplitStream, and sends cumulative ACKs back through the mock TUN.
+    // from the driver output, and sends cumulative ACKs back through the mock TUN.
     // Spawned BEFORE awaiting tcp_listener so its SYN is in-flight while we wait.
     let client = tokio::spawn(async move {
         // --- TCP handshake: SYN → SYN-ACK → ACK ---
@@ -233,8 +231,7 @@ async fn test_new_connection_during_active_transfer() {
     const CONN1_BYTES: usize = 4 * 1024 * 1024; // 4 MB — keeps smoltcp in hot-path
 
     let (mut mock_tun, tun_in, _) = MockTun::new();
-    let (stack, mut tcp_listener, _udp) = NetStack::new();
-    let (mut stack_sink, mut stack_stream) = stack.split();
+    let (mut stack_sink, mut stack_stream, mut tcp_listener, _udp) = common::spawn_test_stack();
 
     // Forward mock TUN packets into the netstack.
     tokio::spawn(async move {

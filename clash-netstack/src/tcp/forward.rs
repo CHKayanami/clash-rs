@@ -403,7 +403,7 @@ mod tests {
         }, Instant::now());
         forward.download_done = true;
         let idle_deadline = forward.last_active + IDLE_TIMEOUT;
-        let ready = Ready::new(1, Arc::new(ReadyQueue::with_waker()));
+        let ready = Ready::new(1, Arc::new(ReadyQueue::default()));
         let (_stream, handle) = new_stream(
             "192.0.2.1:1234".parse().unwrap(),
             "198.51.100.1:80".parse().unwrap(),

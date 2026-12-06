@@ -618,17 +618,19 @@ mod batch_tests {
 
     #[tokio::test]
     async fn malformed_input_does_not_stop_following_valid_udp() {
-        use futures::SinkExt;
+        use crate::UdpDevice;
         use tokio::time::{timeout, Duration};
-        let (stack, _listener, udp) = crate::NetStack::new();
-        let (mut sink, _output) = stack.split();
+        let (device, udp) = UdpDevice::new(1500).unwrap();
         let (mut reader, _writer) = udp.split();
         let valid = wire(false);
-        sink.send(Packet::new(valid[..27].to_vec())).await.unwrap();
         let mut fragment = valid.clone();
         fragment[6..8].copy_from_slice(&0x2000u16.to_be_bytes());
-        sink.send(Packet::new(fragment)).await.unwrap();
-        sink.send(Packet::new(valid)).await.unwrap();
+        for raw in [valid[..27].to_vec(), fragment, valid] {
+            let packet = Packet::new(raw);
+            if let Some((source, target, payload)) = parse_udp_packet(packet.data()) {
+                device.send_payloads([UdpPacket::from((packet.into_payload(payload), source, target))].into_iter());
+            }
+        }
         let packet = timeout(Duration::from_secs(1), reader.recv()).await.unwrap().unwrap();
         assert_eq!(packet.data(), b"payload");
         assert!(timeout(Duration::from_millis(10), reader.recv()).await.is_err());

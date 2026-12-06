@@ -1,6 +1,7 @@
 use bytes::Bytes;
 use std::net::SocketAddr;
-use clash_netstack::{NetStack, Packet, UdpPacket, parse_udp_packet};
+use clash_netstack::{Packet, UdpDevice, UdpPacket, parse_udp_packet};
+use std::future::poll_fn;
 
 #[test]
 fn test_parse_udp_v4() {
@@ -58,14 +59,10 @@ fn test_parse_udp_v6() {
 
 #[tokio::test]
 async fn test_udp_roundtrip_and_batch() {
-    let (stack, _tcp_listener, udp_socket) = NetStack::new();
-    let (mut sink, _stream) = stack.split();
+    let (mut device, udp_socket) = UdpDevice::new(1500).unwrap();
     let (mut r, mut w) = udp_socket.split();
 
-    use futures::SinkExt;
-
-    // Send 10 packets into stack sink
-    for i in 0..10 {
+    let input = (0..10).map(|i| {
         let mut raw = vec![
             0x45, 0x00, 0x00, 0x22,
             0x00, 0x01, 0x40, 0x00,
@@ -77,8 +74,10 @@ async fn test_udp_roundtrip_and_batch() {
         ];
         raw.extend_from_slice(format!("pkt_{i:02}").as_bytes());
 
-        sink.send(Packet::new(raw)).await.unwrap();
-    }
+        let (source, target, payload) = parse_udp_packet(&raw).unwrap();
+        UdpPacket::from((Packet::new(raw).into_payload(payload), source, target))
+    });
+    device.send_payloads(input);
 
     // Batch receive
     let mut batch = Vec::new();
@@ -99,4 +98,9 @@ async fn test_udp_roundtrip_and_batch() {
         remote_addr: "10.0.0.2:4096".parse().unwrap(),
     };
     w.send(reply).await.unwrap();
+    let packet = poll_fn(|cx| device.poll_output(cx)).await.unwrap();
+    let (source, target, payload) = parse_udp_packet(packet.data()).unwrap();
+    assert_eq!(source, "1.1.1.1:53".parse::<SocketAddr>().unwrap());
+    assert_eq!(target, "10.0.0.2:4096".parse::<SocketAddr>().unwrap());
+    assert_eq!(&packet.data()[payload], b"dns_reply");
 }

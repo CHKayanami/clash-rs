@@ -20,8 +20,8 @@ impl TcpDriver {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid TCP device limits"));
         }
         let (streams, incoming) = mpsc::channel(256);
-        let engine = Engine::local(output_packets, mtu);
-        let listener = TcpListener::local(incoming, engine.ready.clone());
+        let engine = Engine::new(output_packets, mtu);
+        let listener = TcpListener::new(incoming, engine.ready.clone());
         Ok((Self { engine, streams, ready: Vec::with_capacity(SOCKET_BUDGET), timer: None }, listener))
     }
 

@@ -1,45 +1,25 @@
-//! Packet reservations for either the stream adapter or an owner-local device.
+//! Bounded packet reservations for the device owner.
 use crate::Packet;
 use std::collections::VecDeque;
-use tokio::sync::mpsc;
 
-pub(crate) enum Output {
-    Channel(mpsc::Sender<Packet>),
-    Local {
-        packets: VecDeque<Packet>,
-        limit: usize,
-    },
+pub(crate) struct Output {
+    packets: VecDeque<Packet>,
+    limit: usize,
 }
 
-pub(crate) enum Permit<'a> {
-    Channel(mpsc::Permit<'a, Packet>),
-    Local(&'a mut VecDeque<Packet>),
-}
+pub(crate) struct Permit<'a>(&'a mut VecDeque<Packet>);
 
 impl Output {
-    pub fn local(limit: usize) -> Self {
+    pub fn new(limit: usize) -> Self {
         assert!(limit > 0);
-        Self::Local {
-            packets: VecDeque::with_capacity(limit),
-            limit,
-        }
+        Self { packets: VecDeque::with_capacity(limit), limit }
     }
 
-    pub fn capacity(&self) -> usize {
-        match self {
-            Self::Channel(sender) => sender.capacity(),
-            Self::Local { packets, limit } => limit - packets.len(),
-        }
-    }
+    pub fn capacity(&self) -> usize { self.limit - self.packets.len() }
 
     pub fn reserve(&mut self) -> Option<Permit<'_>> {
-        match self {
-            Self::Channel(sender) => sender.try_reserve().ok().map(Permit::Channel),
-            Self::Local { packets, limit } if packets.len() < *limit => {
-                Some(Permit::Local(packets))
-            }
-            _ => None,
-        }
+        if self.capacity() == 0 { return None; }
+        Some(Permit(&mut self.packets))
     }
 
     pub fn send(&mut self, packet: Packet) -> Result<(), Packet> {
@@ -52,28 +32,11 @@ impl Output {
         }
     }
 
-    pub fn len(&self) -> usize {
-        match self {
-            Self::Local { packets, .. } => packets.len(),
-            Self::Channel(sender) => sender.max_capacity() - sender.capacity(),
-        }
-    }
+    pub fn len(&self) -> usize { self.packets.len() }
 
-    pub fn pop(&mut self) -> Option<Packet> {
-        match self {
-            Self::Local { packets, .. } => packets.pop_front(),
-            Self::Channel(_) => None,
-        }
-    }
+    pub fn pop(&mut self) -> Option<Packet> { self.packets.pop_front() }
 }
 
 impl Permit<'_> {
-    pub fn send(self, packet: Packet) {
-        match self {
-            Self::Channel(permit) => {
-                permit.send(packet);
-            }
-            Self::Local(packets) => packets.push_back(packet),
-        }
-    }
+    pub fn send(self, packet: Packet) { self.0.push_back(packet); }
 }

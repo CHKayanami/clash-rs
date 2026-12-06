@@ -17,9 +17,11 @@ mod macos {
     //! This example demonstrates how to use the `clash_netstack` library with
     //! a TUN device created using `tun_rs`. It sets up a basic network
     //! stack that can handle TCP and UDP traffic through the TUN interface.
-    use std::{ffi::CString, net::SocketAddr, sync::Arc};
+    use std::{ffi::CString, future::poll_fn, io, net::SocketAddr, sync::Arc, task::Poll};
 
-    use futures::{SinkExt, StreamExt};
+    use bytes::Bytes;
+    use clash_netstack::{Packet, TcpDriver, UdpDevice, UdpPacket, parse_udp_packet};
+    use futures::StreamExt;
     use log::{debug, error, trace, warn};
     use tokio::net::{TcpSocket, TcpStream};
     use tun_rs::DeviceBuilder;
@@ -244,58 +246,52 @@ mod macos {
 
         add_test_routes(tun_name);
 
-        let (stack, mut tcp_listener, udp_socket) = clash_netstack::NetStack::new();
-
-        let framed = tun_rs::async_framed::DeviceFramed::new(
-            dev,
-            tun_rs::async_framed::BytesCodec::new(),
-        );
-
-        let (mut tun_sink, mut tun_stream) = framed.split::<bytes::Bytes>();
-        let (mut stack_sink, mut stack_stream) = stack.split();
+        let (mut tcp, mut tcp_listener) = TcpDriver::new(1500, 32).unwrap();
+        let (mut udp, udp_socket) = UdpDevice::new(1500).unwrap();
 
         let mut futs: Vec<Runner> = vec![];
 
-        // dispatcher -> stack -> tun
         futs.push(Box::pin(async move {
-            while let Some(pkt) = stack_stream.next().await {
-                match pkt {
-                    Ok(pkt) => {
-                        if let Err(e) = tun_sink.send(pkt.into_bytes()).await {
-                            error!("failed to send pkt to tun: {}", e);
-                            break;
+            let mut input = vec![0; 65535];
+            let mut pending: Option<Bytes> = None;
+            loop {
+                tokio::select! {
+                    read = dev.recv(&mut input) => {
+                        let length = read?;
+                        if length == 0 { return Err(io::ErrorKind::UnexpectedEof.into()); }
+                        let packet = Packet::new(Bytes::copy_from_slice(&input[..length]));
+                        if let Some(packet) = tcp.receive(packet)?
+                            && let Some((source, target, payload)) = parse_udp_packet(packet.data()) {
+                            udp.send_payloads([UdpPacket::from((
+                                packet.into_payload(payload), source, target,
+                            ))].into_iter());
                         }
                     }
-                    Err(e) => {
-                        error!("tun stack error: {}", e);
-                        break;
+                    output = poll_fn(|cx| {
+                        if pending.is_none() && let Some(packet) = tcp.take_output() {
+                            return Poll::Ready(Ok(packet));
+                        }
+                        match tcp.poll(cx) {
+                            Poll::Ready(Ok(())) => cx.waker().wake_by_ref(),
+                            Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                            Poll::Pending => {}
+                        }
+                        if pending.is_none() && let Some(packet) = tcp.take_output() {
+                            return Poll::Ready(Ok(packet));
+                        }
+                        Poll::Pending
+                    }) => pending = Some(output?.into_bytes()),
+                    output = poll_fn(|cx| udp.poll_output(cx)), if pending.is_none() => {
+                        pending = Some(output.ok_or(io::ErrorKind::BrokenPipe)?.into_bytes());
+                    }
+                    // Keep polling ingress and TCP while the device is backpressured.
+                    written = async { dev.send(pending.as_deref().unwrap()).await }, if pending.is_some() => {
+                        if written? != pending.take().unwrap().len() {
+                            return Err(io::ErrorKind::WriteZero.into());
+                        }
                     }
                 }
             }
-
-            Err(std::io::Error::other("tun stopped unexpectedly 0"))
-        }));
-
-        // tun -> stack -> dispatcher
-        futs.push(Box::pin(async move {
-            while let Some(pkt) = tun_stream.next().await {
-                match pkt {
-                    Ok(pkt) => {
-                        if let Err(e) =
-                            stack_sink.send(clash_netstack::Packet::new(pkt)).await
-                        {
-                            error!("failed to send pkt to stack: {}", e);
-                            break;
-                        }
-                    }
-                    Err(e) => {
-                        error!("tun stream error: {}", e);
-                        break;
-                    }
-                }
-            }
-
-            Err(std::io::Error::other("tun stopped unexpectedly 1"))
         }));
 
         futs.push(Box::pin(async move {

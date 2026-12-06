@@ -2,8 +2,8 @@ use std::{io, net::SocketAddr, pin::Pin, sync::{Arc, Mutex, OnceLock,
     atomic::{AtomicBool, Ordering}}, task::{Context, Poll}};
 use futures::{Stream, task::AtomicWaker};
 use clash_common::ring_buffer::LockFreeRingBuffer;
-use tokio::{sync::mpsc, task::JoinHandle};
-use crate::{Packet, tcp::ready::{Ready, ReadyQueue},     tcp::engine::Engine, tcp::forward::ForwardRequest, tcp::stream::TcpStream};
+use tokio::sync::mpsc;
+use super::{forward::ForwardRequest, ready::{Ready, ReadyQueue}, stream::TcpStream};
 
 // Adapter queues decouple protocol relays from the growable protocol buffers.
 // One unused ring slot distinguishes full from empty. Allocate only on use.
@@ -60,31 +60,19 @@ impl TcpStreamHandle {
 
 pub struct TcpListener {
     socket_stream: mpsc::Receiver<TcpStream>,
-    task_handle: Option<JoinHandle<()>>,
-    wake: Option<Arc<ReadyQueue>>,
+    wake: Arc<ReadyQueue>,
 }
 
 impl Drop for TcpListener {
     fn drop(&mut self) {
         self.socket_stream.close();
-        if let Some(task) = &self.task_handle { task.abort(); }
-        if let Some(ready) = &self.wake { ready.wake(); }
+        self.wake.wake();
     }
 }
 
 impl TcpListener {
-    pub(super) fn local(socket_stream: mpsc::Receiver<TcpStream>, ready: Arc<ReadyQueue>) -> Self {
-        Self { socket_stream, task_handle: None, wake: Some(ready) }
-    }
-
-    pub fn new(inbound: mpsc::Receiver<Packet>, outbound: mpsc::Sender<Packet>, mtu: usize) -> Self {
-        let (sender, socket_stream) = mpsc::channel(256);
-        let task_handle = tokio::spawn(async move {
-            if let Err(error) = Engine::new(outbound, mtu).run(inbound, sender).await {
-                log::debug!("TCP stack stopped: {error}");
-            }
-        });
-        Self { socket_stream, task_handle: Some(task_handle), wake: None }
+    pub(super) fn new(socket_stream: mpsc::Receiver<TcpStream>, wake: Arc<ReadyQueue>) -> Self {
+        Self { socket_stream, wake }
     }
 }
 

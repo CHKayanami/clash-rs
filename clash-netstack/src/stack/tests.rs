@@ -1,85 +1,49 @@
 use super::*;
-use futures::{SinkExt, StreamExt};
+use bytes::Bytes;
+use crate::TcpDriver;
+use futures::task::noop_waker;
 use smoltcp::wire::{Icmpv4Message, Icmpv4Packet, Icmpv6Message, Icmpv6Packet,
     IpProtocol, Ipv4Address, Ipv4Packet, Ipv6Address, Ipv6Packet};
-use tokio::time::{Duration, timeout};
-
-#[tokio::test]
-async fn recv_many_reuses_storage_and_returns_partial_ready_batches() {
-    let (sender, receiver) = mpsc::channel(8);
-    let mut stream = StackSplitStream::new(None, receiver);
-    let mut packets = Vec::with_capacity(4);
-    let storage = packets.as_ptr();
-    for value in [b"one", b"two"] { sender.send(Packet::new(&value[..])).await.unwrap(); }
-    assert_eq!(timeout(Duration::from_secs(1), stream.recv_many(&mut packets, 4)).await.unwrap().unwrap(), 2);
-    assert_eq!(packets, [Bytes::from_static(b"one"), Bytes::from_static(b"two")]);
-    assert_eq!(storage, packets.as_ptr());
-    packets.clear();
-    assert!(timeout(Duration::from_millis(10), stream.recv_many(&mut packets, 4)).await.is_err());
-    sender.send(Packet::new(&b"last"[..])).await.unwrap();
-    drop(sender);
-    assert_eq!(stream.recv_many(&mut packets, 4).await.unwrap(), 1);
-    packets.clear();
-    assert_eq!(stream.recv_many(&mut packets, 4).await.unwrap(), 0);
-}
 
 #[tokio::test]
 async fn udp_ingress_batch_keeps_fifo_and_drops_only_the_unadmitted_suffix() {
-    let (sender, mut receiver) = mpsc::channel(3);
-    let mut sink = StackSplitSink::new(sender, None, None, false, 1500);
+    let (inbound, mut receiver) = mpsc::channel(3);
+    let (_, outbound) = mpsc::channel(1);
+    let device = UdpDevice { inbound, outbound };
     let source = "192.0.2.2:12345".parse().unwrap();
     let target = "198.51.100.2:53".parse().unwrap();
     let packet = |value| UdpPacket::from((Bytes::from(vec![value]), source, target));
 
-    sink.send_udp_payload(packet(0)).unwrap();
-    sink.send_udp_payloads((1..5).map(packet)).unwrap();
-    sink.send_udp_payloads((5..7).map(packet)).unwrap();
+    device.send_payloads([packet(0)].into_iter());
+    device.send_payloads((1..5).map(packet));
+    device.send_payloads((5..7).map(packet));
     for value in 0..3 {
         assert_eq!(receiver.try_recv().unwrap().data(), &[value]);
     }
     assert!(matches!(receiver.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
-    sink.send_udp_payloads((7..9).map(packet)).unwrap();
+    device.send_payloads((7..9).map(packet));
     for value in 7..9 {
         assert_eq!(receiver.try_recv().unwrap().data(), &[value]);
     }
     drop(receiver);
-    sink.send_udp_payloads((9..11).map(packet)).unwrap();
+    device.send_payloads((9..11).map(packet));
 }
 
 #[tokio::test]
-async fn protocol_switches_preserve_udp_and_control_local_icmp() {
-    for (enable_tcp, enable_icmp) in [(false, false), (false, true), (true, true)] {
-        let (stack, listener, udp) = NetStack::new_with_protocols(enable_tcp, enable_icmp);
-        assert_eq!(listener.is_some(), enable_tcp);
-        assert_eq!(stack.tcp_inbound.is_some(), enable_tcp);
-        assert_eq!(stack.tcp_outbound.is_some(), enable_tcp);
-        let (mut sink, mut replies) = stack.split();
-        let (mut udp_in, mut udp_out) = udp.split();
-        let source = "192.0.2.2:12345".parse().unwrap();
-        let target = "198.51.100.2:53".parse().unwrap();
-        udp_out.send((Bytes::from_static(b"udp"), source, target).into()).await.unwrap();
-        let wire = timeout(Duration::from_secs(1), replies.next()).await.unwrap().unwrap().unwrap();
-        sink.send(wire).await.unwrap();
-        let received = timeout(Duration::from_secs(1), udp_in.recv()).await.unwrap().unwrap();
-        assert_eq!(received.data.data(), b"udp");
-        for ipv6 in [false, true] {
-            let packet = echo_request(ipv6);
-            sink.send(Packet::new(packet)).await.unwrap();
-            if !enable_icmp {
-                assert!(sink.icmp.is_none());
-                assert!(timeout(Duration::from_millis(10), replies.next()).await.is_err());
-                continue;
-            }
-            let reply = timeout(Duration::from_secs(1), replies.next()).await
-                .unwrap_or_else(|_| panic!("ICMP timeout: enable_tcp={enable_tcp}, ipv6={ipv6}"))
-                .unwrap().unwrap();
-            if ipv6 {
-                let ip = Ipv6Packet::new_checked(reply.data()).unwrap();
-                assert_eq!(Icmpv6Packet::new_checked(ip.payload()).unwrap().msg_type(), Icmpv6Message::EchoReply);
-            } else {
-                let ip = Ipv4Packet::new_checked(reply.data()).unwrap();
-                assert_eq!(Icmpv4Packet::new_checked(ip.payload()).unwrap().msg_type(), Icmpv4Message::EchoReply);
-            }
+async fn tcp_driver_replies_to_ipv4_and_ipv6_echo_requests() {
+    let (mut driver, _listener) = TcpDriver::new(1500, 1).unwrap();
+    let waker = noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    for ipv6 in [false, true] {
+        assert!(driver.receive(Packet::new(echo_request(ipv6))).unwrap().is_none());
+        assert!(!matches!(driver.poll(&mut cx), Poll::Ready(Err(_))));
+        let reply = driver.take_output().expect("expected ICMP echo reply");
+        if ipv6 {
+            let ip = Ipv6Packet::new_checked(reply.data()).unwrap();
+            assert_eq!(Icmpv6Packet::new_checked(ip.payload()).unwrap().msg_type(), Icmpv6Message::EchoReply);
+        } else {
+            let ip = Ipv4Packet::new_checked(reply.data()).unwrap();
+            assert_eq!(Icmpv4Packet::new_checked(ip.payload()).unwrap().msg_type(), Icmpv4Message::EchoReply);
         }
     }
 }

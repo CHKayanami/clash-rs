@@ -1,5 +1,4 @@
 use futures::{SinkExt, StreamExt};
-use clash_netstack::NetStack;
 use super::common::{self, build_tcp_ack, build_tcp_syn_packet, is_syn_ack,
     parse_server_isn, parse_tcp_data};
 
@@ -26,8 +25,7 @@ async fn native_handoff_preserves_prefix_buffered_bytes_and_half_close() {
     use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::{TcpListener, TcpStream}};
 
     tokio::time::timeout(Duration::from_secs(10), async {
-        let (stack, mut listener, _udp) = NetStack::new();
-        let (mut sink, mut packets) = stack.split();
+        let (mut sink, mut packets, mut listener, _udp) = common::spawn_test_stack();
         sink.send(build_tcp_syn_packet().into()).await.unwrap();
         let reply = packets.next().await.unwrap().unwrap();
         assert!(is_syn_ack(reply.data()));
@@ -90,8 +88,7 @@ async fn cancelled_native_handoff_releases_socket() {
     use tokio::{io::AsyncReadExt, net::{TcpListener, TcpStream}};
 
     tokio::time::timeout(Duration::from_secs(5), async {
-        let (stack, mut listener, _udp) = NetStack::new();
-        let (mut sink, mut packets) = stack.split();
+        let (mut sink, mut packets, mut listener, _udp) = common::spawn_test_stack();
         sink.send(build_tcp_syn_packet().into()).await.unwrap();
         let reply = packets.next().await.unwrap().unwrap();
         let ack = parse_server_isn(reply.data()).wrapping_add(1);
@@ -123,8 +120,7 @@ async fn native_handoff_idle_timer_wakes_half_closed_relay() {
         time::{Instant, advance, pause, resume, sleep_until, timeout},
     };
 
-    let (stack, mut listener, _udp) = NetStack::new();
-    let (mut sink, mut packets) = stack.split();
+    let (mut sink, mut packets, mut listener, _udp) = common::spawn_test_stack();
     let (relay, _peer, ack) = timeout(Duration::from_secs(3), async {
         sink.send(build_tcp_syn_packet().into()).await.unwrap();
         let reply = packets.next().await.unwrap().unwrap();
@@ -187,8 +183,7 @@ async fn stopping_stack_wakes_pending_stream_reader() {
     use tokio::io::AsyncReadExt;
 
     tokio::time::timeout(Duration::from_secs(3), async {
-        let (stack, mut listener, _udp) = NetStack::new();
-        let (mut sink, mut packets) = stack.split();
+        let (mut sink, mut packets, mut listener, _udp) = common::spawn_test_stack();
         sink.send(build_tcp_syn_packet().into()).await.unwrap();
         let _reply = packets.next().await.unwrap().unwrap();
         let mut stream = listener.next().await.unwrap();
@@ -206,8 +201,7 @@ async fn cancelled_pending_handoff_drops_prefix_and_sends_reset() {
     use tokio::{io::AsyncReadExt, net::{TcpListener, TcpStream}};
 
     tokio::time::timeout(Duration::from_secs(3), async {
-        let (stack, mut listener, _udp) = NetStack::new();
-        let (mut sink, mut packets) = stack.split();
+        let (mut sink, mut packets, mut listener, _udp) = common::spawn_test_stack();
         sink.send(build_tcp_syn_packet().into()).await.unwrap();
         let reply = packets.next().await.unwrap().unwrap();
         let ack = parse_server_isn(reply.data()).wrapping_add(1);
@@ -231,14 +225,16 @@ async fn cancelled_pending_handoff_drops_prefix_and_sends_reset() {
 
 #[tokio::test]
 async fn configured_mtu_controls_tcp_mss_with_synchronous_ingress() {
-    use std::time::Duration;
+    use std::task::Context;
+    use clash_netstack::TcpDriver;
+    use futures::task::noop_waker;
     use smoltcp::{phy::ChecksumCapabilities, wire::{Ipv4Packet, TcpPacket, TcpRepr}};
     for mtu in [1280, 1400, 9000, 65535] {
-        let (stack, _listener, _udp) = NetStack::new_with_mtu(true, true, mtu).unwrap();
-        let (mut input, mut output) = stack.split();
-        input.send_packet(build_tcp_syn_packet().into()).unwrap();
-        let reply = tokio::time::timeout(Duration::from_secs(1), output.next()).await
-            .unwrap().unwrap().unwrap();
+        let (mut driver, _listener) = TcpDriver::new(mtu, 1).unwrap();
+        driver.receive(build_tcp_syn_packet().into()).unwrap();
+        let waker = noop_waker();
+        let _ = driver.poll(&mut Context::from_waker(&waker));
+        let reply = driver.take_output().expect("expected SYN-ACK");
         let ip = Ipv4Packet::new_checked(reply.data()).unwrap();
         let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
         let repr = TcpRepr::parse(&tcp, &ip.src_addr().into(), &ip.dst_addr().into(),
@@ -253,14 +249,13 @@ async fn configured_mtu_controls_tcp_mss_with_synchronous_ingress() {
 async fn reset_during_passive_handshake_releases_stream() {
     use std::time::Duration;
     use tokio::io::AsyncReadExt;
-    let (stack, mut listener, _udp) = NetStack::new();
-    let (mut input, mut output) = stack.split();
-    input.send_packet(build_tcp_syn_packet().into()).unwrap();
+    let (mut input, mut output, mut listener, _udp) = common::spawn_test_stack();
+    input.send(build_tcp_syn_packet().into()).await.unwrap();
     let reply = tokio::time::timeout(Duration::from_secs(1), output.next()).await
         .unwrap().unwrap().unwrap();
     assert!(is_syn_ack(reply.data()));
     let mut stream = listener.next().await.unwrap();
-    input.send_packet(client_segment(1, 0, 0x04, &[]).into()).unwrap();
+    input.send(client_segment(1, 0, 0x04, &[]).into()).await.unwrap();
     let mut bytes = [0; 1];
     assert_eq!(tokio::time::timeout(Duration::from_secs(1), stream.read(&mut bytes))
         .await.unwrap().unwrap(), 0);
@@ -269,13 +264,12 @@ async fn reset_during_passive_handshake_releases_stream() {
 #[tokio::test]
 async fn invalid_syn_is_not_published_and_valid_retry_can_connect() {
     use std::time::Duration;
-    let (stack, mut listener, _udp) = NetStack::new();
-    let (mut input, mut output) = stack.split();
+    let (mut input, mut output, mut listener, _udp) = common::spawn_test_stack();
     let mut invalid = build_tcp_syn_packet().to_vec();
     invalid[36] ^= 1;
-    input.send_packet(invalid.into()).unwrap();
+    input.send(invalid.into()).await.unwrap();
     assert!(tokio::time::timeout(Duration::from_millis(20), listener.next()).await.is_err());
-    input.send_packet(build_tcp_syn_packet().into()).unwrap();
+    input.send(build_tcp_syn_packet().into()).await.unwrap();
     let reply = tokio::time::timeout(Duration::from_secs(1), output.next()).await
         .unwrap().unwrap().unwrap();
     assert!(is_syn_ack(reply.data()));
@@ -287,8 +281,7 @@ async fn handoff_after_write_shutdown_preserves_prefix_and_accepted_tx() {
     use std::time::Duration;
     use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::{TcpListener, TcpStream}};
     tokio::time::timeout(Duration::from_secs(3), async {
-        let (stack, mut listener, _udp) = NetStack::new();
-        let (mut sink, mut packets) = stack.split();
+        let (mut sink, mut packets, mut listener, _udp) = common::spawn_test_stack();
         sink.send(build_tcp_syn_packet().into()).await.unwrap();
         let syn = packets.next().await.unwrap().unwrap();
         let mut ack = parse_server_isn(syn.data()).wrapping_add(1);
