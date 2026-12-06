@@ -1,7 +1,7 @@
 //! Device batches retain IP packet boundaries. Native Linux offload frames carry
 //! explicit segmentation metadata through protocol processing and device I/O.
 mod combined;
-mod frame;
+pub(super) mod frame;
 #[cfg(any(target_os = "linux", test))]
 mod offload;
 #[cfg(target_os = "linux")]
@@ -10,7 +10,7 @@ mod linux;
 mod receive_pool;
 pub(super) use combined::DeviceIo;
 use std::{collections::VecDeque, io};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "macos", target_os = "android"))]
 use std::io::IoSlice;
 #[cfg(not(target_os = "linux"))]
 use bytes::BytesMut;
@@ -18,6 +18,7 @@ use bytes::BytesMut;
 use bytes::Bytes;
 use tun_rs::AsyncDevice;
 use clash_netstack::Packet;
+#[cfg(not(target_os = "linux"))]
 use frame::Frame;
 #[cfg(target_os = "macos")]
 use std::env::{self, VarError};
@@ -163,14 +164,9 @@ impl Writer {
         })
     }
 
-    pub(super) async fn send<P: Frame>(&mut self, device: &AsyncDevice, packets: &mut [P]) -> io::Result<()> {
+    #[cfg(not(target_os = "linux"))]
+    pub(super) async fn send<P: Frame>(&mut self, device: &AsyncDevice, packets: &[P]) -> io::Result<()> {
         assert!(packets.len() <= DEVICE_BATCH);
-        #[cfg(target_os = "linux")]
-        {
-            if device.tcp_gso() || device.udp_gso() {
-                return linux::send_native(device, packets, self.mtu).await;
-            }
-        }
         #[cfg(target_os = "macos")]
         if let Some(writer) = &mut self.darwin {
             return writer.send(packets).await;
@@ -178,6 +174,7 @@ impl Writer {
         // NetworkExtension utun descriptors may use a bounded netif input queue.
         send_plain(device, packets).await
     }
+
 }
 
 // Validate before entering tun-rs: its platform-specific validation may reject
@@ -188,27 +185,28 @@ fn valid_packet(packet: &[u8]) -> bool {
     false
 }
 
-async fn send_plain<P: Frame>(device: &AsyncDevice, packets: &mut [P]) -> io::Result<()> {
+#[cfg(not(target_os = "linux"))]
+async fn send_plain<P: Frame>(device: &AsyncDevice, packets: &[P]) -> io::Result<()> {
     let mut error = None;
     for packet in packets {
-        #[cfg(target_os = "linux")]
-        let (result, expected) = if let Some((header, payload)) = packet.parts() {
-            if !valid_packet(header) { continue; }
-            if packet.udp_partial() {
-                return Err(io::Error::new(io::ErrorKind::Unsupported, "UDP partial checksum needs TUN offload"));
-            }
-            let vectors = [IoSlice::new(header), IoSlice::new(payload)];
-            (device.send_vectored(&vectors).await, header.len() + payload.len())
+        let (header, payload) = packet.slices();
+        if !valid_packet(header) { continue; }
+        if packet.udp_partial() || packet.udp_segmentation().is_some() {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "UDP frame requires TUN offload"));
+        }
+        let (result, expected) = if let Some(payload) = payload {
+            #[cfg(any(target_os = "macos", target_os = "android"))]
+            let result = device.send_vectored(&[IoSlice::new(header), IoSlice::new(payload)]).await;
+            #[cfg(not(any(target_os = "macos", target_os = "android")))]
+            let result = {
+                let mut bytes = BytesMut::with_capacity(header.len() + payload.len());
+                bytes.extend_from_slice(header);
+                bytes.extend_from_slice(payload);
+                device.send(&bytes).await
+            };
+            (result, header.len() + payload.len())
         } else {
-            let data = packet.as_ref();
-            if !valid_packet(data) { continue; }
-            (device.send(data).await, data.len())
-        };
-        #[cfg(not(target_os = "linux"))]
-        let (result, expected) = {
-            let data = packet.as_ref();
-            if !valid_packet(data) { continue; }
-            (device.send(data).await, data.len())
+            (device.send(header).await, header.len())
         };
         match result {
             Ok(count) if count == expected => {},

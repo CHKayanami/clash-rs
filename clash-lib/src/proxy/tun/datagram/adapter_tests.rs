@@ -3,12 +3,12 @@ use std::{future::pending, net::SocketAddr, sync::atomic::{AtomicBool, Ordering}
 use bytes::Bytes;
 use futures::future::poll_fn;
 use tokio::{sync::{mpsc, oneshot}, time::timeout};
-use clash_netstack::{Packet, parse_udp_packet};
+use clash_netstack::{UdpFrame, parse_udp_packet};
 use crate::{app::dns::{MockClashResolver, query::{DnsName, QType, QueryContext}},
     proxy::utils::test_utils::noop::NoopResolver};
 
 type Input = mpsc::Sender<StackUdpPacket>;
-type Output = mpsc::Receiver<Packet>;
+type Output = mpsc::Receiver<UdpFrame>;
 
 fn adapter(resolver: ThreadSafeDNSResolver, capacity: usize, hijack: DnsHijack)
     -> (TunDatagram, Input, Output) {
@@ -51,9 +51,9 @@ async fn congested_replies_do_not_block_reads_or_dns() {
         assert_eq!(received.len(), 1);
         assert_eq!(received[0].data, b"ordinary"[..]);
         while let Some(result) = adapter.dns.join_next().await { result.unwrap(); }
-        let packet = output.try_recv().unwrap();
-        let (_, _, range) = parse_udp_packet(packet.data()).unwrap();
-        assert_eq!(&packet.data()[range], b"occupied");
+        let packet = output.try_recv().unwrap().into_bytes();
+        let (_, _, range) = parse_udp_packet(&packet).unwrap();
+        assert_eq!(&packet[range], b"occupied");
         assert!(output.try_recv().is_err());
     }).await.unwrap();
 }
@@ -69,9 +69,9 @@ async fn reply_errors_preserve_prefix_and_do_not_duplicate_valid_suffix() {
     submit_udp_replies(&writer, &mut [reply(b"first"), mismatched, domain, reply(b"last")])
         .unwrap();
     for expected in [b"first".as_slice(), b"last".as_slice()] {
-        let packet = output.try_recv().unwrap();
-        let (_, _, range) = parse_udp_packet(packet.data()).unwrap();
-        assert_eq!(&packet.data()[range], expected);
+        let packet = output.try_recv().unwrap().into_bytes();
+        let (_, _, range) = parse_udp_packet(&packet).unwrap();
+        assert_eq!(&packet[range], expected);
     }
     assert!(output.try_recv().is_err());
     drop(output);
@@ -147,7 +147,7 @@ async fn custom_dns_hijack_port_never_reaches_routing() {
     assert_eq!(received.len(), 1);
     assert_eq!(received[0].data, b"ordinary"[..]);
     while let Some(result) = adapter.dns.join_next().await { result.unwrap(); }
-    let packet = output.recv().await.unwrap();
-    let (source, _, _) = parse_udp_packet(packet.data()).unwrap();
+    let packet = output.recv().await.unwrap().into_bytes();
+    let (source, _, _) = parse_udp_packet(&packet).unwrap();
     assert_eq!(source.port(), 5354);
 }

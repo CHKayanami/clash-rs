@@ -98,9 +98,9 @@ async fn test_udp_roundtrip_and_batch() {
         remote_addr: "10.0.0.2:4096".parse().unwrap(),
     };
     w.send(reply).await.unwrap();
-    let packet = poll_fn(|cx| device.poll_output(cx)).await.unwrap();
-    let (source, target, payload) = parse_udp_packet(packet.data()).unwrap();
+    let packet = poll_fn(|cx| device.poll_output(cx)).await.unwrap().into_bytes();
+    let (source, target, payload) = parse_udp_packet(&packet).unwrap();
     assert_eq!(source, "1.1.1.1:53".parse::<SocketAddr>().unwrap());
     assert_eq!(target, "10.0.0.2:4096".parse::<SocketAddr>().unwrap());
-    assert_eq!(&packet.data()[payload], b"dns_reply");
+    assert_eq!(&packet[payload], b"dns_reply");
 }

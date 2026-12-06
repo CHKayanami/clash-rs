@@ -81,9 +81,9 @@ impl Engine {
     fn step_with_output(
         &mut self,
         ready_batch: &mut Vec<Arc<Ready>>,
+        now: Instant,
         transmit: &mut dyn FnMut(&[u8], &[u8], Option<u16>) -> bool,
     ) -> (bool, Option<StackDuration>) {
-        let now = Instant::now();
         // The protocol stack and Tokio timers advance on the same clock.
         let stack_now = StackInstant::ZERO
             + StackDuration::from(now.saturating_duration_since(self.clock_origin));
@@ -783,7 +783,7 @@ mod tests {
 
         let mut batch = Vec::new();
         let mut direct_bytes = 0;
-        engine.step_with_output(&mut batch, &mut |_, payload, _| {
+        engine.step_with_output(&mut batch, Instant::now(), &mut |_, payload, _| {
             direct_bytes += payload.len();
             true
         });

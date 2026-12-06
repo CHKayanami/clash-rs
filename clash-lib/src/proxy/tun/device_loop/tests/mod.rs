@@ -8,7 +8,7 @@ use crate::{app::dispatcher::udp::association::direct::DirectPath,
 
 struct MockIo {
     input: VecDeque<BytesMut>,
-    pending: Vec<Packet>,
+    pending: Vec<OutboundFrame>,
     written: Arc<Mutex<Vec<Bytes>>>,
     blocked: Arc<AtomicBool>,
     wake: Arc<AtomicWaker>,
@@ -21,11 +21,11 @@ impl PacketIo for MockIo {
             None => Poll::Pending,
         }
     }
-    fn poll_send(&mut self, cx: &mut Context<'_>, packets: &mut Vec<Packet>, _: &mut Vec<OwnedSemaphorePermit>) -> Poll<io::Result<()>> {
+    fn poll_send(&mut self, cx: &mut Context<'_>, packets: &mut Vec<OutboundFrame>, _: &mut Vec<OwnedSemaphorePermit>) -> Poll<io::Result<()>> {
         if self.pending.is_empty() { self.pending.append(packets); }
         self.wake.register(cx.waker());
         if self.blocked.load(Ordering::Acquire) { return Poll::Pending; }
-        self.written.lock().unwrap().extend(self.pending.drain(..).map(Packet::into_bytes));
+        self.written.lock().unwrap().extend(self.pending.drain(..).map(OutboundFrame::into_bytes));
         Poll::Ready(Ok(()))
     }
 }

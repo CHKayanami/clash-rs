@@ -1,7 +1,7 @@
 //! Synchronously driven TCP owner for a combined device/protocol event loop.
 use std::{io, pin::Pin, sync::Arc, task::{Context, Poll}, time::Duration};
 use smoltcp::wire::IpProtocol;
-use tokio::{sync::mpsc, time::{Instant, Sleep, sleep}};
+use tokio::{sync::mpsc, time::{Instant, Sleep, sleep_until}};
 use super::{Engine, Ready, SOCKET_BUDGET};
 use crate::{Packet, TcpListener, TcpStream};
 
@@ -59,13 +59,20 @@ impl TcpDriver {
     /// use queued output.
     pub fn poll_with_output(&mut self, cx: &mut Context<'_>,
         transmit: &mut dyn FnMut(&[u8], &[u8], Option<u16>) -> bool) -> Poll<io::Result<()>> {
+        self.poll_with_output_at(cx, Instant::now(), transmit)
+    }
+
+    /// Drive a pass using the device owner's current time snapshot.
+    pub fn poll_with_output_at(&mut self, cx: &mut Context<'_>, now: Instant,
+        transmit: &mut dyn FnMut(&[u8], &[u8], Option<u16>) -> bool) -> Poll<io::Result<()>> {
         if self.streams.is_closed() { return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())); }
         self.engine.ready.register_waker(cx.waker());
-        let (work, delay) = self.engine.step_with_output(&mut self.ready, transmit);
+        let (work, delay) = self.engine.step_with_output(&mut self.ready, now, transmit);
         if work { return Poll::Ready(Ok(())); }
         if let Some(delay) = delay {
-            let timer = self.timer.get_or_insert_with(|| Box::pin(sleep(Duration::ZERO)));
-            timer.as_mut().reset(Instant::now() + Duration::from(delay));
+            let deadline = now + Duration::from(delay);
+            let timer = self.timer.get_or_insert_with(|| Box::pin(sleep_until(deadline)));
+            timer.as_mut().reset(deadline);
             if timer.as_mut().poll(cx).is_ready() { return Poll::Ready(Ok(())); }
         }
         Poll::Pending

@@ -1,5 +1,6 @@
 use tokio::{task::{consume_budget, coop::has_budget_remaining}, time::{Duration, timeout}};
 use super::*;
+use crate::proxy::tun::device_io::frame::Frame;
 
 #[tokio::test]
 async fn external_batch_preserves_fifo_with_limited_cooperative_budget() {
@@ -20,7 +21,7 @@ async fn external_batch_preserves_fifo_with_limited_cooperative_budget() {
         let mut cx = Context::from_waker(&waker);
         driver.fill_output(&mut cx);
         assert_eq!(driver.output.len(), DEVICE_BATCH);
-        for (i, packet) in driver.output.iter().enumerate() { assert_eq!(&packet[..], &[i as u8]); }
+        for (i, packet) in driver.output.iter().enumerate() { assert_eq!(packet.slices().0, &[i as u8]); }
         assert!(has_budget_remaining());
     }).await.unwrap();
 }
@@ -35,7 +36,10 @@ async fn prefetched_and_writing_replies_keep_the_same_byte_budget() {
     let io = MockIo { input: VecDeque::new(), pending: Vec::new(), written: Arc::default(),
         blocked: blocked.clone(), wake: Arc::new(AtomicWaker::new()) };
     let mut driver = DeviceLoop::new(io, Protocols { tcp: None, udp }, packets, engine, Some(receive), |_| false);
-    driver.udp_output.extend((0..DEVICE_BATCH / 2).map(|_| Packet::new(&b"udp"[..])));
+    let address = "192.0.2.1:1".parse().unwrap();
+    driver.udp_output.extend((0..DEVICE_BATCH / 2).map(|_| {
+        UdpPacket::from((&b"udp"[..], address, address)).into_parts(None, false).unwrap()
+    }));
     for _ in 0..DEVICE_BATCH { replies.send(BytesMut::from(&vec![0; 128 * 1024][..])).await.unwrap(); }
     let waker = noop_waker();
     let mut cx = Context::from_waker(&waker);

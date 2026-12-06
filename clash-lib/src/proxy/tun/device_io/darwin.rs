@@ -4,7 +4,7 @@
 //! syscall() entry point is deprecated; verify both numbers and layout when
 //! updating supported macOS versions. CLASH_RS_MACOS_TUN_NATIVE_IO=0 selects tun-rs
 //! ordinary reads and writes without either private batch syscall.
-use std::{collections::VecDeque, io, mem::{size_of, take, zeroed}, os::fd::{AsRawFd, BorrowedFd, OwnedFd}, ptr::null_mut, sync::Arc,
+use std::{collections::VecDeque, io, mem::{MaybeUninit, size_of, take, zeroed}, os::fd::{AsRawFd, BorrowedFd, OwnedFd}, ptr::null_mut, slice::from_raw_parts_mut, sync::Arc,
     time::Duration};
 
 use bytes::BytesMut;
@@ -18,7 +18,7 @@ use tokio::time::sleep;
 use tun_rs::AsyncDevice;
 use tracing::debug;
 
-use super::{DEVICE_BATCH, valid_packet};
+use super::{DEVICE_BATCH, frame::Frame, valid_packet};
 
 const RECVMSG_X: i32 = 480;
 const SENDMSG_X: i32 = 481;
@@ -167,10 +167,10 @@ impl Writer {
         Ok(Self { io, max_bytes })
     }
 
-    pub(super) async fn send<P: AsRef<[u8]>>(&mut self, packets: &[P]) -> io::Result<()> {
+    pub(super) async fn send<P: Frame>(&mut self, packets: &[P]) -> io::Result<()> {
         let mut start = 0;
         while start < packets.len() {
-            if !valid_packet(packets[start].as_ref()) { start += 1; continue; }
+            if !valid_packet(packets[start].slices().0) { start += 1; continue; }
             let count = batch_len(&packets[start..], self.max_bytes);
             let mut ready = self.io.writable().await?;
             let result = ready.try_io(|fd| transmit(fd.as_raw_fd(), &packets[start..start + count]));
@@ -196,13 +196,13 @@ impl Writer {
     }
 }
 
-fn batch_len<P: AsRef<[u8]>>(packets: &[P], max_bytes: usize) -> usize {
+fn batch_len<P: Frame>(packets: &[P], max_bytes: usize) -> usize {
     let mut total = 0;
     let mut count = 0;
     for packet in packets.iter().take(DEVICE_BATCH) {
-        let packet = packet.as_ref();
-        if !matches!(packet.first().map(|byte| byte >> 4), Some(4 | 6)) { break; }
-        let size = packet.len() + FAMILY_SIZE;
+        let (header, payload) = packet.slices();
+        if !matches!(header.first().map(|byte| byte >> 4), Some(4 | 6)) { break; }
+        let size = header.len() + payload.map_or(0, <[u8]>::len) + FAMILY_SIZE;
         if count > 0 && total + size > max_bytes { break; }
         total += size;
         count += 1;
@@ -210,28 +210,39 @@ fn batch_len<P: AsRef<[u8]>>(packets: &[P], max_bytes: usize) -> usize {
     count
 }
 
-fn transmit<P: AsRef<[u8]>>(fd: i32, packets: &[P]) -> io::Result<usize> {
-    let mut headers = messages();
-    let mut families = [[0u8; FAMILY_SIZE]; DEVICE_BATCH];
-    let empty = iovec { iov_base: null_mut(), iov_len: 0 };
-    let mut vectors = [[empty; 2]; DEVICE_BATCH];
+fn transmit<P: Frame>(fd: i32, packets: &[P]) -> io::Result<usize> {
+    let mut headers = [const { MaybeUninit::<Message>::uninit() }; DEVICE_BATCH];
+    let mut families = [const { MaybeUninit::<[u8; FAMILY_SIZE]>::uninit() }; DEVICE_BATCH];
+    let mut vectors = [const { MaybeUninit::<[iovec; 3]>::uninit() }; DEVICE_BATCH];
     for (index, packet) in packets.iter().enumerate() {
-        let packet = packet.as_ref();
-        let family = match packet.first().map(|byte| byte >> 4) {
+        let (header, payload) = packet.slices();
+        if payload.is_some() && (packet.udp_partial() || packet.udp_segmentation().is_some()) {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "UDP frame requires TUN offload"));
+        }
+        let family = match header.first().map(|byte| byte >> 4) {
             Some(4) => libc::AF_INET,
             Some(6) => libc::AF_INET6,
             _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid TUN IP version")),
         };
-        families[index] = (family as u32).to_be_bytes();
-        vectors[index] = [
-            iovec { iov_base: families[index].as_mut_ptr().cast(), iov_len: FAMILY_SIZE },
+        let family = families[index].write((family as u32).to_be_bytes());
+        let payload_len = payload.map_or(0, <[u8]>::len);
+        let data = vectors[index].write([
+            iovec { iov_base: family.as_mut_ptr().cast(), iov_len: FAMILY_SIZE },
             // sendmsg_x borrows these bytes read-only despite the C void* ABI.
-            iovec { iov_base: packet.as_ptr().cast_mut().cast(), iov_len: packet.len() },
-        ];
-        headers[index].header.msg_iov = vectors[index].as_mut_ptr();
-        headers[index].header.msg_iovlen = 2;
+            iovec { iov_base: header.as_ptr().cast_mut().cast(), iov_len: header.len() },
+            iovec { iov_base: payload.unwrap_or_default().as_ptr().cast_mut().cast(), iov_len: payload_len },
+        ]);
+        // SAFETY: Message contains only integer and pointer fields.
+        let mut message: Message = unsafe { zeroed() };
+        message.header.msg_iov = data.as_mut_ptr();
+        message.header.msg_iovlen = 2 + i32::from(payload.is_some());
+        headers[index].write(message);
     }
-    syscall(fd, &mut headers[..packets.len()], SENDMSG_X)
+    // SAFETY: the loop initialized exactly this prefix. The message, family
+    // and iovec arrays stay in place, with the packet owners borrowed, until
+    // the synchronous syscall returns. The unused slots are never exposed.
+    let messages = unsafe { from_raw_parts_mut(headers.as_mut_ptr().cast(), packets.len()) };
+    syscall(fd, messages, SENDMSG_X)
 }
 
 #[cfg(test)]

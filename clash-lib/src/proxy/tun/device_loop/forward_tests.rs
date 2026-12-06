@@ -20,7 +20,7 @@ impl PacketIo for ChannelIo {
             None => Ok(0),
         })
     }
-    fn poll_send(&mut self, _: &mut Context<'_>, packets: &mut Vec<Packet>, _: &mut Vec<OwnedSemaphorePermit>) -> Poll<io::Result<()>> {
+    fn poll_send(&mut self, _: &mut Context<'_>, packets: &mut Vec<OutboundFrame>, _: &mut Vec<OwnedSemaphorePermit>) -> Poll<io::Result<()>> {
         for packet in packets.drain(..) {
             self.output.send(packet.into_bytes()).map_err(|_| io::ErrorKind::BrokenPipe)?;
         }

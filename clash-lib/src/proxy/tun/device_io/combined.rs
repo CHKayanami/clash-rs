@@ -4,7 +4,7 @@ use clash_netstack::Packet;
 use futures::Future;
 use tokio_util::sync::ReusableBoxFuture;
 use tun_rs::AsyncDevice;
-use super::{Reader, Writer};
+use super::{Reader, Writer, frame::OutboundFrame};
 use tokio::task::unconstrained;
 use tokio::sync::OwnedSemaphorePermit;
 use super::super::device_loop::PacketIo;
@@ -19,7 +19,7 @@ pub(crate) struct DeviceIo {
     sending: Option<ReusableBoxFuture<'static, SendCompletion>>,
 }
 
-type SendCompletion = (Writer, Vec<Packet>, Vec<OwnedSemaphorePermit>, io::Result<()>);
+type SendCompletion = (Writer, Vec<OutboundFrame>, Vec<OwnedSemaphorePermit>, io::Result<()>);
 
 impl DeviceIo {
     pub(in crate::proxy::tun) fn new(device: Arc<AsyncDevice>, reader: Reader, writer: Writer) -> Self {
@@ -62,14 +62,35 @@ impl PacketIo for DeviceIo {
         }
     }
 
-    fn poll_send(&mut self, cx: &mut Context<'_>, packets: &mut Vec<Packet>,
+    fn poll_send(&mut self, cx: &mut Context<'_>, packets: &mut Vec<OutboundFrame>,
         credits: &mut Vec<OwnedSemaphorePermit>) -> Poll<io::Result<()>> {
-        if let Some(mut owner) = self.writer.take() {
+        #[cfg(target_os = "linux")]
+        let mut cursor = super::linux::SendBatch::default();
+        #[cfg(target_os = "linux")]
+        if let Some(writer) = &self.writer {
+            match cursor.try_send(&self.device, packets, writer.mtu) {
+                Ok(true) => return Poll::Ready(cursor.finish()),
+                Ok(false) => {}
+                Err(error) => return Poll::Ready(Err(error)),
+            }
+        }
+        if let Some(owner) = self.writer.take() {
             let device = self.device.clone();
-            let mut batch = mem::take(packets);
+            let batch = mem::take(packets);
             let budget = mem::take(credits);
             let send = async move {
-                let result = unconstrained(owner.send(&device, &mut batch)).await;
+                #[cfg(target_os = "linux")]
+                let (batch, result) = {
+                    let mut batch = batch;
+                    let result = unconstrained(cursor.resume(&device, &mut batch, owner.mtu)).await;
+                    (batch, result)
+                };
+                #[cfg(not(target_os = "linux"))]
+                let (owner, result) = {
+                    let mut owner = owner;
+                    let result = unconstrained(owner.send(&device, &batch)).await;
+                    (owner, result)
+                };
                 (owner, batch, budget, result)
             };
             match &mut self.sending {

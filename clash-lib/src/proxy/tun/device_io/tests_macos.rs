@@ -4,6 +4,7 @@ use std::{os::{fd::IntoRawFd, unix::net::UnixDatagram}, time::Duration};
 use tokio::time::timeout;
 
 use super::*;
+use super::frame::OutboundFrame;
 
 #[test]
 fn native_io_override_is_explicit_and_rejects_invalid_values() {
@@ -146,6 +147,7 @@ async fn combined_receive_keeps_its_waiter_between_polls() {
 #[tokio::test]
 async fn inline_writer_preserves_order_and_holds_credits_through_completion() {
     use std::sync::Arc;
+    use clash_netstack::UdpPacket;
     use futures::future::poll_fn;
     use tokio::sync::Semaphore;
     use crate::proxy::tun::device_loop::PacketIo;
@@ -155,14 +157,21 @@ async fn inline_writer_preserves_order_and_holds_credits_through_completion() {
         let writer = Writer::new(&reader, true).unwrap();
         let mut io = DeviceIo::new(Arc::new(device), reader, writer);
         let budget = Arc::new(Semaphore::new(1));
-        let mut packets = vec![Packet::new(&b"\x45first"[..]), Packet::new(&b"\x60second"[..])];
+        let udp = UdpPacket::from((Bytes::from_static(b"odd"),
+            "[2001:db8::1]:1".parse().unwrap(), "[2001:db8::2]:2".parse().unwrap()));
+        let encoded = udp.encode().unwrap().into_bytes();
+        let mut packets = vec![
+            OutboundFrame::from(Packet::new(&b"\x45first"[..])),
+            udp.into_parts(None, false).unwrap().into(),
+            Packet::new(&b"\x60second"[..]).into(),
+        ];
         let mut credits = vec![budget.clone().acquire_owned().await.unwrap()];
         timeout(Duration::from_secs(1), poll_fn(|cx| io.poll_send(cx, &mut packets, &mut credits)))
             .await.unwrap().unwrap();
         assert_eq!(budget.available_permits(), 0);
         peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
         let mut frame = [0; 64];
-        for expected in [&b"\x45first"[..], &b"\x60second"[..]] {
+        for expected in [&b"\x45first"[..], encoded.as_ref(), &b"\x60second"[..]] {
             let count = peer.recv(&mut frame).unwrap();
             assert_eq!(&frame[4..count], expected);
         }
@@ -170,7 +179,7 @@ async fn inline_writer_preserves_order_and_holds_credits_through_completion() {
         credits.clear();
         assert_eq!(budget.available_permits(), 1);
         // A completed operation can be replaced without replaying its batch.
-        packets.push(Packet::new(&b"\x45next"[..]));
+        packets.push(Packet::new(&b"\x45next"[..]).into());
         poll_fn(|cx| io.poll_send(cx, &mut packets, &mut credits)).await.unwrap();
         let count = peer.recv(&mut frame).unwrap();
         assert_eq!(&frame[4..count], b"\x45next");

@@ -829,10 +829,10 @@ async fn tun_udp_proxy_replies_reach_netstack_and_close_with_either_side() {
             assert_eq!(sent.data, b"upload"[..]);
 
             reply(&mut server, &remote.into(), b"download").await;
-            let packet = output.recv().await.unwrap();
-            let (source, destination, payload) = parse_udp_packet(packet.data()).unwrap();
+            let packet = output.recv().await.unwrap().into_bytes();
+            let (source, destination, payload) = parse_udp_packet(&packet).unwrap();
             assert_eq!((source, destination), (remote, client));
-            assert_eq!(&packet.data()[payload], b"download");
+            assert_eq!(&packet[payload], b"download");
 
             assert!(!manager.active_connections_snapshot().is_empty());
             if close_output {

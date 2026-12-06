@@ -6,6 +6,7 @@ use futures::task::{ArcWake, AtomicWaker};
 #[derive(Default)]
 pub(super) struct Queue {
     ids: Mutex<VecDeque<Arc<Ready>>>,
+    nonempty: AtomicBool,
     pub waker: AtomicWaker,
 }
 pub(super) struct Ready {
@@ -29,7 +30,14 @@ impl Ready {
         self.generation.fetch_add(1, Ordering::AcqRel);
         if self.live.load(Ordering::Acquire) && let Some(queue) = self.queue.upgrade()
             && !self.queued.swap(true, Ordering::AcqRel) {
-            queue.ids.lock().push_back(self.clone());
+            {
+                let mut ids = queue.ids.lock();
+                let was_empty = ids.is_empty();
+                ids.push_back(self.clone());
+                // Publish under the queue lock so a concurrent drain cannot
+                // clear the flag after this insertion has been published.
+                if was_empty { queue.nonempty.store(true, Ordering::Release); }
+            }
             queue.waker.wake();
         }
     }
@@ -40,10 +48,12 @@ impl ArcWake for Ready {
 }
 impl Queue {
     pub fn drain_into(&self, dst: &mut VecDeque<Arc<Ready>>) -> usize {
+        if self.is_empty() { return 0; }
         let mut ids = self.ids.lock();
         let count = ids.len();
         dst.append(&mut ids);
+        self.nonempty.store(false, Ordering::Release);
         count
     }
-    pub fn is_empty(&self) -> bool { self.ids.lock().is_empty() }
+    pub fn is_empty(&self) -> bool { !self.nonempty.load(Ordering::Acquire) }
 }

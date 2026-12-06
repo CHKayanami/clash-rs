@@ -307,7 +307,7 @@ pub fn spawn_test_stack() -> (
                 return Poll::Ready(Some(Ok(packet)));
             }
             if let Poll::Ready(Some(packet)) = udp.poll_output(cx) {
-                return Poll::Ready(Some(Ok(packet)));
+                return Poll::Ready(Some(Ok(Packet::new(packet.into_bytes()))));
             }
             if progress || received == 32 { cx.waker().wake_by_ref(); }
             Poll::Pending

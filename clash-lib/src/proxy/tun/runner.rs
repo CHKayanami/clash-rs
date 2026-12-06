@@ -391,8 +391,6 @@ impl AsyncService for TunRunner {
             let mut socket = udp_socket;
             if tun.udp_gso() {
                 socket.enable_output_offload();
-            } else {
-                socket.enable_output_vectored();
             }
             socket
         };

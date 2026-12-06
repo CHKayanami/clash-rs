@@ -6,11 +6,11 @@ use futures::future::poll_fn;
 use smoltcp::wire::IpProtocol;
 use tokio::{sync::OwnedSemaphorePermit, task::consume_budget, time::Instant};
 use tracing::warn;
-use clash_netstack::{Packet, PacketHeaders, TcpDriver, UdpDevice, UdpPacket,
+use clash_netstack::{Packet, PacketHeaders, TcpDriver, UdpDevice, UdpFrame, UdpPacket,
     UdpPayloadSegments};
 use crate::{Error, app::dispatcher::udp::association::direct::{engine::Engine as UdpEngine},
     proxy::datagram::batch::{MAX_BATCH_PACKETS, MAX_BATCH_BYTES}};
-use super::{device_io::{DEVICE_BATCH, recoverable_write_error}, packet::{Dispatch, UdpIngress}, packet_queue};
+use super::{device_io::{DEVICE_BATCH, frame::OutboundFrame, recoverable_write_error}, packet::{Dispatch, UdpIngress}, packet_queue};
 
 pub(super) trait PacketIo {
     /// Synchronous only; false means no bytes were sent.
@@ -19,7 +19,7 @@ pub(super) trait PacketIo {
     /// Pending retains ownership of the operation, including byte credits.
     /// Ready either completes the device write or transfers ownership to the
     /// independent writer; credits remain held through the actual write.
-    fn poll_send(&mut self, cx: &mut Context<'_>, packets: &mut Vec<Packet>, credits: &mut Vec<OwnedSemaphorePermit>) -> Poll<io::Result<()>>;
+    fn poll_send(&mut self, cx: &mut Context<'_>, packets: &mut Vec<OutboundFrame>, credits: &mut Vec<OwnedSemaphorePermit>) -> Poll<io::Result<()>>;
 }
 
 pub(super) struct Protocols {
@@ -38,8 +38,8 @@ pub(super) struct DeviceLoop<I, F> {
     udp_input: Option<UdpPayloadSegments>,
     udp_uploads: Vec<UdpPacket>,
     external: Vec<packet_queue::Packet>,
-    output: Vec<Packet>,
-    udp_output: VecDeque<Packet>,
+    output: Vec<OutboundFrame>,
+    udp_output: VecDeque<UdpFrame>,
     credits: Vec<OwnedSemaphorePermit>,
     writing: bool,
     source: usize,
@@ -102,7 +102,7 @@ impl<I: PacketIo, F: Fn(&[u8]) -> bool> DeviceLoop<I, F> {
             let io = &mut self.io;
             let mut failure = None;
             let mut direct_packets = 0;
-            let result = tcp.poll_with_output(cx, &mut |header, payload, size| {
+            let result = tcp.poll_with_output_at(cx, now, &mut |header, payload, size| {
                 if !inline || failure.is_some() || direct_packets == DEVICE_BATCH { return false; }
                 match io.try_send_tcp(header, payload, size) {
                     Ok(sent) => { direct_packets += usize::from(sent); sent },
@@ -198,15 +198,18 @@ impl<I: PacketIo, F: Fn(&[u8]) -> bool> DeviceLoop<I, F> {
         // Rotate TCP, ICMP relay replies, DIRECT UDP and proxied UDP.
         // No producer can monopolize a perpetually writable device.
         let mut udp_groups = 0;
+        let mut empty_mask = 0u8;
         for _ in 0..DEVICE_BATCH {
             let mut found = false;
             for offset in 0..4 {
                 let source = (self.source + offset) % 4;
+                let bit = 1 << source;
+                if empty_mask & bit != 0 { continue; }
                 let packet = match source {
-                    0 => self.protocols.tcp.as_mut().and_then(TcpDriver::take_output),
+                    0 => self.protocols.tcp.as_mut().and_then(TcpDriver::take_output).map(OutboundFrame::from),
                     1 => self.external.pop().map(|packet| {
                         self.credits.push(packet.budget);
-                        packet.bytes
+                        OutboundFrame::from(packet.bytes)
                     }),
                     2 => {
                         while self.udp_output.is_empty() && udp_groups < DEVICE_BATCH {
@@ -214,10 +217,10 @@ impl<I: PacketIo, F: Fn(&[u8]) -> bool> DeviceLoop<I, F> {
                             udp_groups += 1;
                             super::datagram::encode_direct_reply(group, self.direct.mtu(), &mut self.udp_output);
                         }
-                        self.udp_output.pop_front()
+                        self.udp_output.pop_front().map(OutboundFrame::from)
                     },
                     _ => match self.protocols.udp.poll_output(cx) {
-                        Poll::Ready(packet) => packet,
+                        Poll::Ready(packet) => packet.map(OutboundFrame::from),
                         _ => None,
                     },
                 };
@@ -236,6 +239,7 @@ impl<I: PacketIo, F: Fn(&[u8]) -> bool> DeviceLoop<I, F> {
                     found = true;
                     break;
                 }
+                empty_mask |= bit;
             }
             if !found { break; }
         }

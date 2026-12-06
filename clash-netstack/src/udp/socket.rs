@@ -1,6 +1,6 @@
 use crate::{Packet, PacketHeaders};
 use smoltcp::wire::{IpAddress, IpProtocol, checksum};
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use std::{io, net::SocketAddr, task::{Context, Poll}};
 use tokio::sync::mpsc;
 
@@ -50,12 +50,10 @@ impl UdpPacket {
 
     /// Native device output keeps header and payload separate. A partial
     /// checksum is valid only when the device receives matching virtio metadata.
-    pub fn into_parts(self, segmentation: Option<u16>, partial: bool) -> io::Result<Packet> {
-        let (header, length) = encode_header(&self, segmentation, partial)?;
-        let mut packet = Packet::from_parts(&header[..length], self.data.into_bytes())?;
-        if let Some(size) = segmentation { packet = packet.with_udp_segmentation(size); }
-        if partial || segmentation.is_some() { packet = packet.with_partial_udp_checksum(); }
-        Ok(packet)
+    pub fn into_parts(self, segmentation: Option<u16>, partial: bool) -> io::Result<UdpFrame> {
+        let (header, header_len) = encode_header(&self, segmentation, partial)?;
+        Ok(UdpFrame { header, header_len, payload: self.data.into_bytes(),
+            segmentation, partial: partial || segmentation.is_some() })
     }
     /// Encode a kernel-segmented UDP payload without scanning every segment.
     pub fn encode_segments(&self, size: u16) -> io::Result<Packet> { encode_packet(self, Some(size)) }
@@ -65,49 +63,68 @@ impl UdpPacket {
     }
 }
 
+/// An outbound IP/UDP frame with its header inline and its payload separately
+/// owned. The receive and TCP packet queues use the smaller contiguous Packet.
+#[derive(Debug)]
+pub struct UdpFrame {
+    header: [u8; 48],
+    payload: Bytes,
+    header_len: u8,
+    segmentation: Option<u16>,
+    partial: bool,
+}
+
+impl UdpFrame {
+    pub fn parts(&self) -> (&[u8], &[u8]) {
+        (&self.header[..usize::from(self.header_len)], self.payload.as_ref())
+    }
+
+    pub fn len(&self) -> usize { usize::from(self.header_len) + self.payload.len() }
+    pub fn is_empty(&self) -> bool { false }
+    pub fn udp_segmentation(&self) -> Option<u16> { self.segmentation }
+    pub fn udp_checksum_partial(&self) -> bool { self.partial }
+
+    /// Release a shared receive slab before parking with an unsent frame.
+    pub fn compact_payload(&mut self) {
+        if !self.payload.is_unique() { self.payload = Bytes::copy_from_slice(&self.payload); }
+    }
+
+    /// Materialize this frame for a consumer that requires contiguous bytes.
+    /// Callers that use offload must preserve the device metadata separately.
+    pub fn into_bytes(self) -> Bytes { self.to_bytes() }
+
+    pub(crate) fn to_bytes(&self) -> Bytes {
+        let (header, payload) = self.parts();
+        let mut bytes = BytesMut::with_capacity(self.len());
+        bytes.extend_from_slice(header);
+        bytes.extend_from_slice(payload);
+        bytes.freeze()
+    }
+}
+
 pub struct UdpSocket {
     inbound: mpsc::Receiver<UdpPacket>,
-    outbound: mpsc::Sender<Packet>,
-    output: UdpOutput,
-}
-
-#[derive(Clone, Copy)]
-enum UdpOutput {
-    Contiguous,
-    Vectored { partial_checksum: bool },
-}
-
-impl UdpOutput {
-    fn encode(self, packet: UdpPacket) -> io::Result<Packet> {
-        match self {
-            Self::Contiguous => packet.encode(),
-            Self::Vectored { partial_checksum } => packet.into_parts(None, partial_checksum),
-        }
-    }
+    outbound: mpsc::Sender<UdpFrame>,
+    partial_checksum: bool,
 }
 
 impl UdpSocket {
     pub fn new(
         inbound: mpsc::Receiver<UdpPacket>,
-        outbound: mpsc::Sender<Packet>,
+        outbound: mpsc::Sender<UdpFrame>,
     ) -> Self {
-        Self { inbound, outbound, output: UdpOutput::Contiguous }
-    }
-
-    /// Keep the header and payload separate with a complete UDP checksum.
-    pub fn enable_output_vectored(&mut self) {
-        self.output = UdpOutput::Vectored { partial_checksum: false };
+        Self { inbound, outbound, partial_checksum: false }
     }
 
     /// Enable only when the final device writer preserves partial-checksum
     /// metadata. This changes final TUN encoding, never proxy wire framing.
     pub fn enable_output_offload(&mut self) {
-        self.output = UdpOutput::Vectored { partial_checksum: true };
+        self.partial_checksum = true;
     }
     pub fn split(self) -> (SplitRead, SplitWrite) {
         let read = SplitRead { recv: self.inbound };
         let write = SplitWrite {
-            send: self.outbound, output: self.output,
+            send: self.outbound, partial_checksum: self.partial_checksum,
         };
         (read, write)
     }
@@ -152,8 +169,8 @@ pub struct UdpSendResult {
 
 #[derive(Clone)]
 pub struct SplitWrite {
-    send: mpsc::Sender<Packet>,
-    output: UdpOutput,
+    send: mpsc::Sender<UdpFrame>,
+    partial_checksum: bool,
 }
 
 impl SplitWrite {
@@ -165,7 +182,7 @@ impl SplitWrite {
     /// The async signature is retained for compatibility and does not yield.
     /// A closed outbound channel returns `io::ErrorKind::BrokenPipe`.
     pub async fn send(&mut self, packet: UdpPacket) -> io::Result<()> {
-        let packet = self.output.encode(packet)?;
+        let packet = packet.into_parts(None, self.partial_checksum)?;
         match self.send.try_send(packet) {
             Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => Ok(()),
             Err(mpsc::error::TrySendError::Closed(_)) => {
@@ -180,12 +197,8 @@ impl SplitWrite {
     pub fn send_batch(&self, packets: &[UdpPacket]) -> UdpSendResult {
         self.send_encoded_batch(packets.len(), |index| {
             let packet = &packets[index];
-            match self.output {
-                UdpOutput::Contiguous => packet.encode(),
-                UdpOutput::Vectored { .. } => self.output.encode(UdpPacket::from((
-                    packet.data.clone(), packet.local_addr, packet.remote_addr,
-                ))),
-            }
+            UdpPacket::from((packet.data.clone(), packet.local_addr, packet.remote_addr))
+                .into_parts(None, self.partial_checksum)
         })
     }
 
@@ -195,12 +208,12 @@ impl SplitWrite {
         &self, packets: &mut [T], mut map: impl FnMut(&mut T) -> io::Result<UdpPacket>,
     ) -> UdpSendResult {
         self.send_encoded_batch(packets.len(), |index| {
-            self.output.encode(map(&mut packets[index])?)
+            map(&mut packets[index])?.into_parts(None, self.partial_checksum)
         })
     }
 
     fn send_encoded_batch(
-        &self, count: usize, mut encode: impl FnMut(usize) -> io::Result<Packet>,
+        &self, count: usize, mut encode: impl FnMut(usize) -> io::Result<UdpFrame>,
     ) -> UdpSendResult {
         let mut result = UdpSendResult { sent: 0, dropped: 0, error: None };
         if self.send.is_closed() {
@@ -234,217 +247,109 @@ impl SplitWrite {
 
 }
 
-fn encode_header(packet: &UdpPacket, segmentation: Option<u16>, partial: bool) -> io::Result<([u8; 48], usize)> {
+fn encode_header(packet: &UdpPacket, segmentation: Option<u16>, partial: bool) -> io::Result<([u8; 48], u8)> {
     let payload = packet.data.data();
-    let is_v4 = match (&packet.local_addr, &packet.remote_addr) {
-        (SocketAddr::V4(_), SocketAddr::V4(_)) => true,
-        (SocketAddr::V6(_), SocketAddr::V6(_)) => false,
-        _ => {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "UDP socket only supports homogeneous IPv4 and IPv6",
-            ));
-        }
+    let source = IpAddress::from(packet.local_addr.ip());
+    let target = IpAddress::from(packet.remote_addr.ip());
+    let ip_len = match (source, target) {
+        (IpAddress::Ipv4(_), IpAddress::Ipv4(_)) => 20,
+        (IpAddress::Ipv6(_), IpAddress::Ipv6(_)) => 40,
+        _ => return Err(io::Error::new(io::ErrorKind::InvalidInput,
+            "UDP socket only supports homogeneous IPv4 and IPv6")),
     };
-
     if let Some(size) = segmentation && (size == 0 || payload.len() <= usize::from(size)
         || payload.len().div_ceil(usize::from(size)) > 128) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid UDP segmentation size"));
     }
-    let ip_hdr_len = if is_v4 { 20 } else { 40 };
-    let udp_hdr_len = 8;
-    let total_len = ip_hdr_len + udp_hdr_len + payload.len();
-
-    if total_len > 65535 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "packet exceeds max IP packet length",
-        ));
+    let header_len = ip_len + 8;
+    if payload.len() > usize::from(u16::MAX) - header_len {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput,
+            "packet exceeds max IP packet length"));
     }
-
+    let udp_len = (8 + payload.len()) as u16;
     let mut header = [0u8; 48];
-
-    if is_v4 {
-        let SocketAddr::V4(src) = packet.local_addr else {
-            unreachable!()
-        };
-        let SocketAddr::V4(dst) = packet.remote_addr else {
-            unreachable!()
-        };
-
-        // 1. Write IPv4 header (20 bytes)
-        let mut ip_hdr = [0u8; 20];
-        ip_hdr[0] = 0x45; // Version 4, IHL 5
-        ip_hdr[1] = 0; // DSCP / ECN
-        ip_hdr[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
-        ip_hdr[4..6].copy_from_slice(&0u16.to_be_bytes()); // Identification
-        ip_hdr[6..8].copy_from_slice(&0x4000u16.to_be_bytes()); // Flags (DF)
-        ip_hdr[8] = 64; // TTL
-        ip_hdr[9] = 17; // Protocol (UDP)
-        ip_hdr[12..16].copy_from_slice(&src.ip().octets());
-        ip_hdr[16..20].copy_from_slice(&dst.ip().octets());
-        let ip_csum = compute_ipv4_checksum(&ip_hdr);
-        ip_hdr[10..12].copy_from_slice(&ip_csum.to_be_bytes());
-
-        // 2. Write UDP header (8 bytes)
-        let udp_len = (udp_hdr_len + payload.len()) as u16;
-        let mut udp_hdr = [0u8; 8];
-        udp_hdr[0..2].copy_from_slice(&src.port().to_be_bytes());
-        udp_hdr[2..4].copy_from_slice(&dst.port().to_be_bytes());
-        udp_hdr[4..6].copy_from_slice(&udp_len.to_be_bytes());
-        let udp_csum = if segmentation.is_some() || partial {
-            checksum::pseudo_header(&IpAddress::from(*src.ip()), &IpAddress::from(*dst.ip()), IpProtocol::Udp, u32::from(udp_len))
-        } else { compute_udp_checksum_v4(
-            &src.ip().octets(),
-            &dst.ip().octets(),
-            &udp_hdr[..6],
-            payload,
-        ) };
-        udp_hdr[6..8].copy_from_slice(&udp_csum.to_be_bytes());
-
-        header[..ip_hdr_len].copy_from_slice(&ip_hdr);
-        header[ip_hdr_len..ip_hdr_len + 8].copy_from_slice(&udp_hdr);
-    } else {
-        let SocketAddr::V6(src) = packet.local_addr else {
-            unreachable!()
-        };
-        let SocketAddr::V6(dst) = packet.remote_addr else {
-            unreachable!()
-        };
-
-        // 1. Write IPv6 header (40 bytes)
-        let mut ip_hdr = [0u8; 40];
-        ip_hdr[0] = 0x60; // Version 6
-        let udp_len = (udp_hdr_len + payload.len()) as u16;
-        ip_hdr[4..6].copy_from_slice(&udp_len.to_be_bytes()); // Payload Length
-        ip_hdr[6] = 17; // Next Header (UDP)
-        ip_hdr[7] = 64; // Hop Limit
-        ip_hdr[8..24].copy_from_slice(&src.ip().octets());
-        ip_hdr[24..40].copy_from_slice(&dst.ip().octets());
-
-        // 2. Write UDP header (8 bytes)
-        let mut udp_hdr = [0u8; 8];
-        udp_hdr[0..2].copy_from_slice(&src.port().to_be_bytes());
-        udp_hdr[2..4].copy_from_slice(&dst.port().to_be_bytes());
-        udp_hdr[4..6].copy_from_slice(&udp_len.to_be_bytes());
-        let udp_csum = if segmentation.is_some() || partial {
-            checksum::pseudo_header(&IpAddress::from(*src.ip()), &IpAddress::from(*dst.ip()), IpProtocol::Udp, u32::from(udp_len))
-        } else { compute_udp_checksum_v6(
-            &src.ip().octets(),
-            &dst.ip().octets(),
-            &udp_hdr[..6],
-            payload,
-        ) };
-        udp_hdr[6..8].copy_from_slice(&udp_csum.to_be_bytes());
-
-        header[..ip_hdr_len].copy_from_slice(&ip_hdr);
-        header[ip_hdr_len..ip_hdr_len + 8].copy_from_slice(&udp_hdr);
+    let (ip, udp) = header[..header_len].split_at_mut(ip_len);
+    match (source, target) {
+        (IpAddress::Ipv4(source), IpAddress::Ipv4(target)) => {
+            ip[0] = 0x45;
+            ip[2..4].copy_from_slice(&(20 + udp_len).to_be_bytes());
+            ip[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
+            ip[8] = 64;
+            ip[9] = 17;
+            ip[12..16].copy_from_slice(&source.octets());
+            ip[16..20].copy_from_slice(&target.octets());
+            let value = !checksum::data(ip);
+            ip[10..12].copy_from_slice(&value.to_be_bytes());
+        }
+        (IpAddress::Ipv6(source), IpAddress::Ipv6(target)) => {
+            ip[0] = 0x60;
+            ip[4..6].copy_from_slice(&udp_len.to_be_bytes());
+            ip[6] = 17;
+            ip[7] = 64;
+            ip[8..24].copy_from_slice(&source.octets());
+            ip[24..40].copy_from_slice(&target.octets());
+        }
+        _ => unreachable!("address families validated above"),
     }
-
-    Ok((header, ip_hdr_len + 8))
+    udp[..2].copy_from_slice(&packet.local_addr.port().to_be_bytes());
+    udp[2..4].copy_from_slice(&packet.remote_addr.port().to_be_bytes());
+    udp[4..6].copy_from_slice(&udp_len.to_be_bytes());
+    let seed = checksum::pseudo_header(&source, &target, IpProtocol::Udp, u32::from(udp_len));
+    let value = if partial || segmentation.is_some() { seed } else {
+        let value = !checksum::combine(&[seed, checksum::data(udp), checksum::data(payload)]);
+        if value == 0 { u16::MAX } else { value }
+    };
+    udp[6..8].copy_from_slice(&value.to_be_bytes());
+    Ok((header, header_len as u8))
 }
+
 fn encode_packet(packet: &UdpPacket, segmentation: Option<u16>) -> io::Result<Packet> {
     let (header, length) = encode_header(packet, segmentation, false)?;
+    let length = usize::from(length);
     let mut bytes = BytesMut::with_capacity(length + packet.data.data().len());
-    bytes.extend_from_slice(&header[..length]); bytes.extend_from_slice(packet.data.data());
+    bytes.extend_from_slice(&header[..length]);
+    bytes.extend_from_slice(packet.data.data());
     let packet = Packet::new(bytes.freeze());
     Ok(match segmentation { Some(size) => packet.with_udp_segmentation(size), None => packet })
-}
-
-fn compute_ipv4_checksum(header: &[u8]) -> u16 {
-    let mut sum: u32 = 0;
-    for chunk in header.chunks_exact(2) {
-        sum += u16::from_be_bytes([chunk[0], chunk[1]]) as u32;
-    }
-    while (sum >> 16) != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    !(sum as u16)
-}
-
-fn compute_udp_checksum_v4(
-    src_ip: &[u8; 4],
-    dst_ip: &[u8; 4],
-    udp_hdr_first_6: &[u8],
-    payload: &[u8],
-) -> u16 {
-    let mut sum: u32 = 0;
-    // Pseudo-header (12 bytes)
-    sum += u16::from_be_bytes([src_ip[0], src_ip[1]]) as u32;
-    sum += u16::from_be_bytes([src_ip[2], src_ip[3]]) as u32;
-    sum += u16::from_be_bytes([dst_ip[0], dst_ip[1]]) as u32;
-    sum += u16::from_be_bytes([dst_ip[2], dst_ip[3]]) as u32;
-    sum += 17u32; // Protocol UDP
-    let udp_len = (8 + payload.len()) as u16;
-    sum += udp_len as u32;
-
-    // UDP header first 6 bytes (src_port, dst_port, length)
-    sum += u16::from_be_bytes([udp_hdr_first_6[0], udp_hdr_first_6[1]]) as u32;
-    sum += u16::from_be_bytes([udp_hdr_first_6[2], udp_hdr_first_6[3]]) as u32;
-    sum += u16::from_be_bytes([udp_hdr_first_6[4], udp_hdr_first_6[5]]) as u32;
-
-    // Payload
-    let mut chunks = payload.chunks_exact(2);
-    for chunk in chunks.by_ref() {
-        sum += u16::from_be_bytes([chunk[0], chunk[1]]) as u32;
-    }
-    if let Some(&rem) = chunks.remainder().first() {
-        sum += (rem as u32) << 8;
-    }
-
-    while (sum >> 16) != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    let res = !(sum as u16);
-    if res == 0 { 0xffff } else { res }
-}
-
-fn compute_udp_checksum_v6(
-    src_ip: &[u8; 16],
-    dst_ip: &[u8; 16],
-    udp_hdr_first_6: &[u8],
-    payload: &[u8],
-) -> u16 {
-    let mut sum: u32 = 0;
-    // Pseudo-header: src_ip (16), dst_ip (16), udp_len (4), next_hdr (4)
-    for chunk in src_ip.chunks_exact(2) {
-        sum += u16::from_be_bytes([chunk[0], chunk[1]]) as u32;
-    }
-    for chunk in dst_ip.chunks_exact(2) {
-        sum += u16::from_be_bytes([chunk[0], chunk[1]]) as u32;
-    }
-    let udp_len = (8 + payload.len()) as u32;
-    sum += udp_len >> 16;
-    sum += udp_len & 0xffff;
-    sum += 17u32; // Next header UDP
-
-    // UDP header first 6 bytes
-    sum += u16::from_be_bytes([udp_hdr_first_6[0], udp_hdr_first_6[1]]) as u32;
-    sum += u16::from_be_bytes([udp_hdr_first_6[2], udp_hdr_first_6[3]]) as u32;
-    sum += u16::from_be_bytes([udp_hdr_first_6[4], udp_hdr_first_6[5]]) as u32;
-
-    // Payload
-    let mut chunks = payload.chunks_exact(2);
-    for chunk in chunks.by_ref() {
-        sum += u16::from_be_bytes([chunk[0], chunk[1]]) as u32;
-    }
-    if let Some(&rem) = chunks.remainder().first() {
-        sum += (rem as u32) << 8;
-    }
-
-    while (sum >> 16) != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    let res = !(sum as u16);
-    if res == 0 { 0xffff } else { res }
 }
 
 #[cfg(test)]
 mod batch_tests {
     use super::*;
     use std::mem::take;
-    use bytes::Bytes;
     use smoltcp::wire::{IpAddress, UdpPacket as WireUdpPacket};
+
+    #[test]
+    fn split_output_keeps_receive_packets_compact_and_releases_shared_backing() {
+        use std::mem::size_of;
+
+        assert!(size_of::<Packet>() < size_of::<UdpFrame>());
+        let backing = Bytes::from(vec![0x5a; 128 * 1024]);
+        let payload = backing.slice(20..120);
+        let pointer = payload.as_ptr();
+        let source = "192.0.2.1:1".parse().unwrap();
+        let target = "192.0.2.2:2".parse().unwrap();
+        let mut frame = UdpPacket::from((payload, source, target)).into_parts(None, false).unwrap();
+        assert_eq!(frame.parts().1.as_ptr(), pointer);
+        frame.compact_payload();
+        assert_ne!(frame.parts().1.as_ptr(), pointer);
+        assert_eq!(frame.parts().1, &[0x5a; 100]);
+    }
+
+    #[test]
+    fn complete_udp_checksum_maps_zero_to_all_ones() {
+        for (source, target) in [("192.0.2.1:1", "192.0.2.2:2"), ("[::1]:1", "[::2]:2")] {
+            let source: SocketAddr = source.parse().unwrap();
+            let target: SocketAddr = target.parse().unwrap();
+            let seed = checksum::pseudo_header(
+                &source.ip().into(), &target.ip().into(), IpProtocol::Udp, 10);
+            let word = !checksum::combine(&[seed, source.port(), target.port(), 10]);
+            let frame = UdpPacket::from((Vec::from(word.to_be_bytes()), source, target))
+                .into_parts(None, false).unwrap();
+            let (header, _) = frame.parts();
+            assert_eq!(&header[header.len() - 2..], &[0xff, 0xff]);
+        }
+    }
 
     #[tokio::test]
     async fn vectored_udp_reuses_payload_with_complete_ipv4_and_ipv6_checksums() {
@@ -456,8 +361,7 @@ mod batch_tests {
             let target: SocketAddr = target.parse().unwrap();
             let (_inbound, input) = mpsc::channel(1);
             let (output, mut receive) = mpsc::channel(2);
-            let mut socket = UdpSocket::new(input, output);
-            socket.enable_output_vectored();
+            let socket = UdpSocket::new(input, output);
             let (_, writer) = socket.split();
             let mut payloads = [Bytes::from_static(b"odd"), Bytes::new()];
             let pointer = payloads[0].as_ptr();
@@ -466,15 +370,16 @@ mod batch_tests {
             });
             assert_eq!((result.sent, result.dropped), (2, 0));
             assert!(result.error.is_none());
-            let check = |packet: Packet, expected: &[u8]| {
-                let (header, payload) = packet.parts().unwrap();
+            let check = |packet: UdpFrame, expected: &[u8]| {
+                let (header, payload) = packet.parts();
                 assert_eq!(header.len(), header_len + 8);
                 assert_eq!(payload, expected);
                 if !expected.is_empty() { assert_eq!(payload.as_ptr(), pointer); }
                 assert!(!packet.udp_checksum_partial());
                 assert_eq!(packet.udp_segmentation(), None);
-                if header_len == 20 { assert_eq!(compute_ipv4_checksum(&header[..20]), 0); }
-                let wire = WireUdpPacket::new_checked(&packet.data()[header_len..]).unwrap();
+                if header_len == 20 { assert_eq!(!checksum::data(&header[..20]), 0); }
+                let bytes = packet.into_bytes();
+                let wire = WireUdpPacket::new_checked(&bytes[header_len..]).unwrap();
                 assert!(wire.verify_checksum(&IpAddress::from(source.ip()), &IpAddress::from(target.ip())));
             };
             for expected in [b"odd".as_slice(), b"".as_slice()] {
@@ -496,7 +401,7 @@ mod batch_tests {
             let source: SocketAddr = source.parse().unwrap();
             let target: SocketAddr = target.parse().unwrap();
             let (send, mut receive) = mpsc::channel(4);
-            let writer = SplitWrite { send, output: UdpOutput::Contiguous };
+            let writer = SplitWrite { send, partial_checksum: false };
             let packets = [
                 UdpPacket::from((Bytes::new(), source, target)),
                 UdpPacket::from((Bytes::from_static(b"odd"), source, target)),
@@ -506,13 +411,13 @@ mod batch_tests {
             assert!(result.error.is_none());
             for expected in &packets {
                 let packet = receive.recv().await.unwrap();
-                let raw = packet.data();
-                let (src, dst, payload) = parse_udp_packet(raw).unwrap();
+                let raw = packet.into_bytes();
+                let (src, dst, payload) = parse_udp_packet(&raw).unwrap();
                 assert_eq!((src, dst), (source, target));
                 assert_eq!(&raw[payload], expected.data());
                 let udp = WireUdpPacket::new_checked(&raw[header_len..]).unwrap();
                 assert!(udp.verify_checksum(&IpAddress::from(source.ip()), &IpAddress::from(target.ip())));
-                if header_len == 20 { assert_eq!(compute_ipv4_checksum(&raw[..20]), 0); }
+                if header_len == 20 { assert_eq!(!checksum::data(&raw[..20]), 0); }
             }
         }
     }
@@ -520,7 +425,7 @@ mod batch_tests {
     #[tokio::test]
     async fn batches_keep_packet_capacity_and_do_not_block_on_full_queue() {
         let (send, mut receive) = mpsc::channel(2);
-        let writer = SplitWrite { send, output: UdpOutput::Contiguous };
+        let writer = SplitWrite { send, partial_checksum: false };
         let packets: Vec<_> = (0..4).map(|i| UdpPacket::from((
             Bytes::from(vec![i]), "127.0.0.1:1".parse().unwrap(), "127.0.0.2:2".parse().unwrap(),
         ))).collect();
@@ -532,8 +437,9 @@ mod batch_tests {
         assert!(result.error.is_none());
         for expected in &packets[..2] {
             let packet = receive.recv().await.unwrap();
-            let (_, _, payload) = parse_udp_packet(packet.data()).unwrap();
-            assert_eq!(&packet.data()[payload], expected.data());
+            let packet = packet.into_bytes();
+            let (_, _, payload) = parse_udp_packet(&packet).unwrap();
+            assert_eq!(&packet[payload], expected.data());
         }
         drop(receive);
         assert_eq!(writer.send_batch(&packets).error.unwrap().kind(), io::ErrorKind::BrokenPipe);
@@ -544,7 +450,7 @@ mod batch_tests {
         let (send, mut receive) = mpsc::channel(4);
         let competing = send.clone();
         let _held = competing.try_reserve_many(2).unwrap();
-        let writer = SplitWrite { send, output: UdpOutput::Contiguous };
+        let writer = SplitWrite { send, partial_checksum: false };
         let packets: Vec<_> = (0..4).map(|i| UdpPacket::from((
             Bytes::from(vec![i]), "127.0.0.1:1".parse().unwrap(), "127.0.0.2:2".parse().unwrap(),
         ))).collect();
@@ -553,8 +459,9 @@ mod batch_tests {
         assert!(result.error.is_none());
         for expected in &packets[..2] {
             let packet = receive.try_recv().unwrap();
-            let (_, _, payload) = parse_udp_packet(packet.data()).unwrap();
-            assert_eq!(&packet.data()[payload], expected.data());
+            let packet = packet.into_bytes();
+            let (_, _, payload) = parse_udp_packet(&packet).unwrap();
+            assert_eq!(&packet[payload], expected.data());
         }
         assert!(receive.try_recv().is_err());
     }
@@ -562,7 +469,7 @@ mod batch_tests {
     #[tokio::test]
     async fn invalid_packet_does_not_discard_valid_batch_suffix() {
         let (send, mut receive) = mpsc::channel(2);
-        let writer = SplitWrite { send, output: UdpOutput::Contiguous };
+        let writer = SplitWrite { send, partial_checksum: false };
         let valid = || UdpPacket::from((Bytes::from_static(b"ok"),
             "127.0.0.1:1".parse().unwrap(), "127.0.0.2:2".parse().unwrap()));
         let invalid = UdpPacket::from((Bytes::new(),

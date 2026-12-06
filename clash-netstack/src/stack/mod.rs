@@ -7,12 +7,12 @@ pub use packet::Packet;
 use std::{io, task::{Context, Poll}};
 use tokio::sync::mpsc;
 use tracing::{Level, enabled};
-use crate::{UdpSocket, link::debug::trace_ip_packet, udp::socket::UdpPacket};
+use crate::{UdpFrame, UdpSocket, link::debug::trace_ip_packet, udp::socket::UdpPacket};
 
 /// The device side of a UDP socket. TCP and ICMP are handled separately.
 pub struct UdpDevice {
     inbound: mpsc::Sender<UdpPacket>,
-    outbound: mpsc::Receiver<Packet>,
+    outbound: mpsc::Receiver<UdpFrame>,
 }
 
 impl UdpDevice {
@@ -30,10 +30,10 @@ impl UdpDevice {
         send_udp_payloads(&self.inbound, packets);
     }
 
-    pub fn poll_output(&mut self, cx: &mut Context<'_>) -> Poll<Option<Packet>> {
+    pub fn poll_output(&mut self, cx: &mut Context<'_>) -> Poll<Option<UdpFrame>> {
         let result = self.outbound.poll_recv(cx);
         if enabled!(Level::TRACE) && let Poll::Ready(Some(packet)) = &result {
-            trace_ip_packet("tun reply packet", packet.data());
+            trace_ip_packet("tun reply packet", &packet.to_bytes());
         }
         result
     }

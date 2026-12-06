@@ -1,6 +1,6 @@
-//! Packet ownership for contiguous ingress and scatter/gather UDP output.
+//! Contiguous packet ownership for ingress and TCP output.
 use bytes::{Bytes, BytesMut};
-use std::{io, ops::{Deref, Range}, sync::{Arc, OnceLock}};
+use std::ops::{Deref, Range};
 
 #[derive(Debug, Clone, Copy)]
 enum Segmentation { Tcp(u16), Udp(u16) }
@@ -8,29 +8,9 @@ enum Segmentation { Tcp(u16), Udp(u16) }
 #[derive(Debug, Clone)]
 pub struct Packet {
     data: Bytes,
-    split: Option<Arc<SplitPacket>>,
     segmentation: Option<Segmentation>,
     rx_checksum_verified: bool,
-    udp_partial: bool,
     backing_capacity: usize,
-}
-
-#[derive(Debug, Clone)]
-struct SplitPacket {
-    header: [u8; 48],
-    header_len: usize,
-    payload: Bytes,
-    contiguous: OnceLock<Bytes>,
-}
-impl SplitPacket {
-    fn contiguous(&self) -> &Bytes {
-        self.contiguous.get_or_init(|| {
-            let mut bytes = BytesMut::with_capacity(self.header_len + self.payload.len());
-            bytes.extend_from_slice(&self.header[..self.header_len]);
-            bytes.extend_from_slice(&self.payload);
-            bytes.freeze()
-        })
-    }
 }
 
 impl Packet {
@@ -38,47 +18,20 @@ impl Packet {
     pub fn new(data: impl Into<Bytes>) -> Self {
         Packet {
             data: data.into(),
-            split: None,
             segmentation: None,
             rx_checksum_verified: false,
-            udp_partial: false,
             backing_capacity: 0,
         }
     }
 
     #[inline]
     pub fn data(&self) -> &[u8] {
-        match &self.split { Some(split) => split.contiguous().as_ref(), None => self.data.as_ref() }
+        self.data.as_ref()
     }
 
-    /// Keep a small protocol header separate from an owned payload. Native
-    /// scatter/gather writers borrow both; contiguous consumers materialize
-    /// once. All owners survive until the complete device write finishes.
-    pub fn from_parts(header: &[u8], payload: Bytes) -> io::Result<Self> {
-        if header.len() > 48 || header.len() + payload.len() > 65535 {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid split IP packet size"));
-        }
-        let mut bytes = [0; 48]; bytes[..header.len()].copy_from_slice(header);
-        let mut packet = Self::new(Bytes::new());
-        packet.split = Some(Arc::new(SplitPacket { header: bytes, header_len: header.len(), payload,
-            contiguous: OnceLock::new() }));
-        Ok(packet)
-    }
-    pub fn parts(&self) -> Option<(&[u8], &[u8])> {
-        self.split.as_ref().map(|split| (&split.header[..split.header_len], split.payload.as_ref()))
-    }
-    pub fn len(&self) -> usize {
-        self.split.as_ref().map_or(self.data.len(), |split| split.header_len + split.payload.len())
-    }
-    pub fn is_empty(&self) -> bool { self.len() == 0 }
-    /// Release a shared receive slab before retaining this packet across a wait.
-    /// The header remains separate; only a non-unique payload is compacted.
-    pub fn compact_payload(&mut self) {
-        if let Some(split) = &mut self.split {
-            let split = Arc::make_mut(split);
-            if !split.payload.is_unique() { split.payload = Bytes::copy_from_slice(&split.payload); }
-        }
-    }
+    pub fn len(&self) -> usize { self.data.len() }
+    pub fn is_empty(&self) -> bool { self.data.is_empty() }
+
     /// Storage retained by this packet, including reusable device headroom.
     pub fn backing_capacity(&self) -> usize { self.backing_capacity.max(self.len()) }
 
@@ -102,8 +55,6 @@ impl Packet {
         match self.segmentation { Some(Segmentation::Tcp(size)) => Some(size), _ => None }
     }
 
-    pub fn with_partial_udp_checksum(mut self) -> Self { self.udp_partial = true; self }
-    pub fn udp_checksum_partial(&self) -> bool { self.udp_partial }
     pub fn udp_segmentation(&self) -> Option<u16> {
         match self.segmentation { Some(Segmentation::Udp(size)) => Some(size), _ => None }
     }
@@ -131,7 +82,7 @@ impl Packet {
     /// Raw IP bytes. Offload callers must retain segmentation metadata separately.
     #[inline]
     pub fn into_bytes(self) -> Bytes {
-        match self.split { Some(split) => split.contiguous().clone(), None => self.data }
+        self.data
     }
 }
 
@@ -163,30 +114,9 @@ impl From<&'static [u8]> for Packet {
     }
 }
 
-impl From<bytes::BytesMut> for Packet {
-    fn from(data: bytes::BytesMut) -> Self {
+impl From<BytesMut> for Packet {
+    fn from(data: BytesMut) -> Self {
         let capacity = data.capacity();
         Packet::new(data.freeze()).with_backing_capacity(capacity)
-    }
-}
-
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn split_payload_is_borrowed_until_contiguous_access_and_clones_compact_independently() {
-        let slab = Bytes::from(vec![0x5a; 128 * 1024]);
-        let payload = slab.slice(20..120);
-        let pointer = payload.as_ptr();
-        let packet = Packet::from_parts(&[0x45; 28], payload).unwrap();
-        assert_eq!(packet.len(), 128);
-        assert_eq!(packet.parts().unwrap().1.as_ptr(), pointer);
-        let mut retained = packet.clone();
-        retained.compact_payload();
-        assert_ne!(retained.parts().unwrap().1.as_ptr(), pointer);
-        assert_eq!(packet.parts().unwrap().1.as_ptr(), pointer);
-        assert_eq!(&retained.data()[28..], &[0x5a; 100]);
-        assert_eq!(packet.into_bytes().len(), 128);
     }
 }

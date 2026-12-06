@@ -31,6 +31,7 @@ impl Engine {
         self.ingress.packets.push(upload);
     }
     pub(crate) fn flush_ingress(&mut self, cx: &mut Context<'_>, now: Instant) {
+        if self.ingress.dirty.is_empty() { return; }
         let mut step = unconstrained(poll_fn(|_| {
             for index in 0..self.ingress.dirty.len() {
                 let (slot, id) = self.ingress.dirty[index];

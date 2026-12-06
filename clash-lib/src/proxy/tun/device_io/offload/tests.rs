@@ -78,22 +78,19 @@ fn udp_group_keeps_datagram_boundaries_and_stops_at_different_flows() {
         let source: SocketAddr = if ipv6 { "[2001:db8::1]:1234" } else { "192.0.2.1:1234" }.parse().unwrap();
         let destination = if ipv6 { "[2001:db8::2]:4321" } else { "192.0.2.2:4321" }.parse().unwrap();
         let mut packets = (0..4).map(|value| StackUdpPacket::from((Bytes::from(vec![value; 1200]), source, destination))
-            .encode().unwrap()).collect::<Vec<_>>();
-        let mut header = [0; 68];
-        let group = udp::group(&packets, &mut header).unwrap();
-        assert_eq!(group.count, 4);
-        assert_eq!(group.payload_len, 1200);
-        assert_eq!(group.header_len, if ipv6 { 48 } else { 28 });
-        assert_eq!(group.virtio[0..2], [1, 5]);
-        assert_eq!(u16::from_ne_bytes([group.virtio[4], group.virtio[5]]), 1200);
-        let ip_len = group.header_len - 8;
-        assert_eq!(WireUdpPacket::new_unchecked(&header[ip_len..]).len(), 4808);
-        if !ipv6 { assert!(Ipv4Packet::new_unchecked(&header[..20]).verify_checksum()); }
+            .into_parts(None, false).unwrap()).collect::<Vec<_>>();
         let outgoing = write::WriteFrame::new(&packets, true, 1500).unwrap();
         assert_eq!(outgoing.count, 4);
+        let storage = outgoing.vectors();
+        let vectors = storage.as_ref();
+        assert_eq!(&vectors[0][..2], &[1, 5]);
+        assert_eq!(u16::from_ne_bytes([vectors[0][4], vectors[0][5]]), 1200);
+        let ip_len = vectors[1].len() - 8;
+        assert_eq!(WireUdpPacket::new_unchecked(&vectors[1][ip_len..]).len(), 4808);
+        if !ipv6 { assert!(Ipv4Packet::new_unchecked(&vectors[1][..20]).verify_checksum()); }
         // Offload segments must fit the link MTU; jumbo datagrams remain plain.
         assert_eq!(write::WriteFrame::new(&packets, true, 1200).unwrap().count, 1);
-        let mut frame = outgoing.vectors()[..outgoing.vector_count()].iter()
+        let mut frame = vectors.iter()
             .flat_map(|slice| slice.iter().copied()).collect::<Vec<_>>();
         assert_eq!(frame.len(), outgoing.length());
         let decoded = split_udp_packet(decode(&mut frame).unwrap()).unwrap();
@@ -104,9 +101,9 @@ fn udp_group_keeps_datagram_boundaries_and_stops_at_different_flows() {
             assert!(udp.verify_checksum(&IpAddress::from(source.ip()), &IpAddress::from(destination.ip())));
         }
         packets[2] = StackUdpPacket::from((Bytes::from(vec![2; 1200]), source,
-            if ipv6 { "[2001:db8::3]:4321" } else { "192.0.2.3:4321" }.parse().unwrap())).encode().unwrap();
-        assert_eq!(udp::group(&packets, &mut header).unwrap().count, 2);
-        assert!(udp::group(&packets[..1], &mut header).is_none());
+            if ipv6 { "[2001:db8::3]:4321" } else { "192.0.2.3:4321" }.parse().unwrap())).into_parts(None, false).unwrap();
+        assert_eq!(write::WriteFrame::new(&packets, true, 1500).unwrap().count, 2);
+        assert_eq!(write::WriteFrame::new(&packets[..1], true, 1500).unwrap().count, 1);
         let mut bad = frame.clone(); bad[4..6].fill(0);
         assert!(decode(&mut bad).is_err());
     }
@@ -138,14 +135,17 @@ fn ordinary_partial_udp_checksum_completes_seed_once() {
 fn native_tcp_write_borrows_payload_and_retains_segmentation_header() {
     use super::super::frame::Frame;
     struct TcpGso(Vec<u8>);
-    impl AsRef<[u8]> for TcpGso { fn as_ref(&self) -> &[u8] { &self.0 } }
-    impl Frame for TcpGso { fn tcp_segmentation(&self) -> Option<u16> { Some(1448) } }
+    impl Frame for TcpGso {
+        fn slices(&self) -> (&[u8], Option<&[u8]>) { (&self.0, None) }
+        fn tcp_segmentation(&self) -> Option<u16> { Some(1448) }
+    }
     for ipv6 in [false, true] {
         let packets = [TcpGso(tcp_frame(32 * 1024, ipv6))];
         let frame = write::WriteFrame::new(&packets, true, 1500).unwrap();
-        let vectors = frame.vectors();
+        let storage = frame.vectors();
+        let vectors = storage.as_ref();
         assert_eq!(frame.count, 1);
-        assert_eq!(frame.vector_count(), 2);
+        assert_eq!(frame.vectors().as_ref().len(), 2);
         assert_eq!(vectors[1].as_ptr(), packets[0].0.as_ptr());
         assert_eq!(&vectors[0][..], transmit_header(&packets[0].0, Some(1448)).unwrap());
         assert_eq!(frame.length(), HEADER_LEN + packets[0].0.len());
@@ -165,8 +165,8 @@ fn native_udp_segments_encode_once_and_survive_device_framing() {
         let packets = [packet];
         let frame = write::WriteFrame::new(&packets, true, 1500).unwrap();
         assert_eq!(frame.count, 1);
-        assert_eq!(frame.vector_count(), 2);
-        let mut encoded = frame.vectors()[..frame.vector_count()].iter().flat_map(|slice| slice.iter().copied()).collect::<Vec<_>>();
+        assert_eq!(frame.vectors().as_ref().len(), 2);
+        let mut encoded = frame.vectors().as_ref().iter().flat_map(|slice| slice.iter().copied()).collect::<Vec<_>>();
         let decoded = split_udp_packet(decode(&mut encoded).unwrap()).unwrap();
         assert_eq!(decoded.len(), 3);
         let mut rebuilt = Vec::new();
@@ -286,12 +286,12 @@ fn split_udp_vectors_preserve_payloads_and_encode_a_short_final_segment() {
         let packets: Vec<_> = data.iter().map(|payload|
             StackPacket::from((payload.clone(), source, destination)).into_parts(None, true).unwrap()).collect();
         for (packet, payload) in packets.iter().zip(&data) {
-            assert_eq!(packet.parts().unwrap().1.as_ptr(), payload.as_ptr());
+            assert_eq!(packet.parts().1.as_ptr(), payload.as_ptr());
         }
         let frame = write::WriteFrame::new(&packets, true, 1500).unwrap();
         assert_eq!(frame.count, 3);
         let mut encoded = Vec::new();
-        for vector in frame.vectors().iter().take(frame.vector_count()) { encoded.extend_from_slice(vector); }
+        for vector in frame.vectors().as_ref() { encoded.extend_from_slice(vector); }
         let decoded = split_udp_packet(decode(&mut encoded).unwrap()).unwrap();
         assert_eq!(decoded.len(), 3);
         for (packet, payload) in decoded.iter().zip(data) {
@@ -313,7 +313,7 @@ fn adjacent_gro_groups_merge_only_before_the_first_short_tail() {
     let frame = write::WriteFrame::new(&packets, true, 1500).unwrap();
     assert_eq!(frame.count, 2, "a short logical tail terminates the merged group");
     let mut encoded = Vec::new();
-    for vector in frame.vectors().iter().take(frame.vector_count()) { encoded.extend_from_slice(vector); }
+    for vector in frame.vectors().as_ref() { encoded.extend_from_slice(vector); }
     let decoded = split_udp_packet(decode(&mut encoded).unwrap()).unwrap();
     assert_eq!(decoded.len(), 5);
     let lengths: Vec<_> = decoded.iter().map(|packet| parse_udp_packet(packet).unwrap().2.len()).collect();
@@ -338,11 +338,11 @@ async fn proxy_udp_reply_preserves_payload_and_partial_checksum_through_stack_ou
     assert!(replies[0].data.is_empty());
     let packet = poll_fn(|cx| output.poll_output(cx)).await.unwrap();
     assert!(packet.udp_checksum_partial());
-    assert_eq!(packet.parts().unwrap().1.as_ptr(), payload.as_ptr(), "normal output tracing must not flatten the payload");
+    assert_eq!(packet.parts().1.as_ptr(), payload.as_ptr(), "normal output tracing must not flatten the payload");
     let packets = [packet];
     let frame = write::WriteFrame::new(&packets, true, 1500).unwrap();
     let mut encoded = Vec::new();
-    for vector in frame.vectors().iter().take(frame.vector_count()) { encoded.extend_from_slice(vector); }
+    for vector in frame.vectors().as_ref() { encoded.extend_from_slice(vector); }
     let decoded = split_udp_packet(decode(&mut encoded).unwrap()).unwrap();
     let ip = Ipv4Packet::new_checked(decoded[0].data()).unwrap();
     let udp = WireUdpPacket::new_checked(ip.payload()).unwrap();
@@ -364,7 +364,13 @@ fn split_udp_datagrams_larger_than_mtu_stay_independent() {
         for index in 0..packets.len() {
             let frame = write::WriteFrame::new(&packets[index..], true, 1500).unwrap();
             assert_eq!(frame.count, 1);
-            assert_eq!(frame.vectors()[0][1], 0);
+            let storage = frame.vectors();
+            let vectors = storage.as_ref();
+            let (header, payload) = packets[index].parts();
+            assert_eq!(vectors.len(), 3);
+            assert_eq!(vectors[0][1], 0);
+            assert_eq!(vectors[1].as_ptr(), header.as_ptr());
+            assert_eq!(vectors[2].as_ptr(), payload.as_ptr());
             assert_eq!(frame.length(), HEADER_LEN + 28 + 1480);
         }
     }
