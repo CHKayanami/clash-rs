@@ -177,11 +177,14 @@ mod tests {
     use crate::tcp::listener::TcpStreamHandle;
     use futures::task::noop_waker_ref;
     use tokio::io::{AsyncRead, AsyncWrite};
-    use crate::tcp::ready::{Ready, ReadyQueue};
+    use crate::tcp::{
+        connections::SocketHandle,
+        ready::{Ready, ReadyQueue},
+    };
 
     fn build_stream() -> (TcpStream, Arc<ReadyQueue>) {
         let queue = Arc::new(ReadyQueue::default());
-        let ready = Ready::new(1, queue.clone());
+        let ready = Ready::new(SocketHandle::for_test(1), queue.clone());
         (TcpStream {
             local_addr: "127.0.0.1:12345".parse().unwrap(),
             remote_addr: "127.0.0.1:80".parse().unwrap(),

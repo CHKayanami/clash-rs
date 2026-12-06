@@ -1,5 +1,5 @@
 //! TUN-owned data shortcuts retain the association's routing and mapping lease.
-use std::{collections::{HashMap, hash_map::Entry}, net::SocketAddr, ops::Range, sync::{Arc, Weak, atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering}}};
+use std::{collections::{HashMap, hash_map::Entry}, net::SocketAddr, ops::Range, sync::{Arc, Weak, atomic::{AtomicBool, AtomicU64, Ordering}}};
 use bytes::Bytes;
 use dashmap::DashMap;
 use tokio::time::Instant;
@@ -7,7 +7,7 @@ use clash_netstack::Packet;
 #[cfg(test)]
 use clash_netstack::parse_udp_packet;
 use crate::{app::net::network_generation, proxy::datagram::UdpPacket, session::SocksAddr};
-use super::{Association, Outgoing, flow::{FlowState, ReplyActivity}};
+use super::{Association, Outgoing, flow::{FlowState, ReplyActivity}, task::DirectState};
 use parking_lot::Mutex;
 pub(crate) mod engine;
 use super::super::is_short_flow_port;
@@ -47,8 +47,12 @@ pub(crate) struct UploadCache {
     stale: Vec<FlowKey>,
 }
 struct Live {
-    id: u64, generation: u64, allow_quic: Arc<AtomicBool>, closed: Arc<AtomicBool>, activity: Arc<ReplyActivity>,
-    association: u64, location: Arc<AtomicUsize>, finished: Arc<AtomicBool>,
+    id: u64,
+    generation: u64,
+    allow_quic: Arc<AtomicBool>,
+    activity: Arc<ReplyActivity>,
+    association: u64,
+    direct: Arc<DirectState>,
 }
 struct Cached {
     id: u64,
@@ -67,7 +71,7 @@ pub(crate) struct DirectPath {
 
 pub(super) struct Lease {
     pub generation: u64,
-    pub location: Arc<AtomicUsize>,
+    pub state: Arc<DirectState>,
 }
 
 pub(super) struct Registration {
@@ -168,18 +172,24 @@ impl DirectPath {
             Entry::Vacant(slot) => {
                 let Some(entry) = self.uploads.get(&key) else { return Err(packet); };
                 let Some((state, association)) = entry.state.upgrade().zip(entry.association.upgrade()) else { return Err(packet); };
-                let Some(finished) = association.task.completion_flag() else { return Err(packet); };
-                slot.insert(Live { id: entry.id, generation: entry.generation,
-                    allow_quic: entry.allow_quic.clone(), closed: state.closed.clone(), activity: state.activity.clone(),
-                    association: association.id, location: association.direct.as_ref().expect("DIRECT lease").location.clone(), finished })
-            },
+                let direct = association.direct.as_ref().expect("DIRECT lease").state.clone();
+                slot.insert(Live {
+                    id: entry.id,
+                    generation: entry.generation,
+                    allow_quic: entry.allow_quic.clone(),
+                    activity: state.activity.clone(),
+                    association: association.id,
+                    direct,
+                })
+            }
         };
-        if live.generation != network_generation() || live.closed.load(Ordering::Relaxed) || live.finished.load(Ordering::Acquire) {
-            let id = live.id; cache.entries.remove(&key);
+        if live.generation != network_generation() || live.activity.is_closed() || live.direct.is_finished() {
+            let id = live.id;
+            cache.entries.remove(&key);
             self.uploads.remove_if(&key, |_, entry| entry.id == id);
             return Err(packet);
         }
-        let slot = live.location.load(Ordering::Acquire);
+        let slot = live.direct.location();
         // An installed registration is not sufficient: until the owner has
         // published a slot, keep this packet on the ordinary association path.
         // Do not evict the registration/cache; the same lease can become ready.

@@ -186,22 +186,24 @@ fn owned_receive_retains_original_allocation_until_last_packet_is_dropped() {
         let header = transmit_header(&data, Some(1448)).unwrap();
         let pool = super::super::receive_pool::Pool::default();
         let mut frame = pool.acquire();
-        frame.as_mut()[..HEADER_LEN].copy_from_slice(&header);
-        frame.as_mut()[HEADER_LEN..HEADER_LEN + data.len()].copy_from_slice(&data);
-        frame.truncate(HEADER_LEN + data.len());
+        let writable = frame.writable(0, HEADER_LEN + data.len());
+        writable[..HEADER_LEN].copy_from_slice(&header);
+        writable[HEADER_LEN..].copy_from_slice(&data);
+        let base_ptr = frame.as_ptr();
         let pointer = frame.as_ref()[HEADER_LEN..].as_ptr();
+        let capacity = frame.capacity();
         let metadata = receive::prepare(frame.as_mut()).unwrap();
-        let packet = metadata.packet(Bytes::from_owner(frame).slice(HEADER_LEN..), 65535 + 80);
+        let packet = metadata.packet(Bytes::from_owner(frame).slice(HEADER_LEN..), capacity);
         assert_eq!(packet.as_ptr(), pointer, "TCP input must not copy payload");
         assert_eq!(packet.data(), data);
         let retained = packet.clone();
         drop(packet);
         let other = pool.acquire();
-        assert_ne!(other.as_ref()[HEADER_LEN..].as_ptr(), pointer);
+        assert_ne!(other.as_ptr(), base_ptr);
         drop(other);
         drop(retained);
         let reused = pool.acquire();
-        assert_eq!(reused.as_ref()[HEADER_LEN..].as_ptr(), pointer);
+        assert_eq!(reused.as_ptr(), base_ptr);
     }
 }
 
@@ -214,24 +216,26 @@ fn small_udp_shares_read_storage_until_the_last_slice_is_released() {
         "192.0.2.2:4321".parse::<SocketAddr>().unwrap())).encode().unwrap();
     let pool = super::super::receive_pool::Pool::default();
     let mut frame = pool.acquire();
-    frame.as_mut()[..HEADER_LEN].fill(0);
-    frame.as_mut()[HEADER_LEN..HEADER_LEN + data.len()].copy_from_slice(data.data());
-    frame.truncate(HEADER_LEN + data.len());
+    let writable = frame.writable(0, HEADER_LEN + data.len());
+    writable[..HEADER_LEN].fill(0);
+    writable[HEADER_LEN..].copy_from_slice(data.data());
+    let base_ptr = frame.as_ptr();
     let metadata = receive::prepare(frame.as_mut()).unwrap();
     let pointer = frame.as_ref()[HEADER_LEN..].as_ptr();
+    let capacity = frame.capacity();
     let storage = Bytes::from_owner(frame);
     let retained = storage.clone();
-    let packet = metadata.packet(storage.slice(HEADER_LEN..), 65535 + 80);
+    let packet = metadata.packet(storage.slice(HEADER_LEN..), capacity);
     drop(storage);
     assert_eq!(packet.as_ptr(), pointer, "ordinary UDP must borrow the read slab");
     let (_, _, payload) = parse_udp_packet(&packet).unwrap();
     assert_eq!(&packet[payload], &[0x5a; 1472]);
     drop(packet);
     let other = pool.acquire();
-    assert_ne!(other.as_ref()[HEADER_LEN..].as_ptr(), pointer);
+    assert_ne!(other.as_ptr(), base_ptr);
     drop(other);
     drop(retained);
-    assert_eq!(pool.acquire().as_ref()[HEADER_LEN..].as_ptr(), pointer);
+    assert_eq!(pool.acquire().as_ptr(), base_ptr);
 }
 
 #[test]

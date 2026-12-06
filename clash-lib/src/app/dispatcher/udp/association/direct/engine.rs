@@ -63,6 +63,7 @@ impl Sender {
 }
 impl Engine {
     pub(crate) fn set_output_blocked(&mut self, blocked: bool) { self.output_blocked = blocked; }
+    pub(crate) fn has_reply(&self) -> bool { self.pending_frames > 0 }
     fn track_upload(&mut self, id: u64) {
         if self.entries.get(&id).is_some_and(|entry| entry.session.has_buffered_upload()) {
             self.pending_uploads.insert(id);

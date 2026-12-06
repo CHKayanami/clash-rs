@@ -1,6 +1,6 @@
 //! Stable local slots are validated against the association ID before use.
 //! The ID prevents an ingress packet from addressing a recycled session slot.
-use std::{collections::HashMap, sync::atomic::Ordering};
+use std::collections::HashMap;
 use super::Entry;
 #[cfg(test)]
 use std::ops::Index;
@@ -15,7 +15,7 @@ impl Entries {
     pub fn insert(&mut self, id: u64, entry: Entry) {
         assert!(!self.ids.contains_key(&id), "duplicate UDP session");
         let slot = self.free.pop().unwrap_or_else(|| { self.slots.push(None); self.slots.len() - 1 });
-        entry.session.location.store(slot, Ordering::Release);
+        entry.session.direct.set_location(slot);
         self.slots[slot] = Some(entry);
         self.ids.insert(id, slot);
     }
@@ -30,7 +30,7 @@ impl Entries {
     pub fn remove(&mut self, id: &u64) -> Option<Entry> {
         let slot = self.ids.remove(id)?;
         let entry = self.slots[slot].take()?;
-        entry.session.location.store(usize::MAX, Ordering::Release);
+        entry.session.direct.set_location(usize::MAX);
         self.free.push(slot);
         Some(entry)
     }

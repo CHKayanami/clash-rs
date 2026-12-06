@@ -9,11 +9,16 @@ use tokio::task::unconstrained;
 use tokio::sync::OwnedSemaphorePermit;
 use super::super::device_loop::PacketIo;
 
+#[cfg(not(target_os = "linux"))]
 type ReceiveCompletion = (Reader, VecDeque<Packet>, io::Result<usize>);
 
 pub(crate) struct DeviceIo {
     device: Arc<AsyncDevice>,
+    #[cfg(target_os = "linux")]
+    reader: Reader,
+    #[cfg(not(target_os = "linux"))]
     reader: Option<Reader>,
+    #[cfg(not(target_os = "linux"))]
     receiving: Option<ReusableBoxFuture<'static, ReceiveCompletion>>,
     writer: Option<Writer>,
     sending: Option<ReusableBoxFuture<'static, SendCompletion>>,
@@ -23,8 +28,17 @@ type SendCompletion = (Writer, Vec<OutboundFrame>, Vec<OwnedSemaphorePermit>, io
 
 impl DeviceIo {
     pub(in crate::proxy::tun) fn new(device: Arc<AsyncDevice>, reader: Reader, writer: Writer) -> Self {
-        Self { device, reader: Some(reader), receiving: None,
-            writer: Some(writer), sending: None }
+        Self {
+            device,
+            #[cfg(target_os = "linux")]
+            reader,
+            #[cfg(not(target_os = "linux"))]
+            reader: Some(reader),
+            #[cfg(not(target_os = "linux"))]
+            receiving: None,
+            writer: Some(writer),
+            sending: None,
+        }
     }
 }
 
@@ -40,24 +54,29 @@ impl PacketIo for DeviceIo {
     }
 
     fn poll_receive(&mut self, cx: &mut Context<'_>, packets: &mut VecDeque<Packet>) -> Poll<io::Result<usize>> {
-        if let Some(mut reader) = self.reader.take() {
-            let device = self.device.clone();
-            let mut batch = mem::take(packets);
-            let receive = async move {
-                let result = reader.recv(&device, &mut batch).await;
-                (reader, batch, result)
-            };
-            match &mut self.receiving {
-                Some(pending) => pending.set(receive),
-                None => self.receiving = Some(ReusableBoxFuture::new(receive)),
+        #[cfg(target_os = "linux")]
+        { self.reader.poll_recv(cx, &self.device, packets) }
+        #[cfg(not(target_os = "linux"))]
+        {
+            if let Some(mut reader) = self.reader.take() {
+                let device = self.device.clone();
+                let mut batch = mem::take(packets);
+                let receive = async move {
+                    let result = reader.recv(&device, &mut batch).await;
+                    (reader, batch, result)
+                };
+                match &mut self.receiving {
+                    Some(pending) => pending.set(receive),
+                    None => self.receiving = Some(ReusableBoxFuture::new(receive)),
+                }
             }
-        }
-        match Pin::new(self.receiving.as_mut().unwrap()).poll(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready((reader, batch, result)) => {
-                *packets = batch;
-                self.reader = Some(reader);
-                result.into()
+            match Pin::new(self.receiving.as_mut().unwrap()).poll(cx) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready((reader, batch, result)) => {
+                    *packets = batch;
+                    self.reader = Some(reader);
+                    result.into()
+                }
             }
         }
     }

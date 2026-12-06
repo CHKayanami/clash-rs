@@ -2,18 +2,18 @@
 //! with ordinary proxy associations; only packet transport differs.
 #[cfg(target_os = "linux")]
 use crate::proxy::direct::recv::ReceiveSlots;
-use std::{sync::{Arc, atomic::AtomicUsize}, collections::VecDeque, num::NonZeroU16, task::{Context, Poll}};
+use std::{sync::Arc, collections::VecDeque, num::NonZeroU16, task::{Context, Poll}};
 use futures::future::BoxFuture;
 use bytes::Bytes;
 use tokio::{sync::mpsc, time::Instant};
 use crate::proxy::{AnyOutboundDatagram, datagram::{UdpPacket, segments::DatagramSegments,
     batch::{DatagramBatch, PacketBatch, MAX_DIRECT_BATCH_PACKETS}}};
 pub(in crate::app::dispatcher::udp::association::direct::engine) mod borrowed;
-use super::super::super::{Outgoing, DirectLifetime, state::AssociationState};
+use super::super::super::{Outgoing, DirectLifetime, state::AssociationState, task::DirectState};
 
 pub(in crate::app::dispatcher::udp::association) struct Session {
     pub id: u64,
-    pub location: Arc<AtomicUsize>,
+    pub direct: Arc<DirectState>,
     datagram: AnyOutboundDatagram,
     state: AssociationState,
     cold: mpsc::Receiver<Outgoing>,
@@ -38,7 +38,8 @@ impl Session {
         cold: mpsc::Receiver<Outgoing>, closed: BoxFuture<'static, ()>, lifetime: DirectLifetime, offload: bool,
     ) -> Self {
         if offload { datagram.enable_udp_offload(); }
-        Self { id, location: Arc::new(AtomicUsize::new(usize::MAX)), datagram, state, cold, sending: PacketBatch::with_limit(MAX_DIRECT_BATCH_PACKETS), aggregate: None, deferred: None,
+        let direct = lifetime.direct_state();
+        Self { id, direct, datagram, state, cold, sending: PacketBatch::with_limit(MAX_DIRECT_BATCH_PACKETS), aggregate: None, deferred: None,
             replies: VecDeque::new(), received: Vec::new(), closed, _lifetime: lifetime }
     }
     fn can_upload(&self, segmentation: Option<u16>) -> bool {

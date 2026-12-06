@@ -30,6 +30,8 @@ impl UdpDevice {
         send_udp_payloads(&self.inbound, packets);
     }
 
+    pub fn has_output(&self) -> bool { !self.outbound.is_empty() }
+
     pub fn poll_output(&mut self, cx: &mut Context<'_>) -> Poll<Option<UdpFrame>> {
         let result = self.outbound.poll_recv(cx);
         if enabled!(Level::TRACE) && let Poll::Ready(Some(packet)) = &result {

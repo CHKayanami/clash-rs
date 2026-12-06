@@ -6,10 +6,12 @@ pub(super) mod frame;
 mod offload;
 #[cfg(target_os = "linux")]
 mod linux;
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 mod receive_pool;
 pub(super) use combined::DeviceIo;
 use std::{collections::VecDeque, io};
+#[cfg(target_os = "linux")]
+use std::task::{Context, Poll};
 #[cfg(any(target_os = "macos", target_os = "android"))]
 use std::io::IoSlice;
 #[cfg(not(target_os = "linux"))]
@@ -77,6 +79,8 @@ pub(super) struct Reader {
     #[cfg(target_os = "linux")]
     pool: receive_pool::Pool,
     #[cfg(target_os = "linux")]
+    scratch: Option<receive_pool::Buffer>,
+    #[cfg(target_os = "linux")]
     frame_capacity: usize,
 }
 
@@ -109,12 +113,13 @@ impl Reader {
     fn new_native(frame_size: usize, offload: bool) -> Self {
         let frame_capacity = if offload { 65535 + 80 } else { frame_size + 1 };
         Self { mtu: frame_size, pending_error: None,
-            pool: receive_pool::Pool::new(frame_capacity + 64 * 1024), frame_capacity }
+            pool: receive_pool::Pool::new(frame_capacity + 64 * 1024),
+            scratch: None, frame_capacity }
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) async fn recv(&mut self, device: &AsyncDevice, packets: &mut VecDeque<Packet>) -> io::Result<usize> {
-        self.recv_native(device, packets, device.tcp_gso() || device.udp_gso()).await
+    pub(super) fn poll_recv(&mut self, cx: &mut Context<'_>, device: &AsyncDevice, packets: &mut VecDeque<Packet>) -> Poll<io::Result<usize>> {
+        self.poll_recv_native(cx, device, packets, device.tcp_gso() || device.udp_gso())
     }
 
     #[cfg(not(target_os = "linux"))]

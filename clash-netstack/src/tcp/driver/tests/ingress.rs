@@ -190,3 +190,95 @@ fn deferred_reset_remains_ready_when_output_opens_after_egress() {
     assert!(driver.replies.is_empty());
     assert!(!driver.has_ready());
 }
+
+#[test]
+fn immediate_control_replies_transmit_inline_and_fall_back_preserving_order() {
+    for offload in [false, true] {
+        let mut device = NetstackDevice::new(8);
+        let mut driver = Driver::new(1500);
+        if offload { driver.enable_tcp_gso(); }
+        else { driver.enable_plain_tcp_output(); }
+        let (mut sockets, handle) = listener(false);
+
+        // Unknown flow triggers immediate RST via inline transmit;
+        // listener SYN triggers SYN-ACK; established FIN triggers immediate ACK.
+        device.inject(client_packet(49999, Some(TcpSeqNumber(10))));
+        device.inject(syn(false));
+        let mut direct = Vec::new();
+        assert_eq!(driver.ingress_with(Instant::ZERO, &mut device, &mut sockets,
+            &mut |header, payload, size| {
+                assert!(payload.is_empty());
+                assert_eq!(size, None);
+                direct.push(header.to_vec());
+                true
+            }), IngressStatus::Drained);
+        assert_eq!(direct.len(), 2);
+        assert!(device.pop_output().is_none());
+
+        let (ip_rst, rst_payload) = parse_ip(&direct[0]).unwrap();
+        let rst = TcpPacket::new_checked(rst_payload).unwrap();
+        assert!(rst.rst());
+        if offload {
+            assert_eq!(rst.checksum(), checksum::pseudo_header(&ip_rst.src_addr(),
+                &ip_rst.dst_addr(), IpProtocol::Tcp, rst_payload.len() as u32));
+        } else {
+            assert!(rst.verify_checksum(&ip_rst.src_addr(), &ip_rst.dst_addr()));
+        }
+
+        let (_, synack_payload) = parse_ip(&direct[1]).unwrap();
+        let synack = TcpPacket::new_checked(synack_payload).unwrap();
+        assert!(synack.syn() && synack.ack());
+
+        // Complete handshake then inject an out-of-window packet to trigger immediate ACK.
+        let ack = client_packet(49152, Some(synack.seq_number() + 1));
+        device.inject(ack);
+        driver.ingress_with(Instant::ZERO, &mut device, &mut sockets, &mut |_, _, _| true);
+        assert_eq!(sockets.get_mut(handle).state(), State::Established);
+
+        let ack_template = client_packet(49152, Some(synack.seq_number() + 1));
+        let (mut ip, payload) = parse_ip(ack_template.data()).unwrap();
+        let tcp = TcpPacket::new_checked(payload).unwrap();
+        let mut oow_repr = TcpRepr::parse(&tcp, &ip.src_addr(), &ip.dst_addr(),
+            &ChecksumCapabilities::default()).unwrap();
+        oow_repr.seq_number = TcpSeqNumber(99);
+        oow_repr.payload = b"x";
+        ip.set_payload_len(oow_repr.buffer_len());
+        device.inject(build_packet(ip, oow_repr, None));
+        direct.clear();
+        driver.ingress_with(Instant::ZERO, &mut device, &mut sockets,
+            &mut |header, payload, size| {
+                assert!(payload.is_empty());
+                assert_eq!(size, None);
+                direct.push(header.to_vec());
+                true
+            });
+        assert_eq!(direct.len(), 1);
+        assert!(device.pop_output().is_none());
+        let (ip_ack, ack_payload) = parse_ip(&direct[0]).unwrap();
+        let ack_pkt = TcpPacket::new_checked(ack_payload).unwrap();
+        assert!(ack_pkt.ack() && !ack_pkt.syn() && !ack_pkt.rst());
+        if !offload {
+            assert!(ack_pkt.verify_checksum(&ip_ack.src_addr(), &ip_ack.dst_addr()));
+        } else {
+            assert_eq!(ack_pkt.checksum(), checksum::pseudo_header(&ip_ack.src_addr(),
+                &ip_ack.dst_addr(), IpProtocol::Tcp, ack_payload.len() as u32));
+        }
+
+        // Backpressure on the first reply queues it with a complete checksum, and
+        // subsequent replies must not bypass queued output.
+        let mut attempts = 0;
+        device.inject(client_packet(50001, Some(TcpSeqNumber(10))));
+        device.inject(client_packet(50002, Some(TcpSeqNumber(10))));
+        driver.ingress_with(Instant::ZERO, &mut device, &mut sockets,
+            &mut |_, _, _| { attempts += 1; false });
+        assert_eq!(attempts, 1);
+        for port in [50001, 50002] {
+            let queued = device.pop_output().unwrap();
+            let (ip, payload) = parse_ip(queued.data()).unwrap();
+            let tcp = TcpPacket::new_checked(payload).unwrap();
+            assert!(tcp.rst());
+            assert_eq!(tcp.dst_port(), port);
+            assert!(tcp.verify_checksum(&ip.src_addr(), &ip.dst_addr()));
+        }
+    }
+}

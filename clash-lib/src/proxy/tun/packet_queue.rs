@@ -41,6 +41,8 @@ impl Receiver {
         self.channel.poll_recv_many(cx, packets, limit)
     }
 
+    pub fn has_pending(&self) -> bool { !self.channel.is_empty() }
+
     #[cfg(test)]
     pub async fn recv(&mut self) -> Option<Packet> { self.channel.recv().await }
     #[cfg(test)]

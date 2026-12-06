@@ -6,11 +6,26 @@ use super::protocol::Socket;
 pub(crate) type Flow = (SocketAddr, SocketAddr);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) struct SocketHandle(pub u64);
+pub(crate) struct SocketHandle {
+    generation: u64,
+    index: u32,
+}
+
+impl SocketHandle {
+    pub const fn new(index: u32, generation: u64) -> Self {
+        Self { generation, index }
+    }
+
+    pub const fn index(self) -> usize { self.index as usize }
+
+    #[cfg(test)]
+    pub const fn for_test(id: u32) -> Self { Self { generation: id as u64, index: id } }
+}
 
 pub(crate) struct Entry {
     pub socket: Socket<'static>,
     flow: Flow,
+    handle: SocketHandle,
     started: bool,
 }
 
@@ -20,29 +35,38 @@ impl Entry {
 }
 
 pub(crate) struct SocketTable {
-    entries: HashMap<SocketHandle, Entry>,
+    entries: Vec<Option<Entry>>,
+    free: Vec<u32>,
     flows: HashMap<Flow, SocketHandle>,
-    next_id: u64,
+    next_generation: u64,
 }
 
 impl SocketTable {
     pub fn new() -> Self {
-        Self { entries: HashMap::new(), flows: HashMap::new(), next_id: 0 }
+        Self { entries: Vec::new(), free: Vec::new(), flows: HashMap::new(), next_generation: 0 }
     }
 
     pub fn find(&self, flow: &Flow) -> Option<SocketHandle> { self.flows.get(flow).copied() }
 
     pub fn add(&mut self, socket: Socket<'static>, flow: Flow) -> SocketHandle {
         assert!(!self.flows.contains_key(&flow), "duplicate TCP flow");
-        self.next_id = self.next_id.checked_add(1).expect("TCP connection ID exhausted");
-        let handle = SocketHandle(self.next_id);
+        self.next_generation = self.next_generation.checked_add(1).expect("TCP connection ID exhausted");
+        let index = self.free.pop().unwrap_or_else(|| {
+            let slot = u32::try_from(self.entries.len()).expect("TCP slot index exhausted");
+            self.entries.push(None);
+            slot
+        });
+        let handle = SocketHandle::new(index, self.next_generation);
         self.flows.insert(flow, handle);
-        self.entries.insert(handle, Entry { socket, flow, started: false });
+        self.entries[index as usize] = Some(Entry { socket, flow, handle, started: false });
         handle
     }
 
     pub fn entry_mut(&mut self, handle: SocketHandle) -> &mut Entry {
-        self.entries.get_mut(&handle).expect("live TCP handle")
+        self.entries.get_mut(handle.index())
+            .and_then(Option::as_mut)
+            .filter(|entry| entry.handle == handle)
+            .expect("live TCP handle")
     }
 
     pub fn get_mut(&mut self, handle: SocketHandle) -> &mut Socket<'static> {
@@ -50,8 +74,19 @@ impl SocketTable {
     }
 
     pub fn remove(&mut self, handle: SocketHandle) {
-        let entry = self.entries.remove(&handle).expect("live TCP handle");
+        let entry = self.entries.get_mut(handle.index())
+            .and_then(Option::take)
+            .filter(|entry| entry.handle == handle)
+            .expect("live TCP handle");
         self.flows.remove(&entry.flow);
+        self.free.push(handle.index);
+    }
+
+    #[cfg(test)]
+    pub fn contains(&self, handle: SocketHandle) -> bool {
+        self.entries.get(handle.index())
+            .and_then(Option::as_ref)
+            .is_some_and(|entry| entry.handle == handle)
     }
 }
 
@@ -71,7 +106,9 @@ mod tests {
         assert_eq!(table.find(&flow), None);
         let new = table.add(socket(), flow);
         assert_ne!(old, new);
-        assert!(!table.entries.contains_key(&old));
+        assert_eq!(old.index(), new.index());
+        assert!(!table.contains(old));
+        assert!(table.contains(new));
         assert_eq!(table.find(&flow), Some(new));
     }
 }

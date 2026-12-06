@@ -4,13 +4,11 @@
 //! syscall() entry point is deprecated; verify both numbers and layout when
 //! updating supported macOS versions. CLASH_RS_MACOS_TUN_NATIVE_IO=0 selects tun-rs
 //! ordinary reads and writes without either private batch syscall.
-use std::{collections::VecDeque, io, mem::{MaybeUninit, size_of, take, zeroed}, os::fd::{AsRawFd, BorrowedFd, OwnedFd}, ptr::null_mut, slice::from_raw_parts_mut, sync::Arc,
+use std::{collections::VecDeque, io, mem::{MaybeUninit, replace, size_of, zeroed}, os::fd::{AsRawFd, BorrowedFd, OwnedFd}, ptr::null_mut, slice::from_raw_parts_mut, sync::Arc,
     time::Duration};
 
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use clash_netstack::Packet;
-#[cfg(test)]
-use bytes::Bytes;
 use libc::{iovec, msghdr};
 use socket2::SockRef;
 use tokio::io::unix::AsyncFd;
@@ -18,11 +16,14 @@ use tokio::time::sleep;
 use tun_rs::AsyncDevice;
 use tracing::debug;
 
-use super::{DEVICE_BATCH, frame::Frame, valid_packet};
+use super::{DEVICE_BATCH, frame::Frame, receive_pool::{Buffer as PoolBuffer, Pool}, valid_packet};
 
 const RECVMSG_X: i32 = 480;
 const SENDMSG_X: i32 = 481;
 const FAMILY_SIZE: usize = 4;
+const SMALL_SLAB_CAPACITY: usize = 4096;
+const SMALL_SLAB_CACHE: usize = 16;
+const SLOT_POOL_BUDGET: usize = 1024 * 1024;
 
 #[repr(C)]
 struct Message {
@@ -68,8 +69,11 @@ fn syscall(fd: i32, headers: &mut [Message], operation: i32) -> io::Result<usize
 
 pub(super) struct Reader {
     io: Arc<AsyncFd<OwnedFd>>,
-    buffers: Vec<BytesMut>,
+    slot_pool: Pool,
+    small_pool: Pool,
+    slots: Vec<Option<PoolBuffer>>,
     frame_size: usize,
+    small_slab_capacity: usize,
 }
 
 impl Reader {
@@ -77,11 +81,22 @@ impl Reader {
         if frame_size == 0 || frame_size > 65535 {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid TUN frame capacity"));
         }
-        // One frame plus a truncation guard per slot. Tiny packets are detached
-        // into compact storage; large packets take sole ownership of the slot.
-        let allocation = frame_size + 1;
-        Ok(Self { io: Arc::new(descriptor(device)?), frame_size,
-            buffers: (0..DEVICE_BATCH).map(|_| BytesMut::with_capacity(allocation)).collect() })
+        // One frame plus a truncation guard per slot. Small packets copy into
+        // shared pooled slabs; large packets take exclusive slot ownership and
+        // return to slot_pool once released.
+        let slot_size = frame_size + 1;
+        let max_slots = (SLOT_POOL_BUDGET / slot_size).clamp(4, DEVICE_BATCH * 2);
+        let slot_pool = Pool::with_limit(slot_size, max_slots);
+        let small_slab_capacity = SMALL_SLAB_CAPACITY.min(slot_size * DEVICE_BATCH);
+        let small_pool = Pool::with_limit(small_slab_capacity, SMALL_SLAB_CACHE);
+        Ok(Self {
+            io: Arc::new(descriptor(device)?),
+            slots: (0..DEVICE_BATCH).map(|_| Some(slot_pool.acquire())).collect(),
+            slot_pool,
+            small_pool,
+            frame_size,
+            small_slab_capacity,
+        })
     }
 
     pub(super) fn writer(&self) -> io::Result<Writer> {
@@ -92,8 +107,15 @@ impl Reader {
         let initial = packets.len();
         loop {
             let mut ready = self.io.readable().await?;
-            let count = match ready.try_io(|fd| receive(fd.as_raw_fd(), &mut self.buffers,
-                self.frame_size, packets)) {
+            let count = match ready.try_io(|fd| receive(
+                fd.as_raw_fd(),
+                &mut self.slots,
+                &self.slot_pool,
+                &self.small_pool,
+                self.frame_size,
+                self.small_slab_capacity,
+                packets,
+            )) {
                 Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Ok(result) => result?,
                 Err(_) => continue,
@@ -108,25 +130,48 @@ impl Reader {
     }
 }
 
-fn receive(fd: i32, buffers: &mut [BytesMut], frame_size: usize,
-    packets: &mut VecDeque<Packet>) -> io::Result<usize> {
+enum Outcome {
+    Skip,
+    Owned(Packet),
+    Small { slab: u8, start: usize, end: usize },
+}
+
+fn freeze_slab(slabs: &mut [Option<(Bytes, usize)>; DEVICE_BATCH], slab_count: &mut usize, slab: PoolBuffer) {
+    let capacity = slab.capacity();
+    slabs[*slab_count] = Some((Bytes::from_owner(slab), capacity));
+    *slab_count += 1;
+}
+
+fn freeze_compact(slabs: &mut [Option<(Bytes, usize)>; DEVICE_BATCH], slab_count: &mut usize, slab: BytesMut) {
+    let capacity = slab.capacity();
+    slabs[*slab_count] = Some((slab.freeze(), capacity));
+    *slab_count += 1;
+}
+
+fn receive(fd: i32, slots: &mut [Option<PoolBuffer>], slot_pool: &Pool, small_pool: &Pool,
+    frame_size: usize, small_slab_capacity: usize, packets: &mut VecDeque<Packet>) -> io::Result<usize> {
     let mut headers = messages();
     let mut families = [[0u8; FAMILY_SIZE]; DEVICE_BATCH];
     let empty = iovec { iov_base: null_mut(), iov_len: 0 };
     let mut vectors = [[empty; 2]; DEVICE_BATCH];
-    for (index, buffer) in buffers.iter_mut().enumerate() {
-        debug_assert!(buffer.is_empty());
-        // Some socket protocols truncate without setting MSG_TRUNC. A guard
-        // byte makes an oversized frame observable even on those protocols.
-        buffer.reserve(frame_size + 1);
+    let slot_size = frame_size + 1;
+    for (index, slot) in slots.iter_mut().enumerate() {
+        let buffer = slot.get_or_insert_with(|| slot_pool.acquire());
+        buffer.clear();
+        debug_assert!(buffer.capacity() >= slot_size);
         vectors[index] = [
             iovec { iov_base: families[index].as_mut_ptr().cast(), iov_len: FAMILY_SIZE },
-            iovec { iov_base: buffer.spare_capacity_mut().as_mut_ptr().cast(), iov_len: frame_size + 1 },
+            iovec { iov_base: buffer.spare_capacity_mut().as_mut_ptr().cast(), iov_len: slot_size },
         ];
         headers[index].header.msg_iov = vectors[index].as_mut_ptr();
         headers[index].header.msg_iovlen = 2;
     }
     let count = syscall(fd, &mut headers, RECVMSG_X)?;
+    let large_threshold = slot_size.div_ceil(2);
+    let small_threshold = small_slab_capacity / 2;
+    let min_pool_fill = (small_slab_capacity / 4).max(1);
+    let mut lengths = [0u16; DEVICE_BATCH];
+    let (mut small_count, mut small_bytes) = (0usize, 0usize);
     for index in 0..count {
         let message = &headers[index];
         let family = u32::from_be_bytes(families[index]);
@@ -137,19 +182,99 @@ fn receive(fd: i32, buffers: &mut [BytesMut], frame_size: usize,
                 "dropping invalid or truncated utun datagram");
             continue;
         }
-        // SAFETY: recvmsg_x initialized exactly data_len bytes across the two
-        // declared iovecs. Bounds and truncation were checked before exposing
-        // only the initialized payload, never the unused spare capacity.
-        unsafe { buffers[index].set_len(message.data_len - FAMILY_SIZE); }
-        let buffer = &mut buffers[index];
-        if buffer.len() < buffer.capacity().div_ceil(2) {
-            let packet = BytesMut::from(&buffer[..]);
-            buffer.clear();
-            packets.push_back(Packet::from(packet));
-        } else {
+        let payload_len = message.data_len - FAMILY_SIZE;
+        lengths[index] = payload_len as u16;
+        if payload_len < large_threshold && payload_len <= small_threshold {
+            small_count += 1;
+            small_bytes += payload_len;
+        }
+    }
+
+    let mut outcomes = [const { Outcome::Skip }; DEVICE_BATCH];
+    let mut slabs: [Option<(Bytes, usize)>; DEVICE_BATCH] = [const { None }; DEVICE_BATCH];
+    let mut slab_count = 0usize;
+    let mut active_small: Option<PoolBuffer> = None;
+    let mut compact_small: Option<BytesMut> = None;
+    let (mut remaining_small_count, mut remaining_small_bytes) = (small_count, small_bytes);
+
+    for index in 0..count {
+        let payload_len = usize::from(lengths[index]);
+        if payload_len == 0 { continue; }
+        if payload_len >= large_threshold {
+            let mut buffer = slots[index].take().unwrap();
+            // SAFETY: recvmsg_x initialized exactly data_len bytes across the two
+            // declared iovecs. Bounds and truncation were verified above, and
+            // payload_len <= frame_size < slot_size <= buffer.capacity().
+            unsafe { buffer.set_len(payload_len); }
+            let capacity = buffer.capacity();
             // No shared tail remains in the reader. A retained packet owns
-            // its entire allocation, bounded by twice its initialized length.
-            packets.push_back(Packet::from(take(buffer)));
+            // its entire slot until drop returns it to slot_pool.
+            outcomes[index] = Outcome::Owned(Packet::new(Bytes::from_owner(buffer)).with_backing_capacity(capacity));
+            continue;
+        }
+
+        let buffer = slots[index].as_mut().unwrap();
+        // SAFETY: recvmsg_x initialized exactly data_len bytes across the two
+        // declared iovecs. Bounds and truncation were verified above.
+        unsafe { buffer.set_len(payload_len); }
+        if payload_len <= small_threshold {
+            if let Some(current) = active_small.as_ref()
+                && current.capacity() - current.as_ref().len() < payload_len
+            {
+                let finished = active_small.take().unwrap();
+                freeze_slab(&mut slabs, &mut slab_count, finished);
+            }
+            if active_small.is_none() && compact_small.is_none() {
+                // Only use a pooled 4 KiB slab when batched small packets fill a
+                // meaningful share; sparse packets stay on compact allocations.
+                if remaining_small_count >= 2 && remaining_small_bytes >= min_pool_fill {
+                    let mut slab = small_pool.acquire();
+                    slab.clear();
+                    active_small = Some(slab);
+                } else if remaining_small_count == 1 {
+                    outcomes[index] = Outcome::Owned(Packet::from(BytesMut::from(buffer.as_ref())));
+                    remaining_small_count -= 1;
+                    remaining_small_bytes -= payload_len;
+                    buffer.clear();
+                    continue;
+                } else {
+                    compact_small = Some(BytesMut::with_capacity(remaining_small_bytes));
+                }
+            }
+            let (start, end) = if let Some(current) = active_small.as_mut() {
+                let start = current.as_ref().len();
+                current.extend_from_slice(buffer.as_ref());
+                (start, current.as_ref().len())
+            } else {
+                let current = compact_small.as_mut().expect("active small buffer");
+                let start = current.len();
+                current.extend_from_slice(buffer.as_ref());
+                (start, current.len())
+            };
+            outcomes[index] = Outcome::Small { slab: slab_count as u8, start, end };
+            remaining_small_count -= 1;
+            remaining_small_bytes -= payload_len;
+        } else {
+            outcomes[index] = Outcome::Owned(Packet::from(BytesMut::from(buffer.as_ref())));
+        }
+        buffer.clear();
+    }
+
+    if let Some(finished) = active_small.take() {
+        freeze_slab(&mut slabs, &mut slab_count, finished);
+    }
+    if let Some(finished) = compact_small.take() {
+        freeze_compact(&mut slabs, &mut slab_count, finished);
+    }
+
+    for slot in &mut outcomes[..count] {
+        match replace(slot, Outcome::Skip) {
+            Outcome::Skip => {}
+            Outcome::Owned(packet) => packets.push_back(packet),
+            Outcome::Small { slab, start, end } => {
+                let (bytes, capacity) = slabs[usize::from(slab)].as_ref().unwrap();
+                packets.push_back(Packet::new(bytes.slice(start..end)).with_backing_capacity(*capacity));
+            }
         }
     }
     Ok(count)

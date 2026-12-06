@@ -24,7 +24,6 @@ use smoltcp::{
     wire::{IpProtocol, TcpPacket},
 };
 use std::{
-    collections::HashMap,
     io,
     net::SocketAddr,
     sync::{Arc, atomic::Ordering},
@@ -59,7 +58,8 @@ pub(crate) struct Engine {
     driver: Driver,
     device: NetstackDevice,
     sockets: SocketTable,
-    entries: HashMap<u64, Entry>,
+    entries: Vec<Option<Entry>>,
+    active_entries: usize,
     ready: Arc<ReadyQueue>,
     buffer_timers: Timers<Instant>,
     clock_origin: Instant,
@@ -71,11 +71,43 @@ impl Engine {
             driver: Driver::new(mtu),
             device: NetstackDevice::new(output_packets),
             sockets: SocketTable::new(),
-            entries: HashMap::new(),
+            entries: Vec::new(),
+            active_entries: 0,
             ready: Arc::default(),
             buffer_timers: Timers::default(),
             clock_origin: Instant::now(),
         }
+    }
+
+    fn entry(&self, handle: SocketHandle) -> Option<&Entry> {
+        self.entries
+            .get(handle.index())
+            .and_then(Option::as_ref)
+            .filter(|entry| entry.socket == handle)
+    }
+
+    fn insert_entry(&mut self, handle: SocketHandle, entry: Entry) {
+        let index = handle.index();
+        if index >= self.entries.len() {
+            self.entries.resize_with(index + 1, || None);
+        }
+        debug_assert!(self.entries[index].is_none(), "stale TCP engine entry");
+        self.entries[index] = Some(entry);
+        self.active_entries += 1;
+    }
+
+    fn remove_entry(&mut self, handle: SocketHandle) {
+        let index = handle.index();
+        if let Some(slot) = self.entries.get_mut(index)
+            && slot.as_ref().is_some_and(|entry| entry.socket == handle)
+        {
+            slot.take();
+            self.active_entries -= 1;
+        }
+    }
+
+    fn contains_entry(&self, handle: SocketHandle) -> bool {
+        self.entry(handle).is_some()
     }
 
     fn step_with_output(
@@ -90,7 +122,7 @@ impl Engine {
         self.expire_buffers(now);
         let ingress_status =
             self.driver
-                .ingress(stack_now, &mut self.device, &mut self.sockets);
+                .ingress_with(stack_now, &mut self.device, &mut self.sockets, transmit);
         self.reap_completed_at(now);
         let mut egress = self.driver.begin_egress(stack_now, &mut self.device);
         self.ready.take_batch(ready_batch, SOCKET_BUDGET);
@@ -99,15 +131,15 @@ impl Engine {
             ready.begin_service();
             let contended = remaining.len() > 0
                 || !self.ready.is_empty()
-                || self.driver.has_other_ready(SocketHandle(ready.id));
+                || self.driver.has_other_ready(ready.handle);
             if self.service_with_egress(
-                ready.id,
+                ready.handle,
                 now,
                 Some(stack_now),
                 contended,
                 &mut egress,
                 transmit,
-            ) && let Some(entry) = self.entries.get(&ready.id)
+            ) && let Some(entry) = self.entry(ready.handle)
             {
                 self.driver
                     .refresh(stack_now, entry.socket, &mut self.sockets);
@@ -147,7 +179,7 @@ impl Engine {
             let Some(handle) = self.buffer_timers.pop_due(now) else {
                 break;
             };
-            if let Some(entry) = self.entries.get(&handle.0) {
+            if let Some(entry) = self.entry(handle) {
                 entry.handle.notify();
             }
         }
@@ -203,7 +235,7 @@ impl Engine {
             {
                 return Ok(());
             }
-            if self.entries.len() >= MAX_CONNECTIONS {
+            if self.active_entries >= MAX_CONNECTIONS {
                 return Ok(());
             }
             let permit = match streams.try_reserve() {
@@ -220,11 +252,10 @@ impl Engine {
                 .listen(tuple.1)
                 .map_err(|error| io::Error::other(error.to_string()))?;
             let socket = self.sockets.add(socket, tuple);
-            let id = socket.0;
-            let ready = Ready::new(id, self.ready.clone());
+            let ready = Ready::new(socket, self.ready.clone());
             let (stream, handle) = new_stream(tuple.0, tuple.1, ready.clone());
-            self.entries.insert(
-                id,
+            self.insert_entry(
+                socket,
                 Entry {
                     socket,
                     buffers,
@@ -249,34 +280,33 @@ impl Engine {
     fn reap_completed_at(&mut self, now: Instant) {
         while let Some(handle) = self.driver.pop_completed() {
             assert_eq!(
-                self.entries
-                    .get(&handle.0)
+                self.entry(handle)
                     .expect("completed TCP entry")
                     .socket,
                 handle
             );
             // Run final relay/adapter handling inline before dropping buffers.
             // No protocol waker or second ready-queue dispatch is required.
-            self.service_at(handle.0, now);
+            self.service_at(handle, now);
             assert!(
-                !self.entries.contains_key(&handle.0),
+                !self.contains_entry(handle),
                 "completed TCP entry retained"
             );
         }
     }
 
     #[cfg(test)]
-    fn service(&mut self, id: u64) -> bool {
-        self.service_at(id, Instant::now())
+    fn service(&mut self, handle: SocketHandle) -> bool {
+        self.service_at(handle, Instant::now())
     }
 
-    fn service_at(&mut self, id: u64, now: Instant) -> bool {
+    fn service_at(&mut self, handle: SocketHandle, now: Instant) -> bool {
         let mut egress = Egress {
             packets: 0,
             bytes: 0,
         };
         self.service_with_egress(
-            id,
+            handle,
             now,
             None,
             false,
@@ -287,14 +317,19 @@ impl Engine {
 
     fn service_with_egress(
         &mut self,
-        id: u64,
+        handle: SocketHandle,
         now: Instant,
         stack_now: Option<StackInstant>,
         contended: bool,
         egress: &mut Egress,
         transmit: &mut dyn FnMut(&[u8], &[u8], Option<u16>) -> bool,
     ) -> bool {
-        let Some(entry) = self.entries.get_mut(&id) else {
+        let Some(entry) = self
+            .entries
+            .get_mut(handle.index())
+            .and_then(Option::as_mut)
+            .filter(|entry| entry.socket == handle)
+        else {
             return false;
         };
         let socket_handle = entry.socket;
@@ -397,7 +432,7 @@ impl Engine {
             && (started || socket.state() != tcp::State::Listen)
         {
             self.driver.remove(socket_handle, &mut self.sockets);
-            self.entries.remove(&id);
+            self.remove_entry(socket_handle);
             self.buffer_timers.remove(socket_handle);
         } else {
             // Includes pending SYNs and aborts waiting for RST capacity. Arm
@@ -553,13 +588,13 @@ mod tests {
         let mut context = tcp::Context::new(1500);
         socket.connect(&mut context, flow.1, flow.0).unwrap();
         let handle = engine.sockets.add(socket, flow);
-        let wake = Ready::new(handle.0, ready.clone());
+        let wake = Ready::new(handle, ready.clone());
         let (stream, shared) = new_stream(flow.0, flow.1, wake.clone());
         let waker = waker_ref(&wake);
         engine.sockets.get_mut(handle).register_recv_waker(&waker);
         engine.sockets.get_mut(handle).register_send_waker(&waker);
-        engine.entries.insert(
-            handle.0,
+        engine.insert_entry(
+            handle,
             Entry {
                 socket: handle,
                 buffers,
@@ -591,7 +626,7 @@ mod tests {
             } else {
                 stream.handle.write_shutdown.store(true, Ordering::Release);
             }
-            assert!(engine.service(handle.0));
+            assert!(engine.service(handle));
             assert!(
                 ready.is_empty(),
                 "local mutation consumed an old protocol waker"
@@ -601,8 +636,8 @@ mod tests {
             let capacity = socket.send_capacity() * 2;
             socket.grow_send_buffer(SocketBuffer::new(vec![0; capacity]));
             assert_eq!(
-                ready.pop().unwrap().id,
-                handle.0,
+                ready.pop().unwrap().handle,
+                handle,
                 "protocol waker was not rearmed"
             );
         }
@@ -612,7 +647,7 @@ mod tests {
     fn deferred_reset_completion_is_reaped_without_protocol_wakers() {
         let (mut engine, stream, ready, handle) = half_open();
         stream.handle.abort.store(true, Ordering::Release);
-        assert!(engine.service(handle.0));
+        assert!(engine.service(handle));
         engine
             .driver
             .refresh(StackInstant::ZERO, handle, &mut engine.sockets);
@@ -626,7 +661,7 @@ mod tests {
             &mut engine.device,
             &mut engine.sockets,
         );
-        assert!(engine.entries.contains_key(&handle.0));
+        assert!(engine.contains_entry(handle));
         // Simulate a consumed one-shot wake before output capacity returns.
         engine.sockets.get_mut(handle).clear_wakers();
         engine.device.pop_output().unwrap();
@@ -638,7 +673,7 @@ mod tests {
         assert!(engine.device.pop_output().is_some());
         assert!(ready.is_empty());
         engine.reap_completed();
-        assert!(!engine.entries.contains_key(&handle.0));
+        assert!(!engine.contains_entry(handle));
         let flow = (stream.local_addr(), stream.remote_addr());
         assert!(engine.sockets.find(&flow).is_none());
         assert_eq!(engine.driver.poll_delay(StackInstant::ZERO), None);
@@ -685,7 +720,7 @@ mod tests {
         socket.process(&mut cx, &ip, &synack);
         assert_eq!(socket.state(), tcp::State::Established);
         let ready = Arc::new(ReadyQueue::default());
-        let wake = Ready::new(1, ready.clone());
+        let wake = Ready::new(SocketHandle::for_test(1), ready.clone());
         let (_stream, handle) = new_stream(local, remote, wake);
         assert_eq!(handle.send().enqueue_slice(&[b'x'; 64]), 64);
         pump_stream(&mut socket, &handle, &mut |_| false);
@@ -754,7 +789,7 @@ mod tests {
         );
 
         let handle = engine.sockets.add(socket, flow);
-        let wake = Ready::new(handle.0, ready.clone());
+        let wake = Ready::new(handle, ready.clone());
         let (stream, shared) = new_stream(flow.0, flow.1, wake.clone());
         let waker = waker_ref(&wake);
         engine.sockets.get_mut(handle).register_recv_waker(&waker);
@@ -763,8 +798,8 @@ mod tests {
             shared.send().enqueue_slice(&vec![b'b'; 64 * 1024]),
             64 * 1024
         );
-        engine.entries.insert(
-            handle.0,
+        engine.insert_entry(
+            handle,
             Entry {
                 socket: handle,
                 buffers,
@@ -802,7 +837,7 @@ mod tests {
             interleaved_engine(u16::MAX, 4, 128 * 1024);
         let mut egress = Egress { packets: 0, bytes: 0 };
         let mut emitted = 0;
-        engine.service_with_egress(handle.0, Instant::now(), Some(StackInstant::ZERO),
+        engine.service_with_egress(handle, Instant::now(), Some(StackInstant::ZERO),
             true, &mut egress, &mut |_, _, _| { emitted += 1; true });
         assert_eq!(emitted, OUTPUT_BURST);
         assert_eq!(egress.packets, OUTPUT_BURST);
@@ -833,16 +868,51 @@ mod tests {
         let (mut engine, _stream, _shared, ready, handle) =
             interleaved_engine(u16::MAX, 4, 0);
         let (done, _result) = oneshot::channel();
-        engine.entries.get_mut(&handle.0).unwrap().forward = Some(Forward::new(ForwardRequest {
+        engine.entries[handle.index()].as_mut().unwrap().forward = Some(Forward::new(ForwardRequest {
             socket: native, prefix: Vec::new(), counter: Box::new(|_, _| {}), done,
         }, Instant::now()));
         // Exhausted output makes flush fail after the full adapter batch, before
         // poll_read can register a native Pending wake. No ACK is injected.
         let mut egress = Egress { packets: OUTPUT_PACKETS, bytes: OUTPUT_BYTES };
-        engine.service_with_egress(handle.0, Instant::now(), Some(StackInstant::ZERO),
+        engine.service_with_egress(handle, Instant::now(), Some(StackInstant::ZERO),
             true, &mut egress, &mut |_, _, _| panic!("output budget exhausted"));
         assert!(Buffers::read_budget(engine.sockets.get_mut(handle)) > 0);
         assert!(!ready.is_empty(), "forward must continue reading without waiting for ACK");
+    }
+
+    #[test]
+    fn stale_wake_is_ignored_after_slab_slot_is_reused() {
+        let (mut engine, stream, ready, old_handle) = half_open();
+        stream.handle.abort.store(true, Ordering::Release);
+        assert!(engine.service(old_handle));
+        engine.driver.refresh(StackInstant::ZERO, old_handle, &mut engine.sockets);
+        engine.driver.poll_egress(StackInstant::ZERO, &mut engine.device, &mut engine.sockets);
+        engine.reap_completed();
+        assert!(!engine.contains_entry(old_handle));
+        let (buffers, mut socket) = Buffers::new();
+        let flow = (
+            "192.0.2.3:49153".parse().unwrap(),
+            "198.51.100.3:80".parse().unwrap(),
+        );
+        let mut context = tcp::Context::new(1500);
+        socket.connect(&mut context, flow.1, flow.0).unwrap();
+        let new_handle = engine.sockets.add(socket, flow);
+        assert_eq!(old_handle.index(), new_handle.index());
+        assert_ne!(old_handle, new_handle);
+        let wake = Ready::new(new_handle, ready);
+        let (_new_stream, new_shared) = new_stream(flow.0, flow.1, wake);
+        engine.insert_entry(
+            new_handle,
+            Entry {
+                socket: new_handle,
+                buffers,
+                handle: new_shared.clone(),
+                forward: None,
+            },
+        );
+        assert!(!engine.service(old_handle));
+        assert!(engine.contains_entry(new_handle));
+        assert!(!new_shared.socket_closed.load(Ordering::Acquire));
     }
 
 }

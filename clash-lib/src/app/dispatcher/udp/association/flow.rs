@@ -9,11 +9,18 @@ pub(crate) struct ReplyActivity {
     last_reply: AtomicU64,
     #[cfg(feature = "tun")]
     last_upload: AtomicU64,
+    closed: AtomicBool,
 }
 
 impl ReplyActivity {
     pub(crate) fn new() -> Self {
-        Self { epoch: Instant::now(), last_reply: AtomicU64::new(0), #[cfg(feature = "tun")] last_upload: AtomicU64::new(0) }
+        Self {
+            epoch: Instant::now(),
+            last_reply: AtomicU64::new(0),
+            #[cfg(feature = "tun")]
+            last_upload: AtomicU64::new(0),
+            closed: AtomicBool::new(false),
+        }
     }
     #[cfg(test)]
     pub(crate) fn record(&self) {
@@ -35,6 +42,9 @@ impl ReplyActivity {
         let elapsed = self.last_reply.load(Ordering::Relaxed);
         (elapsed != 0).then(|| self.epoch + Duration::from_nanos(elapsed - 1))
     }
+    pub(super) fn is_closed(&self) -> bool { self.closed.load(Ordering::Relaxed) }
+    pub(super) fn mark_closed(&self) { self.closed.store(true, Ordering::Relaxed); }
+    pub(super) fn swap_closed(&self) -> bool { self.closed.swap(true, Ordering::Relaxed) }
 }
 
 #[derive(Clone)]
@@ -53,19 +63,18 @@ pub(super) struct FlowState {
     pub aliases: Vec<SocksAddr>,
     pub tracker: Arc<TrackerInfo>,
     pub activity: Arc<ReplyActivity>,
-    pub closed: Arc<AtomicBool>,
     pub events: mpsc::UnboundedSender<FlowClosed>,
     pub _guard: TrackGuard,
 }
 
 impl FlowState {
-    pub fn is_closed(&self) -> bool { self.closed.load(Ordering::Relaxed) }
+    pub fn is_closed(&self) -> bool { self.activity.is_closed() }
     fn request_close(&self) {
-        self.closed.store(true, Ordering::Relaxed);
+        self.activity.mark_closed();
         self._guard.request_close();
     }
     pub fn close(&self) {
-        if !self.closed.swap(true, Ordering::Relaxed) {
+        if !self.activity.swap_closed() {
             let _ = self.events.send(FlowClosed {
                 id: self.id, source: self.source, original: self.original.clone(), user: self.tracker.session_holder.inbound_user.clone(),
             });

@@ -296,7 +296,7 @@ mod tests {
                 original: "192.0.2.2:4321".parse::<SocketAddr>().unwrap().into(),
                 target: "192.0.2.2:4321".parse::<SocketAddr>().unwrap().into(), aliases: Vec::new(),
                 tracker: Arc::new(TrackerInfo::new(&sess, None)), activity: Arc::new(ReplyActivity::new()),
-                closed: Arc::new(AtomicBool::new(false)), events: events.clone(), _guard: TrackGuard::new(id, manager.clone()) })
+                events: events.clone(), _guard: TrackGuard::new(id, manager.clone()) })
         };
         let a = flow(1);
         let b = flow(2);

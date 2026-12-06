@@ -1,6 +1,5 @@
 use super::*;
 use super::super::{ReplyActivity, tests::inert_flow};
-use std::sync::atomic::{AtomicBool, Ordering};
 
 fn state(address: SocksAddr, original: SocksAddr) -> Arc<FlowState> {
     let mut flow = inert_flow();
@@ -8,11 +7,9 @@ fn state(address: SocksAddr, original: SocksAddr) -> Arc<FlowState> {
     state.target = address.clone();
     state.original = original;
     state.aliases = vec![address];
-    state.closed = Arc::new(AtomicBool::new(false));
-    state.activity = Arc::new(ReplyActivity::new());
-    let state = flow.state.clone();
+    let mut state = flow.state.clone();
     drop(flow);
-    state.closed.store(false, Ordering::Relaxed);
+    Arc::get_mut(&mut state).unwrap().activity = Arc::new(ReplyActivity::new());
     state
 }
 

@@ -343,8 +343,8 @@ async fn unpublished_slot_falls_back_without_evicting_the_route() {
     let sess = session(server.local_addr().unwrap());
     let flow = pool.connect(&outbound, &sess, resolver(), Arc::new(TrackerInfo::new(&sess, None))).await.unwrap();
     flow.enable_direct_upload();
-    let location = &flow.association.direct.as_ref().unwrap().location;
-    let published = location.swap(usize::MAX, Ordering::AcqRel);
+    let direct_state = &flow.association.direct.as_ref().unwrap().state;
+    let published = direct_state.swap_location(usize::MAX);
     assert_ne!(published, usize::MAX);
     let key = (sess.source, server.local_addr().unwrap());
     let mut cache = UploadCache::default();
@@ -364,7 +364,7 @@ async fn unpublished_slot_falls_back_without_evicting_the_route() {
         let length = timeout(Duration::from_secs(2), server.recv(&mut buffer)).await.unwrap().unwrap();
         assert_eq!(&buffer[..length], b"pending-owner");
     }
-    location.store(published, Ordering::Release);
+    direct_state.set_location(published);
     let frame = Packet::from(packet(&sess, b"ready-owner"));
     let upload = path.upload_frame(frame, &mut cache, Instant::now()).ok().flatten().expect("cached route must become usable");
     assert_eq!(upload.slot, published);

@@ -46,9 +46,17 @@ impl Driver {
 
     pub fn enable_plain_tcp_output(&mut self) { self.plain_borrowed_output = true; }
 
+    #[cfg(test)]
     pub fn ingress(&mut self, now: Instant, device: &mut NetstackDevice,
         sockets: &mut SocketTable) -> IngressStatus {
+        self.ingress_with(now, device, sockets, &mut |_, _, _| false)
+    }
+
+    pub fn ingress_with(&mut self, now: Instant, device: &mut NetstackDevice,
+        sockets: &mut SocketTable,
+        transmit: &mut dyn FnMut(&[u8], &[u8], Option<u16>) -> bool) -> IngressStatus {
         self.context.set_now(now);
+        let partial = self.context.tcp_gso();
         let (input, output) = device.split();
         self.replies.flush(output);
         let mut needs_output = false;
@@ -90,15 +98,13 @@ impl Driver {
                     entry.mark_started();
                 }
                 if let Some((ip, tcp)) = reply {
-                    let packet = reply_packet(ip, tcp);
-                    self.replies.send(packet, output);
+                    send_reply(&mut self.replies, output, partial, self.plain_borrowed_output, ip, tcp, transmit);
                 } else if repr.control == TcpControl::Syn && syn_received {
                     // Commit SYN transmission into the reserved local reply space.
                     // Deferred SYN|ACK must precede application close/data output.
                     let result: Result<(), Infallible> = entry.socket
                         .dispatch(&mut self.context, |_, _, (ip, tcp)| {
-                            let packet = reply_packet(ip, tcp);
-                            self.replies.send(packet, output);
+                            send_reply(&mut self.replies, output, partial, self.plain_borrowed_output, ip, tcp, transmit);
                             Ok(())
                         });
                     result.expect("reserved SYN response capacity");
@@ -108,8 +114,7 @@ impl Driver {
                 }
             } else if repr.control != TcpControl::Rst {
                 let (ip, tcp) = Socket::rst_reply(&ip, &repr);
-                let packet = reply_packet(ip, tcp);
-                self.replies.send(packet, output);
+                send_reply(&mut self.replies, output, partial, self.plain_borrowed_output, ip, tcp, transmit);
             }
         }
         // Preserve first-seen order, including when output backpressure stops
@@ -369,6 +374,31 @@ fn parse_tcp<'a>(packet: &TcpPacket<&'a [u8]>, ip: &IpRepr, verified: bool) -> O
 
 fn emit(permit: Permit<'_>, ip: IpRepr, tcp: TcpRepr<'_>, segmentation: Option<u16>) {
     permit.send(build_packet(ip, tcp, segmentation));
+}
+
+fn send_reply(
+    replies: &mut Replies,
+    output: &mut Output,
+    partial: bool,
+    plain_borrowed: bool,
+    ip: IpRepr,
+    tcp: TcpRepr<'_>,
+    transmit: &mut dyn FnMut(&[u8], &[u8], Option<u16>) -> bool,
+) {
+    assert!(tcp.payload.is_empty(), "only immediate control replies may be deferred");
+    if replies.is_empty() && output.len() == 0 && (partial || plain_borrowed) {
+        let mut header = [0u8; 100];
+        let ip_len = ip.header_len();
+        let len = ip_len + tcp.header_len();
+        let header = &mut header[..len];
+        encode_header(header, ip, &tcp);
+        if !partial { complete_tcp_checksum(&mut header[ip_len..], &[]); }
+        if transmit(header, &[], None) { return; }
+        if partial { complete_tcp_checksum(&mut header[ip_len..], &[]); }
+        replies.send(Packet::new(header.to_vec()), output);
+        return;
+    }
+    replies.send(reply_packet(ip, tcp), output);
 }
 
 fn reply_packet(ip: IpRepr, tcp: TcpRepr<'_>) -> Packet {

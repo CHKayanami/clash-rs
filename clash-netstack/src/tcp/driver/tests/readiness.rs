@@ -14,7 +14,7 @@ fn window(driver: &mut Driver, sockets: &mut SocketTable, handle: SocketHandle,
 }
 
 fn arm(sockets: &mut SocketTable, handle: SocketHandle, queue: &Arc<ReadyQueue>) {
-    let ready = Ready::new(handle.0, queue.clone());
+    let ready = Ready::new(handle, queue.clone());
     sockets.get_mut(handle).register_send_waker(&waker_ref(&ready));
 }
 
@@ -29,7 +29,7 @@ fn pure_window_growth_wakes_a_reader_without_acknowledging_new_data() {
     arm(&mut sockets, handle, &queue);
     window(&mut driver, &mut sockets, handle, ack, 1024);
     assert!(Buffers::read_budget(sockets.get_mut(handle)) > 0);
-    assert_eq!(queue.pop().unwrap().id, handle.0);
+    assert_eq!(queue.pop().unwrap().handle, handle);
     assert_eq!(sockets.get_mut(handle).send_queue(), 80 * 1024);
     arm(&mut sockets, handle, &queue);
     window(&mut driver, &mut sockets, handle, ack, 1024);
@@ -51,7 +51,7 @@ fn egress_resumes_read_ahead_after_sending_unsent_bytes_without_an_ack() {
     assert!(device.pop_output().is_some());
     assert_eq!(sockets.get_mut(handle).send_queue(), 80 * 1024);
     assert!(Buffers::read_budget(sockets.get_mut(handle)) > 0);
-    assert_eq!(queue.pop().unwrap().id, handle.0);
+    assert_eq!(queue.pop().unwrap().handle, handle);
     arm(&mut sockets, handle, &queue);
     driver.poll_egress(Instant::ZERO, &mut device, &mut sockets);
     assert!(queue.is_empty(), "restored permission must not wake on every poll");

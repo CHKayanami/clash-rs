@@ -12,6 +12,8 @@ use crate::{Error, app::dispatcher::udp::association::direct::{engine::Engine as
     proxy::datagram::batch::{MAX_BATCH_PACKETS, MAX_BATCH_BYTES}};
 use super::{device_io::{DEVICE_BATCH, frame::OutboundFrame, recoverable_write_error}, packet::{Dispatch, UdpIngress}, packet_queue};
 
+const MIXED_TCP_DIRECT_LIMIT: usize = 1;
+
 pub(super) trait PacketIo {
     /// Synchronous only; false means no bytes were sent.
     fn try_send_tcp(&mut self, _header: &[u8], _payload: &[u8], _size: Option<u16>) -> io::Result<bool> { Ok(false) }
@@ -77,6 +79,20 @@ impl<I: PacketIo, F: Fn(&[u8]) -> bool> DeviceLoop<I, F> {
         self.direct.compact_pending();
         for packet in &mut self.udp_output { packet.compact_payload(); }
     }
+
+    fn last_other_output_source(&self) -> Option<usize> {
+        if self.protocols.udp.has_output() {
+            Some(3)
+        } else if !self.udp_output.is_empty() || self.direct.has_reply() {
+            Some(2)
+        } else if !self.external.is_empty()
+            || self.replies.as_ref().is_some_and(packet_queue::Receiver::has_pending)
+        {
+            Some(1)
+        } else {
+            None
+        }
+    }
     fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
         let now = Instant::now();
         let mut progress = false;
@@ -97,19 +113,37 @@ impl<I: PacketIo, F: Fn(&[u8]) -> bool> DeviceLoop<I, F> {
         self.direct.flush_ingress(cx, now);
         self.direct.set_output_blocked(self.writing);
         progress |= self.direct.poll(cx, now);
+        let inline = !self.writing && self.output.is_empty();
+        let other_source = if inline && self.protocols.tcp.is_some() {
+            self.last_other_output_source()
+        } else {
+            None
+        };
         if let Some(tcp) = &mut self.protocols.tcp {
-            let inline = !self.writing && self.output.is_empty() && self.external.is_empty();
+            let direct_limit = match other_source {
+                // Sources from the cursor through the end of the rotation
+                // get their turn before it wraps back to TCP (source 0).
+                Some(last) if self.source != 0 && self.source <= last => 0,
+                Some(_) => MIXED_TCP_DIRECT_LIMIT,
+                None => DEVICE_BATCH,
+            };
             let io = &mut self.io;
             let mut failure = None;
             let mut direct_packets = 0;
             let result = tcp.poll_with_output_at(cx, now, &mut |header, payload, size| {
-                if !inline || failure.is_some() || direct_packets == DEVICE_BATCH { return false; }
+                if !inline || failure.is_some() || direct_packets >= direct_limit { return false; }
                 match io.try_send_tcp(header, payload, size) {
                     Ok(sent) => { direct_packets += usize::from(sent); sent },
                     Err(error) if recoverable_write_error(&error) => false,
                     Err(error) => { failure = Some(error); true },
                 }
             });
+            if direct_packets > 0 && other_source.is_some() {
+                // Give pending UDP/relay queues the next turn in fill_output.
+                self.source = 1;
+                self.udp_burst = 0;
+                self.udp_bytes = 0;
+            }
             if let Some(error) = failure { return Poll::Ready(Err(error.into())); }
             match result {
                 Poll::Ready(Ok(())) => progress = true,

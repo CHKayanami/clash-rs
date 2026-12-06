@@ -174,13 +174,13 @@ async fn recycled_slot_rejects_the_previous_association() {
     let mut fixture = Fixture::new(); fixture.socket(1).await;
     let wake = noop_waker(); let mut cx = Context::from_waker(&wake);
     fixture.engine.poll(&mut cx, Instant::now());
-    let location = fixture.engine.entries[&1].session.location.clone();
-    let slot = location.load(Ordering::Acquire);
+    let direct = fixture.engine.entries[&1].session.direct.clone();
+    let slot = direct.location();
     fixture.engine.remove(1);
-    assert_eq!(location.load(Ordering::Acquire), usize::MAX);
+    assert_eq!(direct.location(), usize::MAX);
     fixture.socket(2).await;
     fixture.engine.poll(&mut cx, Instant::now());
-    assert_eq!(fixture.engine.entries[&2].session.location.load(Ordering::Acquire), slot);
+    assert_eq!(fixture.engine.entries[&2].session.direct.location(), slot);
     assert!(fixture.engine.entries.at_mut(slot, 1).is_none());
     assert!(fixture.engine.entries.at_mut(slot, 2).is_some());
 }

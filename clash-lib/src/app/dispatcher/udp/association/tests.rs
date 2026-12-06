@@ -67,7 +67,7 @@ pub(crate) fn inert_flow() -> UdpFlow {
         #[cfg(feature = "tun")] _direct_registration: None,
         state: Arc::new(FlowState { id: sess.id, source: sess.source, target: sess.destination.clone(),
             original: sess.destination.clone(), aliases: vec![], tracker: Arc::new(TrackerInfo::new(&sess, None)),
-            activity: Arc::new(ReplyActivity::new()), closed: Arc::new(AtomicBool::new(false)), events,
+            activity: Arc::new(ReplyActivity::new()), events,
             _guard: TrackGuard::new(sess.id, manager), }),
         association: Arc::new(Association { #[cfg(feature = "tun")] direct: None, id: 0, outgoing, control, chain: vec![], task: tokio::spawn(std::future::pending()).into() }),
     }

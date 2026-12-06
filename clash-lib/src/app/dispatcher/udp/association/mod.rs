@@ -9,7 +9,7 @@ mod state;
 mod task;
 use task::Task;
 #[cfg(feature = "tun")]
-use task::Owner;
+use task::{DirectState, Owner};
 #[cfg(feature = "tun")]
 use state::AssociationState;
 #[cfg(feature = "tun")]
@@ -133,6 +133,13 @@ struct DirectLifetime {
     _guard: AssociationGuard,
     _cleanup: WorkerGuard,
     _owner: Owner,
+}
+
+#[cfg(feature = "tun")]
+impl DirectLifetime {
+    pub(super) fn direct_state(&self) -> Arc<DirectState> {
+        self._owner.direct_state()
+    }
 }
 
 impl Drop for WorkerGuard {
@@ -352,7 +359,7 @@ impl UdpAssociationPool {
             });
             let session = DirectSession::new(id, datagram, state, packets,
                 closed, DirectLifetime { _permit: permit, _guard: guard, _cleanup: cleanup, _owner: owner }, executor.offload());
-            let direct = Some(direct::Lease { generation, location: session.location.clone() });
+            let direct = Some(direct::Lease { generation, state: session.direct.clone() });
             executor.install(session)?;
             return Ok(Arc::new(Association { id, outgoing, control, direct,
                 chain: sess.proxy_chain.snapshot(), task }));
@@ -390,7 +397,7 @@ impl UdpAssociationPool {
             id: sess.id, source: sess.source, target,
             original: sess.orig_destination.clone().unwrap_or_else(|| sess.destination.clone()),
             aliases, tracker: tracker.clone(), activity: Arc::new(ReplyActivity::new()),
-            closed: Arc::new(AtomicBool::new(false)), events: self.config.closed_flows.clone(),
+            events: self.config.closed_flows.clone(),
             _guard: TrackGuard::new(sess.id, self.config.manager.clone()),
         });
         let (close_tx, close_rx) = oneshot::channel();
