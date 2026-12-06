@@ -48,7 +48,7 @@ use std::{
     cell::RefCell,
     io::{self, Cursor},
     ops::Range,
-    sync::{Arc, LazyLock, Mutex},
+    sync::{Arc, LazyLock, Mutex, OnceLock},
     time::SystemTime,
 };
 
@@ -66,7 +66,7 @@ use crate::{
     context::Context,
     crypto::{CipherKind, v2::udp::UdpCipher},
     relay::{
-        get_aead_2022_padding_size, write_aead_2022_padding,
+        AddressRef, get_aead_2022_padding_size, write_aead_2022_padding,
         socks5::{Address, Error as Socks5Error},
     },
 };
@@ -171,7 +171,7 @@ struct UdpIdentity {
     next_key_hash: [u8; 16],
 }
 
-struct PreparedUdpAes {
+pub(crate) struct PreparedUdpAes {
     header: AesHeaderCipher,
     identities: Vec<UdpIdentity>,
     key_hash: [u8; 32],
@@ -198,7 +198,7 @@ impl PreparedUdpAes {
     }
 }
 
-struct FixedUdpCipher {
+pub(crate) struct FixedUdpCipher {
     cipher: UdpCipher,
     #[cfg(debug_assertions)]
     key_hash: blake3::Hash,
@@ -224,12 +224,58 @@ impl FixedUdpCipher {
 
 type SessionCipher = Option<(u64, Arc<UdpCipher>)>;
 
+/// Lazily prepared immutable ciphers shared across UDP sockets of the same config.
+#[derive(Clone, Default)]
+pub(crate) struct SharedUdpCiphers {
+    aes_client: OnceLock<Arc<PreparedUdpAes>>,
+    aes_server: OnceLock<Arc<PreparedUdpAes>>,
+    fixed: OnceLock<Arc<FixedUdpCipher>>,
+}
+
+impl std::fmt::Debug for SharedUdpCiphers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharedUdpCiphers").finish()
+    }
+}
+
+impl SharedUdpCiphers {
+    pub(crate) fn aes(
+        &self,
+        method: CipherKind,
+        key: &[u8],
+        identity_keys: &[Bytes],
+        for_client: bool,
+    ) -> Option<Arc<PreparedUdpAes>> {
+        if !method_support_eih(method) {
+            return None;
+        }
+        if !for_client || identity_keys.is_empty() {
+            Some(Arc::clone(self.aes_server.get_or_init(|| {
+                Arc::new(PreparedUdpAes::new(method, key, &[]))
+            })))
+        } else {
+            Some(Arc::clone(self.aes_client.get_or_init(|| {
+                Arc::new(PreparedUdpAes::new(method, key, identity_keys))
+            })))
+        }
+    }
+
+    pub(crate) fn fixed(&self, method: CipherKind, key: &[u8]) -> Option<Arc<FixedUdpCipher>> {
+        (method.is_aead_2022() && !method_support_eih(method)).then(|| {
+            Arc::clone(
+                self.fixed
+                    .get_or_init(|| Arc::new(FixedUdpCipher::new(method, key))),
+            )
+        })
+    }
+}
+
 /// Ciphers for a socket whose method and key are fixed at construction.
 /// Callers must use the same method and socket key for all cached operations.
 /// Authenticated server users carry their own body key and hash.
 pub struct UdpCipherCache {
-    aes: Option<Box<PreparedUdpAes>>,
-    fixed: Option<Box<FixedUdpCipher>>,
+    aes: Option<Arc<PreparedUdpAes>>,
+    fixed: Option<Arc<FixedUdpCipher>>,
     send: Mutex<SessionCipher>,
     recv: Mutex<SessionCipher>,
 }
@@ -241,15 +287,38 @@ impl std::fmt::Debug for UdpCipherCache {
 }
 
 impl UdpCipherCache {
+    #[allow(dead_code)]
     pub(super) fn new(method: CipherKind, key: &[u8], identity_keys: &[Bytes]) -> Self {
         let aes = method_support_eih(method);
         Self {
-            aes: aes.then(|| Box::new(PreparedUdpAes::new(method, key, identity_keys))),
+            aes: aes.then(|| Arc::new(PreparedUdpAes::new(method, key, identity_keys))),
             fixed: (method.is_aead_2022() && !aes)
-                .then(|| Box::new(FixedUdpCipher::new(method, key))),
+                .then(|| Arc::new(FixedUdpCipher::new(method, key))),
             send: Mutex::default(),
             recv: Mutex::default(),
         }
+    }
+
+    pub(super) fn from_shared(
+        aes: Option<Arc<PreparedUdpAes>>,
+        fixed: Option<Arc<FixedUdpCipher>>,
+    ) -> Self {
+        Self {
+            aes,
+            fixed,
+            send: Mutex::default(),
+            recv: Mutex::default(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn shared_aes(&self) -> Option<&Arc<PreparedUdpAes>> {
+        self.aes.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(super) fn shared_fixed(&self) -> Option<&Arc<FixedUdpCipher>> {
+        self.fixed.as_ref()
     }
 
     fn aes_header(&self) -> Option<&AesHeaderCipher> {
@@ -476,7 +545,7 @@ pub(super) fn encrypt_client_payload_aead_2022_cached(
     context: &Context,
     method: CipherKind,
     key: &[u8],
-    addr: &Address,
+    addr: AddressRef<'_>,
     control: &UdpSocketControlData,
     identity_keys: &[Bytes],
     payload: &[u8],
@@ -619,7 +688,7 @@ pub(super) fn encrypt_server_payload_aead_2022(
     context: &Context,
     method: CipherKind,
     key: &[u8],
-    addr: &Address,
+    addr: AddressRef<'_>,
     control: &UdpSocketControlData,
     payload: &[u8],
     dst: &mut BytesMut,
@@ -745,7 +814,7 @@ mod tests {
         for method in [METHOD, CipherKind::AEAD2022_BLAKE3_AES_256_GCM] {
             let mut encrypted = BytesMut::new();
             encrypt_client_payload_aead_2022_cached(
-                &context, method, &key, &addr, &control, &[], b"request", &mut encrypted, None,
+                &context, method, &key, addr.as_ref(), &control, &[], b"request", &mut encrypted, None,
             );
             let mut unaligned = vec![0; encrypted.len() + 8];
             let offset = (1..8).find(|offset| (unaligned.as_ptr() as usize + offset) % 8 != 0).unwrap();
@@ -755,7 +824,7 @@ mod tests {
             assert_eq!(target, addr);
             assert_eq!(&unaligned[offset..offset + encrypted.len()][range], b"request");
             encrypted.clear();
-            encrypt_server_payload_aead_2022(&context, method, &key, &addr, &control, b"response", &mut encrypted, None);
+            encrypt_server_payload_aead_2022(&context, method, &key, addr.as_ref(), &control, b"response", &mut encrypted, None);
             unaligned.resize(encrypted.len() + 8, 0);
             let offset = (1..8).find(|offset| (unaligned.as_ptr() as usize + offset) % 8 != 0).unwrap();
             unaligned[offset..offset + encrypted.len()].copy_from_slice(&encrypted);

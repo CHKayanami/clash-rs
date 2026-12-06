@@ -20,7 +20,10 @@ use log::trace;
 use crate::{
     context::Context,
     crypto::{CipherKind, v1::Cipher},
-    relay::socks5::{Address, Error as Socks5Error},
+    relay::{
+        AddressRef,
+        socks5::{Address, Error as Socks5Error},
+    },
 };
 
 /// AEAD protocol error
@@ -40,11 +43,11 @@ pub enum ProtocolError {
 pub type ProtocolResult<T> = Result<T, ProtocolError>;
 
 /// Encrypt UDP AEAD protocol packet
-pub fn encrypt_payload_aead(
+pub(crate) fn encrypt_payload_aead(
     context: &Context,
     method: CipherKind,
     key: &[u8],
-    addr: &Address,
+    addr: AddressRef<'_>,
     payload: &[u8],
     dst: &mut BytesMut,
 ) {
@@ -54,9 +57,10 @@ pub fn encrypt_payload_aead(
     // Packet = IV + ADDRESS + PAYLOAD + TAG
     dst.reserve(salt_len + addr_len + payload.len() + method.tag_len());
 
+    let start = dst.len();
     // Generate IV
-    dst.resize(salt_len, 0);
-    let salt = &mut dst[..salt_len];
+    dst.resize(start + salt_len, 0);
+    let salt = &mut dst[start..start + salt_len];
 
     if salt_len > 0 {
         context.generate_nonce(method, salt);
@@ -72,7 +76,7 @@ pub fn encrypt_payload_aead(
         dst.advance_mut(method.tag_len());
     }
 
-    let m = &mut dst[salt_len..];
+    let m = &mut dst[start + salt_len..];
     cipher.encrypt_packet(m);
 }
 

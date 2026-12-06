@@ -28,17 +28,17 @@ use crate::{
     config::{ServerConfig, ServerUserManager},
     context::SharedContext,
     crypto::CipherKind,
-    relay::{socks5::Address, udprelay::options::UdpSocketControlData},
+    relay::{AddressRef, socks5::Address, udprelay::options::UdpSocketControlData},
 };
 
 use super::{
     compat::{DatagramReceive, DatagramSend, DatagramSocket},
     crypto_io::{
         DecodedPacket, ProtocolError, ProtocolResult, compact_payload,
-        decrypt_client_payload_range, decrypt_server_payload_range, encrypt_server_payload,
+        decrypt_client_payload_range, decrypt_server_payload_range, encrypt_client_payload_impl,
+        encrypt_server_payload_ref,
     },
 };
-use super::crypto_io::encrypt_client_payload_impl;
 #[cfg(feature = "aead-cipher-2022")]
 use super::aead_2022::{ClientCipher, UdpCipherCache, encrypt_server_payload_aead_2022};
 
@@ -162,7 +162,10 @@ impl<S> ProxySocket<S> {
             UdpSocketType::Server => Arc::new(Vec::new()),
         };
         #[cfg(feature = "aead-cipher-2022")]
-        let cipher_cache = UdpCipherCache::new(method, &key, &identity_keys);
+        let cipher_cache = UdpCipherCache::from_shared(
+            svr_cfg.udp_aes(socket_type == UdpSocketType::Client),
+            svr_cfg.udp_fixed(),
+        );
         Self {
             io: socket,
             codec: UdpPacketCodec {
@@ -209,7 +212,7 @@ impl<S> ProxySocket<S> {
 impl PacketConfig {
     fn encrypt_send_buffer(
         &self,
-        addr: &Address,
+        addr: AddressRef<'_>,
         control: &UdpSocketControlData,
         payload: &[u8],
         send_buf: &mut BytesMut,
@@ -238,29 +241,42 @@ impl PacketConfig {
                     );
                     return;
                 }
-                encrypt_server_payload(&self.context, self.method, key, addr, control, payload, send_buf)
+                encrypt_server_payload_ref(&self.context, self.method, key, addr, control, payload, send_buf)
             }
         }
     }
 
-    fn encode_packet(
-        &self, addr: &Address, control: &UdpSocketControlData, payload: &[u8],
+    fn encode_packet_into(
+        &self, addr: AddressRef<'_>, control: &UdpSocketControlData, payload: &[u8],
+        dst: &mut BytesMut,
         #[cfg(feature = "aead-cipher-2022")] cache: CacheAccess<'_>,
-    ) -> ProxySocketResult<Bytes> {
+    ) -> ProxySocketResult<()> {
         if payload.len() > u16::MAX as usize {
             return Err(io::Error::new(ErrorKind::InvalidInput, "UDP payload too large").into());
         }
-        if let Address::DomainNameAddress(host, _) = addr {
+        if let AddressRef::DomainNameAddress(host, _) = addr {
             if host.is_empty() || host.len() > u8::MAX as usize {
                 return Err(io::Error::new(ErrorKind::InvalidInput, "invalid UDP domain length").into());
             }
         }
-        let mut buffer = BytesMut::new();
         self.encrypt_send_buffer(
-            addr, control, payload, &mut buffer,
+            addr, control, payload, dst,
             #[cfg(feature = "aead-cipher-2022")]
             cache,
         );
+        Ok(())
+    }
+
+    fn encode_packet(
+        &self, addr: AddressRef<'_>, control: &UdpSocketControlData, payload: &[u8],
+        #[cfg(feature = "aead-cipher-2022")] cache: CacheAccess<'_>,
+    ) -> ProxySocketResult<Bytes> {
+        let mut buffer = BytesMut::new();
+        self.encode_packet_into(
+            addr, control, payload, &mut buffer,
+            #[cfg(feature = "aead-cipher-2022")]
+            cache,
+        )?;
         Ok(buffer.freeze())
     }
 
@@ -283,10 +299,10 @@ impl PacketConfig {
     }
 }
 
-fn reserve_packet_id(
+fn reserve_packet_id<R>(
     control: &mut UdpSocketControlData,
-    encode: impl FnOnce(&UdpSocketControlData) -> ProxySocketResult<Bytes>,
-) -> ProxySocketResult<Bytes> {
+    encode: impl FnOnce(&UdpSocketControlData) -> ProxySocketResult<R>,
+) -> ProxySocketResult<R> {
     let next_id = control.packet_id.checked_add(1)
         .ok_or_else(|| io::Error::other("packet_id overflow"))?;
     let packet = encode(control);
@@ -299,8 +315,27 @@ impl UdpPacketCodec {
     pub fn encode_next_packet(
         &mut self, addr: &Address, control: &mut UdpSocketControlData, payload: &[u8],
     ) -> ProxySocketResult<Bytes> {
+        self.encode_next_packet_ref(addr.as_ref(), control, payload)
+    }
+
+    /// Reserve a packet ID and encode a borrowed address with exclusive access to the cipher cache.
+    pub fn encode_next_packet_ref(
+        &mut self, addr: AddressRef<'_>, control: &mut UdpSocketControlData, payload: &[u8],
+    ) -> ProxySocketResult<Bytes> {
         reserve_packet_id(control, |control| self.config.encode_packet(
             addr, control, payload,
+            #[cfg(feature = "aead-cipher-2022")]
+            CacheAccess::Exclusive(&mut self.cipher_cache),
+        ))
+    }
+
+    /// Reserve a packet ID and append an encoded datagram into `dst`.
+    pub fn encode_next_packet_into(
+        &mut self, addr: AddressRef<'_>, control: &mut UdpSocketControlData, payload: &[u8],
+        dst: &mut BytesMut,
+    ) -> ProxySocketResult<()> {
+        reserve_packet_id(control, |control| self.config.encode_packet_into(
+            addr, control, payload, dst,
             #[cfg(feature = "aead-cipher-2022")]
             CacheAccess::Exclusive(&mut self.cipher_cache),
         ))
@@ -322,7 +357,7 @@ impl<S: DatagramSend> ProxySocket<S> {
     pub fn encode_packet(&self, addr: &Address, control: &UdpSocketControlData,
         payload: &[u8]) -> ProxySocketResult<Bytes> {
         self.codec.config.encode_packet(
-            addr, control, payload,
+            addr.as_ref(), control, payload,
             #[cfg(feature = "aead-cipher-2022")]
             CacheAccess::Shared(&self.codec.cipher_cache),
         )
@@ -332,7 +367,18 @@ impl<S: DatagramSend> ProxySocket<S> {
     pub fn encode_next_packet(
         &self, addr: &Address, control: &mut UdpSocketControlData, payload: &[u8],
     ) -> ProxySocketResult<Bytes> {
-        reserve_packet_id(control, |control| self.encode_packet(addr, control, payload))
+        self.encode_next_packet_ref(addr.as_ref(), control, payload)
+    }
+
+    /// Reserve the next packet ID and encode a borrowed address once.
+    pub fn encode_next_packet_ref(
+        &self, addr: AddressRef<'_>, control: &mut UdpSocketControlData, payload: &[u8],
+    ) -> ProxySocketResult<Bytes> {
+        reserve_packet_id(control, |control| self.codec.config.encode_packet(
+            addr, control, payload,
+            #[cfg(feature = "aead-cipher-2022")]
+            CacheAccess::Shared(&self.codec.cipher_cache),
+        ))
     }
 
     /// Poll a send of an already encoded datagram. Keep its bytes across Pending.
@@ -602,5 +648,66 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn sockets_share_immutable_udp_ciphers_while_separating_client_and_server_identities() {
+        let server_addr: SocketAddr = "127.0.0.1:8388".parse().unwrap();
+        let server_key = STANDARD.encode([1_u8; 32]);
+        let user_key = STANDARD.encode([2_u8; 32]);
+        let multi_password = format!("{server_key}:{user_key}");
+
+        let aes_cfg = ServerConfig::new(
+            server_addr,
+            &multi_password,
+            CipherKind::AEAD2022_BLAKE3_AES_256_GCM,
+        )
+        .unwrap();
+        let client_a = ProxySocket::from_socket(
+            UdpSocketType::Client,
+            SsContext::new_shared(ServerType::Local),
+            &aes_cfg,
+            (),
+        );
+        let client_b = ProxySocket::from_socket(
+            UdpSocketType::Client,
+            SsContext::new_shared(ServerType::Local),
+            &aes_cfg,
+            (),
+        );
+        let server = ProxySocket::from_socket(
+            UdpSocketType::Server,
+            SsContext::new_shared(ServerType::Server),
+            &aes_cfg,
+            (),
+        );
+        let client_a_aes = client_a.codec.cipher_cache.shared_aes().unwrap();
+        let client_b_aes = client_b.codec.cipher_cache.shared_aes().unwrap();
+        let server_aes = server.codec.cipher_cache.shared_aes().unwrap();
+        assert!(Arc::ptr_eq(client_a_aes, client_b_aes));
+        assert!(!Arc::ptr_eq(client_a_aes, server_aes));
+
+        let chacha_cfg = ServerConfig::new(
+            server_addr,
+            &server_key,
+            CipherKind::AEAD2022_BLAKE3_CHACHA20_POLY1305,
+        )
+        .unwrap();
+        let chacha_a = ProxySocket::from_socket(
+            UdpSocketType::Client,
+            SsContext::new_shared(ServerType::Local),
+            &chacha_cfg,
+            (),
+        );
+        let chacha_b = ProxySocket::from_socket(
+            UdpSocketType::Server,
+            SsContext::new_shared(ServerType::Server),
+            &chacha_cfg,
+            (),
+        );
+        assert!(Arc::ptr_eq(
+            chacha_a.codec.cipher_cache.shared_fixed().unwrap(),
+            chacha_b.codec.cipher_cache.shared_fixed().unwrap(),
+        ));
     }
 }

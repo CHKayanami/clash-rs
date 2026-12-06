@@ -20,7 +20,7 @@ use thiserror::Error;
 #[cfg(any(feature = "stream-cipher", feature = "aead-cipher"))]
 use crate::crypto::v1::openssl_bytes_to_key;
 #[cfg(feature = "aead-cipher-2022")]
-use crate::relay::udprelay::AesHeaderCipher;
+use crate::relay::udprelay::{AesHeaderCipher, FixedUdpCipher, PreparedUdpAes, SharedUdpCiphers};
 use crate::{crypto::CipherKind, relay::socks5::Address};
 
 const USER_KEY_BASE64_ENGINE: base64::engine::GeneralPurpose = base64::engine::GeneralPurpose::new(
@@ -232,6 +232,10 @@ pub struct ServerConfig {
     ///
     /// For server, support multi-users with EIH
     user_manager: Option<Arc<ServerUserManager>>,
+
+    /// Lazily prepared UDP ciphers shared across associations
+    #[cfg(feature = "aead-cipher-2022")]
+    udp_ciphers: SharedUdpCiphers,
 }
 
 #[inline]
@@ -381,6 +385,8 @@ impl ServerConfig {
             enc_key,
             identity_keys: Arc::new(identity_keys),
             user_manager: None,
+            #[cfg(feature = "aead-cipher-2022")]
+            udp_ciphers: SharedUdpCiphers::default(),
         })
     }
 
@@ -427,6 +433,17 @@ impl ServerConfig {
     /// Get method
     pub fn method(&self) -> CipherKind {
         self.method
+    }
+
+    #[cfg(feature = "aead-cipher-2022")]
+    pub(crate) fn udp_aes(&self, for_client: bool) -> Option<Arc<PreparedUdpAes>> {
+        self.udp_ciphers
+            .aes(self.method, &self.enc_key, &self.identity_keys, for_client)
+    }
+
+    #[cfg(feature = "aead-cipher-2022")]
+    pub(crate) fn udp_fixed(&self) -> Option<Arc<FixedUdpCipher>> {
+        self.udp_ciphers.fixed(self.method, &self.enc_key)
     }
 }
 

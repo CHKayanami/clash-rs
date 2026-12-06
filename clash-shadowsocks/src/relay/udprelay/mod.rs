@@ -57,7 +57,7 @@ mod aead;
 #[cfg(feature = "aead-cipher-2022")]
 mod aead_2022;
 #[cfg(feature = "aead-cipher-2022")]
-pub(crate) use aead_2022::AesHeaderCipher;
+pub(crate) use aead_2022::{AesHeaderCipher, FixedUdpCipher, PreparedUdpAes, SharedUdpCiphers};
 mod compat;
 pub mod crypto_io;
 pub mod options;

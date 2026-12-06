@@ -38,6 +38,53 @@ impl From<Error> for io::Error {
     }
 }
 
+/// Borrowed SOCKS5 address reference for zero-allocation encoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AddressRef<'a> {
+    /// Socket address (IP Address)
+    SocketAddress(SocketAddr),
+    /// Domain name address
+    DomainNameAddress(&'a str, u16),
+}
+
+impl AddressRef<'_> {
+    /// Writes to buffer
+    #[inline]
+    pub fn write_to_buf<B: BufMut>(&self, buf: &mut B) {
+        match *self {
+            Self::SocketAddress(ref addr) => write_socket_address(addr, buf),
+            Self::DomainNameAddress(dnaddr, port) => write_domain_name_address(dnaddr, port, buf),
+        }
+    }
+
+    /// Get required buffer size for serializing
+    #[inline]
+    pub fn serialized_len(&self) -> usize {
+        match *self {
+            Self::SocketAddress(SocketAddr::V4(..)) => 1 + 4 + 2,
+            Self::SocketAddress(SocketAddr::V6(..)) => 1 + 8 * 2 + 2,
+            Self::DomainNameAddress(dmname, _) => 1 + 1 + dmname.len() + 2,
+        }
+    }
+}
+
+impl<'a> From<&'a Address> for AddressRef<'a> {
+    #[inline]
+    fn from(addr: &'a Address) -> Self {
+        match addr {
+            Address::SocketAddress(sa) => Self::SocketAddress(*sa),
+            Address::DomainNameAddress(dn, port) => Self::DomainNameAddress(dn.as_str(), *port),
+        }
+    }
+}
+
+impl From<SocketAddr> for AddressRef<'_> {
+    #[inline]
+    fn from(s: SocketAddr) -> Self {
+        Self::SocketAddress(s)
+    }
+}
+
 /// SOCKS5 address type
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Address {
@@ -157,16 +204,22 @@ impl Address {
         }
     }
 
+    /// Borrow as an [`AddressRef`] without cloning domain strings
+    #[inline]
+    pub fn as_ref(&self) -> AddressRef<'_> {
+        AddressRef::from(self)
+    }
+
     /// Writes to buffer
     #[inline]
     pub fn write_to_buf<B: BufMut>(&self, buf: &mut B) {
-        write_address(self, buf)
+        self.as_ref().write_to_buf(buf)
     }
 
     /// Get required buffer size for serializing
     #[inline]
     pub fn serialized_len(&self) -> usize {
-        get_addr_len(self)
+        self.as_ref().serialized_len()
     }
 
     /// Get associated port number
@@ -251,22 +304,6 @@ fn write_socket_address<B: BufMut>(addr: &SocketAddr, buf: &mut B) {
     match *addr {
         SocketAddr::V4(ref addr) => write_ipv4_address(addr, buf),
         SocketAddr::V6(ref addr) => write_ipv6_address(addr, buf),
-    }
-}
-
-fn write_address<B: BufMut>(addr: &Address, buf: &mut B) {
-    match *addr {
-        Address::SocketAddress(ref addr) => write_socket_address(addr, buf),
-        Address::DomainNameAddress(ref dnaddr, ref port) => write_domain_name_address(dnaddr, *port, buf),
-    }
-}
-
-#[inline]
-fn get_addr_len(atyp: &Address) -> usize {
-    match *atyp {
-        Address::SocketAddress(SocketAddr::V4(..)) => 1 + 4 + 2,
-        Address::SocketAddress(SocketAddr::V6(..)) => 1 + 8 * 2 + 2,
-        Address::DomainNameAddress(ref dmname, _) => 1 + 1 + dmname.len() + 2,
     }
 }
 

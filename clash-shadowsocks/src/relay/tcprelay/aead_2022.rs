@@ -47,7 +47,6 @@ use std::{
     io::{self, Cursor, ErrorKind, Read},
     marker::Unpin,
     pin::Pin,
-    slice,
     sync::Arc,
     task::{self, Poll},
     time::SystemTime,
@@ -125,7 +124,7 @@ enum DecryptReadState {
     ReadHeader { key: Bytes },
     ReadLength,
     ReadData { length: usize },
-    BufferedData { pos: usize },
+    BufferedData { pos: usize, end: usize, frame_end: usize },
 }
 
 /// Reader wrapper that will decrypt data automatically
@@ -209,17 +208,17 @@ impl DecryptedReader {
         S: AsyncRead + Unpin + ?Sized,
     {
         while ready!(self.poll_read_chunk(cx, context, stream))? {
-            let DecryptReadState::BufferedData { ref mut pos } = self.state else {
+            let DecryptReadState::BufferedData { ref mut pos, end, frame_end } = self.state else {
                 unreachable!("completed read must buffer a data chunk");
             };
-            if *pos < self.buffer.len() {
-                let consumed = (self.buffer.len() - *pos).min(buf.remaining());
+            if *pos < end {
+                let consumed = (end - *pos).min(buf.remaining());
                 buf.put_slice(&self.buffer[*pos..*pos + consumed]);
                 *pos += consumed;
                 return Ok(()).into();
             }
 
-            self.buffer.clear();
+            self.buffer.advance(frame_end);
             self.state = DecryptReadState::ReadLength;
         }
         Ok(()).into()
@@ -234,8 +233,11 @@ impl DecryptedReader {
         if !ready!(self.poll_read_chunk(cx, context, stream))? {
             return Err(io::Error::from(ErrorKind::UnexpectedEof).into()).into();
         }
-        let (header, consumed) = Aead2022TcpRequestHeader::read_chunk(&self.buffer)?;
-        self.state = DecryptReadState::BufferedData { pos: consumed };
+        let DecryptReadState::BufferedData { end, frame_end, .. } = self.state else {
+            unreachable!("completed read must buffer a data chunk");
+        };
+        let (header, consumed) = Aead2022TcpRequestHeader::read_chunk(&self.buffer[..end])?;
+        self.state = DecryptReadState::BufferedData { pos: consumed, end, frame_end };
         Ok(header).into()
     }
 
@@ -251,19 +253,20 @@ impl DecryptedReader {
                     let key = key.clone();
                     let length = ready!(self.poll_read_header(cx, context, stream, &key))?;
                     self.has_handshaked = length.is_some();
+                    // Header is read in a single call without read-ahead.
+                    self.buffer.clear();
                     length
                 }
                 DecryptReadState::ReadLength => ready!(self.poll_read_length(cx, stream))?,
                 DecryptReadState::ReadData { length } => {
-                    ready!(self.poll_read_data(cx, stream, length))?;
-                    self.state = DecryptReadState::BufferedData { pos: 0 };
+                    let frame_end = ready!(self.poll_read_data(cx, stream, length))?;
+                    self.state = DecryptReadState::BufferedData { pos: 0, end: length, frame_end };
                     self.data_chunk_count = self.data_chunk_count.wrapping_add(1);
                     return Ok(true).into();
                 }
                 DecryptReadState::BufferedData { .. } => return Ok(true).into(),
             };
             let Some(length) = length else { return Ok(false).into(); };
-            self.buffer.clear();
             self.state = DecryptReadState::ReadData { length };
         }
     }
@@ -428,7 +431,7 @@ impl DecryptedReader {
     {
         let length_len = 2 + self.method.tag_len();
 
-        let n = ready!(self.poll_read_exact(cx, stream, length_len))?;
+        let n = ready!(self.poll_read_buffered(cx, stream, length_len))?;
         if n == 0 {
             return Ok(None).into();
         }
@@ -437,17 +440,18 @@ impl DecryptedReader {
 
         let m = &mut self.buffer[..length_len];
         let length = Self::decrypt_length(cipher, m)?;
+        self.buffer.advance(length_len);
 
         Ok(Some(length)).into()
     }
 
-    fn poll_read_data<S>(&mut self, cx: &mut task::Context<'_>, stream: &mut S, size: usize) -> Poll<ProtocolResult<()>>
+    fn poll_read_data<S>(&mut self, cx: &mut task::Context<'_>, stream: &mut S, size: usize) -> Poll<ProtocolResult<usize>>
     where
         S: AsyncRead + Unpin + ?Sized,
     {
         let data_len = size + self.method.tag_len();
 
-        let n = ready!(self.poll_read_exact(cx, stream, data_len))?;
+        let n = ready!(self.poll_read_buffered(cx, stream, data_len))?;
         if n == 0 {
             return Err(io::Error::from(ErrorKind::UnexpectedEof).into()).into();
         }
@@ -459,25 +463,18 @@ impl DecryptedReader {
             return Err(ProtocolError::DecryptDataError).into();
         }
 
-        // Remote TAG
-        self.buffer.truncate(size);
-
-        Ok(()).into()
+        Ok(data_len).into()
     }
 
-    fn poll_read_exact<S>(&mut self, cx: &mut task::Context<'_>, stream: &mut S, size: usize) -> Poll<io::Result<usize>>
+    fn poll_read_buffered<S>(&mut self, cx: &mut task::Context<'_>, stream: &mut S, min_size: usize) -> Poll<io::Result<usize>>
     where
         S: AsyncRead + Unpin + ?Sized,
     {
-        assert!(size != 0);
-        self.buffer.reserve(size.saturating_sub(self.buffer.len()));
+        assert!(min_size != 0);
 
-        while self.buffer.len() < size {
-            let remaining = size - self.buffer.len();
-            let buffer = &mut self.buffer.chunk_mut()[..remaining];
-
-            let mut read_buf =
-                ReadBuf::uninit(unsafe { slice::from_raw_parts_mut(buffer.as_mut_ptr() as *mut _, remaining) });
+        while self.buffer.len() < min_size {
+            self.buffer.reserve(min_size - self.buffer.len());
+            let mut read_buf = ReadBuf::uninit(self.buffer.spare_capacity_mut());
             ready!(Pin::new(&mut *stream).poll_read(cx, &mut read_buf))?;
 
             let n = read_buf.filled().len();
@@ -489,12 +486,13 @@ impl DecryptedReader {
                 }
             }
 
+            // SAFETY: `poll_read` initialized the first `n` bytes of `spare_capacity_mut()`.
             unsafe {
                 self.buffer.advance_mut(n);
             }
         }
 
-        Ok(size).into()
+        Ok(min_size).into()
     }
 
     fn decrypt_length(cipher: &mut TcpCipher, m: &mut [u8]) -> ProtocolResult<usize> {
@@ -514,7 +512,7 @@ impl DecryptedReader {
     /// Returning (DataChunkCount, RemainingBytes)
     pub fn current_data_chunk_remaining(&self) -> (u64, usize) {
         match self.state {
-            DecryptReadState::BufferedData { pos } => (self.data_chunk_count, self.buffer.len() - pos),
+            DecryptReadState::BufferedData { pos, end, .. } => (self.data_chunk_count, end - pos),
             _ => (self.data_chunk_count, 0),
         }
     }
@@ -725,5 +723,159 @@ impl EncryptedWriter {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{collections::VecDeque, future::poll_fn};
+
+    use crate::{config::ServerType, context::Context as SsContext, relay::Address};
+
+    struct ScriptedIo {
+        chunks: VecDeque<Vec<u8>>,
+        written: Vec<u8>,
+        poll_reads: usize,
+        eof: bool,
+    }
+
+    impl AsyncRead for ScriptedIo {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _: &mut task::Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            self.poll_reads += 1;
+            if let Some(front) = self.chunks.front_mut() {
+                let n = front.len().min(buf.remaining());
+                buf.put_slice(&front[..n]);
+                front.drain(..n);
+                if front.is_empty() {
+                    self.chunks.pop_front();
+                }
+                Poll::Ready(Ok(()))
+            } else if self.eof {
+                Poll::Ready(Ok(()))
+            } else {
+                Poll::Pending
+            }
+        }
+    }
+
+    impl AsyncWrite for ScriptedIo {
+        fn poll_write(mut self: Pin<&mut Self>, _: &mut task::Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+            self.written.extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut task::Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut task::Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn short_fixed_header_still_fails_and_server_request_isolates_read_ahead() {
+        let method = CipherKind::AEAD2022_BLAKE3_AES_256_GCM;
+        let key = [7u8; 32];
+        let context = SsContext::new(ServerType::Server);
+
+        // SIP022 fixed header must be read in one call.
+        let mut short_reader = DecryptedReader::new(StreamType::Server, method, &key);
+        let mut io = ScriptedIo {
+            chunks: VecDeque::from([vec![0u8; 10]]),
+            written: Vec::new(),
+            poll_reads: 0,
+            eof: false,
+        };
+        let err = poll_fn(|cx| short_reader.poll_read_request(cx, &context, &mut io))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ProtocolError::HeaderTooShort(_, 10)));
+
+        // Build a request chunk (addr + padding + large payload) followed by two small chunks.
+        let salt = [3u8; 32];
+        let mut writer = EncryptedWriter::new(StreamType::Client, method, &key, &salt);
+        let mut capture = ScriptedIo {
+            chunks: VecDeque::new(),
+            written: Vec::new(),
+            poll_reads: 0,
+            eof: false,
+        };
+        let target = Address::from(("example.test".to_owned(), 443));
+        let first_payload = vec![0x3c; 4096];
+        let mut first_chunk = BytesMut::new();
+        target.write_to_buf(&mut first_chunk);
+        first_chunk.put_u16(0);
+        first_chunk.put_slice(&first_payload);
+
+        let tail_a = b"chunk-a".as_slice();
+        let tail_b = b"chunk-b".as_slice();
+        for data in [first_chunk.as_ref(), tail_a, b"", tail_b] {
+            let mut off = 0;
+            if data.is_empty() {
+                poll_fn(|cx| writer.poll_write_encrypted(cx, &mut capture, &[]))
+                    .await
+                    .unwrap();
+                continue;
+            }
+            while off < data.len() {
+                off += poll_fn(|cx| writer.poll_write_encrypted(cx, &mut capture, &data[off..]))
+                    .await
+                    .unwrap();
+            }
+        }
+        let wire = capture.written;
+        let header_len = method.salt_len() + 1 + 8 + 2 + method.tag_len();
+        let first_end = header_len + first_chunk.len() + method.tag_len();
+
+        // Feed fixed header + first chunk, then coalesce all remaining chunks in one read.
+        let mut server_io = ScriptedIo {
+            chunks: VecDeque::from([
+                wire[..header_len].to_vec(),
+                wire[header_len..first_end].to_vec(),
+                wire[first_end..].to_vec(),
+            ]),
+            written: Vec::new(),
+            poll_reads: 0,
+            eof: true,
+        };
+        let mut server_reader = DecryptedReader::new(StreamType::Server, method, &key);
+        let req = poll_fn(|cx| server_reader.poll_read_request(cx, &context, &mut server_io))
+            .await
+            .unwrap();
+        assert_eq!(req.addr, target);
+
+        let mut got_first = Vec::new();
+        let mut buf = [0u8; 4096];
+        while got_first.len() < first_payload.len() {
+            let mut rb = ReadBuf::new(&mut buf);
+            poll_fn(|cx| server_reader.poll_read_decrypted(cx, &context, &mut server_io, &mut rb))
+                .await
+                .unwrap();
+            got_first.extend_from_slice(rb.filled());
+        }
+        assert_eq!(got_first, first_payload);
+        let polls_before_tail = server_io.poll_reads;
+
+        let mut small = [0u8; 5];
+        let mut got_tail = Vec::new();
+        loop {
+            let mut rb = ReadBuf::new(&mut small);
+            poll_fn(|cx| server_reader.poll_read_decrypted(cx, &context, &mut server_io, &mut rb))
+                .await
+                .unwrap();
+            if rb.filled().is_empty() {
+                break;
+            }
+            got_tail.extend_from_slice(rb.filled());
+        }
+        let mut expected_tail = Vec::new();
+        expected_tail.extend_from_slice(tail_a);
+        expected_tail.extend_from_slice(tail_b);
+        assert_eq!(got_tail, expected_tail);
+        assert_eq!(server_io.poll_reads - polls_before_tail, 2);
     }
 }

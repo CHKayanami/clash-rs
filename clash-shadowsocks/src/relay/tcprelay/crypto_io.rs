@@ -381,41 +381,57 @@ impl<S> CryptoStream<S> {
             CipherCategory::Aead2022 => method.salt_len(),
         };
 
-        let iv = match category {
+        #[cfg(any(feature = "aead-cipher", feature = "aead-cipher-2022"))]
+        const MAX_STACK_SALT_LEN: usize = 64;
+        #[cfg(any(feature = "aead-cipher", feature = "aead-cipher-2022"))]
+        let mut stack_salt = [0u8; MAX_STACK_SALT_LEN];
+        #[cfg(any(feature = "stream-cipher", feature = "aead-cipher", feature = "aead-cipher-2022"))]
+        let mut heap_iv: Vec<u8> = Vec::new();
+
+        let iv: &[u8] = match category {
             #[cfg(feature = "stream-cipher")]
             CipherCategory::Stream => {
-                let mut local_iv = vec![0u8; prev_len];
-                context.generate_nonce(method, &mut local_iv);
-                trace!("generated Stream cipher IV {:?}", ByteStr::new(&local_iv));
-                local_iv
+                heap_iv.resize(prev_len, 0);
+                context.generate_nonce(method, &mut heap_iv);
+                trace!("generated Stream cipher IV {:?}", ByteStr::new(&heap_iv));
+                &heap_iv
             }
             #[cfg(feature = "aead-cipher")]
             CipherCategory::Aead => {
-                let mut local_salt = vec![0u8; prev_len];
-                context.generate_nonce(method, &mut local_salt);
-                trace!("generated AEAD cipher salt {:?}", ByteStr::new(&local_salt));
-                local_salt
+                let nonce = if prev_len <= stack_salt.len() {
+                    &mut stack_salt[..prev_len]
+                } else {
+                    heap_iv.resize(prev_len, 0);
+                    &mut heap_iv
+                };
+                context.generate_nonce(method, nonce);
+                trace!("generated AEAD cipher salt {:?}", ByteStr::new(nonce));
+                nonce
             }
             CipherCategory::None => {
                 debug_assert_eq!(prev_len, 0);
                 let _ = context;
-                Vec::new()
+                &[]
             }
             #[cfg(feature = "aead-cipher-2022")]
             CipherCategory::Aead2022 => {
                 // AEAD-2022 has a request-salt in respond header, so the generated salt doesn't need to be remembered.
-
-                let mut local_salt = vec![0u8; prev_len];
-                context.generate_nonce(method, &mut local_salt);
-                trace!("generated AEAD cipher salt {:?}", ByteStr::new(&local_salt));
-                local_salt
+                let nonce = if prev_len <= stack_salt.len() {
+                    &mut stack_salt[..prev_len]
+                } else {
+                    heap_iv.resize(prev_len, 0);
+                    &mut heap_iv
+                };
+                context.generate_nonce(method, nonce);
+                trace!("generated AEAD cipher salt {:?}", ByteStr::new(nonce));
+                nonce
             }
         };
 
         Self {
             stream,
             dec: DecryptedReader::with_user_manager(stream_ty, method, key, user_manager),
-            enc: EncryptedWriter::with_identity(stream_ty, method, key, &iv, identity_keys),
+            enc: EncryptedWriter::with_identity(stream_ty, method, key, iv, identity_keys),
             method,
             has_handshaked: false,
         }

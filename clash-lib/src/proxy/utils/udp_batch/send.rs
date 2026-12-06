@@ -34,7 +34,12 @@ pub(crate) fn poll_send(socket: &UdpSocket, ipv6: bool, cx: &mut Context<'_>,
 
 pub(crate) fn poll_send_cached(socket: &UdpSocket, ipv6: bool, cx: &mut Context<'_>,
     packets: &[DatagramSlice<'_>]) -> Poll<BatchResult> {
-    poll_writable(socket, cx, || with_send_workspace(None, |workspace| {
+    poll_writable(socket, cx, || try_send_batch(socket, ipv6, packets))
+}
+
+pub(crate) fn try_send_batch(socket: &UdpSocket, ipv6: bool,
+    packets: &[DatagramSlice<'_>]) -> io::Result<BatchResult> {
+    socket.try_io(Interest::WRITABLE, || with_send_workspace(None, |workspace| {
         send(socket, ipv6, packets.iter().copied(), workspace)
     }))
 }
@@ -110,15 +115,20 @@ fn send<'a>(socket: &UdpSocket, ipv6: bool,
     assert!(count > 0 && count <= MAX_DIRECT_BATCH_PACKETS);
     for (i, packet) in packets.clone().enumerate() {
         let address = workspace.addresses[i].write(SockAddr::from(map_destination(packet.destination, ipv6)));
-        workspace.vectors[i * 2] = libc::iovec { iov_base: packet.header.as_ptr().cast_mut().cast(), iov_len: packet.header.len() };
-        workspace.vectors[i * 2 + 1] = libc::iovec { iov_base: packet.payload.as_ptr().cast_mut().cast(), iov_len: packet.payload.len() };
         let message = &mut workspace.messages[i];
         // SAFETY: reset the active message, including stale ancillary fields.
         *message = unsafe { zeroed() };
         message.msg_hdr.msg_name = address.as_ptr().cast_mut().cast();
         message.msg_hdr.msg_namelen = address.len();
         message.msg_hdr.msg_iov = workspace.vectors[i * 2..].as_mut_ptr();
-        message.msg_hdr.msg_iovlen = 2;
+        if packet.header.is_empty() {
+            workspace.vectors[i * 2] = libc::iovec { iov_base: packet.payload.as_ptr().cast_mut().cast(), iov_len: packet.payload.len() };
+            message.msg_hdr.msg_iovlen = 1;
+        } else {
+            workspace.vectors[i * 2] = libc::iovec { iov_base: packet.header.as_ptr().cast_mut().cast(), iov_len: packet.header.len() };
+            workspace.vectors[i * 2 + 1] = libc::iovec { iov_base: packet.payload.as_ptr().cast_mut().cast(), iov_len: packet.payload.len() };
+            message.msg_hdr.msg_iovlen = 2;
+        }
     }
     let sent = loop {
         // SAFETY: active descriptors and their borrowed payload owners stay

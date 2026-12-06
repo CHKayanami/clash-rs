@@ -1,7 +1,7 @@
 use crate::proxy::datagram::batch::DatagramBatch;
 use super::*;
 use futures::task::noop_waker_ref;
-use std::{collections::VecDeque, sync::Arc};
+use std::{collections::VecDeque, ops::Range, sync::Arc};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::BytesMut;
 use shadowsocks::{
@@ -519,4 +519,528 @@ fn ciphertext_crossing_byte_budget_is_encoded_only_once() {
     assert_eq!(sent.sent.len(), 16);
     assert_eq!(sent.sent.last().unwrap().data.as_ptr(), deferred.as_ptr());
     assert_eq!(sent.sent.last().unwrap().data, deferred);
+}
+
+#[test]
+fn scratch_send_covers_sync_success_would_block_partial_errors_and_budget() {
+    use std::cell::Cell;
+    use crate::proxy::utils::udp_batch::DatagramSlice;
+    use shadowsocks::relay::udprelay::crypto_io::decrypt_client_payload;
+
+    let server_addr: SocketAddr = "127.0.0.1:8388".parse().unwrap();
+    let cfg = ServerConfig::new(
+        server_addr,
+        STANDARD.encode([7_u8; 32]),
+        CipherKind::AEAD2022_BLAKE3_AES_256_GCM,
+    )
+    .unwrap();
+    let new_state = || {
+        let socket = ProxySocket::from_socket(
+            UdpSocketType::Client,
+            SsContext::new_shared(ServerType::Local),
+            &cfg,
+            (),
+        );
+        let mut control = UdpSocketControlData::default();
+        control.client_session_id = 42;
+        (socket, control)
+    };
+    let make_packet = |payload: &'static [u8]| UdpPacket {
+        data: Bytes::from_static(payload),
+        dst_addr: SocksAddr::Domain("example.test".into(), 53),
+        ..Default::default()
+    };
+
+    // 1. Synchronous full batch leaves `encrypted` empty (0 heap allocations) and increments packet_id.
+    let (mut socket, mut control) = new_state();
+    let mut batch = PacketBatch::default();
+    batch.push(make_packet(b"alpha")).unwrap();
+    batch.push(make_packet(b"beta")).unwrap();
+    let mut encrypted = PacketBatch::default();
+    let mut deferred = None;
+    let mut prep_err = None;
+    let mut wire_packets = Vec::new();
+    let (_, codec) = socket.split_mut();
+    let result = batch::send_fresh_in_scratch(
+        codec,
+        &mut control,
+        server_addr,
+        None,
+        MAX_BATCH_PACKETS,
+        &batch,
+        &mut encrypted,
+        &mut deferred,
+        &mut prep_err,
+        |slices: &[DatagramSlice<'_>]| {
+            for slice in slices {
+                wire_packets.push(slice.payload.to_vec());
+            }
+            Ok(BatchResult::sent(slices.len()))
+        },
+    )
+    .unwrap();
+    assert_eq!(result.sent, 2);
+    assert!(result.error.is_none());
+    assert!(encrypted.is_empty());
+    assert!(deferred.is_none());
+    assert!(prep_err.is_none());
+    assert_eq!(control.packet_id, 2);
+    let server_ctx = SsContext::new(ServerType::Server);
+    for (idx, mut wire) in wire_packets.into_iter().enumerate() {
+        let (len, addr, ctrl) =
+            decrypt_client_payload(&server_ctx, cfg.method(), cfg.key(), &mut wire, None).unwrap();
+        assert_eq!(addr, Address::DomainNameAddress("example.test".to_owned(), 53));
+        assert_eq!(ctrl.unwrap().packet_id, idx as u64);
+        assert_eq!(&wire[..len], if idx == 0 { b"alpha".as_slice() } else { b"beta" });
+    }
+
+    // 2. WouldBlock spills all packets into `encrypted` once without re-encoding or incrementing packet_id.
+    let (mut socket, mut control) = new_state();
+    let mut batch = PacketBatch::default();
+    batch.push(make_packet(b"one")).unwrap();
+    batch.push(make_packet(b"two")).unwrap();
+    let mut encrypted = PacketBatch::default();
+    let mut deferred = None;
+    let mut prep_err = None;
+    let (_, codec) = socket.split_mut();
+    let err = batch::send_fresh_in_scratch(
+        codec,
+        &mut control,
+        server_addr,
+        None,
+        MAX_BATCH_PACKETS,
+        &batch,
+        &mut encrypted,
+        &mut deferred,
+        &mut prep_err,
+        |_| Err(io::Error::from(io::ErrorKind::WouldBlock)),
+    )
+    .err()
+    .unwrap();
+    assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(encrypted.len(), 2);
+    assert_eq!(control.packet_id, 2);
+
+    // 3. Partial send + send error preserves unsent suffix and deferred preparation error.
+    let (mut socket, mut control) = new_state();
+    let mut batch = PacketBatch::default();
+    batch.push(make_packet(b"p0")).unwrap();
+    batch.push(make_packet(b"p1")).unwrap();
+    batch.push(make_packet(b"p2")).unwrap();
+    batch
+        .push(UdpPacket {
+            data: Bytes::from_static(b"bad-domain"),
+            dst_addr: SocksAddr::Domain("a".repeat(256).into(), 53),
+            ..Default::default()
+        })
+        .unwrap();
+    let mut encrypted = PacketBatch::default();
+    let mut deferred = None;
+    let mut prep_err = None;
+    let (_, codec) = socket.split_mut();
+    let result = batch::send_fresh_in_scratch(
+        codec,
+        &mut control,
+        server_addr,
+        None,
+        MAX_BATCH_PACKETS,
+        &batch,
+        &mut encrypted,
+        &mut deferred,
+        &mut prep_err,
+        |slices| {
+            assert_eq!(slices.len(), 3);
+            Ok(BatchResult {
+                sent: 1,
+                error: Some(io::Error::other("pkt1 failed")),
+                fatal: false,
+            })
+        },
+    )
+    .unwrap();
+    assert_eq!(result.sent, 1);
+    assert!(result.error.is_some());
+    assert_eq!(encrypted.len(), 1);
+    assert!(prep_err.is_some());
+
+    // 4. First-packet MTU failure drops from scratch; trailing MTU violation spills into `encrypted`.
+    let (mut socket, mut control) = new_state();
+    let mut batch = PacketBatch::default();
+    batch.push(make_packet(b"large-payload")).unwrap();
+    let mut encrypted = PacketBatch::default();
+    let mut deferred = None;
+    let mut prep_err = None;
+    let called = Cell::new(false);
+    let (_, codec) = socket.split_mut();
+    let result = batch::send_fresh_in_scratch(
+        codec,
+        &mut control,
+        server_addr,
+        Some(16),
+        MAX_BATCH_PACKETS,
+        &batch,
+        &mut encrypted,
+        &mut deferred,
+        &mut prep_err,
+        |_| {
+            called.set(true);
+            Ok(BatchResult::sent(1))
+        },
+    )
+    .unwrap();
+    assert!(!called.get());
+    assert_eq!(result.sent, 0);
+    assert!(result.error.is_some());
+    assert!(encrypted.is_empty());
+
+    let (mut socket, mut control) = new_state();
+    let mut batch = PacketBatch::default();
+    batch.push(make_packet(b"ok")).unwrap();
+    batch.push(UdpPacket {
+        data: Bytes::from(vec![1u8; 256]),
+        dst_addr: server_addr.into(),
+        ..Default::default()
+    })
+    .unwrap();
+    let mut encrypted = PacketBatch::default();
+    let mut deferred = None;
+    let mut prep_err = None;
+    let (_, codec) = socket.split_mut();
+    let result = batch::send_fresh_in_scratch(
+        codec,
+        &mut control,
+        server_addr,
+        Some(150),
+        MAX_BATCH_PACKETS,
+        &batch,
+        &mut encrypted,
+        &mut deferred,
+        &mut prep_err,
+        |slices| {
+            assert_eq!(slices.len(), 1);
+            Ok(BatchResult::sent(1))
+        },
+    )
+    .unwrap();
+    assert_eq!(result.sent, 1);
+    assert!(result.error.is_none());
+    assert_eq!(encrypted.len(), 1);
+    assert_eq!(control.packet_id, 2);
+
+    // 5. Crossing MAX_BATCH_BYTES spills the crossing packet into `deferred_encrypted`.
+    let (mut socket, mut control) = new_state();
+    let mut batch = PacketBatch::default();
+    for _ in 0..16 {
+        batch
+            .push(UdpPacket {
+                data: Bytes::from(vec![0u8; 4096]),
+                dst_addr: server_addr.into(),
+                ..Default::default()
+            })
+            .unwrap();
+    }
+    let mut encrypted = PacketBatch::default();
+    let mut deferred = None;
+    let mut prep_err = None;
+    let (_, codec) = socket.split_mut();
+    let result = batch::send_fresh_in_scratch(
+        codec,
+        &mut control,
+        server_addr,
+        None,
+        MAX_BATCH_PACKETS,
+        &batch,
+        &mut encrypted,
+        &mut deferred,
+        &mut prep_err,
+        |slices| Ok(BatchResult::sent(slices.len())),
+    )
+    .unwrap();
+    assert_eq!(result.sent, 15);
+    assert!(result.error.is_none());
+    assert!(encrypted.is_empty());
+    assert!(deferred.is_some());
+    assert_eq!(control.packet_id, 16);
+}
+
+#[tokio::test]
+async fn direct_udp_batch_domain_destination_roundtrip_aead_and_2022() {
+    use futures::future::poll_fn;
+    use tokio::{
+        net::UdpSocket,
+        time::{Duration, timeout},
+    };
+
+    for (method, password) in [
+        (CipherKind::AES_256_GCM, "test-password".to_owned()),
+        (
+            CipherKind::AEAD2022_BLAKE3_AES_256_GCM,
+            STANDARD.encode([7_u8; 32]),
+        ),
+    ] {
+        timeout(Duration::from_secs(3), async {
+            let server_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let server_addr = server_sock.local_addr().unwrap();
+            let client_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let cfg = ServerConfig::new(server_addr, password, method).unwrap();
+
+            let mut outbound = OutboundDatagramShadowsocks::new(
+                ProxySocket::from_socket(
+                    UdpSocketType::Client,
+                    SsContext::new_shared(ServerType::Local),
+                    &cfg,
+                    ShadowsocksUdpSocket::new(client_sock, None),
+                ),
+                server_addr,
+            );
+            let server = ProxySocket::from_socket(
+                UdpSocketType::Server,
+                SsContext::new_shared(ServerType::Server),
+                &cfg,
+                ShadowsocksUdpSocket::new(server_sock, None),
+            );
+
+            let mut batch = PacketBatch::default();
+            for payload in [b"dns-one".as_slice(), b"dns-two"] {
+                batch
+                    .push(UdpPacket {
+                        data: Bytes::copy_from_slice(payload),
+                        dst_addr: SocksAddr::Domain("resolver.test".into(), 53),
+                        ..Default::default()
+                    })
+                    .unwrap();
+            }
+            while !batch.is_empty() {
+                let result = poll_fn(|cx| outbound.poll_send_batch(cx, &mut batch)).await;
+                assert!(result.error.is_none());
+                for _ in 0..result.sent {
+                    batch.complete();
+                }
+            }
+
+            let mut buf = [0u8; 2048];
+            for expected in [b"dns-one".as_slice(), b"dns-two"] {
+                let (len, peer) = server.get_ref().recv_from(&mut buf).await.unwrap();
+                let (plain_len, addr, ctrl) = server.decode_packet(&mut buf[..len]).unwrap();
+                assert_eq!(&buf[..plain_len], expected);
+                assert_eq!(addr, Address::DomainNameAddress("resolver.test".to_owned(), 53));
+                let mut ctrl = ctrl.unwrap_or_default();
+                ctrl.server_session_id = 99;
+                let reply = server.encode_packet(&addr, &ctrl, expected).unwrap();
+                server.get_ref().send_to(&reply, peer).await.unwrap();
+            }
+
+            let mut received = Vec::new();
+            while received.len() < 2 {
+                assert!(
+                    poll_fn(|cx| outbound.poll_recv_batch(cx, &mut received))
+                        .await
+                        .is_some()
+                );
+            }
+            assert_eq!(received[0].data.as_ref(), b"dns-one");
+            assert_eq!(received[1].data.as_ref(), b"dns-two");
+            assert_eq!(
+                received[0].src_addr,
+                SocksAddr::Domain("resolver.test".into(), 53)
+            );
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[test]
+fn scratch_would_block_spills_without_reencoding_outer_batch() {
+    use shadowsocks::relay::udprelay::proxy_socket::UdpPacketCodec;
+
+    #[derive(Default)]
+    struct MockState {
+        would_block_fresh: bool,
+        send_pending: bool,
+        sent: Vec<Bytes>,
+    }
+
+    struct ScratchMockTransport(Mutex<MockState>);
+
+    impl DatagramSend for ScratchMockTransport {
+        fn poll_send_to(&self, _: &mut Context<'_>, _: &[u8], _: SocketAddr) -> Poll<io::Result<usize>> {
+            unreachable!("batch path only")
+        }
+    }
+
+    impl DatagramReceive for ScratchMockTransport {
+        fn poll_recv(&self, _: &mut Context<'_>, _: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+        fn poll_recv_from(&self, _: &mut Context<'_>, _: &mut ReadBuf<'_>) -> Poll<io::Result<SocketAddr>> {
+            Poll::Pending
+        }
+    }
+
+    impl batch::EncryptedTransport for ScratchMockTransport {
+        fn send_batch(&mut self, _: &mut Context<'_>, packet_batch: &mut PacketBatch) -> Poll<BatchResult> {
+            let mut state = self.0.lock();
+            if state.send_pending {
+                return Poll::Pending;
+            }
+            let count = packet_batch.len();
+            for packet in packet_batch.packets() {
+                state.sent.push(packet.data.clone());
+            }
+            Poll::Ready(BatchResult::sent(count))
+        }
+
+        fn send_fresh_batch(
+            &mut self,
+            _: &mut Context<'_>,
+            codec: &mut UdpPacketCodec,
+            ss_control: &mut UdpSocketControlData,
+            remote_addr: SocketAddr,
+            packet_batch: &PacketBatch,
+            encrypted: &mut PacketBatch,
+            deferred_encrypted: &mut Option<UdpPacket>,
+            preparation_error: &mut Option<io::Error>,
+        ) -> batch::FreshSend {
+            let mut state = self.0.lock();
+            match batch::send_fresh_in_scratch(
+                codec,
+                ss_control,
+                remote_addr,
+                None,
+                MAX_BATCH_PACKETS,
+                packet_batch,
+                encrypted,
+                deferred_encrypted,
+                preparation_error,
+                |slices| {
+                    if state.would_block_fresh {
+                        return Err(io::Error::from(io::ErrorKind::WouldBlock));
+                    }
+                    for slice in slices {
+                        state.sent.push(Bytes::copy_from_slice(slice.payload));
+                    }
+                    Ok(BatchResult::sent(slices.len()))
+                },
+            ) {
+                Ok(result) => batch::FreshSend::Done(Poll::Ready(result)),
+                Err(_) => batch::FreshSend::Spilled,
+            }
+        }
+
+        fn recv_batch(
+            &mut self,
+            _: &mut Context<'_>,
+            _: &mut Vec<UdpPacket>,
+            _: &mut Vec<UdpPacket>,
+            _: &mut impl FnMut(&mut [u8]) -> Option<(Range<usize>, SocksAddr)>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    let server_addr: SocketAddr = "127.0.0.1:8388".parse().unwrap();
+    let cfg = ServerConfig::new(
+        server_addr,
+        STANDARD.encode([7_u8; 32]),
+        CipherKind::AEAD2022_BLAKE3_AES_256_GCM,
+    )
+    .unwrap();
+    let mut cx = Context::from_waker(noop_waker_ref());
+
+    // Case A: 2-packet batch hits WouldBlock in scratch -> spilled once and sent once.
+    let transport = ScratchMockTransport(Mutex::new(MockState {
+        would_block_fresh: true,
+        send_pending: true,
+        sent: Vec::new(),
+    }));
+    let mut outbound = OutboundDatagramShadowsocks::new(
+        ProxySocket::from_socket(
+            UdpSocketType::Client,
+            SsContext::new_shared(ServerType::Local),
+            &cfg,
+            transport,
+        ),
+        server_addr,
+    );
+    let mut pkt_batch = PacketBatch::default();
+    for payload in [b"first".as_slice(), b"second"] {
+        pkt_batch
+            .push(UdpPacket {
+                data: Bytes::copy_from_slice(payload),
+                dst_addr: server_addr.into(),
+                ..Default::default()
+            })
+            .unwrap();
+    }
+    assert!(outbound.poll_send_batch(&mut cx, &mut pkt_batch).is_pending());
+    assert_eq!(outbound.encrypted.len(), 2);
+    assert_eq!(outbound.ss_control.packet_id, 2);
+    let spilled_first = outbound.encrypted.packets().next().unwrap().data.clone();
+
+    {
+        let mut state = outbound.inner.get_ref().0.lock();
+        state.would_block_fresh = false;
+        state.send_pending = false;
+    }
+    let Poll::Ready(result) = outbound.poll_send_batch(&mut cx, &mut pkt_batch) else {
+        panic!("expected spilled batch to flush");
+    };
+    assert_eq!(result.sent, 2);
+    assert!(result.error.is_none());
+    for _ in 0..result.sent {
+        pkt_batch.complete();
+    }
+    assert!(pkt_batch.is_empty());
+    assert_eq!(outbound.ss_control.packet_id, 2);
+    let state = outbound.inner.get_ref().0.lock();
+    assert_eq!(state.sent.len(), 2);
+    assert_eq!(state.sent[0], spilled_first);
+
+    // Case B: 16x4096B crosses MAX_BATCH_BYTES while WouldBlock -> does not re-encode or panic.
+    let transport = ScratchMockTransport(Mutex::new(MockState {
+        would_block_fresh: true,
+        send_pending: true,
+        sent: Vec::new(),
+    }));
+    let mut outbound = OutboundDatagramShadowsocks::new(
+        ProxySocket::from_socket(
+            UdpSocketType::Client,
+            SsContext::new_shared(ServerType::Local),
+            &cfg,
+            transport,
+        ),
+        server_addr,
+    );
+    let mut pkt_batch = PacketBatch::default();
+    for _ in 0..16 {
+        pkt_batch
+            .push(UdpPacket {
+                data: Bytes::from(vec![0u8; 4096]),
+                dst_addr: server_addr.into(),
+                ..Default::default()
+            })
+            .unwrap();
+    }
+    assert!(outbound.poll_send_batch(&mut cx, &mut pkt_batch).is_pending());
+    assert_eq!(outbound.encrypted.len(), 15);
+    assert!(outbound.deferred_encrypted.is_some());
+    assert_eq!(outbound.ss_control.packet_id, 16);
+
+    {
+        let mut state = outbound.inner.get_ref().0.lock();
+        state.would_block_fresh = false;
+        state.send_pending = false;
+    }
+    while !pkt_batch.is_empty() {
+        let Poll::Ready(result) = outbound.poll_send_batch(&mut cx, &mut pkt_batch) else {
+            panic!("expected spilled and deferred packets to send");
+        };
+        assert!(result.error.is_none());
+        for _ in 0..result.sent {
+            pkt_batch.complete();
+        }
+    }
+    assert_eq!(outbound.ss_control.packet_id, 16);
+    assert_eq!(outbound.inner.get_ref().0.lock().sent.len(), 16);
 }

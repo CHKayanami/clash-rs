@@ -12,10 +12,15 @@ pub(crate) fn poll_send_to_vectored(
     loop {
         ready!(socket.poll_send_ready(cx))?;
         let result = socket.try_io(Interest::WRITABLE, || {
-            SockRef::from(socket).send_to_vectored(
-                &[IoSlice::new(header), IoSlice::new(payload)],
-                &SockAddr::from(destination),
-            )
+            let destination = SockAddr::from(destination);
+            if header.is_empty() {
+                SockRef::from(socket).send_to_vectored(&[IoSlice::new(payload)], &destination)
+            } else {
+                SockRef::from(socket).send_to_vectored(
+                    &[IoSlice::new(header), IoSlice::new(payload)],
+                    &destination,
+                )
+            }
         });
         match result {
             Err(err) if matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => continue,

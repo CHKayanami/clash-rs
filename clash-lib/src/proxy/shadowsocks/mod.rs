@@ -1,5 +1,8 @@
 use crate::session::SocksAddr;
-use shadowsocks::{crypto::CipherKind, relay::Address};
+use shadowsocks::{
+    crypto::CipherKind,
+    relay::{Address, AddressRef},
+};
 use std::io;
 
 pub mod inbound;
@@ -10,6 +13,16 @@ impl From<&SocksAddr> for Address {
         match addr {
             SocksAddr::Ip(addr) => Self::SocketAddress(*addr),
             SocksAddr::Domain(host, port) => Self::DomainNameAddress(host.to_string(), *port),
+        }
+    }
+}
+
+impl<'a> From<&'a SocksAddr> for AddressRef<'a> {
+    #[inline]
+    fn from(addr: &'a SocksAddr) -> Self {
+        match addr {
+            SocksAddr::Ip(addr) => Self::SocketAddress(*addr),
+            SocksAddr::Domain(host, port) => Self::DomainNameAddress(host.as_ref(), *port),
         }
     }
 }

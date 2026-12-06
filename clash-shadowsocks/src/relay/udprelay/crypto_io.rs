@@ -27,7 +27,10 @@ use crate::{
     config::ServerUserManager,
     context::Context,
     crypto::{CipherCategory, CipherKind},
-    relay::socks5::{Address, Error as Socks5Error},
+    relay::{
+        AddressRef,
+        socks5::{Address, Error as Socks5Error},
+    },
 };
 
 #[cfg(feature = "aead-cipher")]
@@ -116,7 +119,7 @@ pub fn encrypt_client_payload_cached(
     cipher_cache: Option<&UdpCipherCache>,
 ) {
     encrypt_client_payload_impl(
-        context, method, key, addr, control, identity_keys, payload, dst,
+        context, method, key, addr.as_ref(), control, identity_keys, payload, dst,
         #[cfg(feature = "aead-cipher-2022")]
         cipher_cache.map(|cache| cache.client(true)),
     );
@@ -127,7 +130,7 @@ pub(super) fn encrypt_client_payload_impl(
     context: &Context,
     method: CipherKind,
     key: &[u8],
-    addr: &Address,
+    addr: AddressRef<'_>,
     control: &UdpSocketControlData,
     identity_keys: &[Bytes],
     payload: &[u8],
@@ -170,6 +173,18 @@ pub fn encrypt_server_payload(
     method: CipherKind,
     key: &[u8],
     addr: &Address,
+    control: &UdpSocketControlData,
+    payload: &[u8],
+    dst: &mut BytesMut,
+) {
+    encrypt_server_payload_ref(context, method, key, addr.as_ref(), control, payload, dst);
+}
+
+pub(super) fn encrypt_server_payload_ref(
+    context: &Context,
+    method: CipherKind,
+    key: &[u8],
+    addr: AddressRef<'_>,
     control: &UdpSocketControlData,
     payload: &[u8],
     dst: &mut BytesMut,

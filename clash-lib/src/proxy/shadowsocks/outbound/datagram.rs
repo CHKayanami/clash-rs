@@ -1,5 +1,5 @@
 use crate::proxy::datagram::batch::{DatagramBatch, PacketBatch, BatchResult, MAX_BATCH_PACKETS};
-use shadowsocks::{net::UdpSocket as ShadowsocksUdpSocket, relay::Address};
+use shadowsocks::{net::UdpSocket as ShadowsocksUdpSocket, relay::{Address, AddressRef}};
 mod batch;
 use std::{
     io,
@@ -19,7 +19,7 @@ use shadowsocks::{
     },
 };
 use tokio::io::ReadBuf;
-use tracing::{debug, error, instrument};
+use tracing::{debug, error};
 
 use crate::{
     common::errors::new_io_error,
@@ -117,8 +117,8 @@ where
 
     fn start_send(self: Pin<&mut Self>, item: UdpPacket) -> Result<(), Self::Error> {
         let this = self.get_mut();
-        let addr = Address::from(&item.dst_addr);
-        this.pending_send = Some(this.inner.encode_next_packet(&addr, &mut this.ss_control, &item.data)?);
+        let addr = AddressRef::from(&item.dst_addr);
+        this.pending_send = Some(this.inner.encode_next_packet_ref(addr, &mut this.ss_control, &item.data)?);
         Ok(())
     }
 
@@ -148,7 +148,6 @@ where
 {
     type Item = UdpPacket;
 
-    #[instrument(skip(self, cx))]
     fn poll_next(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,

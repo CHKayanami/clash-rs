@@ -18,7 +18,10 @@ use log::trace;
 use crate::{
     context::Context,
     crypto::{CipherKind, v1::Cipher},
-    relay::socks5::{Address, Error as Socks5Error},
+    relay::{
+        AddressRef,
+        socks5::{Address, Error as Socks5Error},
+    },
 };
 
 /// Stream protocol error
@@ -34,11 +37,11 @@ pub enum ProtocolError {
 pub type ProtocolResult<T> = Result<T, ProtocolError>;
 
 /// Encrypt UDP stream protocol packet
-pub fn encrypt_payload_stream(
+pub(crate) fn encrypt_payload_stream(
     context: &Context,
     method: CipherKind,
     key: &[u8],
-    addr: &Address,
+    addr: AddressRef<'_>,
     payload: &[u8],
     dst: &mut BytesMut,
 ) {
@@ -48,9 +51,10 @@ pub fn encrypt_payload_stream(
     // Packet = IV + ADDRESS + PAYLOAD
     dst.reserve(iv_len + addr_len + payload.len());
 
+    let start = dst.len();
     // Generate IV
-    dst.resize(iv_len, 0);
-    let iv = &mut dst[..iv_len];
+    dst.resize(start + iv_len, 0);
+    let iv = &mut dst[start..start + iv_len];
 
     if iv_len > 0 {
         context.generate_nonce(method, iv);
@@ -61,7 +65,7 @@ pub fn encrypt_payload_stream(
 
     addr.write_to_buf(dst);
     dst.put_slice(payload);
-    let m = &mut dst[iv_len..];
+    let m = &mut dst[start + iv_len..];
     cipher.encrypt_packet(m);
 }
 
