@@ -1,5 +1,5 @@
 use std::{
-    io,
+    io::{self, IoSlice},
     pin::Pin,
     task::{Context, Poll},
 };
@@ -280,17 +280,12 @@ impl VisionFilter {
 enum ReadState {
     /// Still receiving Vision-framed data.
     Framed,
-    /// Server sent `CMD_PADDING_END` (0x01): Vision framing done, stay in TLS.
-    End,
-    /// Server sent `CMD_PADDING_DIRECT` (0x02): Vision framing done, bypass
-    /// Reality TLS (XTLS-splice).
-    Direct,
-}
-
-impl ReadState {
-    fn is_done(self) -> bool {
-        matches!(self, ReadState::End | ReadState::Direct)
-    }
+    /// Final Vision frame (End or Direct) parsed; draining remaining
+    /// frame content/padding and any buffered trailing bytes in `raw`.
+    Draining,
+    /// Framing finished and both `read_frame` and `raw` are empty;
+    /// forward reads directly to `inner`.
+    Passthrough,
 }
 
 #[derive(Clone, Copy)]
@@ -474,9 +469,9 @@ impl<S> VisionStream<S> {
         self.filter.filter_server_record(&self.raw[..content_len]);
         self.read_frame = Some(ReadFrame { content_len, padding_len });
         match command {
-            CMD_PADDING_END => self.read_state = ReadState::End,
+            CMD_PADDING_END => self.read_state = ReadState::Draining,
             CMD_PADDING_DIRECT => {
-                self.read_state = ReadState::Direct;
+                self.read_state = ReadState::Draining;
                 if let Some(flags) = &self.splice {
                     flags.enable_read_direct();
                 }
@@ -488,6 +483,12 @@ impl<S> VisionStream<S> {
 }
 
 impl<S: AsyncWrite + Unpin> VisionStream<S> {
+    fn can_write_vectored(&self) -> bool {
+        self.write_unframed
+            && self.pending_command.is_none()
+            && self.inner.is_write_vectored()
+    }
+
     fn poll_drain_frame(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         while !self.write_buf.is_empty() {
             let written = ready!(Pin::new(&mut self.inner).poll_write(cx, &self.write_buf))?;
@@ -529,41 +530,67 @@ impl<S: AsyncRead + Unpin> AsyncRead for VisionStream<S> {
             return Poll::Ready(Ok(()));
         }
         loop {
-            if let Some(frame) = &mut this.read_frame {
-                let count = frame.content_len.min(buf.remaining());
-                buf.put_slice(&this.raw[..count]);
-                this.raw.advance(count);
-                frame.content_len -= count;
-                if frame.content_len == 0 {
-                    this.raw.advance(frame.padding_len);
-                    this.read_frame = None;
-                    if this.read_state.is_done() && this.raw.is_empty() {
-                        this.raw = BytesMut::new();
-                    }
-                }
-                if count != 0 {
-                    return Poll::Ready(Ok(()));
-                }
-            }
-
-            if this.read_state.is_done() {
-                if this.raw.is_empty() {
+            match this.read_state {
+                ReadState::Passthrough => {
                     return Pin::new(&mut this.inner).poll_read(cx, buf);
                 }
-                // Bytes read past the last frame still precede the inner stream.
-                let count = this.raw.len().min(buf.remaining());
-                buf.put_slice(&this.raw[..count]);
-                this.raw.advance(count);
-                if this.raw.is_empty() {
-                    this.raw = BytesMut::new();
-                }
-                return Poll::Ready(Ok(()));
-            }
+                ReadState::Draining => {
+                    if let Some(frame) = &mut this.read_frame {
+                        let count = frame.content_len.min(buf.remaining());
+                        buf.put_slice(&this.raw[..count]);
+                        this.raw.advance(count);
+                        frame.content_len -= count;
+                        if frame.content_len == 0 {
+                            this.raw.advance(frame.padding_len);
+                            this.read_frame = None;
+                            if this.raw.is_empty() {
+                                this.raw = BytesMut::new();
+                                this.read_state = ReadState::Passthrough;
+                            }
+                        }
+                        if count != 0 {
+                            return Poll::Ready(Ok(()));
+                        }
+                    }
 
-            if !this.prepare_read_frame() {
-                this.raw.reserve(8192);
-                if ready!(poll_read_buf(Pin::new(&mut this.inner), cx, &mut this.raw))? == 0 {
+                    if this.raw.is_empty() {
+                        this.raw = BytesMut::new();
+                        this.read_state = ReadState::Passthrough;
+                        return Pin::new(&mut this.inner).poll_read(cx, buf);
+                    }
+                    // Bytes read past the last frame still precede the inner stream.
+                    let count = this.raw.len().min(buf.remaining());
+                    buf.put_slice(&this.raw[..count]);
+                    this.raw.advance(count);
+                    if this.raw.is_empty() {
+                        this.raw = BytesMut::new();
+                        this.read_state = ReadState::Passthrough;
+                    }
                     return Poll::Ready(Ok(()));
+                }
+                ReadState::Framed => {
+                    if let Some(frame) = &mut this.read_frame {
+                        let count = frame.content_len.min(buf.remaining());
+                        buf.put_slice(&this.raw[..count]);
+                        this.raw.advance(count);
+                        frame.content_len -= count;
+                        if frame.content_len == 0 {
+                            this.raw.advance(frame.padding_len);
+                            this.read_frame = None;
+                        }
+                        if count != 0 {
+                            return Poll::Ready(Ok(()));
+                        }
+                    }
+
+                    if !this.prepare_read_frame() {
+                        this.raw.reserve(8192);
+                        if ready!(poll_read_buf(Pin::new(&mut this.inner), cx, &mut this.raw))?
+                            == 0
+                        {
+                            return Poll::Ready(Ok(()));
+                        }
+                    }
                 }
             }
         }
@@ -597,6 +624,26 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for VisionStream<S> {
             return Poll::Ready(Err(error));
         }
         Poll::Ready(Ok(consumed))
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        if this.can_write_vectored() {
+            return Pin::new(&mut this.inner).poll_write_vectored(cx, bufs);
+        }
+        let first = bufs
+            .iter()
+            .find(|slice| !slice.is_empty())
+            .map_or(&[][..], |slice| &**slice);
+        Pin::new(this).poll_write(cx, first)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.can_write_vectored()
     }
 
     fn poll_flush(
@@ -1295,5 +1342,150 @@ mod tests {
         assert_eq!(cmd, CMD_PADDING_CONTINUE);
         assert_eq!(content, payload);
         assert_eq!(next, total_written.len());
+    }
+
+    #[tokio::test]
+    async fn read_passthrough_entered_only_after_draining_frame_and_raw() {
+        // Case A: empty-content End frame with padding + trailing raw bytes in `raw`.
+        let (mut vs, mut server) = make_vision_pair();
+        let mut wire = server_first_frame(&TEST_UUID, CMD_PADDING_END, b"", 5);
+        wire.extend_from_slice(b"tail");
+        server.write_all(&wire).await.unwrap();
+
+        let mut small = [0u8; 2];
+        assert_eq!(vs.read(&mut small).await.unwrap(), 2);
+        assert_eq!(&small, b"ta");
+        assert!(matches!(vs.read_state, ReadState::Draining));
+
+        assert_eq!(vs.read(&mut small).await.unwrap(), 2);
+        assert_eq!(&small, b"il");
+        assert!(matches!(vs.read_state, ReadState::Passthrough));
+        assert_eq!(vs.raw.capacity(), 0);
+
+        server.write_all(b"next").await.unwrap();
+        let mut rest = [0u8; 4];
+        vs.read_exact(&mut rest).await.unwrap();
+        assert_eq!(&rest, b"next");
+
+        // Case B: Direct frame with content drained across multiple reads, no trailing raw.
+        let (mut vs, mut server) = make_vision_pair();
+        server
+            .write_all(&server_first_frame(&TEST_UUID, CMD_PADDING_DIRECT, b"hello", 4))
+            .await
+            .unwrap();
+        let mut part = [0u8; 3];
+        assert_eq!(vs.read(&mut part).await.unwrap(), 3);
+        assert_eq!(&part, b"hel");
+        assert!(matches!(vs.read_state, ReadState::Draining));
+
+        assert_eq!(vs.read(&mut part).await.unwrap(), 2);
+        assert_eq!(&part[..2], b"lo");
+        assert!(matches!(vs.read_state, ReadState::Passthrough));
+        assert_eq!(vs.raw.capacity(), 0);
+    }
+
+    #[test]
+    fn vectored_write_forwarded_only_when_unframed_and_drained() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct VectoredSpyWriter {
+            written: Arc<Mutex<Vec<u8>>>,
+            single_calls: Arc<AtomicUsize>,
+            vectored_calls: Arc<AtomicUsize>,
+            pending_once: bool,
+        }
+
+        impl AsyncRead for VectoredSpyWriter {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        impl AsyncWrite for VectoredSpyWriter {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                self.single_calls.fetch_add(1, Ordering::SeqCst);
+                if self.pending_once {
+                    self.pending_once = false;
+                    return Poll::Pending;
+                }
+                self.written.lock().unwrap().extend_from_slice(buf);
+                Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_write_vectored(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                bufs: &[IoSlice<'_>],
+            ) -> Poll<io::Result<usize>> {
+                self.vectored_calls.fetch_add(1, Ordering::SeqCst);
+                let mut total = 0;
+                let mut guard = self.written.lock().unwrap();
+                for slice in bufs {
+                    guard.extend_from_slice(slice);
+                    total += slice.len();
+                }
+                Poll::Ready(Ok(total))
+            }
+
+            fn is_write_vectored(&self) -> bool {
+                true
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let single_calls = Arc::new(AtomicUsize::new(0));
+        let vectored_calls = Arc::new(AtomicUsize::new(0));
+        let spy = VectoredSpyWriter {
+            written: written.clone(),
+            single_calls: single_calls.clone(),
+            vectored_calls: vectored_calls.clone(),
+            pending_once: true,
+        };
+        let mut vs = VisionStream::new(spy, Uuid::parse_str(TEST_UUID_STR).unwrap(), None);
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        // Framed stage: must not advertise vectored and must encode End frame even via poll_write_vectored.
+        assert!(!vs.is_write_vectored());
+        let app_data = [TLS_APPLICATION_DATA, 0x03, 0x03, 0x00, 0x01, 0xaa];
+        let slices = [IoSlice::new(&[]), IoSlice::new(&app_data)];
+        assert!(matches!(
+            Pin::new(&mut vs).poll_write_vectored(&mut cx, &slices),
+            Poll::Ready(Ok(6))
+        ));
+        assert_eq!(single_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(vectored_calls.load(Ordering::SeqCst), 0);
+        assert!(!vs.write_unframed);
+        assert!(!vs.is_write_vectored());
+
+        // Flush drains the End frame and transitions to write_unframed.
+        assert!(matches!(Pin::new(&mut vs).poll_flush(&mut cx), Poll::Ready(Ok(()))));
+        assert!(vs.write_unframed);
+        assert!(vs.is_write_vectored());
+
+        // Now vectored writes are forwarded directly.
+        let raw_slices = [IoSlice::new(b"ab"), IoSlice::new(b"cd")];
+        assert!(matches!(
+            Pin::new(&mut vs).poll_write_vectored(&mut cx, &raw_slices),
+            Poll::Ready(Ok(4))
+        ));
+        assert_eq!(vectored_calls.load(Ordering::SeqCst), 1);
+        assert!(written.lock().unwrap().ends_with(b"abcd"));
     }
 }

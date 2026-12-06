@@ -1,5 +1,5 @@
 use std::{
-    io,
+    io::{self, IoSlice},
     mem::replace,
     pin::Pin,
     sync::{
@@ -117,6 +117,13 @@ impl SplicableTlsStream {
         }
     }
 
+    fn raw_ref(&self) -> &AnyStream {
+        match &self.inner {
+            TransportState::Tls(tls) => tls.get_ref(),
+            TransportState::Raw(raw) => raw,
+        }
+    }
+
     fn raw_mut(&mut self) -> &mut AnyStream {
         match &mut self.inner {
             TransportState::Tls(tls) => tls.get_mut(),
@@ -196,6 +203,29 @@ impl AsyncWrite for SplicableTlsStream {
         } else {
             Pin::new(this.tls_mut()).poll_write(cx, buf)
         }
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        futures::ready!(this.poll_activate_write_splice(cx))?;
+
+        if this.write_spliced {
+            Pin::new(this.raw_mut()).poll_write_vectored(cx, bufs)
+        } else {
+            let first = bufs
+                .iter()
+                .find(|slice| !slice.is_empty())
+                .map_or(&[][..], |slice| &**slice);
+            Pin::new(this.tls_mut()).poll_write(cx, first)
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.write_spliced && self.raw_ref().is_write_vectored()
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -325,5 +355,131 @@ mod tests {
             server.get_mut().read_to_end(&mut rest).await.unwrap();
             assert!(rest.is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn vectored_write_forwarded_only_after_write_splice_activated() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+        use futures::task::noop_waker;
+
+        struct VectoredDuplex {
+            inner: DuplexStream,
+            vectored_calls: Arc<AtomicUsize>,
+        }
+
+        impl ProxyStream for VectoredDuplex {}
+
+        impl AsyncRead for VectoredDuplex {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_read(cx, buf)
+            }
+        }
+
+        impl AsyncWrite for VectoredDuplex {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Pin::new(&mut self.inner).poll_write(cx, buf)
+            }
+
+            fn poll_write_vectored(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                bufs: &[IoSlice<'_>],
+            ) -> Poll<io::Result<usize>> {
+                self.vectored_calls.fetch_add(1, AtomicOrdering::SeqCst);
+                let mut total = 0;
+                for slice in bufs {
+                    if slice.is_empty() {
+                        continue;
+                    }
+                    match Pin::new(&mut self.inner).poll_write(cx, slice) {
+                        Poll::Ready(Ok(n)) => {
+                            total += n;
+                            if n < slice.len() {
+                                break;
+                            }
+                        }
+                        Poll::Ready(Err(err)) => {
+                            return if total > 0 { Poll::Ready(Ok(total)) } else { Poll::Ready(Err(err)) };
+                        }
+                        Poll::Pending => {
+                            return if total > 0 { Poll::Ready(Ok(total)) } else { Poll::Pending };
+                        }
+                    }
+                }
+                Poll::Ready(Ok(total))
+            }
+
+            fn is_write_vectored(&self) -> bool {
+                true
+            }
+
+            fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_flush(cx)
+            }
+
+            fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_shutdown(cx)
+            }
+        }
+
+        let key = KeyPair::generate().unwrap();
+        let cert = CertificateParams::new(vec!["localhost".into()]).unwrap()
+            .self_signed(&key).unwrap();
+        let mut acceptor = SslAcceptor::mozilla_intermediate(SslMethod::tls()).unwrap();
+        acceptor.set_certificate(&X509::from_der(cert.der()).unwrap()).unwrap();
+        acceptor.set_private_key(&PKey::private_key_from_pem(key.serialize_pem().as_bytes()).unwrap()).unwrap();
+        let acceptor = acceptor.build();
+        let connector = BoringTlsConnector::new(false, true, None, None, None, None).unwrap();
+
+        let (client_io, server_io) = duplex(65536);
+        let vectored_calls = Arc::new(AtomicUsize::new(0));
+        let spy = VectoredDuplex {
+            inner: client_io,
+            vectored_calls: vectored_calls.clone(),
+        };
+        let (client, server) = tokio::join!(
+            connector.connect("localhost", AnyStream::dynamic(spy)),
+            accept(&acceptor, server_io),
+        );
+        let flags = VisionOptions::default();
+        let mut client = SplicableTlsStream::new(client.unwrap(), flags.clone());
+        let mut server = server.unwrap();
+
+        assert!(!client.is_write_vectored());
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert!(matches!(
+            Pin::new(&mut client).poll_write_vectored(&mut cx, &[IoSlice::new(b"tls-")]),
+            Poll::Ready(Ok(4))
+        ));
+        assert_eq!(vectored_calls.load(AtomicOrdering::SeqCst), 0);
+
+        let mut got = [0u8; 4];
+        server.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"tls-");
+
+        // Flag enabled, but write splice not yet flushed/activated.
+        flags.enable_write_direct();
+        assert!(!client.is_write_vectored());
+
+        // poll_write_vectored activates write splice and forwards directly.
+        let raw_slices = [IoSlice::new(b"ab"), IoSlice::new(b"cd")];
+        assert!(matches!(
+            Pin::new(&mut client).poll_write_vectored(&mut cx, &raw_slices),
+            Poll::Ready(Ok(4))
+        ));
+        assert!(client.is_write_vectored());
+        assert_eq!(vectored_calls.load(AtomicOrdering::SeqCst), 1);
+
+        server.get_mut().read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"abcd");
     }
 }

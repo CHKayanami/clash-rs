@@ -5,10 +5,21 @@ use super::super::*;
 use crate::proxy::{AnyStream, transport::VisionOptions};
 
 use super::super::client::TicketUse;
-use std::{io, pin::Pin, task::{Context, Poll}, time::Duration};
+use std::{
+    io::{self, IoSlice},
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    task::{Context, Poll},
+    time::Duration,
+};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use boring::mlkem::{Algorithm as MlKemAlgorithm, MlKemPublicKey};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use futures::task::noop_waker;
+use parking_lot::Mutex;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, duplex};
 use super::super::crypto::{AesCtr, StreamAead, aes_gcm_hardware_available,
     encode_length, x25519, x25519_keypair};
 use super::super::crypto::derive_key;
@@ -168,6 +179,7 @@ async fn direct_drains_authenticated_plaintext_and_keeps_encrypted_writes() {
         ),
     );
     stream.read_plaintext = b"authenticated-".to_vec();
+    stream.read_plaintext_len = stream.read_plaintext.len();
     server_io.write_all(b"outer").await.unwrap();
     server_io.shutdown().await.unwrap();
 
@@ -660,7 +672,7 @@ async fn rekey_uses_original_frame_context_with_reused_storage() {
     let key = vec![23; 96];
     let (client_io, mut server_io) = tokio::io::duplex(8192);
     let mut stream = ready_stream(client_io, None);
-    stream.send.nonce = MAX_NONCE;
+    stream.send.as_mut().unwrap().nonce = MAX_NONCE;
     stream.recv.as_mut().unwrap().nonce = MAX_NONCE;
     let mut recv = StreamAead::new(b"client", &key, true).unwrap();
     let mut send = StreamAead::new(b"server", &key, true).unwrap();
@@ -689,4 +701,624 @@ async fn rekey_uses_original_frame_context_with_reused_storage() {
         stream.read_exact(&mut echoed).await.unwrap();
         assert_eq!(echoed, payload);
     }
+}
+
+#[tokio::test]
+async fn read_reuses_initialized_buffers_without_clearing_across_varying_frame_sizes() {
+    let key = vec![23; 96];
+    let (client_io, mut server_io) = tokio::io::duplex(65536);
+    let mut stream = ready_stream(client_io, None);
+    let mut send = StreamAead::new(b"server", &key, true).unwrap();
+
+    let large = vec![0x61; MAX_FRAME_PLAINTEXT];
+    let small = b"hi".to_vec();
+    let medium = vec![0x33; 4096];
+
+    let mut high_water = None;
+    for (idx, payload) in [&large, &small, &medium].into_iter().enumerate() {
+        let mut header = [23, 3, 3, 0, 0];
+        header[3..].copy_from_slice(&encode_length(payload.len() + TAG_LEN));
+        let mut wire = header.to_vec();
+        send.seal(payload, &header, &mut wire).unwrap();
+        server_io.write_all(&wire).await.unwrap();
+
+        let mut out = vec![0u8; payload.len()];
+        stream.read_exact(&mut out).await.unwrap();
+        assert_eq!(&out, payload);
+
+        if idx == 0 {
+            high_water = Some((stream.read_wire.len(), stream.read_plaintext.len()));
+            assert!(stream.read_wire.len() >= MAX_FRAME_PLAINTEXT + TAG_LEN
+                || stream.read_plaintext.len() >= MAX_FRAME_PLAINTEXT + TAG_LEN);
+        } else {
+            let (prev_wire, prev_plain) = high_water.unwrap();
+            assert!(stream.read_wire.len().min(stream.read_plaintext.len()) >= prev_wire.min(prev_plain));
+            assert!(stream.read_wire.len().max(stream.read_plaintext.len()) >= prev_wire.max(prev_plain));
+        }
+    }
+}
+
+#[tokio::test]
+async fn direct_transition_releases_codec_buffers_and_ciphers() {
+    // Native mode: drains buffered plaintext first, then releases read and write codec state.
+    let (client_io, mut server_io) = tokio::io::duplex(4096);
+    let mut stream = ready_stream(client_io, None);
+    let flags = VisionOptions::default();
+    stream.set_vision(flags.clone());
+
+    // Populate write_wire via a normal framed write first.
+    stream.write_all(b"framed").await.unwrap();
+    let mut framed_hdr = [0u8; FRAME_HEADER_LEN];
+    server_io.read_exact(&mut framed_hdr).await.unwrap();
+    let mut framed_body = vec![0u8; 6 + TAG_LEN];
+    server_io.read_exact(&mut framed_body).await.unwrap();
+    assert!(stream.write_wire.capacity() > 0);
+
+    stream.read_plaintext = b"partial-plain".to_vec();
+    stream.read_plaintext_len = stream.read_plaintext.len();
+    stream.read_wire = vec![0u8; 64];
+
+    flags.enable_read_direct();
+    flags.enable_write_direct();
+
+    // Partial drain keeps codec until all plaintext is consumed.
+    let mut part = [0u8; 7];
+    stream.read_exact(&mut part).await.unwrap();
+    assert_eq!(&part, b"partial");
+    assert!(!stream.direct_read);
+    assert!(stream.recv.is_some());
+
+    // Final drain releases read codec state.
+    let mut tail = [0u8; 6];
+    stream.read_exact(&mut tail).await.unwrap();
+    assert_eq!(&tail, b"-plain");
+    assert!(stream.direct_read);
+    assert!(stream.recv.is_none());
+    assert_eq!(stream.read_wire.capacity(), 0);
+    assert_eq!(stream.read_plaintext.capacity(), 0);
+
+    // Direct write releases write AEAD and write_wire in Native mode.
+    stream.write_all(b"direct").await.unwrap();
+    assert!(stream.direct_write);
+    assert!(stream.send.is_none());
+    assert_eq!(stream.write_wire.capacity(), 0);
+
+    // Random mode keeps send_xor/recv_xor while releasing AEADs and read buffers.
+    let key = vec![19_u8; 96];
+    let iv = [7_u8; IV_LEN];
+    let (client_io, _server_io) = tokio::io::duplex(4096);
+    let mut random_stream = EncryptionStream::new(
+        AnyStream::new(client_io),
+        SessionKeys { material: key.clone().try_into().unwrap(), use_aes: true },
+        StreamInit::established(
+            StreamAead::new(b"client", &key, true).unwrap(),
+            StreamAead::new(b"server", &key, true).unwrap(),
+            Some(AesCtr::new(&key, &iv)),
+            Some(AesCtr::new(&key, &iv)),
+        ),
+    );
+    let rflags = VisionOptions::default();
+    random_stream.set_vision(rflags.clone());
+    rflags.enable_read_direct();
+    rflags.enable_write_direct();
+
+    let waker = futures::task::noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    let mut rbuf = [0u8; 8];
+    let mut read_buf = ReadBuf::new(&mut rbuf);
+    assert!(Pin::new(&mut random_stream).poll_read(&mut cx, &mut read_buf).is_pending());
+    assert!(random_stream.direct_read);
+    assert!(random_stream.recv.is_none());
+    assert!(random_stream.recv_xor.is_some());
+    assert_eq!(random_stream.read_wire.capacity(), 0);
+    assert_eq!(random_stream.read_plaintext.capacity(), 0);
+
+    assert!(matches!(Pin::new(&mut random_stream).poll_write(&mut cx, b"ok"), Poll::Ready(Ok(2))));
+    assert!(random_stream.direct_write);
+    assert!(random_stream.send.is_none());
+    assert!(random_stream.send_xor.is_some());
+}
+
+#[tokio::test]
+async fn random_direct_write_skips_copy_when_chunk_fits_in_skip() {
+    struct PartialSpy {
+        written: Arc<parking_lot::Mutex<Vec<u8>>>,
+        max_write: usize,
+    }
+
+    impl ProxyStream for PartialSpy {}
+
+    impl AsyncRead for PartialSpy {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for PartialSpy {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let n = buf.len().min(self.max_write);
+            self.written.lock().extend_from_slice(&buf[..n]);
+            Poll::Ready(Ok(n))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    let key = vec![17_u8; 96];
+    let iv = [29_u8; IV_LEN];
+    let mut plaintext = vec![23, 3, 3, 0x40, 0x00];
+    plaintext.extend_from_slice(&[0x55; 16384]);
+    plaintext.extend_from_slice(&[23, 3, 3, 0x00, 0x05]);
+    plaintext.extend_from_slice(b"hello");
+
+    let mut expected = plaintext.clone();
+    let mut oracle = AesCtr::new(&key, &iv);
+    oracle.apply(&mut expected[..5]);
+    oracle.apply(&mut expected[5 + 16384..5 + 16384 + 5]);
+
+    let written = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let spy = PartialSpy {
+        written: written.clone(),
+        max_write: 3000,
+    };
+    let mut stream = EncryptionStream::new(
+        AnyStream::dynamic(spy),
+        SessionKeys { material: key.clone().try_into().unwrap(), use_aes: true },
+        StreamInit::established(
+            StreamAead::new(b"client", &key, true).unwrap(),
+            StreamAead::new(b"server", &key, true).unwrap(),
+            Some(AesCtr::new(&key, &iv)),
+            None,
+        ),
+    );
+    let flags = VisionOptions::default();
+    flags.enable_write_direct();
+    stream.set_vision(flags);
+
+    let waker = futures::task::noop_waker();
+    let mut cx = Context::from_waker(&waker);
+
+    // First write: only the 5-byte header (crosses skip=0, populates write_wire).
+    assert!(matches!(
+        Pin::new(&mut stream).poll_write(&mut cx, &plaintext[..5]),
+        Poll::Ready(Ok(5))
+    ));
+    assert_eq!(stream.send_header_xor.skip(), 16384);
+    // Drop write_wire capacity to verify the pure-body fast path never touches write_wire.
+    stream.write_wire = Vec::new();
+
+    let mut offset = 5;
+    // Next 8192 bytes fit inside skip=16384: partial write updates skip without touching write_wire.
+    let Poll::Ready(Ok(n1)) = Pin::new(&mut stream).poll_write(&mut cx, &plaintext[offset..]) else {
+        panic!("expected partial write");
+    };
+    assert_eq!(n1, 3000);
+    offset += n1;
+    assert_eq!(stream.send_header_xor.skip(), 16384 - 3000);
+    assert_eq!(stream.write_wire.capacity(), 0);
+
+    // Remaining bytes finish through both pure-body fast path and buffered header boundary.
+    while offset < plaintext.len() {
+        match Pin::new(&mut stream).poll_write(&mut cx, &plaintext[offset..]) {
+            Poll::Ready(Ok(n)) => offset += n,
+            Poll::Pending => continue,
+            other => panic!("unexpected poll result: {other:?}"),
+        }
+    }
+    assert_eq!(*written.lock(), expected);
+}
+
+#[tokio::test]
+async fn vectored_write_forwarded_only_in_native_direct_without_pending() {
+    struct VectoredSpy {
+        written: Arc<parking_lot::Mutex<Vec<u8>>>,
+        vectored_calls: Arc<AtomicUsize>,
+        pending_once: bool,
+    }
+
+    impl ProxyStream for VectoredSpy {}
+
+    impl AsyncRead for VectoredSpy {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for VectoredSpy {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if self.pending_once {
+                self.pending_once = false;
+                return Poll::Pending;
+            }
+            self.written.lock().extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_write_vectored(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            bufs: &[IoSlice<'_>],
+        ) -> Poll<io::Result<usize>> {
+            self.vectored_calls.fetch_add(1, Ordering::SeqCst);
+            let mut total = 0;
+            let mut guard = self.written.lock();
+            for slice in bufs {
+                guard.extend_from_slice(slice);
+                total += slice.len();
+            }
+            Poll::Ready(Ok(total))
+        }
+
+        fn is_write_vectored(&self) -> bool {
+            true
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    let waker = futures::task::noop_waker();
+    let mut cx = Context::from_waker(&waker);
+
+    // Native mode: not vectored while framed or while pending_write exists.
+    let written = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let vectored_calls = Arc::new(AtomicUsize::new(0));
+    let mut stream = EncryptionStream::new(
+        AnyStream::dynamic(VectoredSpy {
+            written: written.clone(),
+            vectored_calls: vectored_calls.clone(),
+            pending_once: true,
+        }),
+        SessionKeys { material: [23; 96], use_aes: true },
+        StreamInit::established(
+            StreamAead::new(b"client", &[23; 96], true).unwrap(),
+            StreamAead::new(b"server", &[23; 96], true).unwrap(),
+            None,
+            None,
+        ),
+    );
+    let flags = VisionOptions::default();
+    stream.set_vision(flags.clone());
+
+    assert!(!stream.is_write_vectored());
+    assert!(Pin::new(&mut stream).poll_write_vectored(&mut cx, &[IoSlice::new(b"framed")]).is_pending());
+    assert_eq!(vectored_calls.load(Ordering::SeqCst), 0);
+
+    // Even after write_direct flag is set, pending_write blocks vectored advertising.
+    flags.enable_write_direct();
+    assert!(!stream.is_write_vectored());
+    assert!(matches!(
+        Pin::new(&mut stream).poll_write_vectored(&mut cx, &[IoSlice::new(b"framed")]),
+        Poll::Ready(Ok(6))
+    ));
+    assert_eq!(vectored_calls.load(Ordering::SeqCst), 0);
+    assert!(stream.direct_write);
+    assert!(stream.pending_write.is_none());
+
+    // Now Native Direct with no pending_write: vectored writes are forwarded.
+    assert!(stream.is_write_vectored());
+    assert!(matches!(
+        Pin::new(&mut stream).poll_write_vectored(&mut cx, &[IoSlice::new(b"ab"), IoSlice::new(b"cd")]),
+        Poll::Ready(Ok(4))
+    ));
+    assert_eq!(vectored_calls.load(Ordering::SeqCst), 1);
+    assert!(written.lock().ends_with(b"abcd"));
+
+    // Random Direct mode: never advertises vectored writes.
+    let rwritten = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let rcalls = Arc::new(AtomicUsize::new(0));
+    let mut rstream = EncryptionStream::new(
+        AnyStream::dynamic(VectoredSpy {
+            written: rwritten.clone(),
+            vectored_calls: rcalls.clone(),
+            pending_once: false,
+        }),
+        SessionKeys { material: [17; 96], use_aes: true },
+        StreamInit::established(
+            StreamAead::new(b"client", &[17; 96], true).unwrap(),
+            StreamAead::new(b"server", &[17; 96], true).unwrap(),
+            Some(AesCtr::new(&[17; 96], &[29; IV_LEN])),
+            None,
+        ),
+    );
+    let rflags = VisionOptions::default();
+    rflags.enable_write_direct();
+    rstream.set_vision(rflags);
+    assert!(matches!(Pin::new(&mut rstream).poll_write(&mut cx, b"x"), Poll::Ready(Ok(1))));
+    assert!(rstream.direct_write);
+    assert!(!rstream.is_write_vectored());
+    assert!(matches!(
+        Pin::new(&mut rstream).poll_write_vectored(&mut cx, &[IoSlice::new(b"yz")]),
+        Poll::Ready(Ok(2))
+    ));
+    assert_eq!(rcalls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn random_direct_body_fast_path_turns_zero_write_into_write_zero() {
+    struct ZeroAfterHeaderSpy {
+        allow_header: bool,
+    }
+
+    impl ProxyStream for ZeroAfterHeaderSpy {}
+
+    impl AsyncRead for ZeroAfterHeaderSpy {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for ZeroAfterHeaderSpy {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if self.allow_header {
+                self.allow_header = false;
+                return Poll::Ready(Ok(buf.len()));
+            }
+            Poll::Ready(Ok(0))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    let key = vec![17_u8; 96];
+    let iv = [29_u8; IV_LEN];
+    let mut stream = EncryptionStream::new(
+        AnyStream::dynamic(ZeroAfterHeaderSpy { allow_header: true }),
+        SessionKeys { material: key.clone().try_into().unwrap(), use_aes: true },
+        StreamInit::established(
+            StreamAead::new(b"client", &key, true).unwrap(),
+            StreamAead::new(b"server", &key, true).unwrap(),
+            Some(AesCtr::new(&key, &iv)),
+            None,
+        ),
+    );
+    let flags = VisionOptions::default();
+    flags.enable_write_direct();
+    stream.set_vision(flags);
+
+    let waker = noop_waker();
+    let mut cx = Context::from_waker(&waker);
+
+    assert!(matches!(
+        Pin::new(&mut stream).poll_write(&mut cx, &[23, 3, 3, 0, 16]),
+        Poll::Ready(Ok(5))
+    ));
+    assert_eq!(stream.send_header_xor.skip(), 16);
+
+    let Poll::Ready(Err(err)) = Pin::new(&mut stream).poll_write(&mut cx, &[0x55; 8]) else {
+        panic!("expected WriteZero error from fast path");
+    };
+    assert_eq!(err.kind(), io::ErrorKind::WriteZero);
+    assert_eq!(stream.send_header_xor.skip(), 16);
+    assert!(stream.failure.is_some());
+
+    let Poll::Ready(Err(write_err)) = Pin::new(&mut stream).poll_write(&mut cx, b"more") else {
+        panic!("expected sticky WriteZero on subsequent write");
+    };
+    assert_eq!(write_err.kind(), io::ErrorKind::WriteZero);
+
+    let mut rbuf = [0u8; 8];
+    let mut read_buf = ReadBuf::new(&mut rbuf);
+    let Poll::Ready(Err(read_err)) = Pin::new(&mut stream).poll_read(&mut cx, &mut read_buf) else {
+        panic!("expected sticky WriteZero on subsequent read");
+    };
+    assert_eq!(read_err.kind(), io::ErrorKind::WriteZero);
+}
+
+#[tokio::test]
+async fn direct_flush_releases_write_codec_without_further_writes() {
+    struct FlushSpy {
+        written: Arc<Mutex<Vec<u8>>>,
+        write_pending_once: bool,
+        flush_pending_once: bool,
+    }
+
+    impl ProxyStream for FlushSpy {}
+
+    impl AsyncRead for FlushSpy {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for FlushSpy {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if self.write_pending_once {
+                self.write_pending_once = false;
+                return Poll::Pending;
+            }
+            self.written.lock().extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn is_write_vectored(&self) -> bool {
+            true
+        }
+
+        fn poll_flush(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            if self.flush_pending_once {
+                self.flush_pending_once = false;
+                return Poll::Pending;
+            }
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    let waker = noop_waker();
+    let mut cx = Context::from_waker(&waker);
+
+    // Scenario A: Native mode with pending_write and pending poll_flush.
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let mut spy_stream = EncryptionStream::new(
+        AnyStream::dynamic(FlushSpy {
+            written: written.clone(),
+            write_pending_once: true,
+            flush_pending_once: true,
+        }),
+        SessionKeys { material: [23; 96], use_aes: true },
+        StreamInit::established(
+            StreamAead::new(b"client", &[23; 96], true).unwrap(),
+            StreamAead::new(b"server", &[23; 96], true).unwrap(),
+            None,
+            None,
+        ),
+    );
+    let flags_a = VisionOptions::default();
+    spy_stream.set_vision(flags_a.clone());
+
+    assert!(Pin::new(&mut spy_stream).poll_write(&mut cx, b"framed").is_pending());
+    assert!(spy_stream.pending_write.is_some());
+    flags_a.enable_write_direct();
+
+    assert!(Pin::new(&mut spy_stream).poll_flush(&mut cx).is_pending());
+    assert!(spy_stream.pending_write.is_none());
+    assert!(!spy_stream.direct_write);
+    assert!(spy_stream.send.is_some());
+    assert!(spy_stream.write_wire.capacity() > 0);
+
+    assert!(matches!(
+        Pin::new(&mut spy_stream).poll_flush(&mut cx),
+        Poll::Ready(Ok(()))
+    ));
+    assert!(spy_stream.direct_write);
+    assert!(spy_stream.send.is_none());
+    assert_eq!(spy_stream.write_wire.capacity(), 0);
+    assert!(spy_stream.is_write_vectored());
+
+    // Scenario B: Native mode finishes last framed write, flushes after Direct, then only downloads.
+    let (client_io, mut server_io) = duplex(4096);
+    let mut native_stream = ready_stream(client_io, None);
+    let flags_b = VisionOptions::default();
+    native_stream.set_vision(flags_b.clone());
+
+    native_stream.write_all(b"framed").await.unwrap();
+    let mut framed_hdr = [0u8; FRAME_HEADER_LEN];
+    server_io.read_exact(&mut framed_hdr).await.unwrap();
+    let mut framed_body = vec![0u8; 6 + TAG_LEN];
+    server_io.read_exact(&mut framed_body).await.unwrap();
+
+    flags_b.enable_write_direct();
+    native_stream.flush().await.unwrap();
+    assert!(native_stream.direct_write);
+    assert!(native_stream.send.is_none());
+    assert_eq!(native_stream.write_wire.capacity(), 0);
+
+    flags_b.enable_read_direct();
+    server_io.write_all(b"download-payload").await.unwrap();
+    let mut downloaded = [0u8; 16];
+    native_stream.read_exact(&mut downloaded).await.unwrap();
+    assert_eq!(&downloaded, b"download-payload");
+
+    // Scenario C: Random mode flushes after Direct with no further uploads.
+    let key = vec![19_u8; 96];
+    let iv = [7_u8; IV_LEN];
+    let (r_client_io, mut r_server_io) = duplex(4096);
+    let mut random_stream = EncryptionStream::new(
+        AnyStream::new(r_client_io),
+        SessionKeys { material: key.clone().try_into().unwrap(), use_aes: true },
+        StreamInit::established(
+            StreamAead::new(b"client", &key, true).unwrap(),
+            StreamAead::new(b"server", &key, true).unwrap(),
+            Some(AesCtr::new(&key, &iv)),
+            None,
+        ),
+    );
+    let flags_c = VisionOptions::default();
+    random_stream.set_vision(flags_c.clone());
+    random_stream.write_all(b"framed").await.unwrap();
+    let mut r_hdr = [0u8; FRAME_HEADER_LEN];
+    r_server_io.read_exact(&mut r_hdr).await.unwrap();
+    let mut r_body = vec![0u8; 6 + TAG_LEN];
+    r_server_io.read_exact(&mut r_body).await.unwrap();
+
+    flags_c.enable_write_direct();
+    random_stream.flush().await.unwrap();
+    assert!(random_stream.direct_write);
+    assert!(random_stream.send.is_none());
+    assert!(random_stream.send_xor.is_some());
+
+    // Scenario D: 0-RTT resumption with pending prewrite must not switch to Direct on flush.
+    let options = EncryptionOptions::parse(&format!(
+        "mlkem768x25519plus.native.0rtt.{}",
+        URL_SAFE_NO_PAD.encode([7; X25519_KEY_LEN]),
+    ))
+    .unwrap();
+    let client = EncryptionClient::new(options);
+    let (resumed_io, _silent_server) = duplex(4096);
+    let mut resumed_stream = EncryptionStream::new(
+        AnyStream::new(resumed_io),
+        SessionKeys { material: key.clone().try_into().unwrap(), use_aes: true },
+        StreamInit::resumed(
+            StreamAead::new(b"client", &key, true).unwrap(),
+            None,
+            vec![0; 16],
+            TicketUse::new(client, [0; 64]),
+            Duration::from_secs(1),
+        ),
+    );
+    let flags_d = VisionOptions::default();
+    resumed_stream.set_vision(flags_d.clone());
+    flags_d.enable_write_direct();
+    resumed_stream.flush().await.unwrap();
+    assert!(!resumed_stream.direct_write);
+    assert!(resumed_stream.send.is_some());
+    assert!(resumed_stream.prewrite.is_some());
+    let err = resumed_stream.write(b"after").await.unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
 }

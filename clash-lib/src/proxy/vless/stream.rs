@@ -1,5 +1,5 @@
 use std::{
-    io,
+    io::{self, IoSlice},
     pin::Pin,
     task::{Context, Poll},
 };
@@ -36,7 +36,7 @@ pub struct VlessStream {
     inner: AnyStream,
     handshake_sent: bool,
     uuid: Uuid,
-    destination: SocksAddr,
+    destination: Option<SocksAddr>,
     command: u8,
     vision: bool,
     response_state: ResponseState,
@@ -77,7 +77,7 @@ impl VlessStream {
             inner: stream,
             handshake_sent: false,
             uuid,
-            destination: destination.clone(),
+            destination: Some(destination.clone()),
             command,
             vision,
             response_state: ResponseState::Header([0; 2]),
@@ -88,12 +88,16 @@ impl VlessStream {
         }
     }
 
+    fn can_write_vectored(&self) -> bool {
+        self.handshake_sent
+            && self.first_write_len.is_none()
+            && self.inner.is_write_vectored()
+    }
+
     fn build_handshake_header(&self, payload_len: usize) -> BytesMut {
-        let destination_len = if self.command == VLESS_COMMAND_MUX {
-            0
-        } else {
-            self.destination.size()
-        };
+        let destination = (self.command != VLESS_COMMAND_MUX)
+            .then(|| self.destination.as_ref().expect("VLESS destination retained until handshake sent"));
+        let destination_len = destination.map_or(0, SocksAddr::size);
         let addon = if self.vision { VISION_ADDON } else { &[] };
         let estimated_len = 1 + 16 + 1 + addon.len() + 1 + destination_len + payload_len;
         let mut buf = BytesMut::with_capacity(estimated_len);
@@ -110,8 +114,8 @@ impl VlessStream {
 
         buf.put_u8(self.command);
 
-        if self.command != VLESS_COMMAND_MUX {
-            self.destination.write_to_buf_vmess(&mut buf);
+        if let Some(dest) = destination {
+            dest.write_to_buf_vmess(&mut buf);
         }
         buf
     }
@@ -130,10 +134,12 @@ impl VlessStream {
         }
         self.write_buf.put_slice(buf);
         self.client_hello_remaining = self.client_hello_remaining.saturating_sub(buf.len());
-        if self.client_hello_remaining != 0 {
+        if self.client_hello_remaining != 0
+            && let Some(dest) = &self.destination
+        {
             debug!(
                 "VLESS buffering partial TLS ClientHello ({} bytes remaining) for destination: {}",
-                self.client_hello_remaining, self.destination,
+                self.client_hello_remaining, dest,
             );
         }
         self.client_hello_remaining == 0
@@ -168,6 +174,7 @@ impl VlessStream {
         }
         *write_buf = BytesMut::new();
 
+        self.destination = None;
         self.handshake_sent = true;
         debug!("VLESS handshake sent");
         Poll::Ready(Ok(()))
@@ -261,10 +268,9 @@ impl AsyncWrite for VlessStream {
                 return Poll::Ready(Ok(buf.len()));
             }
 
-            debug!(
-                "VLESS handshake starting for destination: {}",
-                this.destination
-            );
+            if let Some(dest) = &this.destination {
+                debug!("VLESS handshake starting for destination: {}", dest);
+            }
             this.first_write_len = Some(buf.len());
 
             futures::ready!(this.poll_send_pending_handshake(cx))?;
@@ -277,6 +283,26 @@ impl AsyncWrite for VlessStream {
         }
 
         Pin::new(&mut this.inner).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<Result<usize, io::Error>> {
+        let this = self.get_mut();
+        if this.can_write_vectored() {
+            return Pin::new(&mut this.inner).poll_write_vectored(cx, bufs);
+        }
+        let first = bufs
+            .iter()
+            .find(|slice| !slice.is_empty())
+            .map_or(&[][..], |slice| &**slice);
+        Pin::new(this).poll_write(cx, first)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.can_write_vectored()
     }
 
     fn poll_flush(
@@ -753,5 +779,178 @@ mod tests {
         let total = written_bytes.lock().unwrap().clone();
         assert_eq!(total.len(), 26);
         assert_eq!(total[0], VLESS_VERSION);
+    }
+
+    struct VectoredSpyStream {
+        written: Arc<std::sync::Mutex<Vec<u8>>>,
+        single_calls: Arc<AtomicUsize>,
+        vectored_calls: Arc<AtomicUsize>,
+        limit: usize,
+        pending_once: bool,
+    }
+
+    impl VectoredSpyStream {
+        fn new(limit: usize, pending_once: bool) -> (Self, Arc<AtomicUsize>, Arc<AtomicUsize>, Arc<std::sync::Mutex<Vec<u8>>>) {
+            let written = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let single_calls = Arc::new(AtomicUsize::new(0));
+            let vectored_calls = Arc::new(AtomicUsize::new(0));
+            (
+                Self {
+                    written: written.clone(),
+                    single_calls: single_calls.clone(),
+                    vectored_calls: vectored_calls.clone(),
+                    limit,
+                    pending_once,
+                },
+                single_calls,
+                vectored_calls,
+                written,
+            )
+        }
+    }
+
+    impl ProxyStream for VectoredSpyStream {}
+
+    impl AsyncRead for VectoredSpyStream {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for VectoredSpyStream {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.single_calls.fetch_add(1, Ordering::SeqCst);
+            if self.pending_once {
+                self.pending_once = false;
+                return Poll::Pending;
+            }
+            let n = buf.len().min(self.limit);
+            self.written.lock().unwrap().extend_from_slice(&buf[..n]);
+            Poll::Ready(Ok(n))
+        }
+
+        fn poll_write_vectored(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            bufs: &[IoSlice<'_>],
+        ) -> Poll<io::Result<usize>> {
+            self.vectored_calls.fetch_add(1, Ordering::SeqCst);
+            let mut total = 0;
+            let mut guard = self.written.lock().unwrap();
+            for slice in bufs {
+                let n = slice.len().min(self.limit - total);
+                guard.extend_from_slice(&slice[..n]);
+                total += n;
+                if total == self.limit {
+                    break;
+                }
+            }
+            Poll::Ready(Ok(total))
+        }
+
+        fn is_write_vectored(&self) -> bool {
+            true
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn handshake_releases_domain_destination() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (raw, mut server) = tokio::io::duplex(1024);
+        let domain: SocksAddr = "example.org:443".parse().unwrap();
+        let mut client = VlessStream::new(
+            AnyStream::new(raw),
+            TEST_UUID,
+            &domain,
+            VLESS_COMMAND_TCP,
+            false,
+        );
+        assert!(client.destination.is_some());
+        client.write_all(b"GET /").await.unwrap();
+        assert!(client.destination.is_none());
+
+        let mut buf = vec![0u8; 64];
+        let n = server.read(&mut buf).await.unwrap();
+        assert!(buf[..n].ends_with(b"GET /"));
+        assert!(buf[..n].windows(b"example.org".len()).any(|w| w == b"example.org"));
+    }
+
+    #[test]
+    fn vectored_write_forwarded_only_after_handshake_and_first_write() {
+        let (spy, single_calls, vectored_calls, written) = VectoredSpyStream::new(1024, false);
+        let mut client = VlessStream::new(
+            AnyStream::dynamic(spy),
+            TEST_UUID,
+            &tcp_dest(),
+            VLESS_COMMAND_TCP,
+            false,
+        );
+        let waker = futures::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        // Before handshake: must not advertise vectored and fallback handles handshake.
+        assert!(!client.is_write_vectored());
+        let slices = [IoSlice::new(&[]), IoSlice::new(b"hi")];
+        let n = match Pin::new(&mut client).poll_write_vectored(&mut cx, &slices) {
+            Poll::Ready(Ok(n)) => n,
+            other => panic!("unexpected poll result: {other:?}"),
+        };
+        assert_eq!(n, 2);
+        assert!(client.handshake_sent);
+        assert!(client.first_write_len.is_none());
+        assert_eq!(single_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(vectored_calls.load(Ordering::SeqCst), 0);
+
+        // Now passthrough: vectored writes are advertised and forwarded.
+        assert!(client.is_write_vectored());
+        let slices = [IoSlice::new(b"ab"), IoSlice::new(b"cd")];
+        let n = match Pin::new(&mut client).poll_write_vectored(&mut cx, &slices) {
+            Poll::Ready(Ok(n)) => n,
+            other => panic!("unexpected poll result: {other:?}"),
+        };
+        assert_eq!(n, 4);
+        assert_eq!(vectored_calls.load(Ordering::SeqCst), 1);
+        assert!(written.lock().unwrap().ends_with(b"hiabcd"));
+
+        // While first_write_len is unresolved (even after poll_flush sends handshake),
+        // is_write_vectored must remain false and poll_write_vectored must settle first_write_len.
+        let (pending_spy, _, pending_vectored, _) = VectoredSpyStream::new(10, true);
+        let mut pending_client = VlessStream::new(
+            AnyStream::dynamic(pending_spy),
+            TEST_UUID,
+            &tcp_dest(),
+            VLESS_COMMAND_TCP,
+            false,
+        );
+        assert!(Pin::new(&mut pending_client).poll_write(&mut cx, b"first").is_pending());
+        assert!(matches!(Pin::new(&mut pending_client).poll_flush(&mut cx), Poll::Ready(Ok(()))));
+        assert!(pending_client.handshake_sent);
+        assert_eq!(pending_client.first_write_len, Some(5));
+        assert!(!pending_client.is_write_vectored());
+        let n = match Pin::new(&mut pending_client).poll_write_vectored(&mut cx, &[IoSlice::new(b"first")]) {
+            Poll::Ready(Ok(n)) => n,
+            other => panic!("unexpected poll result: {other:?}"),
+        };
+        assert_eq!(n, 5);
+        assert!(pending_client.first_write_len.is_none());
+        assert_eq!(pending_vectored.load(Ordering::SeqCst), 0);
+        assert!(pending_client.is_write_vectored());
     }
 }

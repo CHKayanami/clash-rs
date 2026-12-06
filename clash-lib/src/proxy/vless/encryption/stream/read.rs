@@ -6,13 +6,19 @@ use super::{EncryptionStream, ReadPhase};
 use super::super::{FRAME_HEADER_LEN, MAX_FRAME_CIPHERTEXT, MAX_NONCE, TAG_LEN};
 use super::super::crypto::{AesCtr, StreamAead};
 
+fn prepare_wire(wire: &mut Vec<u8>, target: usize) {
+    if wire.len() < target {
+        wire.resize(target, 0);
+    }
+}
+
 impl EncryptionStream {
     pub(super) fn poll_read_inner(
         &mut self,
         cx: &mut Context<'_>,
         output: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if self.vision.as_ref().is_some_and(|opts| opts.read_direct()) {
+        if self.direct_read || self.vision.as_ref().is_some_and(|opts| opts.read_direct()) {
             return self.poll_direct_read(cx, output);
         }
         if output.remaining() == 0 || self.copy_plaintext(output) {
@@ -22,11 +28,11 @@ impl EncryptionStream {
             if self.read_eof {
                 return Poll::Ready(Ok(()));
             }
-            while self.read_offset < self.read_wire.len() {
+            while self.read_offset < self.read_target {
                 let start = self.read_offset;
                 let (poll, read) = {
                     let this = &mut *self;
-                    let mut wire_buf = ReadBuf::new(&mut this.read_wire[start..]);
+                    let mut wire_buf = ReadBuf::new(&mut this.read_wire[start..this.read_target]);
                     let poll = Pin::new(&mut this.inner).poll_read(cx, &mut wire_buf);
                     (poll, wire_buf.filled().len())
                 };
@@ -53,25 +59,27 @@ impl EncryptionStream {
             }
 
             let mut wire = take(&mut self.read_wire);
+            let target = self.read_target;
             self.read_offset = 0;
             match replace(&mut self.read_phase, ReadPhase::Header) {
                 ReadPhase::ServerRandom => {
-                    let recv = StreamAead::new(&wire, &self.united_key, self.use_aes)
+                    let server_random = &wire[..target];
+                    let recv = StreamAead::new(server_random, &self.united_key, self.use_aes)
                         .map_err(io::Error::other)?;
                     if self.xor_headers {
                         self.recv_xor = Some(AesCtr::new(
                             &self.united_key,
-                            wire.as_slice().try_into().expect("server random length"),
+                            server_random.try_into().expect("server random length"),
                         ));
                     }
                     self.recv = Some(recv);
                     self.read_phase = ReadPhase::Header;
-                    wire.clear();
-                    wire.resize(FRAME_HEADER_LEN, 0);
+                    prepare_wire(&mut wire, FRAME_HEADER_LEN);
+                    self.read_target = FRAME_HEADER_LEN;
                     self.read_wire = wire;
                 }
                 ReadPhase::Header => {
-                    let mut header: [u8; FRAME_HEADER_LEN] = wire.as_slice()
+                    let mut header: [u8; FRAME_HEADER_LEN] = wire[..FRAME_HEADER_LEN]
                         .try_into()
                         .expect("VLESS Encryption frame header length");
                     if let Some(xor) = self.recv_xor.as_mut() {
@@ -91,27 +99,28 @@ impl EncryptionStream {
                         header,
                         ciphertext_len,
                     };
-                    wire.clear();
-                    wire.resize(ciphertext_len, 0);
+                    prepare_wire(&mut wire, ciphertext_len);
+                    self.read_target = ciphertext_len;
                     self.read_wire = wire;
                 }
                 ReadPhase::Body {
                     header,
                     ciphertext_len,
                 } => {
+                    let frame = &mut wire[..ciphertext_len];
                     let rekey =
                         self.recv.as_ref().expect("receive AEAD initialized").nonce == MAX_NONCE;
                     let rekey_context = rekey.then(|| {
-                        let mut context = Vec::with_capacity(header.len() + wire.len());
+                        let mut context = Vec::with_capacity(header.len() + frame.len());
                         context.extend_from_slice(&header);
-                        context.extend_from_slice(&wire);
+                        context.extend_from_slice(frame);
                         context
                     });
                     let result = self
                         .recv
                         .as_mut()
                         .expect("receive AEAD initialized")
-                        .open(&mut wire, &header);
+                        .open(frame, &header);
                     let Ok(plaintext_len) = result else {
                         self.invalidate_ticket();
                         return Poll::Ready(Err(io::Error::new(
@@ -126,15 +135,15 @@ impl EncryptionStream {
                                 .map_err(io::Error::other)?,
                         );
                     }
-                    wire.truncate(plaintext_len);
                     self.ticket_use = None;
                     self.handshake_deadline = None;
                     self.handshake_timeout = None;
                     swap(&mut self.read_plaintext, &mut wire);
+                    self.read_plaintext_len = plaintext_len;
                     self.read_plaintext_offset = 0;
                     self.read_phase = ReadPhase::Header;
-                    wire.clear();
-                    wire.resize(FRAME_HEADER_LEN, 0);
+                    prepare_wire(&mut wire, FRAME_HEADER_LEN);
+                    self.read_target = FRAME_HEADER_LEN;
                     self.read_wire = wire;
                     if self.copy_plaintext(output) {
                         return Poll::Ready(Ok(()));

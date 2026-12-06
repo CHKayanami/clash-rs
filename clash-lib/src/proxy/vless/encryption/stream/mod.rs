@@ -1,9 +1,12 @@
 //! Authenticated frame IO and connection-local Direct state.
 
 use std::{
-    fmt, future::Future, io, time::Duration,
+    fmt,
+    future::Future,
+    io::{self, IoSlice},
     pin::Pin,
     task::{Context, Poll},
+    time::Duration,
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
@@ -87,7 +90,7 @@ pub struct EncryptionStream {
     inner: AnyStream,
     united_key: [u8; 96],
     use_aes: bool,
-    send: StreamAead,
+    send: Option<StreamAead>,
     recv: Option<StreamAead>,
     send_xor: Option<AesCtr>,
     recv_xor: Option<AesCtr>,
@@ -96,8 +99,10 @@ pub struct EncryptionStream {
     pending_write: Option<PendingWrite>,
     read_phase: ReadPhase,
     read_wire: Vec<u8>,
+    read_target: usize,
     read_offset: usize,
     read_plaintext: Vec<u8>,
+    read_plaintext_len: usize,
     read_plaintext_offset: usize,
     read_eof: bool,
     direct_read: bool,
@@ -148,7 +153,7 @@ impl EncryptionStream {
             united_key: keys.material,
             use_aes: keys.use_aes,
             xor_headers: send_xor.is_some() || recv_xor.is_some(),
-            send,
+            send: Some(send),
             recv,
             send_xor,
             recv_xor,
@@ -156,8 +161,10 @@ impl EncryptionStream {
             pending_write: None,
             read_phase,
             read_wire: vec![0; read_length],
+            read_target: read_length,
             read_offset: 0,
             read_plaintext: Vec::new(),
+            read_plaintext_len: 0,
             read_plaintext_offset: 0,
             read_eof: false,
             direct_read: false,
@@ -190,7 +197,11 @@ impl EncryptionStream {
             self.pending_write = None;
             self.write_wire.clear();
             self.read_wire.clear();
+            self.read_target = 0;
+            self.read_offset = 0;
             self.read_plaintext.clear();
+            self.read_plaintext_len = 0;
+            self.read_plaintext_offset = 0;
             self.handshake_deadline = None;
             self.handshake_timeout = None;
         }
@@ -215,22 +226,59 @@ impl EncryptionStream {
         Ok(())
     }
 
-    fn copy_plaintext(&mut self, output: &mut ReadBuf<'_>) -> bool {
-        if self.read_plaintext_offset == self.read_plaintext.len() {
+    pub(super) fn copy_plaintext(&mut self, output: &mut ReadBuf<'_>) -> bool {
+        if self.read_plaintext_offset == self.read_plaintext_len {
             return false;
         }
         let count = output
             .remaining()
-            .min(self.read_plaintext.len() - self.read_plaintext_offset);
+            .min(self.read_plaintext_len - self.read_plaintext_offset);
         output.put_slice(
             &self.read_plaintext[self.read_plaintext_offset..self.read_plaintext_offset + count],
         );
         self.read_plaintext_offset += count;
-        if self.read_plaintext_offset == self.read_plaintext.len() {
-            self.read_plaintext.clear();
+        if self.read_plaintext_offset == self.read_plaintext_len {
+            // Retain initialized Vec length so swapping with `read_wire` keeps
+            // the high-water mark and avoids zero-filling on future frames.
+            self.read_plaintext_len = 0;
             self.read_plaintext_offset = 0;
         }
         true
+    }
+
+    pub(super) fn release_read_codec(&mut self) {
+        self.direct_read = true;
+        self.recv = None;
+        self.read_wire = Vec::new();
+        self.read_target = 0;
+        self.read_plaintext = Vec::new();
+        self.read_plaintext_len = 0;
+        self.read_plaintext_offset = 0;
+    }
+
+    pub(super) fn release_write_codec(&mut self) {
+        self.direct_write = true;
+        self.send = None;
+        if self.send_xor.is_none() {
+            self.write_wire = Vec::new();
+        }
+    }
+
+    pub(super) fn try_release_direct_write_codec(&mut self) {
+        if !self.direct_write
+            && self.pending_write.is_none()
+            && self.prewrite.is_none()
+            && self.vision.as_ref().is_some_and(|opts| opts.write_direct())
+        {
+            self.release_write_codec();
+        }
+    }
+
+    pub(super) fn can_write_vectored(&self) -> bool {
+        self.direct_write
+            && self.send_xor.is_none()
+            && self.pending_write.is_none()
+            && self.inner.is_write_vectored()
     }
 
     fn invalidate_ticket(&mut self) {
@@ -275,6 +323,24 @@ impl AsyncWrite for EncryptionStream {
             Err(error) => Poll::Ready(Err(error)),
         };
         this.finish_poll(result)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>, cx: &mut Context<'_>, bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let has_data = bufs.iter().any(|slice| !slice.is_empty());
+        let result = this.check_failure()
+            .and_then(|()| this.poll_handshake_deadline(cx, has_data));
+        let result = match result {
+            Ok(()) => this.poll_write_vectored_inner(cx, bufs),
+            Err(error) => Poll::Ready(Err(error)),
+        };
+        this.finish_poll(result)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.can_write_vectored()
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {

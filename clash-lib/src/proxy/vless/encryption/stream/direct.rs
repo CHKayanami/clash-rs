@@ -25,6 +25,11 @@ pub(super) struct HeaderXor {
 }
 
 impl HeaderXor {
+    #[cfg(test)]
+    pub(super) fn skip(&self) -> usize {
+        self.skip
+    }
+
     /// `outgoing` bytes are plaintext before XOR; incoming bytes become
     /// plaintext after it. Either way the length comes from plaintext.
     pub(super) fn apply(&mut self, xor: &mut AesCtr, data: &mut [u8], outgoing: bool) {
@@ -71,17 +76,26 @@ impl EncryptionStream {
         cx: &mut Context<'_>,
         output: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if output.remaining() == 0 || self.copy_plaintext(output) {
+        if output.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
         if !self.direct_read {
+            if self.copy_plaintext(output) {
+                if self.read_plaintext_len == 0
+                    && matches!(self.read_phase, ReadPhase::Header)
+                    && self.read_offset == 0
+                {
+                    self.release_read_codec();
+                }
+                return Poll::Ready(Ok(()));
+            }
             if !matches!(self.read_phase, ReadPhase::Header) || self.read_offset != 0 {
                 return Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "VLESS Encryption Direct switch outside a frame boundary",
                 )));
             }
-            self.direct_read = true;
+            self.release_read_codec();
         }
 
         let start = output.filled().len();
@@ -102,7 +116,14 @@ impl EncryptionStream {
         input: &[u8],
     ) -> Poll<io::Result<usize>> {
         if self.pending_write.is_some() {
-            return self.poll_pending_write(cx);
+            let poll = self.poll_pending_write(cx);
+            if matches!(poll, Poll::Ready(Ok(_)))
+                && !self.direct_write
+                && self.prewrite.is_none()
+            {
+                self.release_write_codec();
+            }
+            return poll;
         }
         if !self.direct_write {
             if self.prewrite.is_some() {
@@ -111,7 +132,7 @@ impl EncryptionStream {
                     "VLESS Encryption Direct switch before the first frame",
                 )));
             }
-            self.direct_write = true;
+            self.release_write_codec();
         }
         let Some(xor) = self.send_xor.as_mut() else {
             return Pin::new(&mut self.inner).poll_write(cx, input);
@@ -120,6 +141,18 @@ impl EncryptionStream {
             return Poll::Ready(Ok(0));
         }
         let input = &input[..input.len().min(MAX_FRAME_PLAINTEXT)];
+        if input.len() <= self.send_header_xor.skip {
+            debug_assert_eq!(self.send_header_xor.filled, 0);
+            return match Pin::new(&mut self.inner).poll_write(cx, input) {
+                Poll::Ready(Ok(0)) => Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
+                Poll::Ready(Ok(written)) => {
+                    debug_assert!(written <= self.send_header_xor.skip);
+                    self.send_header_xor.skip -= written;
+                    Poll::Ready(Ok(written))
+                }
+                other => other,
+            };
+        }
         // Header XOR advances the keystream, so retries must resend these
         // exact bytes instead of re-encoding the caller's buffer.
         self.write_wire.clear();
