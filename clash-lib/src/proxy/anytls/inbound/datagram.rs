@@ -1,8 +1,12 @@
-use crate::proxy::datagram::batch::{DatagramBatch, PacketBatch, BatchResult};
-use std::{fmt, io, pin::Pin, task::{Context, Poll}};
+use super::InboundStream;
+use crate::proxy::datagram::batch::{
+    BatchResult, DatagramBatch, PacketBatch, poll_send_stream,
+};
+use std::{fmt, io, mem::take, pin::Pin, task::{Context, Poll}};
 use futures::{Sink, Stream};
+use tokio::io::{AsyncRead, AsyncWrite};
 use crate::{
-    proxy::{AnyStream, datagram::UdpPacket, transport::uot::OutboundDatagramUotV2},
+    proxy::{datagram::UdpPacket, transport::uot::OutboundDatagramUotV2},
     session::SocksAddr,
 };
 
@@ -10,24 +14,24 @@ use crate::{
 const MAX_PACKET_LENGTH: usize = u16::MAX as usize;
 
 /// Inbound direction of the common UoT v2 framing implementation.
-pub struct InboundDatagramAnytls {
-    inner: OutboundDatagramUotV2,
+pub struct InboundDatagramAnytls<S = InboundStream> {
+    inner: OutboundDatagramUotV2<S>,
     source: Option<SocksAddr>,
 }
 
-impl fmt::Debug for InboundDatagramAnytls {
+impl<S> fmt::Debug for InboundDatagramAnytls<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("InboundDatagramAnytls").finish()
     }
 }
 
-impl InboundDatagramAnytls {
+impl<S> InboundDatagramAnytls<S> {
     #[cfg(test)]
-    pub fn new(inner: AnyStream, target: SocksAddr) -> Self {
+    pub fn new(inner: S, target: SocksAddr) -> Self {
         Self { inner: OutboundDatagramUotV2::new(inner, target), source: None }
     }
 
-    pub fn with_mode(inner: AnyStream, target: SocksAddr,
+    pub fn with_mode(inner: S, target: SocksAddr,
         source: SocksAddr, is_connect: bool) -> Self {
         let inner = if is_connect {
             OutboundDatagramUotV2::new(inner, target)
@@ -36,13 +40,13 @@ impl InboundDatagramAnytls {
     }
 }
 
-impl Sink<UdpPacket> for InboundDatagramAnytls {
+impl<S: AsyncWrite + Unpin> Sink<UdpPacket> for InboundDatagramAnytls<S> {
     type Error = io::Error;
     fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.get_mut().inner).poll_ready(cx)
     }
     fn start_send(self: Pin<&mut Self>, mut packet: UdpPacket) -> io::Result<()> {
-        packet.dst_addr = packet.src_addr.clone();
+        packet.dst_addr = take(&mut packet.src_addr);
         Pin::new(&mut self.get_mut().inner).start_send(packet)
     }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -53,7 +57,7 @@ impl Sink<UdpPacket> for InboundDatagramAnytls {
     }
 }
 
-impl Stream for InboundDatagramAnytls {
+impl<S: AsyncRead + Unpin> Stream for InboundDatagramAnytls<S> {
     type Item = UdpPacket;
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<UdpPacket>> {
         let this = self.get_mut();
@@ -67,6 +71,7 @@ impl Stream for InboundDatagramAnytls {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proxy::AnyStream;
     use std::net::SocketAddr;
     use futures::{SinkExt, StreamExt};
     use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
@@ -307,10 +312,12 @@ mod tests {
 
 }
 
-impl DatagramBatch for InboundDatagramAnytls {
+impl<S: AsyncRead + AsyncWrite + Unpin> DatagramBatch for InboundDatagramAnytls<S> {
     fn poll_send_batch(&mut self, cx: &mut Context<'_>, batch: &mut PacketBatch) -> Poll<BatchResult> {
-        for packet in batch.packets_mut() { packet.dst_addr = packet.src_addr.clone(); }
-        self.inner.poll_send_batch(cx, batch)
+        if !self.inner.is_batch_active() && batch.len() == 1 {
+            return poll_send_stream(self, cx, batch);
+        }
+        self.inner.poll_send_batch_with_addr(cx, batch, |packet| &packet.src_addr)
     }
     fn poll_recv_batch(&mut self, cx: &mut Context<'_>, packets: &mut Vec<UdpPacket>) -> Poll<Option<()>> {
         let start = packets.len();
@@ -325,6 +332,7 @@ impl DatagramBatch for InboundDatagramAnytls {
 #[cfg(test)]
 mod batch_tests {
     use super::*;
+    use crate::proxy::AnyStream;
     use bytes::Bytes;
     use futures::{future::poll_fn, task::noop_waker_ref};
     use tokio::io::{duplex, AsyncReadExt};
@@ -348,5 +356,117 @@ mod batch_tests {
         let (result, ()) = tokio::join!(send, receive);
         assert_eq!(result.sent, 1);
         assert!(result.error.is_none());
+    }
+
+    #[tokio::test]
+    async fn pending_multi_batch_preserves_batch_dst_addr_and_encodes_src_addr() {
+        let source_a: SocksAddr = "example.com:53".parse().unwrap();
+        let source_b: SocksAddr = "8.8.8.8:5353".parse().unwrap();
+        let original_dst = SocksAddr::any_ipv4();
+        let (writer, reader) = duplex(8);
+        let mut datagram = InboundDatagramAnytls::with_mode(
+            AnyStream::new(writer),
+            SocksAddr::any_ipv4(),
+            SocksAddr::any_ipv4(),
+            false,
+        );
+        let mut batch = PacketBatch::default();
+        batch.push(UdpPacket {
+            data: Bytes::from_static(b"first"),
+            src_addr: source_a.clone(),
+            dst_addr: original_dst.clone(),
+            inbound_user: None,
+        }).unwrap();
+        batch.push(UdpPacket {
+            data: Bytes::from_static(b"second"),
+            src_addr: source_b.clone(),
+            dst_addr: original_dst.clone(),
+            inbound_user: None,
+        }).unwrap();
+
+        let mut cx = Context::from_waker(noop_waker_ref());
+        assert!(datagram.poll_send_batch(&mut cx, &mut batch).is_pending());
+        // Re-entering poll_send_batch after Pending does not mutate packets in batch.
+        assert!(datagram.poll_send_batch(&mut cx, &mut batch).is_pending());
+        assert!(batch.packets().all(|pkt| pkt.dst_addr == original_dst));
+
+        let send = poll_fn(|cx| datagram.poll_send_batch(cx, &mut batch));
+        let receive = async {
+            let mut out = InboundDatagramAnytls::with_mode(
+                AnyStream::new(reader),
+                SocksAddr::any_ipv4(),
+                SocksAddr::any_ipv4(),
+                false,
+            );
+            use futures::StreamExt;
+            let p1 = out.next().await.unwrap();
+            let p2 = out.next().await.unwrap();
+            (p1, p2)
+        };
+        let (result, (p1, p2)) = tokio::join!(send, receive);
+        assert_eq!(result.sent, 2);
+        assert!(result.error.is_none());
+        assert_eq!(p1.dst_addr, source_a);
+        assert_eq!(&p1.data[..], b"first");
+        assert_eq!(p2.dst_addr, source_b);
+        assert_eq!(&p2.data[..], b"second");
+    }
+
+    #[tokio::test]
+    async fn partial_batch_error_preserves_suffix_src_addr_retry() {
+        let target: SocksAddr = "1.1.1.1:53".parse().unwrap();
+        let mismatch: SocksAddr = "9.9.9.9:53".parse().unwrap();
+        let (writer, reader) = duplex(1024);
+        let mut datagram = InboundDatagramAnytls::with_mode(
+            AnyStream::new(writer),
+            target.clone(),
+            SocksAddr::any_ipv4(),
+            true,
+        );
+        let mut batch = PacketBatch::default();
+        batch.push(UdpPacket {
+            data: Bytes::from_static(b"ok1"),
+            src_addr: target.clone(),
+            ..Default::default()
+        }).unwrap();
+        // Mismatched src_addr in connect mode triggers validation error during prepare.
+        batch.push(UdpPacket {
+            data: Bytes::from_static(b"bad2"),
+            src_addr: mismatch,
+            ..Default::default()
+        }).unwrap();
+        batch.push(UdpPacket {
+            data: Bytes::from_static(b"ok3"),
+            src_addr: target.clone(),
+            ..Default::default()
+        }).unwrap();
+
+        let send_first = poll_fn(|cx| datagram.poll_send_batch(cx, &mut batch)).await;
+        assert_eq!(send_first.sent, 1);
+        assert!(!send_first.fatal);
+        assert!(send_first.error.is_some());
+
+        // Complete the sent prefix and the failed middle packet, leaving the suffix.
+        batch.complete();
+        batch.complete();
+        let send_suffix = poll_fn(|cx| datagram.poll_send_batch(cx, &mut batch)).await;
+        assert_eq!(send_suffix.sent, 1);
+        assert!(send_suffix.error.is_none());
+        batch.complete();
+        drop(datagram);
+
+        let mut out = InboundDatagramAnytls::with_mode(
+            AnyStream::new(reader),
+            target.clone(),
+            SocksAddr::any_ipv4(),
+            true,
+        );
+        use futures::StreamExt;
+        let p1 = out.next().await.unwrap();
+        let p3 = out.next().await.unwrap();
+        assert_eq!(p1.dst_addr, target);
+        assert_eq!(&p1.data[..], b"ok1");
+        assert_eq!(p3.dst_addr, target);
+        assert_eq!(&p3.data[..], b"ok3");
     }
 }

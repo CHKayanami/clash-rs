@@ -3,7 +3,7 @@
 use bytes::{Bytes, BytesMut};
 use std::{collections::HashMap, future::Future, io};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, split},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, split},
     sync::mpsc,
     task::{Id, JoinSet, spawn},
     time::{Duration, sleep},
@@ -15,6 +15,7 @@ use crate::{
     proxy::anytls::{
         stream::STREAM_CHANNEL_BUFFER,
         types::{Command, Frame, FrameCodec},
+        writer::{WriteBatch, write_vectored_slices},
     },
     session::SocksAddr,
 };
@@ -69,9 +70,18 @@ async fn write_frames<W: AsyncWrite + Unpin>(
     mut writer: W,
     mut outgoing: mpsc::Receiver<Bytes>,
 ) -> io::Result<()> {
-    while let Some(frame) = outgoing.recv().await {
-        writer.write_all(&frame).await?;
-        writer.flush().await?;
+    let mut batch = WriteBatch::new();
+    loop {
+        let Some(first) = (match batch.pending.take() {
+            Some(frame) => Some(frame),
+            None => outgoing.recv().await,
+        }) else {
+            break;
+        };
+        batch.collect(first, &mut outgoing, |frame| frame, |_| false).await;
+        let result = write_vectored_slices(&mut writer, batch.frames()).await;
+        batch.clear();
+        result?;
     }
     Ok(())
 }

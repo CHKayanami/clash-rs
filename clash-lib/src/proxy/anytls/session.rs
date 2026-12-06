@@ -460,6 +460,11 @@ impl AnyTlsClientSession {
     }
 
     #[cfg(test)]
+    pub(super) fn outgoing_sender(&self) -> &mpsc::Sender<OutgoingMessage> {
+        &self.outgoing_tx
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_peer_version(&self, v: u8) {
         self.peer_version.store(v, Ordering::Relaxed);
     }

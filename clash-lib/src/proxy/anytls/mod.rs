@@ -1,5 +1,5 @@
 use erased_serde::Serialize as ErasedSerialize;
-use std::{collections::HashMap, io, sync::Arc};
+use std::{collections::HashMap, io, sync::{Arc, OnceLock}};
 
 use tracing::debug;
 
@@ -58,6 +58,14 @@ pub struct Handler {
 }
 
 impl_default_connector!(Handler);
+
+fn uot_v2_magic_addr() -> &'static SocksAddr {
+    static ADDR: OnceLock<SocksAddr> = OnceLock::new();
+    ADDR.get_or_init(|| {
+        SocksAddr::try_from((UDP_OVER_TCP_V2_MAGIC_HOST, 0))
+            .expect("valid UoT v2 magic host")
+    })
+}
 
 impl std::fmt::Debug for Handler {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -256,16 +264,12 @@ impl OutboundHandler for Handler {
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<AnyOutboundDatagram> {
         let connector = RemoteConnector::resolve_or_direct(self.connector.as_ref(), self);
-        let uot_dest = SocksAddr::try_from((
-            UDP_OVER_TCP_V2_MAGIC_HOST.to_owned(),
-            0,
-        ))?;
 
         // Send routing metadata early; UDP routing may also need the first packet.
         let request = encode_uot_packet_request(&sess.destination);
         let stream = self
             .open_stream_with_initial_data_retry(
-                resolver, connector, sess, &uot_dest, &request,
+                resolver, connector, sess, uot_v2_magic_addr(), &request,
             )
             .await?;
 

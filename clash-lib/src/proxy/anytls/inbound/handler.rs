@@ -1,12 +1,17 @@
 //! Connection-handling logic for the AnyTLS inbound listener.
 
-use super::{InboundStream, datagram::InboundDatagramAnytls, session::run_session};
+use super::{
+    InboundStream,
+    datagram::InboundDatagramAnytls,
+    session::run_session,
+    user::{UserMap, lookup_user},
+};
 use crate::{
     Dispatcher,
     proxy::{AnyStream, transport::uot::{UDP_OVER_TCP_V2_MAGIC_HOST, read_uot_request}},
     session::{Network, Session, SocksAddr, Type},
 };
-use std::{collections::HashMap, net::SocketAddr, sync::Arc};
+use std::{net::SocketAddr, sync::Arc};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
@@ -63,7 +68,7 @@ async fn do_handshake(
     raw_stream: tokio::net::TcpStream,
     src_addr: SocketAddr,
     acceptor: TlsAcceptor,
-    user_map: Arc<HashMap<[u8; 32], Arc<str>>>,
+    user_map: UserMap,
     fallback: Option<String>,
 ) -> Option<(
     tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
@@ -85,7 +90,7 @@ async fn do_handshake(
         return None;
     }
 
-    let inbound_user = match super::user::lookup_user(&user_map, &hash_buf) {
+    let inbound_user = match lookup_user(&user_map, &hash_buf) {
         Some(name) => {
             if name.is_empty() {
                 None
@@ -133,7 +138,7 @@ pub(super) async fn handle_connection(
     src_addr: SocketAddr,
     acceptor: TlsAcceptor,
     dispatcher: Arc<Dispatcher>,
-    user_map: Arc<HashMap<[u8; 32], Arc<str>>>,
+    user_map: UserMap,
     fw_mark: Option<u32>,
     fallback: Option<String>,
 ) {
@@ -207,7 +212,7 @@ async fn dispatch_udp(
     sess.network = Network::Udp;
     sess.destination = dest.clone();
     let datagram = InboundDatagramAnytls::with_mode(
-        AnyStream::new(stream), dest, SocksAddr::Ip(sess.source), is_connect,
+        stream, dest, SocksAddr::Ip(sess.source), is_connect,
     );
     let closer = dispatcher
         .dispatch_datagram(sess, Box::new(datagram)).await;
@@ -224,6 +229,7 @@ mod tests {
                 read_frame,
             },
             tls::build_tls_acceptor,
+            user::{UserMap, lookup_user},
         },
         session::SocksAddr,
     };
@@ -392,15 +398,14 @@ mod tests {
 
         tokio::spawn(async move {
             let (stream, src) = anytls_listener.accept().await.unwrap();
-            let mut map = std::collections::HashMap::new();
             let hash: [u8; 32] =
                 sha2::Sha256::digest("correct-password".as_bytes()).into();
-            map.insert(hash, Arc::<str>::from("user"));
+            let user_map: UserMap = Arc::from([(hash, Arc::<str>::from("user"))]);
             handle_fallback_connection(
                 stream,
                 src,
                 acceptor,
-                Arc::new(map),
+                user_map,
                 Some(backend_addr.to_string()),
             )
             .await;
@@ -443,7 +448,7 @@ mod tests {
         raw: tokio::net::TcpStream,
         src: std::net::SocketAddr,
         acceptor: tokio_rustls::TlsAcceptor,
-        user_map: Arc<std::collections::HashMap<[u8; 32], Arc<str>>>,
+        user_map: UserMap,
         fallback: Option<String>,
     ) {
         use tokio::io::AsyncReadExt as _;
@@ -456,9 +461,7 @@ mod tests {
         if tls.read_exact(&mut hash_buf).await.is_err() {
             return;
         }
-        if crate::proxy::anytls::inbound::user::lookup_user(&user_map, &hash_buf)
-            .is_some()
-        {
+        if lookup_user(&user_map, &hash_buf).is_some() {
             return; // authenticated — not testing this path
         }
         if let Some(addr) = fallback {

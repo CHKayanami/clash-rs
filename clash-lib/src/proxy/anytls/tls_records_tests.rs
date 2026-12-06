@@ -1,6 +1,11 @@
 //! Record-level regression tests using real rustls streams over local duplex IO.
 
-use super::{padding::PaddingFactory, session::AnyTlsClientSession, types::Command};
+use super::{
+    padding::PaddingFactory,
+    session::{AnyTlsClientSession, OutgoingMessage},
+    types::{Command, Frame},
+};
+use bytes::BytesMut;
 use crate::{proxy::AnyStream, session::SocksAddr};
 use parking_lot::Mutex;
 use std::{
@@ -139,4 +144,125 @@ async fn outbound_unpadded_small_frame_uses_one_tls_record() {
     assert_eq!(id, 1);
     assert_eq!(data, b"hello");
     assert_single_application_record(&client_writes);
+}
+
+#[tokio::test]
+async fn outbound_ready_small_frames_coalesce_into_single_tls_record() {
+    let TlsPair { client, mut server, client_writes, .. } = tls_pair().await;
+    let padding = Arc::new(PaddingFactory::new(b"stop=0").unwrap());
+    let session = AnyTlsClientSession::new(AnyStream::dynamic(client), "test", padding)
+        .await
+        .unwrap();
+    let mut auth = [0u8; 34];
+    server.read_exact(&mut auth).await.unwrap();
+
+    let dest = SocksAddr::try_from(("example.com".to_owned(), 80)).unwrap();
+    let _app = session.open_stream(&dest).await.unwrap();
+    for command in [Command::Settings, Command::Syn, Command::Psh] {
+        assert_eq!(read_frame(&mut server).await.0, command as u8);
+    }
+
+    client_writes.lock().clear();
+    let payloads = [b"alpha".as_slice(), b"bravo".as_slice(), b"charlie".as_slice()];
+    for payload in payloads {
+        let mut buf = BytesMut::new();
+        Frame::encode_parts(Command::Psh, 1, payload, &mut buf);
+        session
+            .outgoing_sender()
+            .try_send(OutgoingMessage::Buffered { data: buf.freeze() })
+            .unwrap();
+    }
+
+    for expected in payloads {
+        let (command, id, data) = read_frame(&mut server).await;
+        assert_eq!(command, Command::Psh as u8);
+        assert_eq!(id, 1);
+        assert_eq!(data, expected);
+    }
+    assert_single_application_record(&client_writes);
+}
+
+#[tokio::test]
+async fn outbound_batch_with_fin_unregisters_stream_after_flush() {
+    let TlsPair { client, mut server, client_writes, .. } = tls_pair().await;
+    let padding = Arc::new(PaddingFactory::new(b"stop=0").unwrap());
+    let session = AnyTlsClientSession::new(AnyStream::dynamic(client), "test", padding)
+        .await
+        .unwrap();
+    let mut auth = [0u8; 34];
+    server.read_exact(&mut auth).await.unwrap();
+
+    let dest = SocksAddr::try_from(("example.com".to_owned(), 80)).unwrap();
+    let _app = session.open_stream(&dest).await.unwrap();
+    for command in [Command::Settings, Command::Syn, Command::Psh] {
+        assert_eq!(read_frame(&mut server).await.0, command as u8);
+    }
+    assert_eq!(session.total_streams_count(), 1);
+
+    client_writes.lock().clear();
+    let mut buf = BytesMut::new();
+    Frame::encode_parts(Command::Psh, 1, b"last-chunk", &mut buf);
+    session
+        .outgoing_sender()
+        .try_send(OutgoingMessage::Buffered { data: buf.freeze() })
+        .unwrap();
+    session
+        .outgoing_sender()
+        .try_send(OutgoingMessage::Fin { stream_id: 1 })
+        .unwrap();
+
+    let (cmd1, id1, data1) = read_frame(&mut server).await;
+    assert_eq!(cmd1, Command::Psh as u8);
+    assert_eq!(id1, 1);
+    assert_eq!(data1, b"last-chunk");
+
+    let (cmd2, id2, data2) = read_frame(&mut server).await;
+    assert_eq!(cmd2, Command::Fin as u8);
+    assert_eq!(id2, 1);
+    assert!(data2.is_empty());
+    assert_single_application_record(&client_writes);
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while session.total_streams_count() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("batch FIN must unregister stream after flush");
+}
+
+#[tokio::test]
+async fn outbound_batch_overflow_preserves_fifo_order() {
+    let TlsPair { client, mut server, .. } = tls_pair().await;
+    let padding = Arc::new(PaddingFactory::new(b"stop=0").unwrap());
+    let session = AnyTlsClientSession::new(AnyStream::dynamic(client), "test", padding)
+        .await
+        .unwrap();
+    let mut auth = [0u8; 34];
+    server.read_exact(&mut auth).await.unwrap();
+
+    let dest = SocksAddr::try_from(("example.com".to_owned(), 80)).unwrap();
+    let _app = session.open_stream(&dest).await.unwrap();
+    for command in [Command::Settings, Command::Syn, Command::Psh] {
+        assert_eq!(read_frame(&mut server).await.0, command as u8);
+    }
+
+    // 5 * 16 KiB exceeds MAX_WRITE_BATCH_BYTES (64 KiB), forcing overflow to pending.
+    for idx in 1u8..=5 {
+        let payload = vec![idx; 16 * 1024];
+        let mut buf = BytesMut::new();
+        Frame::encode_parts(Command::Psh, 1, &payload, &mut buf);
+        session
+            .outgoing_sender()
+            .try_send(OutgoingMessage::Buffered { data: buf.freeze() })
+            .unwrap();
+    }
+
+    for idx in 1u8..=5 {
+        let (cmd, id, data) = read_frame(&mut server).await;
+        assert_eq!(cmd, Command::Psh as u8);
+        assert_eq!(id, 1);
+        assert_eq!(data.len(), 16 * 1024);
+        assert!(data.iter().all(|&b| b == idx), "frame {idx} corrupted or out of order");
+    }
 }

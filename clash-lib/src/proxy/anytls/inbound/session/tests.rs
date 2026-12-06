@@ -4,7 +4,7 @@ use crate::proxy::{
     anytls::{padding::PaddingFactory, session::AnyTlsClientSession},
 };
 use futures::future::join_all;
-use tokio::{io::{DuplexStream, duplex}, spawn, time::{Duration, timeout}};
+use tokio::{io::{AsyncWriteExt, DuplexStream, duplex}, spawn, time::{Duration, timeout}};
 
 async fn echo(
     _dest: SocksAddr,
@@ -271,7 +271,7 @@ async fn tcp_and_udp_share_session_with_independent_lifetimes() {
                 assert_eq!(app.read_u8().await.unwrap(), 1);
                 let dest = SocksAddr::read_from(&mut app).await.unwrap();
                 let mut datagram = InboundDatagramAnytls::new(
-                    AnyStream::new(app), dest,
+                    app, dest,
                 );
                 loop {
                     let packet = tokio::select! {
@@ -364,6 +364,32 @@ async fn inbound_small_frame_uses_one_tls_record() {
     client.read_exact(&mut frame).await.unwrap();
     assert_eq!(&frame[..7], &[2, 0, 0, 0, 1, 0, 5]);
     assert_eq!(&frame[7..], b"hello");
+    writer.await.unwrap().unwrap();
+    assert_single_application_record(&server_writes);
+}
+
+#[tokio::test]
+async fn inbound_ready_frames_coalesce_into_single_tls_record() {
+    use crate::proxy::anytls::tls_records_tests::{
+        TlsPair, assert_single_application_record, tls_pair,
+    };
+    let TlsPair { mut client, server, server_writes, .. } = tls_pair().await;
+    let (sender, receiver) = mpsc::channel(8);
+    let payloads = [b"one".as_slice(), b"two".as_slice(), b"three".as_slice()];
+    for payload in payloads {
+        sender
+            .try_send(Frame::data(1, Bytes::from_static(payload)).encode())
+            .unwrap();
+    }
+    drop(sender);
+    let writer = spawn(write_frames(server, receiver));
+    let mut reader = FrameReader::new(&mut client);
+    for expected in payloads {
+        let frame = reader.read().await.unwrap().unwrap();
+        assert_eq!(frame.cmd, Command::Psh);
+        assert_eq!(frame.stream_id, 1);
+        assert_eq!(&frame.data[..], expected);
+    }
     writer.await.unwrap().unwrap();
     assert_single_application_record(&server_writes);
 }

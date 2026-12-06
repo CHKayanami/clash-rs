@@ -56,6 +56,8 @@ impl<S> OutboundDatagramUotV2<S> {
         datagram
     }
 
+    pub(crate) fn is_batch_active(&self) -> bool { self.batch_writer.is_active() }
+
     pub(crate) fn supports_multi_target(&self) -> bool { self.packet_mode }
 
     pub(crate) fn read_error_handle(&self) -> DatagramReadError {
@@ -223,11 +225,16 @@ impl<S: AsyncRead + Unpin> Stream for OutboundDatagramUotV2<S> {
 #[path = "tests.rs"]
 mod tests;
 
-impl<S: AsyncRead + AsyncWrite + Unpin> DatagramBatch for OutboundDatagramUotV2<S> {
-    fn poll_send_batch(&mut self, cx: &mut Context<'_>, batch: &mut PacketBatch) -> Poll<BatchResult> {
-        if !self.batch_writer.is_active() && batch.len() == 1 {
-            return poll_send_stream(self, cx, batch);
-        }
+impl<S: AsyncRead + AsyncWrite + Unpin> OutboundDatagramUotV2<S> {
+    pub(crate) fn poll_send_batch_with_addr<F>(
+        &mut self,
+        cx: &mut Context<'_>,
+        batch: &mut PacketBatch,
+        addr_of: F,
+    ) -> Poll<BatchResult>
+    where
+        F: Fn(&UdpPacket) -> &SocksAddr,
+    {
         if !self.batch_writer.is_active() {
             if let Err(error) = ready!(Pin::new(&mut *self).poll_ready(cx)) {
                 return Poll::Ready(BatchResult::terminated(error));
@@ -235,12 +242,25 @@ impl<S: AsyncRead + AsyncWrite + Unpin> DatagramBatch for OutboundDatagramUotV2<
             let packet_mode = self.packet_mode;
             let target = &self.target_addr;
             self.batch_writer.prepare(batch, |packet, header| {
-                if !packet_mode && packet.dst_addr != *target {
-                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "UoT connect destination mismatch"));
+                let addr = addr_of(packet);
+                if !packet_mode && addr != target {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "UoT connect destination mismatch",
+                    ));
                 }
-                append_header(header, &packet.dst_addr, packet.data.len(), packet_mode)
+                append_header(header, addr, packet.data.len(), packet_mode)
             });
         }
         self.batch_writer.poll_write(&mut self.inner, cx)
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> DatagramBatch for OutboundDatagramUotV2<S> {
+    fn poll_send_batch(&mut self, cx: &mut Context<'_>, batch: &mut PacketBatch) -> Poll<BatchResult> {
+        if !self.batch_writer.is_active() && batch.len() == 1 {
+            return poll_send_stream(self, cx, batch);
+        }
+        self.poll_send_batch_with_addr(cx, batch, |packet| &packet.dst_addr)
     }
 }
