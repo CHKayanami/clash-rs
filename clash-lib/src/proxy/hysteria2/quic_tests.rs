@@ -334,6 +334,104 @@ async fn hysteria_recv_packet_detaches_payload_from_shared_slab() {
     assert!(rx.try_recv().is_err());
 }
 
+#[tokio::test]
+async fn hysteria_recv_packet_drops_before_addr_parse_and_returns_permit_on_bad_addr() {
+    use crate::proxy::hysteria2::codec::take_to_socksaddr_calls;
+    use bytes::{BufMut, BytesMut};
+    use quinn_proto::{VarInt, coding::Codec};
+    use tokio::sync::mpsc;
+
+    fn build_wire(session_id: u32, pkt_id: u16, raw_addr: &[u8], payload: &[u8]) -> Bytes {
+        let mut buf = BytesMut::new();
+        buf.put_u32(session_id);
+        buf.put_u16(pkt_id);
+        buf.put_u8(0);
+        buf.put_u8(1);
+        VarInt::from_u32(raw_addr.len() as u32).encode(&mut buf);
+        buf.put_slice(raw_addr);
+        buf.put_slice(payload);
+        buf.freeze()
+    }
+
+    fn slice_from_slab(wire: &[u8], fill: u8) -> (Bytes, Bytes) {
+        let mut backing = Vec::with_capacity(wire.len() + 4096);
+        backing.extend_from_slice(wire);
+        backing.resize(wire.len() + 4096, fill);
+        let slab = Bytes::from(backing);
+        let sliced = slab.slice(..wire.len());
+        (slab, sliced)
+    }
+
+    let (_client, _server, raw, _peer) = pair().await;
+    let conn = Arc::new(HysteriaConnection {
+        conn: Arc::new(raw),
+        _preface: None,
+        udp_sessions: Arc::new(Mutex::new(UdpSessionTable::default())),
+        active_streams: AtomicUsize::new(0),
+        keep_idle: Arc::new(AtomicBool::new(true)),
+        evicted: AtomicBool::new(false),
+        upload_grace: QuicUploadGrace::default(),
+        runtime: Handle::current(),
+        cache_slot: Weak::new(),
+        udp_mtu: None,
+    });
+
+    let (tx, mut rx) = mpsc::channel(256);
+    assert!(conn.udp_sessions.lock().insert(41, tx));
+
+    // 1. Unknown session drops (both valid and invalid address bytes) without calling address parsing.
+    let _ = take_to_socksaddr_calls();
+    for raw_addr in [b"127.0.0.1:5353".as_slice(), b"\xff\xfe:80".as_slice()] {
+        let unknown_wire = build_wire(999, 1, raw_addr, b"ignored");
+        let (unknown_slab, unknown_slice) = slice_from_slab(&unknown_wire, 0x11);
+        assert!(!unknown_slab.is_unique());
+        conn.recv_packet(unknown_slice);
+        assert!(unknown_slab.is_unique());
+    }
+    assert_eq!(
+        take_to_socksaddr_calls(),
+        0,
+        "unknown session packets must drop before address parsing"
+    );
+
+    // 2. Known session with space available, but invalid address UTF-8:
+    //    parses once after reserve, releases slab, and returns the reserved permit.
+    let bad_addr_wire = build_wire(41, 2, b"\xff\xfe:80", b"bad-addr");
+    let (bad_slab, bad_slice) = slice_from_slab(&bad_addr_wire, 0x22);
+    assert!(!bad_slab.is_unique());
+    conn.recv_packet(bad_slice);
+    assert!(bad_slab.is_unique());
+    assert_eq!(take_to_socksaddr_calls(), 1);
+
+    // 3. Full 256 valid packets must still fit into the 256-slot queue.
+    for pkt_id in 0u16..256 {
+        let valid_wire = build_wire(41, pkt_id, b"127.0.0.1:5353", &pkt_id.to_be_bytes());
+        conn.recv_packet(valid_wire);
+    }
+    assert_eq!(take_to_socksaddr_calls(), 256);
+
+    // 4. Queue full drops (both valid and invalid address bytes) without calling address parsing.
+    for raw_addr in [b"127.0.0.1:5353".as_slice(), b"\xff\xfe:80".as_slice()] {
+        let full_wire = build_wire(41, 999, raw_addr, b"queue-full");
+        let (full_slab, full_slice) = slice_from_slab(&full_wire, 0x33);
+        assert!(!full_slab.is_unique());
+        conn.recv_packet(full_slice);
+        assert!(full_slab.is_unique());
+    }
+    assert_eq!(
+        take_to_socksaddr_calls(),
+        0,
+        "full-queue packets must drop before address parsing"
+    );
+
+    for pkt_id in 0u16..256 {
+        let pkt = rx.try_recv().unwrap();
+        assert_eq!(pkt.pkt_id, pkt_id);
+        assert_eq!(pkt.data.as_ref(), &pkt_id.to_be_bytes());
+    }
+    assert!(rx.try_recv().is_err());
+}
+
 #[cfg(feature = "tuic")]
 mod tuic {
     use super::*;

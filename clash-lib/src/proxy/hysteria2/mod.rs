@@ -14,12 +14,13 @@ mod quic_tests;
 use quinn_proto::congestion::{BbrConfig, ControllerFactory};
 
 use self::{
-    codec::{Hy2TcpCodec, HysUdpPacket},
+    codec::{HysUdpPacket, MAX_TCP_REQ_FRAME_LEN, RawHysUdpPacket, encode_tcp_request},
     congestion::BrutalConfig,
     h3::{
         H3_STREAM_QPACK_DECODER, H3_STREAM_QPACK_ENCODER, auth_request_frame, client_preface,
         read_h3_response_headers,
     },
+    salamander::SALAMANDER_SALT_LEN,
 };
 use super::{
     DialWithConnector, OutboundHandler, OutboundType,
@@ -42,13 +43,12 @@ use anyhow::{Context as _, anyhow};
 use bytes::Bytes;
 use codec::Fragments;
 use erased_serde::Serialize as ErasedSerialize;
-use futures::SinkExt;
 use arc_swap::ArcSwapOption;
 use parking_lot::Mutex as SyncMutex;
 use quinn::{
     ClientConfig, Connection, TokioRuntime, crypto::rustls::QuicClientConfig,
 };
-use quinn_proto::TransportConfig;
+use quinn_proto::{MtuDiscoveryConfig, TransportConfig};
 use std::{
     collections::HashMap,
     fmt::{Debug, Formatter},
@@ -219,9 +219,19 @@ impl Handler {
         };
 
         let mut transport = TransportConfig::default();
+        const DEFAULT_QUIC_MAX_UDP_PAYLOAD_SIZE: u16 = 1472;
+        const DEFAULT_MTU_DISCOVERY_UPPER_BOUND: u16 = 1452;
+        let has_salamander = matches!(opts.obfs, Some(Obfs::Salamander(_)));
+
         if opts.disable_mtu_discovery {
             tracing::debug!("disable mtu discovery");
             transport.mtu_discovery_config(None);
+        } else if has_salamander {
+            let mut mtud = MtuDiscoveryConfig::default();
+            mtud.upper_bound(
+                DEFAULT_MTU_DISCOVERY_UPPER_BOUND - SALAMANDER_SALT_LEN as u16,
+            );
+            transport.mtu_discovery_config(Some(mtud));
         }
         let receive_window = |value: Option<u64>, default: u64, name: &str| {
             quinn::VarInt::from_u64(value.unwrap_or(default)).map_err(|_| {
@@ -263,7 +273,19 @@ impl Handler {
         })?;
         let mut client_config = ClientConfig::new(Arc::new(quic_config));
         client_config.transport_config(Arc::new(transport));
-        let ep_config = quinn::EndpointConfig::default();
+        let mut ep_config = quinn::EndpointConfig::default();
+        if has_salamander {
+            ep_config
+                .max_udp_payload_size(
+                    DEFAULT_QUIC_MAX_UDP_PAYLOAD_SIZE - SALAMANDER_SALT_LEN as u16,
+                )
+                .map_err(|e| {
+                    IoError::new(
+                        ErrorKind::InvalidInput,
+                        format!("hysteria2 invalid max_udp_payload_size: {e}"),
+                    )
+                })?;
+        }
 
         Ok(Self {
             opts,
@@ -888,17 +910,23 @@ impl HysteriaConnection {
             e
         })?;
 
-        tokio_util::codec::FramedWrite::new(&mut tx, Hy2TcpCodec)
-            .send(&sess.destination)
-            .await
-            .map_err(|e| {
-                tracing::error!(
-                    "hysteria2 failed to send destination request for {}: {}",
-                    sess.destination,
-                    e
-                );
+        let mut req_buf = [0u8; MAX_TCP_REQ_FRAME_LEN];
+        let req_len = encode_tcp_request(&sess.destination, &mut req_buf).map_err(|e| {
+            tracing::error!(
+                "hysteria2 failed to encode destination request for {}: {}",
+                sess.destination,
                 e
-            })?;
+            );
+            e
+        })?;
+        tx.write_all(&req_buf[..req_len]).await.map_err(|e| {
+            tracing::error!(
+                "hysteria2 failed to send destination request for {}: {}",
+                sess.destination,
+                e
+            );
+            e
+        })?;
 
         let resp = codec::read_hy2_resp(&mut rx).await.map_err(|e| {
             tracing::error!(
@@ -989,14 +1017,14 @@ impl HysteriaConnection {
 
     pub fn recv_packet(&self, pkt: Bytes) {
         tracing::trace!("hysteria2 recv_packet: {} bytes", pkt.len());
-        let mut pkt = match HysUdpPacket::decode(pkt) {
+        let raw = match RawHysUdpPacket::parse(pkt) {
             Ok(p) => p,
             Err(e) => {
                 tracing::warn!("hysteria2 decode udp packet failed: {}", e);
                 return;
             }
         };
-        let session_id = pkt.session_id;
+        let session_id = raw.session_id;
         let incoming = self.udp_sessions.lock().get(&session_id).cloned();
         let Some(incoming) = incoming else {
             tracing::warn!("hysteria2 udp session not found: {}", session_id);
@@ -1025,9 +1053,16 @@ impl HysteriaConnection {
             }
         };
 
-        // Detach the payload from Quinn's datagram buffer (which may share a
-        // larger GRO receive slab) only after a queue slot is reserved.
-        pkt.data = Bytes::copy_from_slice(&pkt.data);
+        // Parse address and detach the payload from Quinn's datagram buffer
+        // (which may share a larger GRO receive slab) only after a queue slot
+        // is reserved.
+        let pkt = match raw.into_packet_detached() {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!("hysteria2 decode udp packet address failed: {}", e);
+                return;
+            }
+        };
         permit.send(pkt);
     }
 }
@@ -1197,6 +1232,24 @@ mod unit_tests {
 
         let err_nonzero = quinn::WriteError::Stopped(quinn::VarInt::from_u32(1));
         assert!(!is_normal_write_closure(&err_nonzero));
+    }
+
+    #[test]
+    fn salamander_reserves_salt_overhead_in_endpoint_payload_size() {
+        crate::setup_default_crypto_provider();
+        let plain_opts: OutboundHysteria2 = yaml_serde::from_str(
+            "name: plain-mtu\nserver: 127.0.0.1\nport: 443\npassword: test-only",
+        )
+        .unwrap();
+        let plain_handler = Handler::try_from(plain_opts).unwrap();
+        assert_eq!(plain_handler.ep_config.get_max_udp_payload_size(), 1472);
+
+        let obfs_opts: OutboundHysteria2 = yaml_serde::from_str(
+            "name: obfs-mtu\nserver: 127.0.0.1\nport: 443\npassword: test-only\nobfs: salamander\nobfs-password: secret",
+        )
+        .unwrap();
+        let obfs_handler = Handler::try_from(obfs_opts).unwrap();
+        assert_eq!(obfs_handler.ep_config.get_max_udp_payload_size(), 1464);
     }
 
     #[tokio::test]

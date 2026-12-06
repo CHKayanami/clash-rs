@@ -2,16 +2,27 @@ use crate::session::SocksAddr;
 use anyhow::anyhow;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use quinn_proto::{VarInt, coding::Codec};
-use rand::distr::Distribution;
+use rand::{
+    distr::{Alphanumeric, Distribution},
+    random_range, rng,
+};
 use std::{
     collections::{HashMap, hash_map::Entry},
     io::{self, ErrorKind},
     str::FromStr,
     time::{Duration, Instant},
 };
+#[cfg(test)]
+use std::cell::Cell;
+#[cfg(test)]
 use tokio_util::codec::{Decoder, Encoder};
 
+#[cfg(test)]
 pub struct Hy2TcpCodec;
+
+const TCP_REQ_ID: VarInt = VarInt::from_u32(0x401);
+const TCP_REQ_PADDING_MIN: u32 = 64;
+const TCP_REQ_PADDING_MAX: u32 = 512;
 
 /// Ceiling on the server's status message. Lengths arrive as a QUIC varint, so
 /// without a bound a server can name any size up to 2^62 and have us allocate
@@ -121,6 +132,7 @@ async fn read_varint<R: tokio::io::AsyncRead + Unpin>(
     }
 }
 
+#[cfg(test)]
 impl Decoder for Hy2TcpCodec {
     type Error = std::io::Error;
     type Item = Hy2TcpResp;
@@ -261,6 +273,53 @@ pub fn padding(range: std::ops::RangeInclusive<u32>) -> Vec<u8> {
     vec
 }
 
+pub const MAX_TCP_REQ_FRAME_LEN: usize = var_size_u64(TCP_REQ_ID.into_inner())
+    + var_size_u64(MAX_ADDR_LEN as u64)
+    + MAX_ADDR_LEN
+    + var_size_u64(TCP_REQ_PADDING_MAX as u64)
+    + TCP_REQ_PADDING_MAX as usize;
+
+fn write_tcp_req_fields<B: BufMut>(
+    encoded_addr: &EncodedAddr,
+    addr_var: VarInt,
+    pad_len: usize,
+    padding_var: VarInt,
+    buf: &mut B,
+) {
+    TCP_REQ_ID.encode(buf);
+
+    addr_var.encode(buf);
+    buf.put_slice(encoded_addr.as_slice());
+
+    padding_var.encode(buf);
+    for b in Alphanumeric.sample_iter(rng()).take(pad_len) {
+        buf.put_u8(b);
+    }
+}
+
+pub fn encode_tcp_request(
+    item: &SocksAddr,
+    out: &mut [u8; MAX_TCP_REQ_FRAME_LEN],
+) -> io::Result<usize> {
+    let encoded_addr = EncodedAddr::from_socksaddr(item)?;
+    let addr_var = VarInt::from_u32(encoded_addr.len() as u32);
+
+    let pad_len = random_range(TCP_REQ_PADDING_MIN..=TCP_REQ_PADDING_MAX) as usize;
+    let padding_var = VarInt::from_u32(pad_len as u32);
+
+    let mut cursor: &mut [u8] = &mut out[..];
+    let start_rem = cursor.remaining_mut();
+    write_tcp_req_fields(
+        &encoded_addr,
+        addr_var,
+        pad_len,
+        padding_var,
+        &mut cursor,
+    );
+    Ok(start_rem - cursor.remaining_mut())
+}
+
+#[cfg(test)]
 impl Encoder<&'_ SocksAddr> for Hy2TcpCodec {
     type Error = std::io::Error;
 
@@ -269,50 +328,44 @@ impl Encoder<&'_ SocksAddr> for Hy2TcpCodec {
         item: &'_ SocksAddr,
         buf: &mut BytesMut,
     ) -> Result<(), Self::Error> {
-        const REQ_ID: VarInt = VarInt::from_u32(0x401);
-
         let encoded_addr = EncodedAddr::from_socksaddr(item)?;
         let addr_var = VarInt::from_u32(encoded_addr.len() as u32);
 
-        let pad_len = rand::random_range(64..=512) as usize;
+        let pad_len = random_range(TCP_REQ_PADDING_MIN..=TCP_REQ_PADDING_MAX) as usize;
         let padding_var = VarInt::from_u32(pad_len as u32);
 
         buf.reserve(
-            var_size(REQ_ID)
+            var_size(TCP_REQ_ID)
                 + var_size(padding_var)
                 + var_size(addr_var)
                 + encoded_addr.len()
                 + pad_len,
         );
 
-        REQ_ID.encode(buf);
-
-        addr_var.encode(buf);
-        buf.put_slice(encoded_addr.as_slice());
-
-        padding_var.encode(buf);
-        for b in rand::distr::Alphanumeric.sample_iter(rand::rng()).take(pad_len) {
-            buf.put_u8(b);
-        }
+        write_tcp_req_fields(&encoded_addr, addr_var, pad_len, padding_var, buf);
 
         Ok(())
     }
 }
 
 /// Compute the number of bytes needed to encode this value
-pub fn var_size(var: VarInt) -> usize {
-    let x = var.into_inner();
-    if x < 2u64.pow(6) {
+pub const fn var_size_u64(x: u64) -> usize {
+    if x < (1 << 6) {
         1
-    } else if x < 2u64.pow(14) {
+    } else if x < (1 << 14) {
         2
-    } else if x < 2u64.pow(30) {
+    } else if x < (1 << 30) {
         4
-    } else if x < 2u64.pow(62) {
+    } else if x < (1 << 62) {
         8
     } else {
-        unreachable!("malformed VarInt");
+        unreachable!()
     }
+}
+
+/// Compute the number of bytes needed to encode this value
+pub fn var_size(var: VarInt) -> usize {
+    var_size_u64(var.into_inner())
 }
 
 /// ```text
@@ -347,9 +400,17 @@ impl std::fmt::Debug for HysUdpPacket {
     }
 }
 
-impl HysUdpPacket {
-    /// `decode` method, `encode` has been moved to Fragments
-    pub fn decode(mut buf: Bytes) -> anyhow::Result<Self> {
+pub struct RawHysUdpPacket {
+    pub session_id: u32,
+    pkt_id: u16,
+    frag_id: u8,
+    frag_count: u8,
+    addr_len: usize,
+    rest: Bytes,
+}
+
+impl RawHysUdpPacket {
+    pub fn parse(mut buf: Bytes) -> anyhow::Result<Self> {
         if buf.len() < 4 + 2 + 1 + 1 {
             return Err(anyhow!("packet too short"));
         }
@@ -368,21 +429,66 @@ impl HysUdpPacket {
                 buf.remaining()
             ));
         }
-        let addr_len = addr_len as usize;
-        let addr = to_socksaddr(&buf[..addr_len])?;
-        buf.advance(addr_len);
         Ok(Self {
             session_id,
             pkt_id,
             frag_id,
             frag_count,
+            addr_len: addr_len as usize,
+            rest: buf,
+        })
+    }
+
+    #[cfg(test)]
+    pub fn into_packet(mut self) -> anyhow::Result<HysUdpPacket> {
+        let addr = to_socksaddr(&self.rest[..self.addr_len])?;
+        self.rest.advance(self.addr_len);
+        Ok(HysUdpPacket {
+            session_id: self.session_id,
+            pkt_id: self.pkt_id,
+            frag_id: self.frag_id,
+            frag_count: self.frag_count,
             addr,
-            data: buf,
+            data: self.rest,
+        })
+    }
+
+    pub fn into_packet_detached(self) -> anyhow::Result<HysUdpPacket> {
+        let addr = to_socksaddr(&self.rest[..self.addr_len])?;
+        let data = Bytes::copy_from_slice(&self.rest[self.addr_len..]);
+        Ok(HysUdpPacket {
+            session_id: self.session_id,
+            pkt_id: self.pkt_id,
+            frag_id: self.frag_id,
+            frag_count: self.frag_count,
+            addr,
+            data,
         })
     }
 }
 
+impl HysUdpPacket {
+    /// `decode` method, `encode` has been moved to Fragments
+    #[cfg(test)]
+    pub fn decode(buf: Bytes) -> anyhow::Result<Self> {
+        RawHysUdpPacket::parse(buf)?.into_packet()
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TO_SOCKSADDR_CALLS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn take_to_socksaddr_calls() -> usize {
+    TO_SOCKSADDR_CALLS.with(|c| c.replace(0))
+}
+
 fn to_socksaddr(bytes: &[u8]) -> std::io::Result<SocksAddr> {
+    #[cfg(test)]
+    TO_SOCKSADDR_CALLS.with(|c| c.set(c.get() + 1));
+
     let addr_str = std::str::from_utf8(bytes).map_err(|_| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -803,4 +909,38 @@ fn fragment_iterator_reports_remaining_frames() {
         }
         assert_eq!(remaining, 0);
     }
+}
+
+#[test]
+fn tcp_request_stack_encoding_matches_wire_format() {
+    assert_eq!(MAX_TCP_REQ_FRAME_LEN, 780);
+
+    let cases = [
+        SocksAddr::Ip("1.2.3.4:443".parse().unwrap()),
+        SocksAddr::Ip("[2001:db8::1]:8443".parse().unwrap()),
+        SocksAddr::Domain("a".repeat(255).into(), 65535),
+    ];
+
+    let mut stack_buf = [0u8; MAX_TCP_REQ_FRAME_LEN];
+    for addr in &cases {
+        let len = encode_tcp_request(addr, &mut stack_buf).unwrap();
+        let mut cursor = &stack_buf[..len];
+
+        let req_id = VarInt::decode(&mut cursor).unwrap();
+        assert_eq!(req_id, TCP_REQ_ID);
+
+        let addr_len = VarInt::decode(&mut cursor).unwrap().into_inner() as usize;
+        let decoded_addr = to_socksaddr(&cursor[..addr_len]).unwrap();
+        assert_eq!(&decoded_addr, addr);
+        cursor.advance(addr_len);
+
+        let pad_len = VarInt::decode(&mut cursor).unwrap().into_inner() as usize;
+        assert!((TCP_REQ_PADDING_MIN as usize..=TCP_REQ_PADDING_MAX as usize).contains(&pad_len));
+        assert_eq!(cursor.len(), pad_len);
+        assert!(cursor.iter().all(|b| b.is_ascii_alphanumeric()));
+    }
+
+    let oversized = SocksAddr::Domain("x".repeat(300).into(), 443);
+    let err = encode_tcp_request(&oversized, &mut stack_buf).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
 }
