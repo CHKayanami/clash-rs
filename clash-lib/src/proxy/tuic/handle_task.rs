@@ -99,15 +99,16 @@ impl TuicConnection {
         let addr_ref = AddressRef::from(addr);
         tracing::debug!("[udp] [{assoc_id:#06x}] [to-quic] {addr_ref}");
         let wire_pkt = encode_single_packet(assoc_id, pkt_id, addr_ref, &pkt)?;
+        // A payload slice can retain a larger allocation while we wait for a stream.
+        drop(pkt);
+
         let mut send = self.conn.open_uni().await.map_err(|err| {
             tracing::warn!(
                 "[udp] [{assoc_id:#06x}] [to-quic] to {addr_ref}: {err}"
             );
             anyhow!(err)
         })?;
-        send.write_all(&wire_pkt)
-            .await
-            .map_err(|err| anyhow!(err))?;
+        send.write_chunk(wire_pkt).await.map_err(|err| anyhow!(err))?;
         let _ = send.finish();
         Ok(send)
     }

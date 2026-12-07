@@ -16,7 +16,7 @@ use std::{
     },
     time::Duration,
 };
-use tokio::{runtime::Handle, sync::mpsc::Sender};
+use tokio::{runtime::Handle, sync::mpsc::Sender, task::consume_budget};
 use uuid::Uuid;
 
 use super::proto::ParsedPacket;
@@ -301,26 +301,78 @@ impl TuicConnection {
         tokio::spawn(self.clone().tuic_auth(zero_rtt_accepted));
         tokio::spawn(self.clone().cyclical_tasks(heartbeat));
 
-        let err = loop {
-            tokio::select! {
-                res = self.accept_uni_stream() => match res {
-                    Ok(recv) => { tokio::spawn(self.clone().handle_uni_stream(recv)); },
-                    Err(err) => break err,
-                },
-                res = self.accept_bi_stream() => match res {
-                    Ok((send, recv)) => { tokio::spawn(self.clone().handle_bi_stream(send, recv)); },
-                    Err(err) => break err,
-                },
-                res = self.accept_datagram() => match res {
-                    Ok(dg) => self.handle_datagram(dg),
-                    Err(err) => break err,
-                },
-            };
+        let aux_conn = self.clone();
+        let (aux_task, err) = match self.udp_relay_mode {
+            UdpRelayMode::Native => {
+                let aux_task = tokio::spawn(async move {
+                    loop {
+                        tokio::select! {
+                            res = aux_conn.accept_uni_stream() => match res {
+                                Ok(recv) => {
+                                    tokio::spawn(aux_conn.clone().handle_uni_stream(recv));
+                                    consume_budget().await;
+                                }
+                                Err(_) => break,
+                            },
+                            res = aux_conn.accept_bi_stream() => match res {
+                                Ok((send, recv)) => {
+                                    tokio::spawn(aux_conn.clone().handle_bi_stream(send, recv));
+                                    consume_budget().await;
+                                }
+                                Err(_) => break,
+                            },
+                        }
+                    }
+                });
+                let err = loop {
+                    match self.accept_datagram().await {
+                        Ok(dg) => {
+                            self.handle_datagram(dg);
+                            consume_budget().await;
+                        }
+                        Err(err) => break err,
+                    }
+                };
+                (aux_task, err)
+            }
+            UdpRelayMode::Quic => {
+                let aux_task = tokio::spawn(async move {
+                    loop {
+                        tokio::select! {
+                            res = aux_conn.accept_datagram() => match res {
+                                Ok(dg) => {
+                                    aux_conn.handle_datagram(dg);
+                                    consume_budget().await;
+                                }
+                                Err(_) => break,
+                            },
+                            res = aux_conn.accept_bi_stream() => match res {
+                                Ok((send, recv)) => {
+                                    tokio::spawn(aux_conn.clone().handle_bi_stream(send, recv));
+                                    consume_budget().await;
+                                }
+                                Err(_) => break,
+                            },
+                        }
+                    }
+                });
+                let err = loop {
+                    match self.accept_uni_stream().await {
+                        Ok(recv) => {
+                            tokio::spawn(self.clone().handle_uni_stream(recv));
+                            consume_budget().await;
+                        }
+                        Err(err) => break err,
+                    }
+                };
+                (aux_task, err)
+            }
         };
 
         self.udp_sessions.write().close();
         self.init_exited.store(true, Ordering::SeqCst);
         self.evict_from_cache();
+        let _ = aux_task.await;
         tracing::warn!("connection error: {err:?}");
     }
 

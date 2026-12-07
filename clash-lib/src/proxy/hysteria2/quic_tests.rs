@@ -564,21 +564,28 @@ mod tuic {
         let conn = connection(raw, UdpRelayMode::Quic);
         let mut udp = TuicDatagramOutbound::new(6, conn.clone(), SocksAddr::any_ipv4());
         let mut batch = batch();
+        let expected: Vec<_> = batch.packets().cloned().collect();
         timeout(Duration::from_secs(5), async {
-            // The queued mode retains its packet-based completion semantics.
-            for i in 0..MAX_BATCH_PACKETS {
-                let expected = batch.packets().next().unwrap().clone();
-                let result = poll_fn(|cx| udp.poll_send_batch(cx, &mut batch)).await;
-                assert_eq!(result.sent, 1);
-                assert!(result.error.is_none());
+            let result = poll_fn(|cx| udp.poll_send_batch(cx, &mut batch)).await;
+            assert_eq!(result.sent, MAX_BATCH_PACKETS);
+            assert!(result.error.is_none());
+            for _ in 0..result.sent {
                 batch.complete();
+            }
+
+            let mut received = HashMap::new();
+            for _ in 0..MAX_BATCH_PACKETS {
                 let mut stream = peer.accept_uni().await.unwrap();
                 let wire = stream.read_to_end(65536).await.unwrap();
                 let packet = decode_packet_frame(Bytes::from(wire)).unwrap();
                 assert_eq!(packet.assoc_id, 6);
-                assert_eq!(packet.pkt_id, u16::MAX.wrapping_add(i as u16));
-                assert_eq!(packet.payload, expected.data);
                 assert_eq!(packet.frag_total, 1);
+                received.insert(packet.pkt_id, (packet.addr, packet.payload));
+            }
+            for (i, item) in expected.iter().enumerate() {
+                let (addr, payload) = &received[&u16::MAX.wrapping_add(i as u16)];
+                assert_eq!(*payload, item.data);
+                assert_eq!(*addr, Address::from(item.dst_addr.clone()));
             }
             udp.close().await.unwrap();
             let mut stream = peer.accept_uni().await.unwrap();

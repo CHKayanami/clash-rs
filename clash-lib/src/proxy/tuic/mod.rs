@@ -23,7 +23,7 @@ use tracing::debug;
 
 use erased_serde::Serialize as ErasedSerialize;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     net::{Ipv4Addr, Ipv6Addr},
     pin::Pin,
     sync::{
@@ -499,6 +499,8 @@ pub struct TuicDatagramOutbound {
     #[cfg(test)]
     gc_timer_allocs: usize,
     recv_rx: MpscReceiver<ParsedPacket>,
+    recv_scratch: Vec<ParsedPacket>,
+    recv_overflow: VecDeque<UdpPacket>,
     _lease: Option<TuicStreamLease>,
 }
 
@@ -666,6 +668,8 @@ impl TuicDatagramOutbound {
             #[cfg(test)]
             gc_timer_allocs: 0,
             recv_rx,
+            recv_scratch: Vec::new(),
+            recv_overflow: VecDeque::new(),
             _lease: outbound_lease,
         }
     }
