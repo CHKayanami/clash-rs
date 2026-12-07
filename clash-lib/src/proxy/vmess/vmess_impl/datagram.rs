@@ -1,7 +1,8 @@
 use std::{io, pin::Pin, task::Poll};
 
+use bytes::Bytes;
 use futures::{Sink, Stream, ready};
-use tracing::{debug, error, instrument};
+use tracing::{debug, error};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
@@ -10,6 +11,8 @@ use crate::{
     proxy::{AnyStream, datagram::UdpPacket},
     session::SocksAddr,
 };
+
+use super::MAX_CHUNK_SIZE;
 
 pub struct OutboundDatagramVmess {
     inner: AnyStream,
@@ -29,7 +32,7 @@ impl OutboundDatagramVmess {
             written: None,
             flushed: true,
             pkt: None,
-            buf: vec![0u8; 65535],
+            buf: Vec::with_capacity(MAX_CHUNK_SIZE),
         }
     }
 }
@@ -142,7 +145,6 @@ impl Sink<UdpPacket> for OutboundDatagramVmess {
 impl Stream for OutboundDatagramVmess {
     type Item = UdpPacket;
 
-    #[instrument(skip(self, cx))]
     fn poll_next(
         mut self: Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
@@ -156,18 +158,125 @@ impl Stream for OutboundDatagramVmess {
 
         let inner = Pin::new(inner);
 
-        let mut buf = ReadBuf::new(buf);
+        let mut read_buf = ReadBuf::uninit(buf.spare_capacity_mut());
 
-        let rv = ready!(inner.poll_read(cx, &mut buf));
+        let rv = ready!(inner.poll_read(cx, &mut read_buf));
 
         match rv {
+            Ok(()) if read_buf.filled().is_empty() => Poll::Ready(None),
             Ok(()) => Poll::Ready(Some(UdpPacket {
-                data: bytes::Bytes::copy_from_slice(buf.filled()),
+                data: Bytes::copy_from_slice(read_buf.filled()),
                 src_addr: remote_addr.clone(),
                 dst_addr: SocksAddr::any_ipv4(),
                 inbound_user: None,
             })),
             Err(_) => Poll::Ready(None),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        super::{
+            SECURITY_AES_128_GCM,
+            header::new_auth_id_cipher,
+            stream::{
+                VmessStream,
+                tests::{
+                    decode_aead_request, encode_server_chunk, make_server_ciphers,
+                    send_aead_response_header,
+                },
+            },
+            user::new_id,
+        },
+        *,
+    };
+    use futures::StreamExt;
+    use tokio::{
+        io::{AsyncWriteExt, duplex},
+        sync::oneshot,
+    };
+    use uuid::Uuid;
+
+    #[tokio::test]
+    async fn receives_up_to_max_chunk_size_without_truncation() {
+        let (client, mut server) = duplex(MAX_CHUNK_SIZE * 2);
+        let remote = SocksAddr::Domain("udp.example.com".into(), 53);
+        let mut dg = OutboundDatagramVmess::new(AnyStream::new(client), remote.clone());
+        assert_eq!(dg.buf.capacity(), MAX_CHUNK_SIZE);
+
+        let payload = vec![0x5Au8; MAX_CHUNK_SIZE];
+        server.write_all(&payload).await.unwrap();
+        server.flush().await.unwrap();
+
+        let pkt = dg.next().await.unwrap();
+        assert_eq!(pkt.data.len(), MAX_CHUNK_SIZE);
+        assert_eq!(pkt.data.as_ref(), payload.as_slice());
+        assert_eq!(pkt.src_addr, remote);
+    }
+
+    #[tokio::test]
+    async fn returns_none_on_clean_eof() {
+        // Subcase 1: raw stream EOF yields None rather than an empty packet.
+        let (client, mut server) = duplex(4096);
+        let remote = SocksAddr::Domain("udp.example.com".into(), 53);
+        let mut dg = OutboundDatagramVmess::new(AnyStream::new(client), remote.clone());
+
+        server.write_all(b"udp-one").await.unwrap();
+        server.flush().await.unwrap();
+        drop(server);
+
+        let pkt = dg.next().await.unwrap();
+        assert_eq!(pkt.data.as_ref(), b"udp-one");
+        assert!(dg.next().await.is_none());
+
+        // Subcase 2: VmessStream authenticated empty EOF frame yields None with socket open.
+        let (client, mut server) = duplex(4096);
+        let id = new_id(&Uuid::nil());
+        let auth_cipher = new_auth_id_cipher(&id.cmd_key);
+        let srv_id = id.clone();
+        let srv_auth = auth_cipher.clone();
+        let (done_tx, done_rx) = oneshot::channel();
+        let server_task = tokio::spawn(async move {
+            let (req_iv, req_key, resp_v, _) =
+                decode_aead_request(&mut server, &srv_id, &srv_auth).await;
+            let (_, mut srv_write, resp_key, resp_iv) =
+                make_server_ciphers(&req_iv, &req_key, SECURITY_AES_128_GCM, true);
+            send_aead_response_header(&mut server, &resp_key, &resp_iv, resp_v)
+                .await;
+            server
+                .write_all(&encode_server_chunk(&mut srv_write, b"vmess-udp-pkt"))
+                .await
+                .unwrap();
+            server
+                .write_all(&encode_server_chunk(&mut srv_write, b""))
+                .await
+                .unwrap();
+            server.flush().await.unwrap();
+            let _ = done_rx.await;
+        });
+
+        let vmess_stream = VmessStream::new(
+            client,
+            &id,
+            Some(&auth_cipher),
+            &remote,
+            SECURITY_AES_128_GCM,
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+        let mut vmess_dg = OutboundDatagramVmess::new(
+            AnyStream::dynamic(vmess_stream),
+            remote,
+        );
+
+        let pkt = vmess_dg.next().await.unwrap();
+        assert_eq!(pkt.data.as_ref(), b"vmess-udp-pkt");
+        assert!(vmess_dg.next().await.is_none());
+        let _ = done_tx.send(());
+        server_task.await.unwrap();
     }
 }

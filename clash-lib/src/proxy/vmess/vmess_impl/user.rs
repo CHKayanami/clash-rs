@@ -7,7 +7,7 @@ pub struct ID {
 }
 
 pub fn new_alter_id_list(primary: &ID, alter_id_count: u16) -> Vec<ID> {
-    let mut alter_id_list = Vec::with_capacity(alter_id_count as usize);
+    let mut alter_id_list = Vec::with_capacity(alter_id_count as usize + 1);
     let mut prev_id = primary.uuid;
 
     for _ in 0..alter_id_count {

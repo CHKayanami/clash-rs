@@ -16,7 +16,6 @@ use std::{
     time::Duration,
 };
 
-use bytes::BytesMut;
 use futures::ready;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
@@ -249,52 +248,6 @@ where
     B: AsyncRead + AsyncWrite + Unpin + ?Sized,
 {
     buffered::BufferedCopy::new(a, b, size, tracker)
-}
-
-pub trait ReadExactBase {
-    /// inner stream to be polled
-    type I: AsyncRead + Unpin;
-    /// prepare the inner stream, read buffer and read position
-    fn decompose(&mut self) -> (&mut Self::I, &mut BytesMut, &mut usize);
-}
-
-pub trait ReadExt: ReadExactBase {
-    fn poll_read_exact(
-        &mut self,
-        cx: &mut std::task::Context,
-        size: usize,
-    ) -> Poll<std::io::Result<()>>;
-}
-
-impl<T: ReadExactBase> ReadExt for T {
-    fn poll_read_exact(
-        &mut self,
-        cx: &mut std::task::Context,
-        size: usize,
-    ) -> Poll<std::io::Result<()>> {
-        let (raw, read_buf, read_pos) = self.decompose();
-        if read_buf.len() < size {
-            read_buf.resize(size, 0);
-        }
-        loop {
-            if *read_pos < size {
-                let mut buf = ReadBuf::new(&mut read_buf[*read_pos..size]);
-                ready!(Pin::new(&mut *raw).poll_read(cx, &mut buf))?;
-                let read = buf.filled().len();
-                if read == 0 {
-                    return Poll::Ready(Err(std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        "unexpected eof",
-                    )));
-                }
-                *read_pos += read;
-            } else {
-                assert!(*read_pos == size);
-                *read_pos = 0;
-                return Poll::Ready(Ok(()));
-            }
-        }
-    }
 }
 
 #[cfg(any(test, feature = "shadowsocks"))]

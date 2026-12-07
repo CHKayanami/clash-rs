@@ -59,6 +59,7 @@ pub fn aes_cfb_decrypt(
     }
 }
 
+#[cfg(test)]
 pub fn aes_gcm_encrypt(
     key: &[u8],
     nonce: &[u8],
@@ -95,6 +96,7 @@ pub fn aes_gcm_encrypt(
 }
 
 /// TODO
+#[cfg(test)]
 pub fn aes_gcm_decrypt(
     key: &[u8],
     nonce: &[u8],

@@ -14,7 +14,11 @@ use crate::{
     session::Session,
 };
 use erased_serde::Serialize as ErasedSerialize;
-use std::{collections::HashMap, io, sync::Arc};
+use std::{
+    collections::HashMap,
+    io,
+    sync::{Arc, OnceLock},
+};
 pub(crate) use vmess_impl::OutboundDatagramVmess;
 
 mod vmess_impl;
@@ -43,6 +47,7 @@ pub struct Handler {
 
     connector: Option<Arc<RemoteConnector>>,
     mux_pool: Option<Arc<H2MuxPool>>,
+    client: OnceLock<Result<vmess_impl::VmessClient, &'static str>>,
 }
 
 impl_default_connector!(Handler);
@@ -88,7 +93,21 @@ impl Handler {
             opts,
             connector,
             mux_pool,
+            client: OnceLock::new(),
         }
+    }
+
+    fn client(&self) -> io::Result<&vmess_impl::VmessClient> {
+        self.client
+            .get_or_init(|| {
+                vmess_impl::VmessClient::new(
+                    &self.opts.uuid,
+                    self.opts.alter_id,
+                    &self.opts.security,
+                )
+            })
+            .as_ref()
+            .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, *msg))
     }
 
     async fn inner_proxy_stream<'a>(
@@ -109,15 +128,9 @@ impl Handler {
             s
         };
 
-        let vmess_builder = vmess_impl::Builder::new(&vmess_impl::VmessOption {
-            uuid: self.opts.uuid.to_owned(),
-            alter_id: self.opts.alter_id,
-            security: self.opts.security.to_owned(),
-            udp,
-            dst: sess.destination.clone(),
-        })?;
-
-        vmess_builder.proxy_stream(s).await
+        self.client()?
+            .proxy_stream(s, &sess.destination, udp)
+            .await
     }
 }
 
@@ -903,5 +916,48 @@ rules:
                 .map(|_| ())
             })
             .await
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    fn handler_with(uuid: &str, alter_id: u16, security: &str) -> Handler {
+        Handler::new(
+            HandlerOptions {
+                name: "vmess-test".into(),
+                common_opts: Default::default(),
+                server: "127.0.0.1".into(),
+                port: 10086,
+                uuid: uuid.into(),
+                alter_id,
+                security: security.into(),
+                udp: true,
+                transport: None,
+                tls: None,
+                smux: None,
+            },
+            None,
+        )
+    }
+
+    #[test]
+    fn handler_lazily_validates_and_reuses_client() {
+        let invalid = handler_with("not-a-uuid", 0, "auto");
+        let err = match invalid.client() {
+            Ok(_) => panic!("invalid uuid should fail on first use"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        let valid = handler_with(
+            "b831381d-6324-4d53-ad4f-8cda48b30811",
+            0,
+            "auto",
+        );
+        let first = valid.client().unwrap() as *const vmess_impl::VmessClient;
+        let second = valid.client().unwrap() as *const vmess_impl::VmessClient;
+        assert_eq!(first, second);
     }
 }

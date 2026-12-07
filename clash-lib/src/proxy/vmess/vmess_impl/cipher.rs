@@ -1,5 +1,4 @@
 use aes_gcm::Aes128Gcm;
-use bytes::Bytes;
 use chacha20poly1305::ChaCha20Poly1305;
 
 use crate::common::crypto::AeadCipherHelper;
@@ -15,26 +14,21 @@ impl VmessSecurity {
     pub fn overhead_len(&self) -> usize {
         16
     }
-
-    #[inline(always)]
-    pub fn nonce_len(&self) -> usize {
-        12
-    }
 }
 
 pub(crate) struct AeadCipher {
     pub security: VmessSecurity,
-    nonce: [u8; 32],
-    iv: Bytes,
+    nonce: [u8; 12],
     count: u32,
 }
 
 impl AeadCipher {
-    pub fn new(iv: &[u8], security: VmessSecurity) -> Self {
+    pub fn new(iv: &[u8; 16], security: VmessSecurity) -> Self {
+        let mut nonce = [0u8; 12];
+        nonce[2..12].copy_from_slice(&iv[2..12]);
         Self {
             security,
-            nonce: [0u8; 32],
-            iv: Bytes::copy_from_slice(iv),
+            nonce,
             count: 0,
         }
     }
@@ -46,19 +40,14 @@ impl AeadCipher {
                 "VMess AEAD chunk is shorter than its authentication tag",
             ));
         }
-        let mut nonce = self.nonce;
-        nonce[..2].copy_from_slice(&self.next_count()?.to_be_bytes());
-        let security = &self.security;
-        let iv = &self.iv;
-
-        nonce[2..12].copy_from_slice(&iv[2..12]);
-
-        let nonce = &nonce[..security.nonce_len()];
-        match security {
+        let count = self.next_count()?;
+        self.nonce[..2].copy_from_slice(&count.to_be_bytes());
+        let nonce = &self.nonce;
+        match &self.security {
             VmessSecurity::Aes128Gcm(cipher) => {
-                let dec =
-                    cipher.decrypt_in_place_with_slice(nonce, &[], &mut buf[..]);
-                if let Err(err) = dec {
+                if let Err(err) =
+                    cipher.decrypt_in_place_with_slice(nonce, &[], buf)
+                {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
                         err.to_string(),
@@ -66,9 +55,9 @@ impl AeadCipher {
                 }
             }
             VmessSecurity::ChaCha20Poly1305(cipher) => {
-                let dec =
-                    cipher.decrypt_in_place_with_slice(nonce, &[], &mut buf[..]);
-                if let Err(err) = dec {
+                if let Err(err) =
+                    cipher.decrypt_in_place_with_slice(nonce, &[], buf)
+                {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
                         err.to_string(),
@@ -81,35 +70,43 @@ impl AeadCipher {
     }
 
     pub fn encrypt_inplace(&mut self, buf: &mut [u8]) -> std::io::Result<()> {
-        let mut nonce = self.nonce;
-        nonce[..2].copy_from_slice(&self.next_count()?.to_be_bytes());
-        let security = &self.security;
-        let iv = &self.iv;
-
-        nonce[2..12].copy_from_slice(&iv[2..12]);
-
-        let nonce = &nonce[..security.nonce_len()];
-        match security {
+        let count = self.next_count()?;
+        self.nonce[..2].copy_from_slice(&count.to_be_bytes());
+        let nonce = &self.nonce;
+        match &self.security {
             VmessSecurity::Aes128Gcm(cipher) => {
-                cipher.encrypt_in_place_with_slice(nonce, &[], &mut buf[..]);
+                cipher.encrypt_in_place_with_slice(nonce, &[], buf);
             }
             VmessSecurity::ChaCha20Poly1305(cipher) => {
-                cipher.encrypt_in_place_with_slice(nonce, &[], &mut buf[..]);
+                cipher.encrypt_in_place_with_slice(nonce, &[], buf);
             }
         }
 
         Ok(())
     }
 
-    fn next_count(&mut self) -> std::io::Result<u16> {
-        let count = u16::try_from(self.count).map_err(|_| {
+    pub(super) fn remaining_nonces(&self) -> std::io::Result<usize> {
+        Ok(usize::from(u16::MAX - self.current_count()?) + 1)
+    }
+
+    fn current_count(&self) -> std::io::Result<u16> {
+        u16::try_from(self.count).map_err(|_| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "VMess AEAD chunk counter exhausted",
             )
-        })?;
+        })
+    }
+
+    fn next_count(&mut self) -> std::io::Result<u16> {
+        let count = self.current_count()?;
         self.count += 1;
         Ok(count)
+    }
+
+    #[cfg(test)]
+    pub(super) fn use_final_nonce(&mut self) {
+        self.count = u32::from(u16::MAX);
     }
 }
 

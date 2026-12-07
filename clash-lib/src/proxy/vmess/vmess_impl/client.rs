@@ -1,77 +1,131 @@
-use std::io;
+use std::{io, sync::OnceLock};
+
+use aes::Aes128;
 
 use crate::{common::utils, proxy::AnyStream, session::SocksAddr};
 
 use super::{
     SECURITY_AES_128_GCM, SECURITY_CHACHA20_POLY1305, SECURITY_NONE, Security,
-    stream::{self},
+    header, stream,
     user::{self, new_alter_id_list},
 };
 
-#[derive(Clone)]
-pub struct VmessOption {
-    pub uuid: String,
-    pub alter_id: u16,
-    pub security: String,
-    pub udp: bool,
-    pub dst: SocksAddr,
+pub struct VmessClient {
+    primary_id: user::ID,
+    alter_id_count: u16,
+    alter_ids: OnceLock<Vec<user::ID>>,
+    auth_id_cipher: Option<Aes128>,
+    security: Security,
+    is_aead: bool,
 }
 
-pub struct Builder {
-    pub user: Vec<user::ID>,
-    pub security: Security,
-    pub is_aead: bool,
-    pub is_udp: bool,
-    pub dst: SocksAddr,
-}
-
-impl Builder {
-    pub fn new(opt: &VmessOption) -> io::Result<Self> {
-        let uuid = uuid::Uuid::parse_str(&opt.uuid).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid uuid format, should be \
-                 xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx",
-            )
+impl VmessClient {
+    pub fn new(
+        uuid: &str,
+        alter_id: u16,
+        security: &str,
+    ) -> Result<Self, &'static str> {
+        let uuid = uuid::Uuid::parse_str(uuid).map_err(|_| {
+            "invalid uuid format, should be xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
         })?;
 
-        let security = match opt.security.to_lowercase().as_str() {
-            "chacha20-poly1305" => SECURITY_CHACHA20_POLY1305,
-            "aes-128-gcm" => SECURITY_AES_128_GCM,
-            "none" => SECURITY_NONE,
-            "auto" => match std::env::consts::ARCH {
+        let security = if security.eq_ignore_ascii_case("chacha20-poly1305") {
+            SECURITY_CHACHA20_POLY1305
+        } else if security.eq_ignore_ascii_case("aes-128-gcm") {
+            SECURITY_AES_128_GCM
+        } else if security.eq_ignore_ascii_case("none") {
+            SECURITY_NONE
+        } else if security.eq_ignore_ascii_case("auto") {
+            match std::env::consts::ARCH {
                 "x86_64" | "s390x" | "aarch64" => SECURITY_AES_128_GCM,
                 _ => SECURITY_CHACHA20_POLY1305,
-            },
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "invalid security",
-                ));
             }
+        } else {
+            return Err("invalid security");
         };
 
+        let primary_id = user::new_id(&uuid);
+        let is_aead = alter_id == 0;
+        let auth_id_cipher =
+            is_aead.then(|| header::new_auth_id_cipher(&primary_id.cmd_key));
+
         Ok(Self {
-            user: new_alter_id_list(&user::new_id(&uuid), opt.alter_id),
+            primary_id,
+            alter_id_count: alter_id,
+            alter_ids: OnceLock::new(),
+            auth_id_cipher,
             security,
-            is_aead: opt.alter_id == 0,
-            is_udp: opt.udp,
-            dst: opt.dst.clone(),
+            is_aead,
         })
     }
 
-    pub async fn proxy_stream(&self, stream: AnyStream) -> io::Result<AnyStream> {
-        let idx = utils::rand_range(0..self.user.len());
+    fn select_user(&self) -> &user::ID {
+        if self.alter_id_count == 0 {
+            return &self.primary_id;
+        }
+        let users = self.alter_ids.get_or_init(|| {
+            new_alter_id_list(&self.primary_id, self.alter_id_count)
+        });
+        let idx = utils::rand_range(0..users.len());
+        &users[idx]
+    }
+
+    pub async fn proxy_stream(
+        &self,
+        stream: AnyStream,
+        dst: &SocksAddr,
+        is_udp: bool,
+    ) -> io::Result<AnyStream> {
+        let user = self.select_user();
         let stream = stream::VmessStream::new(
             stream,
-            &self.user[idx],
-            &self.dst,
-            &self.security,
+            user,
+            self.auth_id_cipher.as_ref(),
+            dst,
+            self.security,
             self.is_aead,
-            self.is_udp,
+            is_udp,
         )
         .await?;
 
         Ok(AnyStream::new(stream))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lazy_builds_alter_ids_only_on_first_use() {
+        let client = VmessClient::new(
+            "b831381d-6324-4d53-ad4f-8cda48b30811",
+            4,
+            "AES-128-GCM",
+        )
+        .unwrap();
+        assert!(!client.is_aead);
+        assert!(client.auth_id_cipher.is_none());
+        assert!(client.alter_ids.get().is_none());
+
+        let selected = client.select_user();
+        let list = client.alter_ids.get().expect("alter_ids initialized");
+        assert_eq!(list.len(), 5);
+        assert!(list.iter().any(|item| item.uuid == selected.uuid));
+    }
+
+    #[test]
+    fn aead_client_skips_alter_id_list_allocation() {
+        let client = VmessClient::new(
+            "b831381d-6324-4d53-ad4f-8cda48b30811",
+            0,
+            "Auto",
+        )
+        .unwrap();
+        assert!(client.is_aead);
+        assert!(client.auth_id_cipher.is_some());
+        let user = client.select_user();
+        assert_eq!(user.uuid, client.primary_id.uuid);
+        assert!(client.alter_ids.get().is_none());
     }
 }

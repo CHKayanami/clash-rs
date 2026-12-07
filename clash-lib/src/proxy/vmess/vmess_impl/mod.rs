@@ -24,12 +24,12 @@ pub(crate) const COMMAND_TCP: u8 = 1;
 pub(crate) const COMMAND_UDP: u8 = 2;
 
 const CHUNK_SIZE: usize = 1 << 14;
-const MAX_CHUNK_SIZE: usize = 17 * 1024;
+pub(super) const MAX_CHUNK_SIZE: usize = 17 * 1024;
 
 use std::net::SocketAddr;
 
 use bytes::BufMut;
-pub use client::{Builder, VmessOption};
+pub use client::VmessClient;
 pub use datagram::OutboundDatagramVmess;
 
 use crate::session::SocksAddr;
