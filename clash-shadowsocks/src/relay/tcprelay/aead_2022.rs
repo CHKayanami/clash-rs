@@ -52,10 +52,7 @@ use std::{
     time::SystemTime,
 };
 
-use aes::{
-    Aes128, Aes256, Block,
-    cipher::{BlockCipherDecrypt, BlockCipherEncrypt, KeyInit},
-};
+use aws_lc_rs::cipher::{DecryptingKey, EncryptingKey};
 use byte_string::ByteStr;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use futures::ready;
@@ -70,6 +67,7 @@ use crate::{
     config::{ServerUserManager, method_support_eih},
     context::Context,
     crypto::{CipherKind, v2::tcp::TcpCipher},
+    relay::aead_2022::{aes_block_key, decrypt_aes_block, encrypt_aes_block},
 };
 
 #[inline]
@@ -325,24 +323,10 @@ impl DecryptedReader {
 
                     let key_material = [key, salt].concat();
                     let identity_sub_key = blake3::derive_key(AEAD2022_EIH_SUBKEY_CONTEXT, &key_material);
-                    let mut user_hash = Block::from([0u8; 16]);
-                    match self.method {
-                        CipherKind::AEAD2022_BLAKE3_AES_128_GCM => {
-                            let cipher = Aes128::new_from_slice(&identity_sub_key[0..16]).expect("AES-128");
-                            cipher.decrypt_block_b2b(
-                                <&Block as TryFrom<&[u8]>>::try_from(eih).expect("EIH key length mismatch"),
-                                &mut user_hash,
-                            );
-                        }
-                        CipherKind::AEAD2022_BLAKE3_AES_256_GCM => {
-                            let cipher = Aes256::new_from_slice(&identity_sub_key[0..32]).expect("AES-256");
-                            cipher.decrypt_block_b2b(
-                                <&Block as TryFrom<&[u8]>>::try_from(eih).expect("EIH key length mismatch"),
-                                &mut user_hash,
-                            );
-                        }
-                        _ => unreachable!("{} doesn't support EIH", self.method),
-                    }
+                    let key = aes_block_key(self.method, &identity_sub_key[..self.method.key_len()]);
+                    let cipher = DecryptingKey::ecb(key).expect("AES identity decryption key");
+                    let mut user_hash = <[u8; 16]>::try_from(&*eih).expect("fixed EIH block");
+                    decrypt_aes_block(&cipher, &mut user_hash);
 
                     let user_hash = user_hash.as_slice();
                     trace!(
@@ -571,41 +555,17 @@ impl EncryptedWriter {
             let ipsk_hash = blake3::hash(ipsk);
             let ipsk_plain_text = &ipsk_hash.as_bytes()[0..16];
 
-            match method {
-                CipherKind::AEAD2022_BLAKE3_AES_128_GCM => {
-                    let enc_key = &sub_key[0..16];
-                    let cipher = Aes128::new_from_slice(enc_key).expect("AES-128");
+            let key = aes_block_key(method, &sub_key[..method.key_len()]);
+            let cipher = EncryptingKey::ecb(key).expect("AES identity encryption key");
+            let mut block = <[u8; 16]>::try_from(ipsk_plain_text).expect("fixed identity hash");
+            encrypt_aes_block(&cipher, &mut block);
 
-                    let ipsk_plain_text =
-                        <&Block as TryFrom<&[u8]>>::try_from(ipsk_plain_text).expect("ipsk length mismatch");
-                    let mut block = Block::from([0u8; 16]);
-                    cipher.encrypt_block_b2b(ipsk_plain_text, &mut block);
-
-                    trace!(
-                        "client EIH {:?}, hash: {:?}",
-                        ByteStr::new(block.as_slice()),
-                        ByteStr::new(ipsk_plain_text)
-                    );
-                    buffer.put(block.as_slice());
-                }
-                CipherKind::AEAD2022_BLAKE3_AES_256_GCM => {
-                    let enc_key = &sub_key[0..32];
-                    let cipher = Aes256::new_from_slice(enc_key).expect("AES-256");
-
-                    let ipsk_plain_text =
-                        <&Block as TryFrom<&[u8]>>::try_from(ipsk_plain_text).expect("ipsk length mismatch");
-                    let mut block = Block::from([0u8; 16]);
-                    cipher.encrypt_block_b2b(ipsk_plain_text, &mut block);
-
-                    trace!(
-                        "client EIH {:?}, hash: {:?}",
-                        ByteStr::new(block.as_slice()),
-                        ByteStr::new(ipsk_plain_text)
-                    );
-                    buffer.put(block.as_slice());
-                }
-                _ => unreachable!("{} doesn't support EIH", method),
-            }
+            trace!(
+                "client EIH {:?}, hash: {:?}",
+                ByteStr::new(&block),
+                ByteStr::new(ipsk_plain_text)
+            );
+            buffer.put_slice(&block);
         }
 
         if stream_ty == StreamType::Client && method_support_eih(method) {

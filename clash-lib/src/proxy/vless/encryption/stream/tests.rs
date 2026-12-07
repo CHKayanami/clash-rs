@@ -17,6 +17,7 @@ use std::{
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use boring::mlkem::{Algorithm as MlKemAlgorithm, MlKemPublicKey};
+use boring::symm::{Cipher, encrypt};
 use futures::task::noop_waker;
 use parking_lot::Mutex;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, duplex};
@@ -114,12 +115,16 @@ fn rejects_missing_or_malformed_keys_and_padding() {
 #[test]
 fn xor_stream_round_trips_across_segments() {
     let material = [9u8; 96];
-    let iv = [4u8; 16];
+    let mut iv = [0xff; 16];
+    iv[0] = 4;
     let mut encrypted = [1u8; 97];
     let original = encrypted;
     let mut sender = AesCtr::new(&material, &iv);
     sender.apply(&mut encrypted[..31]);
     sender.apply(&mut encrypted[31..]);
+    let key = derive_key(KDF_CTR, &material);
+    let expected = encrypt(Cipher::aes_256_ctr(), &key, Some(&iv), &original).unwrap();
+    assert_eq!(encrypted.as_slice(), expected);
     let mut receiver = AesCtr::new(&material, &iv);
     receiver.apply(&mut encrypted);
     assert_eq!(encrypted, original);

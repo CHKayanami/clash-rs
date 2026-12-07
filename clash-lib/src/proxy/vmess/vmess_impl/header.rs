@@ -1,11 +1,11 @@
-use aes::{
-    Aes128,
-    cipher::{BlockCipherEncrypt, KeyInit},
-};
-use aes_gcm::Aes128Gcm;
+use std::io;
+
 use bytes::BufMut;
 
-use crate::common::{crypto::AeadCipherHelper, utils};
+use crate::common::{
+    crypto::{AEAD_TAG_SIZE, AeadAlgorithm, AeadKey, AesBlockEncryptor},
+    utils,
+};
 
 use super::kdf::{
     self, KDF_SALT_CONST_AUTH_ID_ENCRYPTION_KEY,
@@ -15,36 +15,32 @@ use super::kdf::{
     KDF_SALT_CONST_VMESS_HEADER_PAYLOAD_LENGTH_AEAD_KEY,
 };
 
-const AEAD_TAG_LEN: usize = 16;
-
-pub(crate) fn new_auth_id_cipher(cmd_key: &[u8; 16]) -> Aes128 {
+pub(crate) fn new_auth_id_cipher(cmd_key: &[u8; 16]) -> AesBlockEncryptor {
     let pk = kdf::vmess_kdf_1_one_shot(
         cmd_key,
         KDF_SALT_CONST_AUTH_ID_ENCRYPTION_KEY,
     );
-    Aes128::new_from_slice(&pk[..16]).expect("valid 16-byte key")
+    AesBlockEncryptor::new(&pk[..16]).expect("valid 16-byte key")
 }
 
-fn create_auth_id(cipher: &Aes128, timestamp: u64) -> [u8; 16] {
+fn create_auth_id(cipher: &AesBlockEncryptor, timestamp: u64) -> [u8; 16] {
     let mut plain = [0u8; 16];
     plain[..8].copy_from_slice(&timestamp.to_be_bytes());
     utils::rand_fill(&mut plain[8..12]);
     let zero = crc32fast::hash(&plain[..12]);
     plain[12..16].copy_from_slice(&zero.to_be_bytes());
 
-    let mut block = aes::cipher::Block::<Aes128>::default();
-    block.copy_from_slice(&plain);
-    cipher.encrypt_block(&mut block);
-    block.as_slice()[..16].try_into().unwrap()
+    cipher.encrypt_block(&mut plain);
+    plain
 }
 
 pub(crate) fn seal_vmess_aead_header(
     key: &[u8; 16],
-    auth_id_cipher: &Aes128,
+    auth_id_cipher: &AesBlockEncryptor,
     data: &[u8],
     timestamp: u64,
     out: &mut Vec<u8>,
-) {
+) -> io::Result<()> {
     let auth_id = create_auth_id(auth_id_cipher, timestamp);
     let mut connection_nonce = [0u8; 8];
     utils::rand_fill(&mut connection_nonce);
@@ -74,8 +70,8 @@ pub(crate) fn seal_vmess_aead_header(
         &connection_nonce,
     );
 
-    let enc_len_size = 2 + AEAD_TAG_LEN;
-    let enc_payload_size = data.len() + AEAD_TAG_LEN;
+    let enc_len_size = 2 + AEAD_TAG_SIZE;
+    let enc_payload_size = data.len() + AEAD_TAG_SIZE;
     out.clear();
     out.reserve_exact(
         auth_id.len() + enc_len_size + connection_nonce.len() + enc_payload_size,
@@ -85,25 +81,25 @@ pub(crate) fn seal_vmess_aead_header(
 
     let len_start = out.len();
     out.put_u16(data.len() as u16);
-    out.put_bytes(0, AEAD_TAG_LEN);
-    let len_cipher = Aes128Gcm::new_with_slice(&payload_header_length_aead_key[..16]);
-    len_cipher.encrypt_in_place_with_slice(
+    out.put_bytes(0, AEAD_TAG_SIZE);
+    let len_cipher = AeadKey::new(AeadAlgorithm::Aes128Gcm, &payload_header_length_aead_key[..16])?;
+    len_cipher.seal(
         &payload_header_length_aead_nonce[..12],
         &auth_id,
         &mut out[len_start..len_start + enc_len_size],
-    );
+    )?;
 
     out.put_slice(&connection_nonce);
 
     let payload_start = out.len();
     out.put_slice(data);
-    out.put_bytes(0, AEAD_TAG_LEN);
-    let payload_cipher = Aes128Gcm::new_with_slice(&payload_header_aead_key[..16]);
-    payload_cipher.encrypt_in_place_with_slice(
+    out.put_bytes(0, AEAD_TAG_SIZE);
+    let payload_cipher = AeadKey::new(AeadAlgorithm::Aes128Gcm, &payload_header_aead_key[..16])?;
+    payload_cipher.seal(
         &payload_header_aead_nonce[..12],
         &auth_id,
         &mut out[payload_start..payload_start + enc_payload_size],
-    );
+    )
 }
 
 #[cfg(test)]
@@ -118,7 +114,7 @@ mod tests {
             KDF_SALT_CONST_VMESS_HEADER_PAYLOAD_LENGTH_AEAD_KEY,
         },
     };
-    use aes::cipher::{BlockCipherEncrypt, KeyInit};
+    use super::AesBlockEncryptor;
     use bytes::{Buf, BufMut, BytesMut};
 
     #[test]
@@ -141,13 +137,10 @@ mod tests {
             KDF_SALT_CONST_AUTH_ID_ENCRYPTION_KEY,
         );
         let pk: [u8; 16] = pk[..16].try_into().unwrap(); // That's wired
-        let cipher = aes::Aes128::new_from_slice(&pk).expect("valid key");
+        let cipher = AesBlockEncryptor::new(&pk).expect("valid key");
         let mut block = [0u8; 16];
         buf.copy_to_slice(&mut block);
-        let mut block_arr = aes::cipher::Block::<aes::Aes128>::default();
-        block_arr.copy_from_slice(&block);
-        cipher.encrypt_block(&mut block_arr);
-        let block: [u8; 16] = block_arr.as_slice()[..16].try_into().unwrap();
+        cipher.encrypt_block(&mut block);
         assert_eq!(
             block.to_vec(),
             vec![
@@ -226,7 +219,6 @@ mod tests {
 
     #[test]
     fn seal_vmess_aead_header_roundtrip_decodes() {
-        use aes::cipher::BlockCipherDecrypt;
         let cmd_key = *b"1234567890123456";
         let auth_cipher = super::new_auth_id_cipher(&cmd_key);
         let payload = b"vmess-aead-header-payload-test";
@@ -238,7 +230,7 @@ mod tests {
             payload,
             1_700_000_000,
             &mut out,
-        );
+        ).unwrap();
         assert_eq!(out.len(), 16 + 2 + 16 + 8 + payload.len() + 16);
 
         let auth_id: [u8; 16] = out[..16].try_into().unwrap();
@@ -246,8 +238,7 @@ mod tests {
         let conn_nonce = &out[34..42];
         let enc_payload = &out[42..];
 
-        let mut block = aes::cipher::Block::<aes::Aes128>::default();
-        block.copy_from_slice(&auth_id);
+        let mut block = auth_id;
         auth_cipher.decrypt_block(&mut block);
         assert_eq!(
             u64::from_be_bytes(block[..8].try_into().unwrap()),

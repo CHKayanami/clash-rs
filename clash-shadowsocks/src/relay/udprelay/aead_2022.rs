@@ -52,10 +52,7 @@ use std::{
     time::SystemTime,
 };
 
-use aes::{
-    Aes128, Aes256, Block,
-    cipher::{BlockCipherDecrypt, BlockCipherEncrypt, KeyInit},
-};
+use aws_lc_rs::cipher::{DecryptingKey, EncryptingKey};
 use byte_string::ByteStr;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use log::trace;
@@ -67,6 +64,7 @@ use crate::{
     crypto::{CipherKind, v2::udp::UdpCipher},
     relay::{
         AddressRef, get_aead_2022_padding_size, write_aead_2022_padding,
+        aead_2022::{aes_block_key, decrypt_aes_block, encrypt_aes_block},
         socks5::{Address, Error as Socks5Error},
     },
 };
@@ -130,39 +128,29 @@ fn cache_session_id(method: CipherKind, session_id: u64) -> u64 {
 
 const CIPHER_CACHE_LIMIT: usize = 4096;
 
-#[derive(Clone)]
-pub(crate) enum AesHeaderCipher {
-    Aes128(Aes128),
-    Aes256(Aes256),
+pub(crate) struct AesHeaderCipher {
+    encrypting: EncryptingKey,
+    decrypting: DecryptingKey,
 }
 
 impl AesHeaderCipher {
     pub(crate) fn new(method: CipherKind, key: &[u8]) -> Self {
-        match method {
-            CipherKind::AEAD2022_BLAKE3_AES_128_GCM => {
-                Self::Aes128(Aes128::new_from_slice(key).expect("AES-128 key length"))
-            }
-            CipherKind::AEAD2022_BLAKE3_AES_256_GCM => {
-                Self::Aes256(Aes256::new_from_slice(key).expect("AES-256 key length"))
-            }
-            _ => unreachable!("{} does not use an AES UDP header", method),
+        Self {
+            encrypting: EncryptingKey::ecb(aes_block_key(method, key))
+                .expect("AES UDP header encryption key"),
+            decrypting: DecryptingKey::ecb(aes_block_key(method, key))
+                .expect("AES UDP header decryption key"),
         }
     }
 
     fn encrypt(&self, data: &mut [u8]) {
-        let block = <&mut Block>::try_from(data).expect("fixed UDP header block");
-        match self {
-            Self::Aes128(cipher) => cipher.encrypt_block(block),
-            Self::Aes256(cipher) => cipher.encrypt_block(block),
-        }
+        let block = <&mut [u8; 16]>::try_from(data).expect("fixed UDP header block");
+        encrypt_aes_block(&self.encrypting, block);
     }
 
     fn decrypt(&self, data: &mut [u8]) {
-        let block = <&mut Block>::try_from(data).expect("fixed UDP header block");
-        match self {
-            Self::Aes128(cipher) => cipher.decrypt_block(block),
-            Self::Aes256(cipher) => cipher.decrypt_block(block),
-        }
+        let block = <&mut [u8; 16]>::try_from(data).expect("fixed UDP header block");
+        decrypt_aes_block(&self.decrypting, block);
     }
 }
 

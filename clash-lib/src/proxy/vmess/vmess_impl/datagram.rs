@@ -236,7 +236,7 @@ mod tests {
         let id = new_id(&Uuid::nil());
         let auth_cipher = new_auth_id_cipher(&id.cmd_key);
         let srv_id = id.clone();
-        let srv_auth = auth_cipher.clone();
+        let srv_auth = new_auth_id_cipher(&srv_id.cmd_key);
         let (done_tx, done_rx) = oneshot::channel();
         let server_task = tokio::spawn(async move {
             let (req_iv, req_key, resp_v, _) =

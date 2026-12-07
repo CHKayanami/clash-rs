@@ -1,8 +1,10 @@
 use std::{io, sync::OnceLock};
 
-use aes::Aes128;
-
-use crate::{common::utils, proxy::AnyStream, session::SocksAddr};
+use crate::{
+    common::{crypto::AesBlockEncryptor, utils},
+    proxy::AnyStream,
+    session::SocksAddr,
+};
 
 use super::{
     SECURITY_AES_128_GCM, SECURITY_CHACHA20_POLY1305, SECURITY_NONE, Security,
@@ -14,7 +16,7 @@ pub struct VmessClient {
     primary_id: user::ID,
     alter_id_count: u16,
     alter_ids: OnceLock<Vec<user::ID>>,
-    auth_id_cipher: Option<Aes128>,
+    auth_id_cipher: Option<AesBlockEncryptor>,
     security: Security,
     is_aead: bool,
 }

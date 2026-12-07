@@ -1,6 +1,3 @@
-use aes::cipher::BlockCipherEncrypt;
-use aes_gcm::{Aes128Gcm, aead::{Aead, Nonce, Payload}};
-
 use super::{
     CryptoReassembly, QUIC_VERSION_1, QUIC_VERSION_2,
     QUIC_VERSION_2_DRAFT, QUIC_VERSION_DRAFT29,
@@ -119,7 +116,7 @@ pub(super) fn decrypt_initial_datagram(
 
         let mut mask = [0u8; 16];
         mask.copy_from_slice(sample);
-        keys.hp.encrypt_block((&mut mask).into());
+        keys.hp.encrypt_block(&mut mask);
 
         let unmasked_first_byte = first_byte ^ (mask[0] & 0x0f);
         let pn_len = ((unmasked_first_byte & 0x03) + 1) as usize;
@@ -145,21 +142,9 @@ pub(super) fn decrypt_initial_datagram(
         }
 
         // Decrypt AES-128-GCM payload
-        let ciphertext = &remaining[pn_offset + pn_len..total_len];
-        let nonce =
-            match Nonce::<Aes128Gcm>::try_from(&nonce_bytes[..]) {
-                Ok(n) => n,
-                Err(_) => break,
-            };
-
-        if let Ok(plaintext) = keys.gcm.decrypt(
-            &nonce,
-            Payload {
-                msg: ciphertext,
-                aad: &aad,
-            },
-        ) {
-            found |= collect_crypto_frames(&plaintext, &mut collect);
+        let mut payload = remaining[pn_offset + pn_len..total_len].to_vec();
+        if let Ok(plaintext_len) = keys.gcm.open(&nonce_bytes, &aad, &mut payload) {
+            found |= collect_crypto_frames(&payload[..plaintext_len], &mut collect);
         }
 
         offset += total_len;

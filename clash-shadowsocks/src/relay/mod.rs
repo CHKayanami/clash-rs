@@ -7,6 +7,9 @@ pub mod tcprelay;
 pub mod udprelay;
 
 #[cfg(feature = "aead-cipher-2022")]
+mod aead_2022;
+
+#[cfg(feature = "aead-cipher-2022")]
 use bytes::BufMut;
 
 /// AEAD 2022 maximum padding length

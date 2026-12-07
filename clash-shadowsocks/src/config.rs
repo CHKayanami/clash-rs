@@ -69,7 +69,7 @@ pub struct ServerUser {
     #[cfg(feature = "aead-cipher-2022")]
     key_hash: [u8; 32],
     #[cfg(feature = "aead-cipher-2022")]
-    udp_header_cipher: OnceLock<Box<AesHeaderCipher>>,
+    udp_header_cipher: OnceLock<Arc<AesHeaderCipher>>,
 }
 
 impl Debug for ServerUser {
@@ -127,7 +127,7 @@ impl ServerUser {
 
     #[cfg(feature = "aead-cipher-2022")]
     pub(crate) fn udp_header_cipher(&self, method: CipherKind) -> &AesHeaderCipher {
-        self.udp_header_cipher.get_or_init(|| Box::new(AesHeaderCipher::new(method, self.key())))
+        self.udp_header_cipher.get_or_init(|| Arc::new(AesHeaderCipher::new(method, self.key())))
     }
 
     #[cfg(feature = "aead-cipher-2022")]

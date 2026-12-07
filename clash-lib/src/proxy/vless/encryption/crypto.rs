@@ -1,9 +1,10 @@
 //! Cryptographic primitives for handshake and framed traffic.
 
 use std::io;
-use aes::{Aes256, cipher::{BlockCipherEncrypt, KeyInit as _}};
 use boring::aead::{AeadCtx, Algorithm};
 use boring_sys::{X25519, X25519_keypair};
+
+use crate::common::crypto::AesBlockEncryptor;
 
 use super::{KDF_CTR, NONCE_LEN, TAG_LEN};
 use super::raw_blake3::derive_key as derive_raw_key;
@@ -52,7 +53,7 @@ pub(super) fn aes_gcm_hardware_available() -> bool {
 }
 
 pub(super) struct AesCtr {
-    cipher: Aes256,
+    cipher: AesBlockEncryptor,
     counter: [u8; 16],
     block: [u8; 16],
     used: usize,
@@ -61,7 +62,7 @@ pub(super) struct AesCtr {
 impl AesCtr {
     pub(super) fn new(material: &[u8], iv: &[u8; 16]) -> Self {
         Self {
-            cipher: Aes256::new_from_slice(&derive_key(KDF_CTR, material))
+            cipher: AesBlockEncryptor::new(&derive_key(KDF_CTR, material))
                 .expect("AES-256 key length"),
             counter: *iv,
             block: [0; 16],
@@ -72,10 +73,8 @@ impl AesCtr {
     pub(super) fn apply(&mut self, data: &mut [u8]) {
         for byte in data {
             if self.used == self.block.len() {
-                let mut block = aes::cipher::Block::<Aes256>::default();
-                block.copy_from_slice(&self.counter);
-                self.cipher.encrypt_block(&mut block);
-                self.block.copy_from_slice(&block);
+                self.block = self.counter;
+                self.cipher.encrypt_block(&mut self.block);
                 self.used = 0;
                 for counter_byte in self.counter.iter_mut().rev() {
                     let (next, overflow) = counter_byte.overflowing_add(1);

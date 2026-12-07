@@ -1,88 +1,44 @@
-use aes_gcm::Aes128Gcm;
-use chacha20poly1305::ChaCha20Poly1305;
+use std::io;
 
-use crate::common::crypto::AeadCipherHelper;
-
-#[allow(clippy::large_enum_variant)]
-pub enum VmessSecurity {
-    Aes128Gcm(Aes128Gcm),
-    ChaCha20Poly1305(ChaCha20Poly1305),
-}
-
-impl VmessSecurity {
-    #[inline(always)]
-    pub fn overhead_len(&self) -> usize {
-        16
-    }
-}
+use crate::common::crypto::{AEAD_TAG_SIZE, AeadKey};
 
 pub(crate) struct AeadCipher {
-    pub security: VmessSecurity,
+    key: AeadKey,
     nonce: [u8; 12],
     count: u32,
 }
 
 impl AeadCipher {
-    pub fn new(iv: &[u8; 16], security: VmessSecurity) -> Self {
+    pub fn new(iv: &[u8; 16], key: AeadKey) -> Self {
         let mut nonce = [0u8; 12];
         nonce[2..12].copy_from_slice(&iv[2..12]);
         Self {
-            security,
+            key,
             nonce,
             count: 0,
         }
     }
 
-    pub fn decrypt_inplace(&mut self, buf: &mut [u8]) -> std::io::Result<()> {
-        if buf.len() < self.security.overhead_len() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
+    pub fn overhead_len(&self) -> usize {
+        AEAD_TAG_SIZE
+    }
+
+    pub fn decrypt_inplace(&mut self, buf: &mut [u8]) -> io::Result<()> {
+        if buf.len() < AEAD_TAG_SIZE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
                 "VMess AEAD chunk is shorter than its authentication tag",
             ));
         }
         let count = self.next_count()?;
         self.nonce[..2].copy_from_slice(&count.to_be_bytes());
-        let nonce = &self.nonce;
-        match &self.security {
-            VmessSecurity::Aes128Gcm(cipher) => {
-                if let Err(err) =
-                    cipher.decrypt_in_place_with_slice(nonce, &[], buf)
-                {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        err.to_string(),
-                    ));
-                }
-            }
-            VmessSecurity::ChaCha20Poly1305(cipher) => {
-                if let Err(err) =
-                    cipher.decrypt_in_place_with_slice(nonce, &[], buf)
-                {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        err.to_string(),
-                    ));
-                }
-            }
-        }
-
-        Ok(())
+        self.key.open(&self.nonce, &[], buf).map(|_| ())
     }
 
-    pub fn encrypt_inplace(&mut self, buf: &mut [u8]) -> std::io::Result<()> {
+    pub fn encrypt_inplace(&mut self, buf: &mut [u8]) -> io::Result<()> {
         let count = self.next_count()?;
         self.nonce[..2].copy_from_slice(&count.to_be_bytes());
-        let nonce = &self.nonce;
-        match &self.security {
-            VmessSecurity::Aes128Gcm(cipher) => {
-                cipher.encrypt_in_place_with_slice(nonce, &[], buf);
-            }
-            VmessSecurity::ChaCha20Poly1305(cipher) => {
-                cipher.encrypt_in_place_with_slice(nonce, &[], buf);
-            }
-        }
-
-        Ok(())
+        self.key.seal(&self.nonce, &[], buf)
     }
 
     pub(super) fn remaining_nonces(&self) -> std::io::Result<usize> {
@@ -113,11 +69,12 @@ impl AeadCipher {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::common::crypto::AeadAlgorithm;
 
     fn cipher() -> AeadCipher {
         AeadCipher::new(
             &[0; 16],
-            VmessSecurity::Aes128Gcm(Aes128Gcm::new_with_slice(&[0; 16])),
+            AeadKey::new(AeadAlgorithm::Aes128Gcm, &[0; 16]).unwrap(),
         )
     }
 

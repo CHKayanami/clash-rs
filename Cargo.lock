@@ -1188,15 +1188,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cfb-mode"
-version = "0.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ac64b0984be8510caae81455ea2c8c23e5af6be61c36129df62f3380d5d64e1f"
-dependencies = [
- "cipher 0.5.2",
-]
-
-[[package]]
 name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1465,8 +1456,6 @@ dependencies = [
 name = "clash-lib"
 version = "0.20.28-alpha"
 dependencies = [
- "aes 0.9.4",
- "aes-gcm 0.11.1",
  "anyhow",
  "arc-swap",
  "arti-client",
@@ -1485,8 +1474,6 @@ dependencies = [
  "brutal-core",
  "byteorder",
  "bytes",
- "cfb-mode",
- "chacha20poly1305 0.11.0",
  "chrono",
  "clash-common",
  "clash-dns",
@@ -1649,7 +1636,7 @@ dependencies = [
 name = "clash-shadowsocks"
 version = "0.20.28-alpha"
 dependencies = [
- "aes 0.9.4",
+ "aws-lc-rs",
  "base64 0.23.1",
  "blake3",
  "byte_string",

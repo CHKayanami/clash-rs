@@ -6,10 +6,7 @@ use std::{
     time::SystemTime,
 };
 
-use aes::Aes128;
-use aes_gcm::Aes128Gcm;
 use bytes::BufMut;
-use chacha20poly1305::ChaCha20Poly1305;
 use futures::ready;
 use hmac::{Hmac, KeyInit, Mac};
 use md5::{Digest as _, Md5};
@@ -18,7 +15,7 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use crate::{
     common::{
-        crypto::{self, AeadCipherHelper},
+        crypto::{self, AeadAlgorithm, AeadKey, AesBlockEncryptor},
         errors::map_io_error,
         utils,
     },
@@ -29,7 +26,7 @@ use crate::{
 use super::{
     CHUNK_SIZE, COMMAND_TCP, COMMAND_UDP, OPTION_CHUNK_STREAM, SECURITY_AES_128_GCM,
     SECURITY_CHACHA20_POLY1305, SECURITY_NONE, Security, VERSION,
-    cipher::{AeadCipher, VmessSecurity},
+    cipher::AeadCipher,
     header,
     kdf::{
         self, KDF_SALT_CONST_AEAD_RESP_HEADER_LEN_IV,
@@ -162,7 +159,7 @@ where
     pub(crate) async fn new(
         stream: S,
         id: &ID,
-        auth_id_cipher: Option<&Aes128>,
+        auth_id_cipher: Option<&AesBlockEncryptor>,
         dst: &SocksAddr,
         security: Security,
         is_aead: bool,
@@ -183,30 +180,24 @@ where
         let (aead_read_cipher, aead_write_cipher) = match security {
             SECURITY_NONE => (None, None),
             SECURITY_AES_128_GCM => {
-                let write_cipher = VmessSecurity::Aes128Gcm(
-                    Aes128Gcm::new_with_slice(&req_body_key),
-                );
-                let write_cipher = AeadCipher::new(&req_body_iv, write_cipher);
-                let reader_cipher = VmessSecurity::Aes128Gcm(
-                    Aes128Gcm::new_with_slice(&resp_body_key),
-                );
-                let read_cipher = AeadCipher::new(&resp_body_iv, reader_cipher);
-                (Some(read_cipher), Some(write_cipher))
+                let write_key = AeadKey::new(AeadAlgorithm::Aes128Gcm, &req_body_key)?;
+                let read_key = AeadKey::new(AeadAlgorithm::Aes128Gcm, &resp_body_key)?;
+                (
+                    Some(AeadCipher::new(&resp_body_iv, read_key)),
+                    Some(AeadCipher::new(&req_body_iv, write_key)),
+                )
             }
             SECURITY_CHACHA20_POLY1305 => {
-                let write_key = chacha20_key(&req_body_key);
-                let write_cipher = VmessSecurity::ChaCha20Poly1305(
-                    ChaCha20Poly1305::new_with_slice(&write_key),
-                );
-                let write_cipher = AeadCipher::new(&req_body_iv, write_cipher);
-
-                let read_key = chacha20_key(&resp_body_key);
-                let reader_cipher = VmessSecurity::ChaCha20Poly1305(
-                    ChaCha20Poly1305::new_with_slice(&read_key),
-                );
-                let read_cipher = AeadCipher::new(&resp_body_iv, reader_cipher);
-
-                (Some(read_cipher), Some(write_cipher))
+                let write_key = AeadKey::new(
+                    AeadAlgorithm::ChaCha20Poly1305, &chacha20_key(&req_body_key),
+                )?;
+                let read_key = AeadKey::new(
+                    AeadAlgorithm::ChaCha20Poly1305, &chacha20_key(&resp_body_key),
+                )?;
+                (
+                    Some(AeadCipher::new(&resp_body_iv, read_key)),
+                    Some(AeadCipher::new(&req_body_iv, write_key)),
+                )
             }
             _ => {
                 return Err(io::Error::other("unsupported security"));
@@ -283,7 +274,7 @@ where
         let overhead_len = self
             .aead_write_cipher
             .as_ref()
-            .map_or(0, |cipher| cipher.security.overhead_len());
+            .map_or(0, |cipher| cipher.overhead_len());
         let max_payload_size = CHUNK_SIZE - overhead_len;
 
         if self.is_udp && buf.len() > max_payload_size {
@@ -368,7 +359,7 @@ where
     async fn send_handshake_request(
         &mut self,
         id: &ID,
-        auth_id_cipher: Option<&Aes128>,
+        auth_id_cipher: Option<&AesBlockEncryptor>,
         dst: &SocksAddr,
         security: Security,
         is_aead: bool,
@@ -445,7 +436,7 @@ where
                 &plain,
                 now,
                 &mut self.write_buf,
-            );
+            )?;
         }
 
         self.stream.write_all(&self.write_buf).await?;
@@ -535,18 +526,12 @@ where
                             KDF_SALT_CONST_AEAD_RESP_HEADER_LEN_IV,
                         );
 
-                        Aes128Gcm::new_with_slice(&key[..16])
-                            .decrypt_in_place_with_slice(
+                        AeadKey::new(AeadAlgorithm::Aes128Gcm, &key[..16])?
+                            .open(
                                 &iv[..12],
                                 &[],
                                 &mut this.read_buf[..18],
-                            )
-                            .map_err(|err| {
-                                io::Error::new(
-                                    io::ErrorKind::InvalidData,
-                                    err.to_string(),
-                                )
-                            })?;
+                            )?;
 
                         let header_size = u16::from_be_bytes([
                             this.read_buf[0],
@@ -572,18 +557,12 @@ where
                         KDF_SALT_CONST_AEAD_RESP_HEADER_PAYLOAD_IV,
                     );
 
-                    Aes128Gcm::new_with_slice(&key[..16])
-                        .decrypt_in_place_with_slice(
+                    AeadKey::new(AeadAlgorithm::Aes128Gcm, &key[..16])?
+                        .open(
                             &iv[..12],
                             &[],
                             &mut this.read_buf[..header_size + 16],
-                        )
-                        .map_err(|err| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                err.to_string(),
-                            )
-                        })?;
+                        )?;
 
                     if header_size < 4 {
                         return Poll::Ready(Err(io::Error::new(
@@ -628,7 +607,7 @@ where
                     }
 
                     if let Some(ref cipher) = this.aead_read_cipher {
-                        if len < cipher.security.overhead_len() {
+                        if len < cipher.overhead_len() {
                             return Poll::Ready(Err(io::Error::new(
                                 io::ErrorKind::InvalidData,
                                 "invalid response - chunk shorter than AEAD tag",
@@ -648,7 +627,7 @@ where
 
                     let data_len = match this.aead_read_cipher {
                         Some(ref mut cipher) => {
-                            let overhead = cipher.security.overhead_len();
+                            let overhead = cipher.overhead_len();
                             if size < overhead {
                                 return Poll::Ready(Err(io::Error::new(
                                     io::ErrorKind::InvalidData,
@@ -769,7 +748,6 @@ pub(super) mod tests {
         task::Waker,
     };
 
-    use aes::cipher::BlockCipherDecrypt;
     use tokio::io::{AsyncReadExt, DuplexStream, duplex};
     use uuid::Uuid;
 
@@ -805,25 +783,21 @@ pub(super) mod tests {
             SECURITY_AES_128_GCM => (
                 Some(AeadCipher::new(
                     req_iv,
-                    VmessSecurity::Aes128Gcm(Aes128Gcm::new_with_slice(req_key)),
+                    AeadKey::new(AeadAlgorithm::Aes128Gcm, req_key).unwrap(),
                 )),
                 Some(AeadCipher::new(
                     &resp_iv,
-                    VmessSecurity::Aes128Gcm(Aes128Gcm::new_with_slice(&resp_key)),
+                    AeadKey::new(AeadAlgorithm::Aes128Gcm, &resp_key).unwrap(),
                 )),
             ),
             SECURITY_CHACHA20_POLY1305 => (
                 Some(AeadCipher::new(
                     req_iv,
-                    VmessSecurity::ChaCha20Poly1305(
-                        ChaCha20Poly1305::new_with_slice(&chacha20_key(req_key)),
-                    ),
+                    AeadKey::new(AeadAlgorithm::ChaCha20Poly1305, &chacha20_key(req_key)).unwrap(),
                 )),
                 Some(AeadCipher::new(
                     &resp_iv,
-                    VmessSecurity::ChaCha20Poly1305(
-                        ChaCha20Poly1305::new_with_slice(&chacha20_key(&resp_key)),
-                    ),
+                    AeadKey::new(AeadAlgorithm::ChaCha20Poly1305, &chacha20_key(&resp_key)).unwrap(),
                 )),
             ),
             _ => unreachable!(),
@@ -834,7 +808,7 @@ pub(super) mod tests {
     pub(in crate::proxy::vmess::vmess_impl) async fn decode_aead_request<R>(
         server: &mut R,
         id: &ID,
-        auth_cipher: &Aes128,
+        auth_cipher: &AesBlockEncryptor,
     ) -> ([u8; 16], [u8; 16], u8, Security)
     where
         R: AsyncRead + Unpin,
@@ -845,8 +819,7 @@ pub(super) mod tests {
         let enc_len = &prefix[16..34];
         let conn_nonce = &prefix[34..42];
 
-        let mut auth_block = aes::cipher::Block::<Aes128>::default();
-        auth_block.copy_from_slice(&auth_id);
+        let mut auth_block = auth_id;
         auth_cipher.decrypt_block(&mut auth_block);
         let expected_crc = crc32fast::hash(&auth_block[..12]).to_be_bytes();
         assert_eq!(&auth_block[12..16], &expected_crc);
@@ -973,7 +946,7 @@ pub(super) mod tests {
             false,
         );
         let server_id = id.clone();
-        let server_auth_cipher = auth_cipher.clone();
+        let server_auth_cipher = header::new_auth_id_cipher(&server_id.cmd_key);
         let server_task = tokio::spawn(async move {
             let (req_iv, req_key, resp_v, parsed_security) =
                 decode_aead_request(&mut server, &server_id, &server_auth_cipher)
@@ -992,7 +965,7 @@ pub(super) mod tests {
                 server.read_exact(&mut chunk).await.unwrap();
                 if let Some(ref mut cipher) = srv_read {
                     cipher.decrypt_inplace(&mut chunk).unwrap();
-                    let overhead = cipher.security.overhead_len();
+                    let overhead = cipher.overhead_len();
                     chunk.truncate(chunk_len - overhead);
                 }
                 assert_eq!(chunk.len(), expected_len);
@@ -1006,7 +979,7 @@ pub(super) mod tests {
             for payload in [vec![0xABu8; 4096], b"tail-ok".to_vec()] {
                 let overhead = srv_write
                     .as_ref()
-                    .map_or(0, |c| c.security.overhead_len());
+                    .map_or(0, |c| c.overhead_len());
                 let mut frame = Vec::with_capacity(2 + payload.len() + overhead);
                 frame.extend_from_slice(
                     &((payload.len() + overhead) as u16).to_be_bytes(),
@@ -1167,7 +1140,7 @@ pub(super) mod tests {
         cipher: &mut Option<AeadCipher>,
         payload: &[u8],
     ) -> Vec<u8> {
-        let overhead = cipher.as_ref().map_or(0, |c| c.security.overhead_len());
+        let overhead = cipher.as_ref().map_or(0, |c| c.overhead_len());
         let mut frame = Vec::with_capacity(SIZE_BYTES + payload.len() + overhead);
         frame.extend_from_slice(&((payload.len() + overhead) as u16).to_be_bytes());
         frame.extend_from_slice(payload);
@@ -1191,7 +1164,7 @@ pub(super) mod tests {
             off += chunk_len;
             if let Some(cipher) = cipher {
                 cipher.decrypt_inplace(&mut chunk).unwrap();
-                let overhead = cipher.security.overhead_len();
+                let overhead = cipher.overhead_len();
                 chunk.truncate(chunk_len - overhead);
             }
             chunks.push(chunk);

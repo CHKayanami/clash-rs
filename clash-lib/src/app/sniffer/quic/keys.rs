@@ -1,7 +1,7 @@
-use aes::Aes128;
-use aes_gcm::{Aes128Gcm, KeyInit};
 use hmac::{Hmac, KeyInit as HmacKeyInit, Mac};
 use sha2::Sha256;
+
+use crate::common::crypto::{AeadAlgorithm, AeadKey, AesBlockEncryptor};
 
 use super::{
     QUIC_VERSION_1, QUIC_VERSION_2, QUIC_VERSION_2_DRAFT,
@@ -39,8 +39,8 @@ impl InitialId {
 
 pub(super) struct InitialKeys {
     pub(super) id: InitialId,
-    pub(super) hp: Aes128,
-    pub(super) gcm: Aes128Gcm,
+    pub(super) hp: AesBlockEncryptor,
+    pub(super) gcm: AeadKey,
     pub(super) iv: [u8; 12],
 }
 
@@ -65,8 +65,9 @@ impl InitialKeys {
         let hp = expand_label::<16>(&client, hp_label);
         Self {
             id,
-            hp: Aes128::new_from_slice(&hp).unwrap(),
-            gcm: Aes128Gcm::new_from_slice(&key).unwrap(),
+            hp: AesBlockEncryptor::new(&hp).expect("valid QUIC header protection key"),
+            gcm: AeadKey::new(AeadAlgorithm::Aes128Gcm, &key)
+                .expect("valid QUIC Initial key"),
             iv: expand_label::<12>(&client, iv_label),
         }
     }

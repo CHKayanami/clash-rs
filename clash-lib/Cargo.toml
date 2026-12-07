@@ -13,8 +13,8 @@ aws-lc-rs = [
     "rustls/aws-lc-rs",
     "quinn-proto/rustls-aws-lc-rs",
     "quinn/rustls-aws-lc-rs",
-    "russh/aws-lc-rs",
-    "boringtun/aws-lc-rs",
+    "russh?/aws-lc-rs",
+    "boringtun?/aws-lc-rs",
     "clash-dns/aws-lc-rs",
     "rcgen/aws_lc_rs",
     "quinn-jls?/rustls-aws-lc-rs",
@@ -23,8 +23,8 @@ ring = [
     "rustls/ring",
     "quinn-proto/ring",
     "quinn/rustls-ring",
-    "russh/ring",
-    "boringtun/ring",
+    "russh?/ring",
+    "boringtun?/ring",
     "clash-dns/ring",
     "rcgen/ring",
     "quinn-jls?/rustls-ring",
@@ -140,11 +140,7 @@ hkdf = "0.13"
 sha1 = "0.11"
 sha2 = "0.11"
 md-5 = "0.11"
-chacha20poly1305 = "0.11"
-aes = "0.9"
 blake3 = { workspace = true }
-aes-gcm = "0.11"
-cfb-mode = "0.9"
 const-fnv1a-hash = "1"
 
 axum = { version = "0.8", features = ["ws"] }
@@ -220,7 +216,7 @@ brutal-core = { version = "0.1", optional = true }
 # experimental
 tailscale = { version = "0.7", optional = true }
 
-aws-lc-rs = { version = "1", default-features = false, optional = true }
+aws-lc-rs = { version = "1.18.2", default-features = false, optional = true }
 
 # tproxy
 tempfile = "3.27"

@@ -29,7 +29,7 @@ aead-cipher-2022 = [
     "shadowsocks-crypto/v2",
     "shadowsocks-crypto/aws-lc",
     "rand",
-    "aes",
+    "dep:aws-lc-rs",
     "quick_cache",
 ]
 aead-cipher-2022-extra = ["aead-cipher-2022", "shadowsocks-crypto/v2-extra"]
@@ -55,7 +55,7 @@ tokio = { version = "1", features = [
     "time",
 ] }
 
-aes = { version = "0.9", optional = true }
+aws-lc-rs = { version = "1.18.2", default-features = false, optional = true }
 blake3 = { workspace = true }
 shadowsocks-crypto = { version = "0.8", default-features = false }
 

@@ -370,12 +370,13 @@ impl PacketSnifferPool {
 mod tests {
     use super::*;
 
-    use aes::Aes128;
-    use aes::cipher::{BlockCipherEncrypt, KeyInit};
-    use aes_gcm::{Aes128Gcm, aead::{Aead, Nonce, Payload}};
+    use boring::aead::{AeadCtx, Algorithm};
     use super::decrypt::read_varint;
 
-    use crate::app::sniffer::tests::build_tls_client_hello;
+    use crate::{
+        app::sniffer::tests::build_tls_client_hello,
+        common::crypto::{AEAD_TAG_SIZE, AesBlockEncryptor},
+    };
 
     // Encrypt with the independently published RFC 9369 Appendix A.1 keys.
     // This exercises v2 decryption without deriving the test keys with production code.
@@ -406,16 +407,15 @@ mod tests {
         ];
         let mut nonce = iv;
         nonce[11] ^= 2;
-        let gcm = Aes128Gcm::new_from_slice(&key).unwrap();
-        let nonce = Nonce::<Aes128Gcm>::try_from(&nonce[..]).unwrap();
-        let ciphertext = gcm.encrypt(
-            &nonce, Payload { msg: &plaintext, aad: &packet },
-        ).unwrap();
-        packet.extend_from_slice(&ciphertext);
+        let gcm = AeadCtx::new_default_tag(&Algorithm::aes_128_gcm(), &key).unwrap();
+        let mut tag = [0; AEAD_TAG_SIZE];
+        gcm.seal_in_place(&nonce, &mut plaintext, &mut tag, &packet).unwrap();
+        packet.extend_from_slice(&plaintext);
+        packet.extend_from_slice(&tag);
         let mut mask = [0; 16];
         mask.copy_from_slice(&packet[22..38]);
-        let cipher = Aes128::new_from_slice(&hp_key).unwrap();
-        cipher.encrypt_block((&mut mask).into());
+        let cipher = AesBlockEncryptor::new(&hp_key).unwrap();
+        cipher.encrypt_block(&mut mask);
         packet[0] ^= mask[0] & 0x0f;
         for i in 0..4 {
             packet[18 + i] ^= mask[1 + i];
