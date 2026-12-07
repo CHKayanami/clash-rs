@@ -7,7 +7,7 @@ pub(crate) mod types;
 
 use crate::{
     common::tls::{DefaultTlsVerifier, build_tls_client_config},
-    proxy::{tuic::types::SocketAdderTrans, utils::new_udp_socket},
+    proxy::utils::new_udp_socket,
 };
 use anyhow::Result;
 use arc_swap::ArcSwapOption;
@@ -369,21 +369,22 @@ impl Handler {
         &self,
         resolver: &ThreadSafeDNSResolver,
         sess: &Session,
-    ) -> Result<(Arc<TuicConnection>, TuicStreamLease)> {
+    ) -> Result<TuicStreamLease> {
+        if let Some(conn) = self.conn.load().as_ref()
+            && conn.is_alive()
+            && let Some(lease) = conn.try_acquire_lease()
+        {
+            return Ok(lease);
+        }
+
         let fut = async {
-            if let Some(conn) = self.conn.load().as_ref()
-                && conn.is_alive()
-                && let Some(lease) = conn.try_acquire_lease()
-            {
-                return Ok((conn.clone(), lease));
-            }
             let _reconnect = self.reconnect.lock().await;
             let existing = self.conn.load_full();
             if let Some(conn) = &existing
                 && conn.is_alive()
                 && let Some(lease) = conn.try_acquire_lease()
             {
-                return Ok((conn.clone(), lease));
+                return Ok(lease);
             }
             if let Some(old) = existing.as_ref() {
                 old.evict_from_cache();
@@ -412,7 +413,7 @@ impl Handler {
                 .expect("fresh tuic connection must accept initial lease");
 
             self.publish_conn(&conn);
-            Ok((conn, lease))
+            Ok(lease)
         };
 
         tokio::time::timeout(self.opts.request_timeout, fut).await?
@@ -457,9 +458,8 @@ impl Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> Result<AnyStream> {
-        let (conn, lease) = self.get_conn(&resolver, sess).await?;
-        let dest = sess.destination.clone().into_tuic();
-        let tuic_tcp = conn.connect_tcp(dest, lease).await?;
+        let lease = self.get_conn(&resolver, sess).await?;
+        let tuic_tcp = TuicConnection::connect_tcp(lease, &sess.destination).await?;
         sess.push_chain(self.name());
         Ok(AnyStream::new(tuic_tcp))
     }
@@ -469,7 +469,8 @@ impl Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> Result<AnyOutboundDatagram> {
-        let (conn, lease) = self.get_conn(&resolver, sess).await?;
+        let lease = self.get_conn(&resolver, sess).await?;
+        let conn = lease.conn().clone();
         let assos_id = self.next_assoc_id.fetch_add(1, Ordering::SeqCst);
         let quic_udp = TuicDatagramOutbound::new_with_lease(
             assos_id,
@@ -576,7 +577,7 @@ impl TuicDatagramOutbound {
 
                     let send_fut = conn.send_stream_packet(
                         next_send.data,
-                        next_send.dst_addr.into_tuic(),
+                        &next_send.dst_addr,
                         assoc_id,
                     );
                     tokio::pin!(send_fut);

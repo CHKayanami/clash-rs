@@ -19,7 +19,7 @@ use std::{
 use tokio::{runtime::Handle, sync::mpsc::Sender};
 use uuid::Uuid;
 
-use super::proto::{Address, ParsedPacket};
+use super::proto::ParsedPacket;
 
 pub struct TuicEndpoint {
     pub ep: quinn::Endpoint,
@@ -84,6 +84,13 @@ pub(super) const TUIC_HALF_CLOSED_DRAIN_GRACE: Duration =
 
 pub struct TuicStreamLease {
     conn: Arc<TuicConnection>,
+}
+
+impl TuicStreamLease {
+    #[inline]
+    pub(crate) fn conn(&self) -> &Arc<TuicConnection> {
+        &self.conn
+    }
 }
 
 impl Drop for TuicStreamLease {
@@ -473,16 +480,5 @@ impl From<&str> for CongestionControl {
             );
             Self::default()
         }
-    }
-}
-
-pub trait SocketAdderTrans {
-    fn into_tuic(self) -> Address;
-}
-
-impl SocketAdderTrans for crate::session::SocksAddr {
-    #[inline]
-    fn into_tuic(self) -> Address {
-        self.into()
     }
 }

@@ -1,4 +1,4 @@
-use bytes::{Buf, BufMut, BytesMut};
+use bytes::{Buf, BufMut};
 use uuid::Uuid;
 
 use super::header::CmdType;
@@ -35,10 +35,9 @@ impl Command {
         }
     }
 
-    pub fn encode(&self, dst: &mut BytesMut) {
+    pub fn encode(&self, dst: &mut impl BufMut) {
         match self {
             Command::Auth { uuid, token } => {
-                dst.reserve(16 + 32);
                 dst.put_slice(uuid.as_bytes());
                 dst.put_slice(token);
             }
@@ -50,7 +49,6 @@ impl Command {
                 frag_id,
                 size,
             } => {
-                dst.reserve(2 + 2 + 1 + 1 + 2);
                 dst.put_u16(*assoc_id);
                 dst.put_u16(*pkt_id);
                 dst.put_u8(*frag_total);
@@ -58,7 +56,6 @@ impl Command {
                 dst.put_u16(*size);
             }
             Command::Dissociate { assoc_id } => {
-                dst.reserve(2);
                 dst.put_u16(*assoc_id);
             }
             Command::Heartbeat => {}

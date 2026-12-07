@@ -2,10 +2,13 @@ use anyhow::{Result, anyhow};
 use bytes::Bytes;
 use std::{io, sync::Arc, time::Duration};
 
+use crate::session::SocksAddr;
+
 use super::{
     proto::{
-        Address, ParsedPacket, encode_auth, encode_connect_prefix,
-        encode_dissociate, encode_heartbeat, encode_single_packet, packet_fragments,
+        AddressRef, MAX_CONNECT_PREFIX_SIZE, ParsedPacket, encode_auth,
+        encode_connect_prefix_to, encode_dissociate, encode_heartbeat,
+        encode_single_packet, packet_fragments,
     },
     stream::TuicStream,
     types::{TuicConnection, TuicStreamLease},
@@ -63,22 +66,22 @@ impl TuicConnection {
     }
 
     pub async fn connect_tcp(
-        self: &Arc<Self>,
-        addr: Address,
         lease: TuicStreamLease,
+        addr: &SocksAddr,
     ) -> Result<TuicStream> {
-        let addr_display = addr.to_string();
-        tracing::info!("[tcp] {addr_display}");
+        let addr_ref = AddressRef::from(addr);
+        tracing::info!("[tcp] {addr_ref}");
 
-        let (mut send, recv) = self.conn.open_bi().await.map_err(|e| {
-            tracing::warn!("[tcp] failed open_bi stream to {addr_display}: {e}");
+        let (mut send, recv) = lease.conn().conn.open_bi().await.map_err(|e| {
+            tracing::warn!("[tcp] failed open_bi stream to {addr_ref}: {e}");
             anyhow!(e)
         })?;
 
-        let prefix = encode_connect_prefix(&addr);
-        send.write_all(&prefix).await.map_err(|e| {
+        let mut prefix = [0u8; MAX_CONNECT_PREFIX_SIZE];
+        let prefix_len = encode_connect_prefix_to(addr_ref, &mut prefix);
+        send.write_all(&prefix[..prefix_len]).await.map_err(|e| {
             tracing::warn!(
-                "[tcp] failed writing connect prefix to {addr_display}: {e}"
+                "[tcp] failed writing connect prefix to {addr_ref}: {e}"
             );
             anyhow!(e)
         })?;
@@ -89,15 +92,16 @@ impl TuicConnection {
     pub async fn send_stream_packet(
         &self,
         pkt: Bytes,
-        addr: Address,
+        addr: &SocksAddr,
         assoc_id: u16,
     ) -> Result<quinn::SendStream> {
         let pkt_id = self.get_next_pkt_id();
-        tracing::debug!("[udp] [{assoc_id:#06x}] [to-quic] {addr}");
-        let wire_pkt = encode_single_packet(assoc_id, pkt_id, &addr, &pkt)?;
+        let addr_ref = AddressRef::from(addr);
+        tracing::debug!("[udp] [{assoc_id:#06x}] [to-quic] {addr_ref}");
+        let wire_pkt = encode_single_packet(assoc_id, pkt_id, addr_ref, &pkt)?;
         let mut send = self.conn.open_uni().await.map_err(|err| {
             tracing::warn!(
-                "[udp] [{assoc_id:#06x}] [to-quic] to {addr}: {err}"
+                "[udp] [{assoc_id:#06x}] [to-quic] to {addr_ref}: {err}"
             );
             anyhow!(err)
         })?;
@@ -109,18 +113,19 @@ impl TuicConnection {
     }
 
     pub fn send_native_packet(
-        &self, pkt: &[u8], addr: Address, assoc_id: u16, max_size: usize,
+        &self, pkt: &[u8], addr: &SocksAddr, assoc_id: u16, max_size: usize,
     ) -> io::Result<()> {
         let pkt_id = self.get_next_pkt_id();
+        let addr_ref = AddressRef::from(addr);
         // Constructor validation happens before any fragment is submitted.
         // Iterator or QUIC failures remain terminal: earlier fragments may exist.
-        let frames = packet_fragments(assoc_id, pkt_id, &addr, pkt, max_size)
+        let frames = packet_fragments(assoc_id, pkt_id, addr_ref, pkt, max_size)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
         for frame in frames {
             let frame = frame.map_err(io::Error::other)?;
             self.conn.send_datagram(frame).map_err(|err| {
                 tracing::warn!(
-                    "[udp] [{assoc_id:#06x}] [to-native] to {addr}: {err}"
+                    "[udp] [{assoc_id:#06x}] [to-native] to {addr_ref}: {err}"
                 );
                 io::Error::other(err)
             })?;
@@ -140,7 +145,10 @@ impl TuicConnection {
             addr = parsed.addr
         );
 
-        let Some(session) = self.udp_sessions.read().get(&assoc_id).cloned() else {
+        // Sending can wake the receiver inline. Release the session table lock
+        // before invoking its waker.
+        let session = self.udp_sessions.read().get(&assoc_id).cloned();
+        let Some(session) = session else {
             tracing::debug!(
                 "[udp] [{assoc_id:#06x}] [from-native] [{pkt_id:#06x}] no active \
                  session"

@@ -1,4 +1,4 @@
-use bytes::{Buf, BufMut, BytesMut};
+use bytes::{Buf, BufMut};
 use std::fmt;
 
 pub const VER: u8 = 5;
@@ -54,8 +54,7 @@ impl Header {
         }
     }
 
-    pub fn encode(&self, dst: &mut BytesMut) {
-        dst.reserve(2);
+    pub fn encode(&self, dst: &mut impl BufMut) {
         dst.put_u8(self.version);
         dst.put_u8(u8::from(self.command));
     }

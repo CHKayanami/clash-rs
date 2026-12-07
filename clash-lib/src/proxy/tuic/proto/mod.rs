@@ -3,7 +3,7 @@ pub mod cmd;
 pub mod fragment;
 pub mod header;
 
-pub use addr::Address;
+pub use addr::{Address, AddressRef};
 pub use cmd::Command;
 pub use header::{CmdType, Header};
 use thiserror::Error;
@@ -12,6 +12,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use uuid::Uuid;
 
 pub const MAX_PACKET_FRAME_SIZE: usize = u16::MAX as usize + 10 + 259;
+pub const MAX_CONNECT_PREFIX_SIZE: usize = 2 + 1 + 1 + u8::MAX as usize + 2;
 
 #[derive(Error, Debug)]
 pub enum ProtoError {
@@ -62,22 +63,26 @@ pub fn encode_dissociate(assoc_id: u16) -> Bytes {
 }
 
 /// Encode connect frame prefix for bidirectional stream: Header(Connect) + Command::Connect + Address
-pub fn encode_connect_prefix(addr: &Address) -> Bytes {
-    let mut buf = BytesMut::with_capacity(64);
-    Header::new(CmdType::Connect).encode(&mut buf);
-    Command::Connect.encode(&mut buf);
-    addr.encode(&mut buf);
-    buf.freeze()
+pub fn encode_connect_prefix_to<'a>(
+    addr: impl Into<AddressRef<'a>>,
+    out: &mut [u8; MAX_CONNECT_PREFIX_SIZE],
+) -> usize {
+    let mut cursor: &mut [u8] = &mut out[..];
+    let start_rem = cursor.remaining_mut();
+    Header::new(CmdType::Connect).encode(&mut cursor);
+    Command::Connect.encode(&mut cursor);
+    addr.into().encode(&mut cursor);
+    start_rem - cursor.remaining_mut()
 }
 
 /// Encode a single UDP packet: Header(Packet) + Command::Packet + Address + Payload
-pub fn encode_single_packet(
+pub fn encode_single_packet<'a>(
     assoc_id: u16,
     pkt_id: u16,
-    addr: &Address,
+    addr: impl Into<AddressRef<'a>>,
     payload: &[u8],
 ) -> Result<Bytes, ProtoError> {
-    encode_packet_fragment(assoc_id, pkt_id, 1, 0, addr, payload)
+    encode_packet_fragment(assoc_id, pkt_id, 1, 0, addr.into(), payload)
 }
 
 fn encode_packet_fragment(
@@ -85,14 +90,13 @@ fn encode_packet_fragment(
     pkt_id: u16,
     frag_total: u8,
     frag_id: u8,
-    addr: &Address,
+    addr: AddressRef<'_>,
     payload: &[u8],
 ) -> Result<Bytes, ProtoError> {
     if payload.len() > u16::MAX as usize {
         return Err(ProtoError::PayloadTooLarge);
     }
-    let mut buf =
-        BytesMut::with_capacity(10 + encoded_address_len(addr) + payload.len());
+    let mut buf = BytesMut::with_capacity(10 + addr.encoded_len() + payload.len());
     Header::new(CmdType::Packet).encode(&mut buf);
     Command::Packet {
         assoc_id,
@@ -107,28 +111,20 @@ fn encode_packet_fragment(
     Ok(buf.freeze())
 }
 
-fn encoded_address_len(addr: &Address) -> usize {
-    match addr {
-        Address::None => 1,
-        Address::IPv4(..) => 7,
-        Address::IPv6(..) => 19,
-        Address::Domain(domain, _) => 4 + domain.len().min(u8::MAX as usize),
-    }
-}
-
 /// Encode UDP fragments lazily so the sender holds only one frame at a time.
 pub fn packet_fragments<'a>(
     assoc_id: u16,
     pkt_id: u16,
-    addr: &'a Address,
+    addr: impl Into<AddressRef<'a>>,
     payload: &'a [u8],
     max_datagram_size: usize,
 ) -> Result<impl Iterator<Item = Result<Bytes, ProtoError>> + 'a, ProtoError> {
     if payload.len() > u16::MAX as usize {
         return Err(ProtoError::PayloadTooLarge);
     }
+    let addr = addr.into();
     let first_capacity = max_datagram_size
-        .checked_sub(10 + encoded_address_len(addr))
+        .checked_sub(10 + addr.encoded_len())
         .filter(|size| *size > 0)
         .ok_or(ProtoError::DatagramTooSmall)?;
     let later_capacity = max_datagram_size
@@ -150,7 +146,11 @@ pub fn packet_fragments<'a>(
             later_capacity
         };
         let end = (offset + capacity).min(payload.len());
-        let fragment_addr = if frag_id == 0 { addr } else { &Address::None };
+        let fragment_addr = if frag_id == 0 {
+            addr
+        } else {
+            AddressRef::None
+        };
         let frame = encode_packet_fragment(
             assoc_id,
             pkt_id,
@@ -314,7 +314,7 @@ mod tests {
 
     #[test]
     fn test_address_codec_domain() {
-        let addr = Address::Domain("example.com".to_string(), 443);
+        let addr = Address::Domain("example.com".into(), 443);
         let mut buf = BytesMut::new();
         addr.encode(&mut buf);
 
@@ -350,7 +350,7 @@ mod tests {
     #[test]
     fn test_packet_frame() {
         let payload = b"hello tuic v5";
-        let addr = Address::Domain("target.internal".to_string(), 53);
+        let addr = Address::Domain("target.internal".into(), 53);
         let wire = encode_single_packet(0x1234, 1, &addr, payload).unwrap();
 
         let parsed = decode_packet_frame(wire).unwrap();
@@ -376,7 +376,7 @@ mod tests {
 
     #[test]
     fn test_largest_stream_packet_fits_read_limit() {
-        let addr = Address::Domain("a".repeat(255), 53);
+        let addr = Address::Domain("a".repeat(255).into(), 53);
         let payload = vec![0u8; u16::MAX as usize];
         let wire = encode_single_packet(1, 2, &addr, &payload).unwrap();
         assert_eq!(wire.len(), MAX_PACKET_FRAME_SIZE);
@@ -384,5 +384,143 @@ mod tests {
             decode_packet_frame(wire).unwrap().payload.len(),
             payload.len()
         );
+    }
+
+    #[test]
+    fn test_encode_connect_prefix_to_variants_and_truncation() {
+        let mut buf = [0u8; MAX_CONNECT_PREFIX_SIZE];
+
+        let ipv4: SocksAddr = "192.0.2.10:443".parse().unwrap();
+        let len_v4 = encode_connect_prefix_to(&ipv4, &mut buf);
+        assert_eq!(len_v4, 2 + 7);
+        let mut wire_v4 = Bytes::copy_from_slice(&buf[..len_v4]);
+        assert_eq!(Header::decode(&mut wire_v4).unwrap().command, CmdType::Connect);
+        assert_eq!(
+            Address::decode(&mut wire_v4).unwrap(),
+            Address::IPv4(Ipv4Addr::new(192, 0, 2, 10), 443)
+        );
+        assert!(wire_v4.is_empty());
+
+        let ipv6: SocksAddr = "[2001:db8::1]:8443".parse().unwrap();
+        let len_v6 = encode_connect_prefix_to(&ipv6, &mut buf);
+        assert_eq!(len_v6, 2 + 19);
+        let mut wire_v6 = Bytes::copy_from_slice(&buf[..len_v6]);
+        assert_eq!(Header::decode(&mut wire_v6).unwrap().command, CmdType::Connect);
+        assert_eq!(
+            Address::decode(&mut wire_v6).unwrap(),
+            Address::IPv6("2001:db8::1".parse().unwrap(), 8443)
+        );
+        assert!(wire_v6.is_empty());
+
+        let exact_255 = "b".repeat(255);
+        let domain_255 = SocksAddr::Domain(exact_255.as_str().into(), 80);
+        let len_255 = encode_connect_prefix_to(&domain_255, &mut buf);
+        assert_eq!(len_255, MAX_CONNECT_PREFIX_SIZE);
+        let mut wire_255 = Bytes::copy_from_slice(&buf[..len_255]);
+        assert_eq!(Header::decode(&mut wire_255).unwrap().command, CmdType::Connect);
+        assert_eq!(
+            Address::decode(&mut wire_255).unwrap(),
+            Address::Domain(exact_255.into(), 80)
+        );
+        assert!(wire_255.is_empty());
+
+        let over_300 = "c".repeat(300);
+        let domain_over = SocksAddr::Domain(over_300.into(), 8080);
+        let len_over = encode_connect_prefix_to(&domain_over, &mut buf);
+        assert_eq!(len_over, MAX_CONNECT_PREFIX_SIZE);
+        let mut wire_over = Bytes::copy_from_slice(&buf[..len_over]);
+        assert_eq!(Header::decode(&mut wire_over).unwrap().command, CmdType::Connect);
+        assert_eq!(
+            Address::decode(&mut wire_over).unwrap(),
+            Address::Domain("c".repeat(255).into(), 8080)
+        );
+        assert!(wire_over.is_empty());
+    }
+
+    #[test]
+    fn test_address_decode_chunked_invalid_and_arc_reuse() {
+        use bytes::Buf;
+        use std::sync::Arc;
+
+        // Contiguous decode + Arc<str> zero-copy transfer into SocksAddr.
+        let addr = Address::Domain("arc.example.com".into(), 443);
+        let mut encoded = BytesMut::new();
+        addr.encode(&mut encoded);
+        let mut wire = encoded.freeze();
+        let decoded = Address::decode(&mut wire).unwrap();
+        let Address::Domain(ref decoded_arc, port) = decoded else {
+            panic!("expected domain");
+        };
+        let ptr_before = Arc::as_ptr(decoded_arc);
+        let socks: SocksAddr = decoded.try_into().unwrap();
+        let SocksAddr::Domain(socks_arc, socks_port) = socks else {
+            panic!("expected socks domain");
+        };
+        assert_eq!(socks_port, port);
+        assert_eq!(Arc::as_ptr(&socks_arc), ptr_before);
+
+        // Non-contiguous Buf::chain across the domain bytes.
+        let mut full = BytesMut::new();
+        Address::Domain("split-domain.example".into(), 5353).encode(&mut full);
+        let full = full.freeze();
+        let split_at = 6;
+        let mut chained =
+            full.slice(..split_at).chain(full.slice(split_at..));
+        assert_eq!(
+            Address::decode(&mut chained).unwrap(),
+            Address::Domain("split-domain.example".into(), 5353)
+        );
+        assert_eq!(chained.remaining(), 0);
+
+        // Invalid UTF-8 domain rejected.
+        let mut invalid_utf8 = BytesMut::from(&[0u8, 2, 0xff, 0xfe, 0, 53][..]);
+        assert!(matches!(
+            Address::decode(&mut invalid_utf8),
+            Err(ProtoError::InvalidDomain)
+        ));
+
+        // Truncated domain payload rejected.
+        let mut truncated = BytesMut::from(&[0u8, 5, b'a', b'b', b'c', 0, 53][..]);
+        assert!(matches!(
+            Address::decode(&mut truncated),
+            Err(ProtoError::Incomplete(_))
+        ));
+    }
+
+    #[test]
+    fn test_socks_addr_ref_packet_and_fragments_wire_format() {
+        let domain_addr = SocksAddr::Domain("udp.example.internal".into(), 53);
+        let single =
+            encode_single_packet(0x0102, 0x0304, &domain_addr, b"ping").unwrap();
+        let parsed = decode_packet_frame(single).unwrap();
+        assert_eq!(parsed.assoc_id, 0x0102);
+        assert_eq!(parsed.pkt_id, 0x0304);
+        assert_eq!(
+            parsed.addr,
+            Address::Domain("udp.example.internal".into(), 53)
+        );
+        assert_eq!(parsed.payload.as_ref(), b"ping");
+
+        let payload = vec![0xabu8; 160];
+        let frames: Vec<_> =
+            packet_fragments(7, 9, &domain_addr, &payload, 64)
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+        assert!(frames.len() > 2);
+        for (idx, frame) in frames.iter().enumerate() {
+            assert!(frame.len() <= 64);
+            let parsed = decode_packet_frame(frame.clone()).unwrap();
+            assert_eq!(parsed.frag_total as usize, frames.len());
+            assert_eq!(parsed.frag_id as usize, idx);
+            if idx == 0 {
+                assert_eq!(
+                    parsed.addr,
+                    Address::Domain("udp.example.internal".into(), 53)
+                );
+            } else {
+                assert_eq!(parsed.addr, Address::None);
+            }
+        }
     }
 }

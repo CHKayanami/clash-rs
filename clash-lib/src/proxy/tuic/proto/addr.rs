@@ -2,6 +2,8 @@ use bytes::{Buf, BufMut, BytesMut};
 use std::{
     fmt,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    str::from_utf8,
+    sync::Arc,
 };
 
 use crate::session::SocksAddr;
@@ -42,40 +44,106 @@ impl From<AddressType> for u8 {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Address {
     None,
-    Domain(String, u16),
+    Domain(Arc<str>, u16),
     IPv4(Ipv4Addr, u16),
     IPv6(Ipv6Addr, u16),
 }
 
-impl Address {
-    pub fn encode(&self, dst: &mut BytesMut) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddressRef<'a> {
+    None,
+    Domain(&'a str, u16),
+    IPv4(Ipv4Addr, u16),
+    IPv6(Ipv6Addr, u16),
+}
+
+impl<'a> From<&'a SocksAddr> for AddressRef<'a> {
+    #[inline]
+    fn from(val: &'a SocksAddr) -> Self {
+        match val {
+            SocksAddr::Ip(SocketAddr::V4(addr)) => {
+                AddressRef::IPv4(*addr.ip(), addr.port())
+            }
+            SocksAddr::Ip(SocketAddr::V6(addr)) => {
+                AddressRef::IPv6(*addr.ip(), addr.port())
+            }
+            SocksAddr::Domain(domain, port) => {
+                AddressRef::Domain(domain.as_ref(), *port)
+            }
+        }
+    }
+}
+
+impl<'a> From<&'a Address> for AddressRef<'a> {
+    #[inline]
+    fn from(val: &'a Address) -> Self {
+        match val {
+            Address::None => AddressRef::None,
+            Address::Domain(domain, port) => {
+                AddressRef::Domain(domain.as_ref(), *port)
+            }
+            Address::IPv4(ip, port) => AddressRef::IPv4(*ip, *port),
+            Address::IPv6(ip, port) => AddressRef::IPv6(*ip, *port),
+        }
+    }
+}
+
+impl AddressRef<'_> {
+    #[inline]
+    pub fn encoded_len(self) -> usize {
         match self {
-            Address::None => {
-                dst.reserve(1);
+            AddressRef::None => 1,
+            AddressRef::IPv4(..) => 7,
+            AddressRef::IPv6(..) => 19,
+            AddressRef::Domain(domain, _) => {
+                4 + domain.len().min(u8::MAX as usize)
+            }
+        }
+    }
+
+    pub fn encode(self, dst: &mut impl BufMut) {
+        match self {
+            AddressRef::None => {
                 dst.put_u8(u8::from(AddressType::None));
             }
-            Address::IPv4(ip, port) => {
-                dst.reserve(1 + 4 + 2);
+            AddressRef::IPv4(ip, port) => {
                 dst.put_u8(u8::from(AddressType::IPv4));
                 dst.put_slice(&ip.octets());
-                dst.put_u16(*port);
+                dst.put_u16(port);
             }
-            Address::IPv6(ip, port) => {
-                dst.reserve(1 + 16 + 2);
+            AddressRef::IPv6(ip, port) => {
                 dst.put_u8(u8::from(AddressType::IPv6));
                 dst.put_slice(&ip.octets());
-                dst.put_u16(*port);
+                dst.put_u16(port);
             }
-            Address::Domain(domain, port) => {
+            AddressRef::Domain(domain, port) => {
                 let bytes = domain.as_bytes();
                 let len = bytes.len().min(u8::MAX as usize) as u8;
-                dst.reserve(1 + 1 + len as usize + 2);
                 dst.put_u8(u8::from(AddressType::Domain));
                 dst.put_u8(len);
                 dst.put_slice(&bytes[..len as usize]);
-                dst.put_u16(*port);
+                dst.put_u16(port);
             }
         }
+    }
+}
+
+impl fmt::Display for AddressRef<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AddressRef::None => write!(f, "none"),
+            AddressRef::IPv4(ip, port) => write!(f, "{ip}:{port}"),
+            AddressRef::IPv6(ip, port) => write!(f, "[{ip}]:{port}"),
+            AddressRef::Domain(domain, port) => write!(f, "{domain}:{port}"),
+        }
+    }
+}
+
+impl Address {
+    pub fn encode(&self, dst: &mut BytesMut) {
+        let addr_ref = AddressRef::from(self);
+        dst.reserve(addr_ref.encoded_len());
+        addr_ref.encode(dst);
     }
 
     pub fn decode(buf: &mut impl Buf) -> Result<Self, super::ProtoError> {
@@ -111,11 +179,20 @@ impl Address {
                 if buf.remaining() < len + 2 {
                     return Err(super::ProtoError::Incomplete("domain and port"));
                 }
-                let mut domain_bytes = vec![0u8; len];
-                buf.copy_to_slice(&mut domain_bytes);
+                let domain = if buf.chunk().len() >= len {
+                    let domain_str = from_utf8(&buf.chunk()[..len])
+                        .map_err(|_| super::ProtoError::InvalidDomain)?;
+                    let domain = Arc::<str>::from(domain_str);
+                    buf.advance(len);
+                    domain
+                } else {
+                    let mut stack = [0u8; u8::MAX as usize];
+                    buf.copy_to_slice(&mut stack[..len]);
+                    let domain_str = from_utf8(&stack[..len])
+                        .map_err(|_| super::ProtoError::InvalidDomain)?;
+                    Arc::<str>::from(domain_str)
+                };
                 let port = buf.get_u16();
-                let domain = String::from_utf8(domain_bytes)
-                    .map_err(|_| super::ProtoError::InvalidDomain)?;
                 Ok(Address::Domain(domain, port))
             }
             AddressType::Other(_) => Err(super::ProtoError::InvalidAddressType),
@@ -132,7 +209,7 @@ impl From<SocksAddr> for Address {
             SocksAddr::Ip(SocketAddr::V6(addr)) => {
                 Address::IPv6(*addr.ip(), addr.port())
             }
-            SocksAddr::Domain(domain, port) => Address::Domain(domain.to_string(), port),
+            SocksAddr::Domain(domain, port) => Address::Domain(domain, port),
         }
     }
 }
@@ -145,7 +222,7 @@ impl TryFrom<Address> for SocksAddr {
             Address::None => Err(super::ProtoError::EmptyAddress),
             Address::IPv4(ip, port) => Ok(SocksAddr::Ip(SocketAddr::new(ip.into(), port))),
             Address::IPv6(ip, port) => Ok(SocksAddr::Ip(SocketAddr::new(ip.into(), port))),
-            Address::Domain(domain, port) => Ok(SocksAddr::Domain(domain.into(), port)),
+            Address::Domain(domain, port) => Ok(SocksAddr::Domain(domain, port)),
         }
     }
 }

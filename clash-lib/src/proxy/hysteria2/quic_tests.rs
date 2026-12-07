@@ -440,8 +440,11 @@ mod tuic {
     use std::thread;
     use crate::proxy::tuic::{
         TuicDatagramOutbound,
-        proto::{decode_packet_frame, encode_dissociate, fragment::FragmentReassembler},
-        types::{SocketAdderTrans, TuicConnection, UdpRelayMode},
+        proto::{
+            Address, decode_packet_frame, encode_dissociate,
+            fragment::FragmentReassembler,
+        },
+        types::{TuicConnection, UdpRelayMode},
     };
 
     fn connection(raw: Connection, mode: UdpRelayMode) -> Arc<TuicConnection> {
@@ -473,7 +476,7 @@ mod tuic {
             for (i, expected) in batch.packets().enumerate() {
                 let (addr, data) = &received[&u16::MAX.wrapping_add(i as u16)];
                 assert_eq!(*data, expected.data);
-                assert_eq!(*addr, expected.dst_addr.clone().into_tuic());
+                assert_eq!(*addr, Address::from(expected.dst_addr.clone()));
             }
             let mut replies = HashMap::new();
             for _ in 0..MAX_BATCH_PACKETS {

@@ -20,7 +20,7 @@ use crate::{
 use super::{
     TuicDatagramOutbound,
     proto::Address,
-    types::{SocketAdderTrans, TUIC_HALF_CLOSED_DRAIN_GRACE},
+    types::TUIC_HALF_CLOSED_DRAIN_GRACE,
 };
 
 impl Sink<UdpPacket> for TuicDatagramOutbound {
@@ -194,7 +194,7 @@ impl TuicDatagramOutbound {
 
     fn send_native(&self, item: &UdpPacket, max_size: usize) -> io::Result<()> {
         self.conn.send_native_packet(
-            &item.data, item.dst_addr.clone().into_tuic(), self.assoc_id, max_size,
+            &item.data, &item.dst_addr, self.assoc_id, max_size,
         )
     }
 

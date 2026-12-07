@@ -35,6 +35,9 @@ fn options(port: u16) -> HandlerOptions {
 
 #[tokio::test]
 async fn concurrent_connects_share_cache_and_cached_reads_skip_reconnect_lock() {
+    use futures::FutureExt;
+    use std::thread;
+
     let (server, _) = quic_test_support::server(b"tuic");
     let handler = Handler::new(options(server.local_addr().unwrap().port()));
     let resolver: ThreadSafeDNSResolver = Arc::new(NoopResolver);
@@ -43,15 +46,24 @@ async fn concurrent_connects_share_cache_and_cached_reads_skip_reconnect_lock() 
         futures::future::join_all((0..16).map(|_| handler.get_conn(&resolver, &session))),
         async { server.accept().await.unwrap().await.unwrap() },
     );
-    let connections: Vec<_> = connections.into_iter().map(Result::unwrap).collect();
-    let first = &connections[0].0;
-    assert!(connections.iter().all(|(conn, _)| Arc::ptr_eq(conn, first)));
+    let leases: Vec<_> = connections.into_iter().map(Result::unwrap).collect();
+    let first = leases[0].conn().clone();
+    assert!(leases.iter().all(|lease| Arc::ptr_eq(lease.conn(), &first)));
 
     let reconnect = handler.reconnect.lock().await;
-    let (cached, _cached_lease) = tokio::time::timeout(
-        Duration::from_millis(100), handler.get_conn(&resolver, &session),
-    ).await.unwrap().unwrap();
-    assert!(Arc::ptr_eq(&cached, first));
+    // A new OS thread has no Tokio timer. Even wrapping an immediately-ready
+    // cache hit in `timeout` would panic there.
+    let cached_lease = thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                handler.get_conn(&resolver, &session).now_or_never()
+                    .expect("cache hit must complete on its first poll")
+                    .unwrap()
+            })
+            .join()
+            .unwrap()
+    });
+    assert!(Arc::ptr_eq(cached_lease.conn(), &first));
 
     first.conn.close(0_u32.into(), b"reconnect test");
     assert!(first.check_open().is_err());
@@ -62,10 +74,10 @@ async fn concurrent_connects_share_cache_and_cached_reads_skip_reconnect_lock() 
         handler.get_conn(&resolver, &session),
         async { server.accept().await.unwrap().await.unwrap() },
     );
-    let (replacement, _replacement_lease) = replacement.unwrap();
-    assert!(!Arc::ptr_eq(first, &replacement));
-    assert!(replacement.check_open().is_ok());
-    replacement.conn.close(0_u32.into(), b"done");
+    let replacement_lease = replacement.unwrap();
+    assert!(!Arc::ptr_eq(&first, replacement_lease.conn()));
+    assert!(replacement_lease.conn().check_open().is_ok());
+    replacement_lease.conn().conn.close(0_u32.into(), b"done");
     remote.close(0_u32.into(), b"done");
     next_remote.close(0_u32.into(), b"done");
     server.close(0_u32.into(), b"done");
@@ -82,7 +94,8 @@ async fn dropping_handler_retires_connection_and_stops_heartbeat() {
         handler.get_conn(&resolver, &session),
         async { server.accept().await.unwrap().await.unwrap() },
     );
-    let (conn, lease) = conn_res.unwrap();
+    let lease = conn_res.unwrap();
+    let conn = lease.conn().clone();
     let weak_conn = Arc::downgrade(&conn);
     let quic_conn = conn.conn.clone();
 
@@ -129,7 +142,8 @@ async fn keep_idle_switch_after_upload_ack_respects_grace_window() {
         handler.get_conn(&resolver, &session),
         async { server.accept().await.unwrap().await.unwrap() },
     );
-    let (conn, lease) = conn_res.unwrap();
+    let lease = conn_res.unwrap();
+    let conn = lease.conn().clone();
     let quic_conn = conn.conn.clone();
 
     // keep_idle is enabled while client uploads and drops the stream.
@@ -194,7 +208,8 @@ async fn connection_close_clears_udp_sessions_and_wakes_receiver() {
         handler.get_conn(&resolver, &session),
         async { server.accept().await.unwrap().await.unwrap() },
     );
-    let (conn, lease) = conn_res.unwrap();
+    let lease = conn_res.unwrap();
+    let conn = lease.conn().clone();
     let mut udp = TuicDatagramOutbound::new_with_lease(
         42,
         conn.clone(),
@@ -230,7 +245,8 @@ async fn register_udp_after_connection_close_wakes_with_none() {
         handler.get_conn(&resolver, &session),
         async { server.accept().await.unwrap().await.unwrap() },
     );
-    let (conn, lease) = conn_res.unwrap();
+    let lease = conn_res.unwrap();
+    let conn = lease.conn().clone();
 
     // Connection closes and `TuicConnection::init` exits BEFORE registering UDP.
     remote.close(0_u32.into(), b"peer closed");
@@ -273,7 +289,8 @@ async fn health_check_only_reclaims_conn_and_endpoint_on_success_failure_timeout
         handler.get_conn(&resolver, &session),
         async { server.accept().await.unwrap().await.unwrap() },
     );
-    let (conn, lease) = conn_res.unwrap();
+    let lease = conn_res.unwrap();
+    let conn = lease.conn().clone();
     let quic_conn = conn.conn.clone();
     let weak_conn = Arc::downgrade(&conn);
     assert!(Arc::ptr_eq(&handler.cached_conn_for_test().unwrap(), &conn));
@@ -281,10 +298,9 @@ async fn health_check_only_reclaims_conn_and_endpoint_on_success_failure_timeout
     assert!(handler.has_client_config_for_test());
 
     // Overlapping request on keep_idle=false reuses the active connection.
-    let (conn_overlap, lease_overlap) =
-        handler.get_conn(&resolver, &session).await.unwrap();
-    assert!(Arc::ptr_eq(&conn, &conn_overlap));
-    drop((lease_overlap, conn_overlap));
+    let lease_overlap = handler.get_conn(&resolver, &session).await.unwrap();
+    assert!(Arc::ptr_eq(&conn, lease_overlap.conn()));
+    drop(lease_overlap);
     assert!(quic_conn.close_reason().is_none());
 
     drop(lease);
@@ -354,7 +370,8 @@ async fn switch_away_keeps_active_stream_and_reclaims_endpoint_after_last_exit()
         handler.get_conn(&resolver, &session),
         async { server.accept().await.unwrap().await.unwrap() },
     );
-    let (conn, lease) = conn_res.unwrap();
+    let lease = conn_res.unwrap();
+    let conn = lease.conn().clone();
     let quic_conn = conn.conn.clone();
     let weak_conn = Arc::downgrade(&conn);
     let ep = handler.cached_endpoint_for_test().expect("endpoint cached");
@@ -398,16 +415,17 @@ async fn deselect_then_reselect_and_concurrent_dial_keep_idle_check() {
         handler.get_conn(&resolver, &session),
         async { server.accept().await.unwrap().await.unwrap() },
     );
-    let (conn1, lease1) = conn_res.unwrap();
+    let lease1 = conn_res.unwrap();
+    let conn1 = lease1.conn().clone();
     let ep1 = handler.cached_endpoint_for_test().unwrap();
     let weak_ep1 = Arc::downgrade(&ep1);
     drop(ep1);
 
     handler.set_keep_idle(false);
     handler.set_keep_idle(true);
-    let (conn1_again, lease1_again) = handler.get_conn(&resolver, &session).await.unwrap();
-    assert!(Arc::ptr_eq(&conn1, &conn1_again));
-    drop((lease1, lease1_again, conn1_again));
+    let lease1_again = handler.get_conn(&resolver, &session).await.unwrap();
+    assert!(Arc::ptr_eq(&conn1, lease1_again.conn()));
+    drop((lease1, lease1_again));
 
     // 2. Deselect while idle closes conn1 & releases ep1; reselect rebuilds ep2
     // while reusing cached client_config.
@@ -430,10 +448,10 @@ async fn deselect_then_reselect_and_concurrent_dial_keep_idle_check() {
         handler.get_conn(&resolver, &session),
         async { server.accept().await.unwrap().await.unwrap() },
     );
-    let (conn2, lease2) = conn2_res.unwrap();
+    let lease2 = conn2_res.unwrap();
     let ep2 = handler.cached_endpoint_for_test().unwrap();
     assert_ne!(Arc::as_ptr(&ep2), weak_ep1.as_ptr());
-    drop((ep2, lease2, conn2));
+    drop((ep2, lease2));
 
     // 3. Concurrent dial loses route reference before caching: must not retain
     // idle carrier after completion.
@@ -453,9 +471,9 @@ async fn deselect_then_reselect_and_concurrent_dial_keep_idle_check() {
     // Flip keep_idle to false before the handshake finishes.
     handler.set_keep_idle(false);
     let (remote3, dial_res) = tokio::join!(async { incoming.await.unwrap() }, dial_fut);
-    let (conn3, lease3) = dial_res.unwrap().unwrap();
-    let quic_conn3 = conn3.conn.clone();
-    drop((lease3, conn3));
+    let lease3 = dial_res.unwrap().unwrap();
+    let quic_conn3 = lease3.conn().conn.clone();
+    drop(lease3);
     tokio::time::timeout(Duration::from_secs(2), quic_conn3.closed())
         .await
         .expect("conn dialed across keep_idle=false flip must close once released");
@@ -521,7 +539,8 @@ async fn closed_connection_before_publish_is_not_cached_and_eviction_is_instance
         handler.get_conn(&resolver, &session),
         async { server.accept().await.unwrap().await.unwrap() },
     );
-    let (conn2, lease2) = conn2_res.unwrap();
+    let lease2 = conn2_res.unwrap();
+    let conn2 = lease2.conn().clone();
     let ep2 = handler.cached_endpoint_for_test().unwrap();
 
     let ep3 = handler
@@ -548,5 +567,133 @@ async fn closed_connection_before_publish_is_not_cached_and_eviction_is_instance
     drop((ep2, ep3, lease2, conn2, unrelated));
     remote2.close(0_u32.into(), b"done");
     remote3.close(0_u32.into(), b"done");
+    server.close(0_u32.into(), b"done");
+}
+
+#[tokio::test]
+async fn connect_tcp_encodes_ipv4_and_domain_prefixes_on_stack() {
+    use super::proto::{Address, CmdType, Command, Header};
+    use bytes::Bytes;
+    use std::net::{Ipv4Addr, SocketAddr};
+
+    let (server, _) = quic_test_support::server(b"tuic");
+    let handler = Handler::new(options(server.local_addr().unwrap().port()));
+    let resolver: ThreadSafeDNSResolver = Arc::new(NoopResolver);
+    let session = Session::default();
+
+    let (lease_res, remote) = tokio::join!(
+        handler.get_conn(&resolver, &session),
+        async { server.accept().await.unwrap().await.unwrap() },
+    );
+    let lease_v4 = lease_res.unwrap();
+    let lease_domain = lease_v4.conn().try_acquire_lease().unwrap();
+
+    let ipv4_addr = ClashSocksAddr::Ip(SocketAddr::new(
+        Ipv4Addr::new(198, 51, 100, 7).into(),
+        443,
+    ));
+    let (client_v4, server_v4) = tokio::join!(
+        TuicConnection::connect_tcp(lease_v4, &ipv4_addr),
+        async {
+            let (_tx, mut rx) = remote.accept_bi().await.unwrap();
+            let mut buf = [0u8; 9];
+            rx.read_exact(&mut buf).await.unwrap();
+            buf
+        }
+    );
+    drop(client_v4.unwrap());
+    let mut wire_v4 = Bytes::copy_from_slice(&server_v4);
+    assert_eq!(Header::decode(&mut wire_v4).unwrap().command, CmdType::Connect);
+    assert_eq!(
+        Command::decode(CmdType::Connect, &mut wire_v4).unwrap(),
+        Command::Connect
+    );
+    assert_eq!(
+        Address::decode(&mut wire_v4).unwrap(),
+        Address::IPv4(Ipv4Addr::new(198, 51, 100, 7), 443)
+    );
+    assert!(wire_v4.is_empty());
+
+    let domain_addr = ClashSocksAddr::Domain("stream.example.internal".into(), 8443);
+    let (client_dom, server_dom) = tokio::join!(
+        TuicConnection::connect_tcp(lease_domain, &domain_addr),
+        async {
+            let (_tx, mut rx) = remote.accept_bi().await.unwrap();
+            let mut buf = [0u8; 2 + 1 + 1 + 23 + 2];
+            rx.read_exact(&mut buf).await.unwrap();
+            buf
+        }
+    );
+    drop(client_dom.unwrap());
+    let mut wire_dom = Bytes::copy_from_slice(&server_dom);
+    assert_eq!(Header::decode(&mut wire_dom).unwrap().command, CmdType::Connect);
+    assert_eq!(
+        Address::decode(&mut wire_dom).unwrap(),
+        Address::Domain("stream.example.internal".into(), 8443)
+    );
+    assert!(wire_dom.is_empty());
+
+    remote.close(0_u32.into(), b"done");
+    server.close(0_u32.into(), b"done");
+}
+
+#[tokio::test]
+async fn native_dispatch_wakes_receiver_after_releasing_session_table() {
+    use super::proto::encode_single_packet;
+    use futures::{FutureExt, Stream};
+    use std::task::{Context, Wake, Waker};
+
+    struct SessionTableWake {
+        conn: Arc<TuicConnection>,
+        woke: AtomicBool,
+    }
+
+    impl Wake for SessionTableWake {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            assert!(
+                self.conn.udp_sessions.try_write().is_some(),
+                "dispatch must release the session table before waking the receiver"
+            );
+            self.woke.store(true, Ordering::Relaxed);
+        }
+    }
+
+    let (server, _) = quic_test_support::server(b"tuic");
+    let handler = Handler::new(options(server.local_addr().unwrap().port()));
+    let resolver: ThreadSafeDNSResolver = Arc::new(NoopResolver);
+    let session = Session::default();
+    let (lease_res, remote) = tokio::join!(
+        handler.get_conn(&resolver, &session),
+        async { server.accept().await.unwrap().await.unwrap() },
+    );
+    let lease = lease_res.unwrap();
+    let conn = lease.conn();
+    let assoc_id = 42;
+    let mut udp =
+        TuicDatagramOutbound::new(assoc_id, conn.clone(), ClashSocksAddr::any_ipv4());
+
+    let wake = Arc::new(SessionTableWake {
+        conn: conn.clone(),
+        woke: AtomicBool::new(false),
+    });
+    let waker = Waker::from(wake.clone());
+    let mut cx = Context::from_waker(&waker);
+    assert!(Pin::new(&mut udp).poll_next(&mut cx).is_pending());
+
+    let target = ClashSocksAddr::Domain("udp.example.internal".into(), 53);
+    let wire = encode_single_packet(assoc_id, 1, &target, b"reply").unwrap();
+    conn.handle_datagram(wire);
+
+    assert!(wake.woke.load(Ordering::Relaxed));
+    let packet = udp.next().now_or_never().unwrap().unwrap();
+    assert_eq!(packet.data.as_ref(), b"reply");
+    assert_eq!(packet.src_addr, target);
+
+    drop(udp);
+    remote.close(0_u32.into(), b"done");
     server.close(0_u32.into(), b"done");
 }
