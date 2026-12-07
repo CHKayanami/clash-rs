@@ -17,7 +17,7 @@ use std::{
     },
 };
 use tokio::sync::{Mutex as AsyncMutex, OnceCell};
-use tokio_util::sync::{CancellationToken, PollSender};
+use tokio_util::sync::CancellationToken;
 
 pub mod config;
 mod brutal;
@@ -285,12 +285,9 @@ impl OutboundHandler for Handler {
             Some(lease),
             close_upload.clone(),
         ).await?;
-        let chain = UdpSessionWrapper {
-            s: PollSender::new(socket.0),
-            r: socket.1,
-            src_addr: sess.source.into(),
-            close_upload,
-        };
+        let chain = UdpSessionWrapper::new(
+            socket.0, socket.1, sess.source.into(), close_upload,
+        );
         sess.push_chain(self.name());
         Ok(AnyOutboundDatagram::new(chain))
     }

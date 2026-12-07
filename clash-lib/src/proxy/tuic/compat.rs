@@ -14,8 +14,7 @@ use crate::{
     proxy::datagram::{
         UdpPacket,
         batch::{
-            BatchResult, DatagramBatch, MAX_BATCH_BYTES, MAX_BATCH_PACKETS,
-            PacketBatch, poll_send_channel, poll_send_ready,
+            BatchResult, DatagramBatch, PacketBatch, poll_send_channel, poll_send_ready,
         },
         segments::DatagramSegments,
     },
@@ -23,7 +22,7 @@ use crate::{
 };
 use super::{
     TuicDatagramOutbound,
-    proto::{Address, ParsedPacket},
+    proto::{Address, ParsedPacket, fragment::FragmentReassembler},
     types::TUIC_HALF_CLOSED_DRAIN_GRACE,
 };
 
@@ -99,28 +98,11 @@ impl Stream for TuicDatagramOutbound {
     ) -> Poll<Option<Self::Item>> {
         let this = self.as_mut().get_mut();
         this.poll_gc_timer(cx);
-        if let Some(pkt) = this.recv_overflow.pop_front() {
-            this.sync_gc_timer(cx, false);
-            return Poll::Ready(Some(pkt));
-        }
-        loop {
-            match this.recv_rx.poll_recv(cx) {
-                Poll::Ready(Some(parsed)) => {
-                    if let Some(pkt) = this.decode_parsed_packet(parsed) {
-                        this.sync_gc_timer(cx, false);
-                        return Poll::Ready(Some(pkt));
-                    }
-                }
-                Poll::Ready(None) => {
-                    this.gc_timer = None;
-                    return Poll::Ready(None);
-                }
-                Poll::Pending => {
-                    this.sync_gc_timer(cx, true);
-                    return Poll::Pending;
-                }
-            }
-        }
+        let result = this.receiver.poll_recv(cx, |parsed| {
+            Self::decode_parsed_packet(&mut this.fragments, &this.local_addr, parsed)
+        });
+        this.sync_recv_gc_timer(cx, &result);
+        result
     }
 }
 
@@ -132,17 +114,21 @@ impl Debug for TuicDatagramOutbound {
 }
 
 impl TuicDatagramOutbound {
-    fn decode_parsed_packet(&mut self, parsed: ParsedPacket) -> Option<UdpPacket> {
+    fn decode_parsed_packet(
+        fragments: &mut FragmentReassembler,
+        local_addr: &ClashSocksAddr,
+        parsed: ParsedPacket,
+    ) -> Option<UdpPacket> {
         let complete = if parsed.frag_total == 1 {
             (parsed.frag_id == 0 && parsed.addr != Address::None)
                 .then_some((parsed.addr, parsed.payload))
         } else {
-            self.fragments.accept(parsed)
+            fragments.accept(parsed)
         };
         let (address, payload) = complete?;
         match ClashSocksAddr::try_from(address) {
             Ok(remote_addr) => {
-                Some(UdpPacket::new(payload, remote_addr, self.local_addr.clone()))
+                Some(UdpPacket::new(payload, remote_addr, local_addr.clone()))
             }
             Err(e) => {
                 tracing::warn!("[udp] failed converting address: {e}");
@@ -151,78 +137,24 @@ impl TuicDatagramOutbound {
         }
     }
 
-    fn poll_recv_into<T>(
+    fn poll_recv_into<T: From<UdpPacket>>(
         &mut self,
         cx: &mut Context<'_>,
         out: &mut Vec<T>,
-        mut push: impl FnMut(&mut Vec<T>, UdpPacket),
     ) -> Poll<Option<()>> {
         self.poll_gc_timer(cx);
-        let initial_len = out.len();
-        if initial_len >= MAX_BATCH_PACKETS {
-            self.sync_gc_timer(cx, false);
-            return Poll::Ready(Some(()));
-        }
+        let result = self.receiver.poll_recv_batch(cx, out, |parsed| {
+            Self::decode_parsed_packet(&mut self.fragments, &self.local_addr, parsed)
+        });
+        self.sync_recv_gc_timer(cx, &result);
+        result
+    }
 
-        let mut bytes = 0usize;
-        while out.len() < MAX_BATCH_PACKETS && bytes < MAX_BATCH_BYTES {
-            let Some(pkt) = self.recv_overflow.front() else {
-                break;
-            };
-            let pkt_len = pkt.data.len();
-            if out.len() > initial_len && bytes + pkt_len > MAX_BATCH_BYTES {
-                break;
-            }
-            let pkt = self.recv_overflow.pop_front().expect("checked front");
-            bytes += pkt_len;
-            push(out, pkt);
-        }
-
-        let mut closed = false;
-        while out.len() < MAX_BATCH_PACKETS
-            && bytes < MAX_BATCH_BYTES
-            && self.recv_overflow.is_empty()
-        {
-            let limit = MAX_BATCH_PACKETS - out.len();
-            match self.recv_rx.poll_recv_many(cx, &mut self.recv_scratch, limit) {
-                Poll::Ready(0) => {
-                    closed = true;
-                    break;
-                }
-                Poll::Ready(_) => {
-                    // Reuse the scratch allocation while decoding packets.
-                    let mut scratch = std::mem::take(&mut self.recv_scratch);
-                    for parsed in scratch.drain(..) {
-                        let Some(pkt) = self.decode_parsed_packet(parsed) else {
-                            continue;
-                        };
-                        let pkt_len = pkt.data.len();
-                        if self.recv_overflow.is_empty()
-                            && out.len() < MAX_BATCH_PACKETS
-                            && (out.len() == initial_len
-                                || bytes + pkt_len <= MAX_BATCH_BYTES)
-                        {
-                            bytes += pkt_len;
-                            push(out, pkt);
-                        } else {
-                            self.recv_overflow.push_back(pkt);
-                        }
-                    }
-                    self.recv_scratch = scratch;
-                }
-                Poll::Pending => break,
-            }
-        }
-
-        if out.len() > initial_len {
-            self.sync_gc_timer(cx, false);
-            Poll::Ready(Some(()))
-        } else if closed {
+    fn sync_recv_gc_timer<T>(&mut self, cx: &mut Context<'_>, result: &Poll<Option<T>>) {
+        if matches!(result, Poll::Ready(None)) {
             self.gc_timer = None;
-            Poll::Ready(None)
         } else {
-            self.sync_gc_timer(cx, true);
-            Poll::Pending
+            self.sync_gc_timer(cx, result.is_pending());
         }
     }
 
@@ -285,7 +217,7 @@ impl TuicDatagramOutbound {
     fn close_native(&mut self) {
         if self.closed || self.send_tx.is_some() { return; }
         self.closed = true;
-        self.recv_rx.close();
+        self.receiver.close();
         self.conn.remove_udp_session(self.assoc_id);
         let lease = self._lease.take();
         if self.conn.conn.close_reason().is_some() { return; }
@@ -373,7 +305,7 @@ impl DatagramBatch for TuicDatagramOutbound {
         cx: &mut Context<'_>,
         packets: &mut Vec<UdpPacket>,
     ) -> Poll<Option<()>> {
-        self.poll_recv_into(cx, packets, |out, pkt| out.push(pkt))
+        self.poll_recv_into(cx, packets)
     }
 
     fn poll_recv_segments(
@@ -381,6 +313,6 @@ impl DatagramBatch for TuicDatagramOutbound {
         cx: &mut Context<'_>,
         packets: &mut Vec<DatagramSegments>,
     ) -> Poll<Option<()>> {
-        self.poll_recv_into(cx, packets, |out, pkt| out.push(pkt.into()))
+        self.poll_recv_into(cx, packets)
     }
 }

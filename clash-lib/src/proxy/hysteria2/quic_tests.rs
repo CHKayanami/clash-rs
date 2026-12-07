@@ -79,9 +79,16 @@ async fn hysteria_native_batch_roundtrip_and_close() {
             assert_eq!(actual.addr, expected.dst_addr);
         }
         let mut replies = HashMap::new();
-        for _ in 0..MAX_BATCH_PACKETS {
-            let reply = udp.next().await.unwrap();
-            replies.insert(reply.src_addr, reply.data);
+        let mut segments = Vec::new();
+        while replies.len() < MAX_BATCH_PACKETS {
+            assert_eq!(
+                poll_fn(|cx| udp.poll_recv_segments(cx, &mut segments)).await,
+                Some(()),
+            );
+            for segment in segments.drain(..) {
+                let reply = segment.packet;
+                replies.insert(reply.src_addr, reply.data);
+            }
         }
         for expected in batch.packets() {
             assert_eq!(replies[&expected.dst_addr], expected.data);

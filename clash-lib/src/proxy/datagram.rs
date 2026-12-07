@@ -1,4 +1,5 @@
 pub mod batch;
+pub(crate) mod receiver;
 pub mod segments;
 pub(crate) mod framed;
 #[cfg(test)]

@@ -1,7 +1,7 @@
 use std::{io, pin::Pin, task::{Context, Poll}};
 
 use futures::{Sink, SinkExt, Stream};
-use tokio::sync::mpsc::Receiver;
+use tokio::sync::mpsc::{Receiver, Sender};
 use tokio_util::sync::{CancellationToken, PollSender};
 
 use crate::{
@@ -9,6 +9,8 @@ use crate::{
     proxy::datagram::{
         UdpPacket,
         batch::{BatchResult, DatagramBatch, PacketBatch, poll_send_channel, poll_send_single},
+        receiver::DatagramReceiver,
+        segments::DatagramSegments,
     },
     session::SocksAddr,
 };
@@ -16,13 +18,34 @@ use crate::{
 use super::{protocol::{payload_len, validate_addr}, registry::Packet};
 
 pub struct UdpSessionWrapper {
-    pub s: PollSender<UdpPacket>,
-    pub r: Receiver<Packet>,
-    pub src_addr: SocksAddr, /* source address of local socket, bound during
-                              * associate task
-                              * started */
-    pub close_upload: CancellationToken,
+    s: PollSender<UdpPacket>,
+    receiver: DatagramReceiver<Packet>,
+    src_addr: SocksAddr,
+    close_upload: CancellationToken,
 }
+
+impl UdpSessionWrapper {
+    pub(super) fn new(
+        sender: Sender<UdpPacket>, receiver: Receiver<Packet>, src_addr: SocksAddr,
+        close_upload: CancellationToken,
+    ) -> Self {
+        Self {
+            s: PollSender::new(sender),
+            receiver: DatagramReceiver::new(receiver),
+            src_addr,
+            close_upload,
+        }
+    }
+
+    fn poll_recv_into<T: From<UdpPacket>>(
+        &mut self, cx: &mut Context<'_>, packets: &mut Vec<T>,
+    ) -> Poll<Option<()>> {
+        self.receiver.poll_recv_batch(cx, packets, |(data, addr)| {
+            Some(UdpPacket::new(data, addr, self.src_addr.clone()))
+        })
+    }
+}
+
 impl Sink<UdpPacket> for UdpSessionWrapper {
     type Error = io::Error;
 
@@ -65,13 +88,9 @@ impl Stream for UdpSessionWrapper {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Self::Item>> {
-        self.r.poll_recv(cx).map(|x| {
-            x.map(|x| UdpPacket {
-                data: x.0,
-                src_addr: x.1,
-                dst_addr: self.src_addr.clone(),
-                inbound_user: None,
-            })
+        let this = self.as_mut().get_mut();
+        this.receiver.poll_recv(cx, |(data, addr)| {
+            Some(UdpPacket::new(data, addr, this.src_addr.clone()))
         })
     }
 }
@@ -95,5 +114,17 @@ impl DatagramBatch for UdpSessionWrapper {
             Poll::Ready(Ok(())) => {}
         }
         poll_send_channel(&mut self.s, cx, batch)
+    }
+
+    fn poll_recv_batch(
+        &mut self, cx: &mut Context<'_>, packets: &mut Vec<UdpPacket>,
+    ) -> Poll<Option<()>> {
+        self.poll_recv_into(cx, packets)
+    }
+
+    fn poll_recv_segments(
+        &mut self, cx: &mut Context<'_>, packets: &mut Vec<DatagramSegments>,
+    ) -> Poll<Option<()>> {
+        self.poll_recv_into(cx, packets)
     }
 }

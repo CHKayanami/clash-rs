@@ -23,7 +23,7 @@ use tracing::debug;
 
 use erased_serde::Serialize as ErasedSerialize;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::HashMap,
     net::{Ipv4Addr, Ipv6Addr},
     pin::Pin,
     sync::{
@@ -49,7 +49,7 @@ use tokio::{
     runtime::Handle,
     sync::{
         Mutex as AsyncMutex, OnceCell,
-        mpsc::{self, Receiver as MpscReceiver, error::TryRecvError},
+        mpsc::{self, error::TryRecvError},
     },
     time::{Instant, Sleep, sleep, sleep_until, timeout_at},
 };
@@ -64,8 +64,8 @@ use self::{
 };
 
 use super::{
-    HandlerCommonOptions, OutboundHandler, OutboundType,
-    PlainProxyAPIResponse, datagram::UdpPacket,
+    HandlerCommonOptions, OutboundHandler, OutboundType, PlainProxyAPIResponse,
+    datagram::{UdpPacket, receiver::DatagramReceiver},
 };
 
 #[derive(Debug, Clone)]
@@ -498,9 +498,7 @@ pub struct TuicDatagramOutbound {
     gc_timer: Option<Pin<Box<Sleep>>>,
     #[cfg(test)]
     gc_timer_allocs: usize,
-    recv_rx: MpscReceiver<ParsedPacket>,
-    recv_scratch: Vec<ParsedPacket>,
-    recv_overflow: VecDeque<UdpPacket>,
+    receiver: DatagramReceiver<ParsedPacket>,
     _lease: Option<TuicStreamLease>,
 }
 
@@ -667,9 +665,7 @@ impl TuicDatagramOutbound {
             gc_timer: None,
             #[cfg(test)]
             gc_timer_allocs: 0,
-            recv_rx,
-            recv_scratch: Vec::new(),
-            recv_overflow: VecDeque::new(),
+            receiver: DatagramReceiver::new(recv_rx),
             _lease: outbound_lease,
         }
     }

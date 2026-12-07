@@ -7,12 +7,14 @@ use std::{
 };
 
 use futures::{Sink, Stream};
-use tokio::sync::mpsc::{self, Receiver};
+use tokio::sync::mpsc;
 
 use crate::{
     proxy::datagram::{
         UdpPacket,
         batch::{BatchResult, DatagramBatch, PacketBatch, poll_send_ready},
+        receiver::DatagramReceiver,
+        segments::DatagramSegments,
     },
     session::SocksAddr,
 };
@@ -31,7 +33,7 @@ pub struct HysteriaDatagramOutbound {
     next_pkt_id: u16,
     closed: bool,
     defragger: Defragger,
-    recv_rx: Receiver<HysUdpPacket>,
+    receiver: DatagramReceiver<HysUdpPacket>,
     _lease: Option<HystStreamLease>,
 }
 
@@ -73,7 +75,7 @@ impl HysteriaDatagramOutbound {
             next_pkt_id: 0,
             closed: !registered,
             defragger: Defragger::default(),
-            recv_rx,
+            receiver: DatagramReceiver::new(recv_rx),
             _lease: registered.then_some(lease).flatten(),
         }
     }
@@ -91,7 +93,7 @@ impl HysteriaDatagramOutbound {
         if !self.closed {
             self.closed = true;
             self.conn.udp_sessions.lock().remove(&self.session_id);
-            self.recv_rx.close();
+            self.receiver.close();
             self._lease.take();
         }
     }
@@ -110,6 +112,21 @@ impl HysteriaDatagramOutbound {
             &item.data, &item.dst_addr, self.session_id, pkt_id, max_frag_size,
         )
     }
+
+    fn decode_packet(
+        defragger: &mut Defragger, local_addr: &SocksAddr, packet: HysUdpPacket,
+    ) -> Option<UdpPacket> {
+        let complete = defragger.feed(packet)?;
+        Some(UdpPacket::new(complete.data, complete.addr, local_addr.clone()))
+    }
+
+    fn poll_recv_into<T: From<UdpPacket>>(
+        &mut self, cx: &mut Context<'_>, packets: &mut Vec<T>,
+    ) -> Poll<Option<()>> {
+        self.receiver.poll_recv_batch(cx, packets, |packet| {
+            Self::decode_packet(&mut self.defragger, &self.local_addr, packet)
+        })
+    }
 }
 
 impl Drop for HysteriaDatagramOutbound {
@@ -126,6 +143,18 @@ impl DatagramBatch for HysteriaDatagramOutbound {
         };
         if result.fatal { self.close_session(); }
         Poll::Ready(result)
+    }
+
+    fn poll_recv_batch(
+        &mut self, cx: &mut Context<'_>, packets: &mut Vec<UdpPacket>,
+    ) -> Poll<Option<()>> {
+        self.poll_recv_into(cx, packets)
+    }
+
+    fn poll_recv_segments(
+        &mut self, cx: &mut Context<'_>, packets: &mut Vec<DatagramSegments>,
+    ) -> Poll<Option<()>> {
+        self.poll_recv_into(cx, packets)
     }
 }
 
@@ -164,21 +193,8 @@ impl Stream for HysteriaDatagramOutbound {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Self::Item>> {
         let this = self.as_mut().get_mut();
-        loop {
-            match this.recv_rx.poll_recv(cx) {
-                Poll::Ready(Some(pkt)) => {
-                    if let Some(complete) = this.defragger.feed(pkt) {
-                        return Poll::Ready(Some(UdpPacket {
-                            data: complete.data,
-                            src_addr: complete.addr,
-                            dst_addr: this.local_addr.clone(),
-                            inbound_user: None,
-                        }));
-                    }
-                }
-                Poll::Ready(None) => return Poll::Ready(None),
-                Poll::Pending => return Poll::Pending,
-            }
-        }
+        this.receiver.poll_recv(cx, |packet| {
+            Self::decode_packet(&mut this.defragger, &this.local_addr, packet)
+        })
     }
 }
