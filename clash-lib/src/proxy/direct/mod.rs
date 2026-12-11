@@ -1,6 +1,6 @@
 use std::{fmt::Debug, io};
 use native::NativeDatagram;
-use super::utils::new_dual_stack_udp_socket;
+use super::utils::{new_dual_stack_udp_socket, new_ipv4_udp_socket};
 use std::sync::Arc;
 
 pub(crate) mod datagram;
@@ -40,9 +40,20 @@ impl Debug for Handler {
 }
 
 impl Handler {
-    pub(crate) fn connect_datagram_unpooled(&self, sess: &Session) -> io::Result<AnyOutboundDatagram> {
-        let socket = new_dual_stack_udp_socket(sess.iface.as_deref(),
-            #[cfg(target_os = "linux")] sess.so_mark)?;
+    pub(crate) fn connect_datagram_unpooled(&self, sess: &Session, ipv6: bool) -> io::Result<AnyOutboundDatagram> {
+        let socket = if ipv6 {
+            new_dual_stack_udp_socket(
+                sess.iface.as_deref(),
+                #[cfg(target_os = "linux")]
+                sess.so_mark,
+            )?
+        } else {
+            new_ipv4_udp_socket(
+                sess.iface.as_deref(),
+                #[cfg(target_os = "linux")]
+                sess.so_mark,
+            )?
+        };
         sess.push_chain(self.name());
         Ok(AnyOutboundDatagram::new(Box::new(NativeDatagram::new(socket)?)))
     }

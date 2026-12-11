@@ -72,8 +72,7 @@ impl<'a> Socket<'a> {
             _ => false,
         };
 
-        // If we're applying the Nagle algorithm we don't want to send more
-        // until one of:
+        // If we're applying the Nagle algorithm, hold a sub-MSS segment until one of:
         // * There's no data in flight
         // * We can send a full packet
         // * We have all the data we'll ever send (we're closing send)
@@ -166,6 +165,18 @@ impl<'a> Socket<'a> {
     ) -> Result<(), E>
     where
         F: FnOnce(&mut Context, PacketMeta, (IpRepr, TcpRepr)) -> Result<(), E>,
+    {
+        self.dispatch_split(cx, false, |cx, meta, (ip, tcp, _)| emit(cx, meta, (ip, tcp)))
+    }
+
+    pub(crate) fn dispatch_split<F, E>(
+        &mut self,
+        cx: &mut Context,
+        allow_split: bool,
+        emit: F,
+    ) -> Result<(), E>
+    where
+        F: FnOnce(&mut Context, PacketMeta, (IpRepr, TcpRepr, &[u8])) -> Result<(), E>,
     {
         if self.tuple.is_none() {
             return Ok(());
@@ -311,6 +322,7 @@ impl<'a> Socket<'a> {
         };
 
         let mut is_zero_window_probe = false;
+        let mut payload_tail: &[u8] = &[];
 
         let packet_meta = PacketMeta::default();
 
@@ -404,9 +416,13 @@ impl<'a> Socket<'a> {
                     // metadata we provide.
 
                     let device_limit = if cx.tcp_gso() && effective_mss > 0 {
-                        // Preserve MSS/MTU; the device receives the segment size.
-                        65535usize
-                            .saturating_sub(ip_repr.header_len() + repr.header_len())
+                        // Align full superpackets without holding shorter writes.
+                        Self::aligned_gso_payload(
+                            ip_repr.header_len(),
+                            repr.header_len(),
+                            effective_mss,
+                        )
+                        .unwrap_or(effective_mss)
                     } else {
                         effective_mss
                     };
@@ -423,20 +439,27 @@ impl<'a> Socket<'a> {
                     };
 
                     let offset = self.flight_size();
-                    repr.payload = self.tx_buffer.get_allocated(offset, size);
+                    if allow_split {
+                        let (head, tail) = self.tx_buffer.get_allocated_two(offset, size);
+                        repr.payload = head;
+                        payload_tail = tail;
+                    } else {
+                        repr.payload = self.tx_buffer.get_allocated(offset, size);
+                    }
 
                     offset
                 };
 
+                let payload_len = repr.payload.len() + payload_tail.len();
                 // If we've sent everything we had in the buffer, follow it with the PSH or FIN
                 // flags, depending on whether the transmit half of the connection is open.
-                if offset + repr.payload.len() == self.tx_buffer.len() {
+                if offset + payload_len == self.tx_buffer.len() {
                     match self.state {
                         State::FinWait1 | State::LastAck | State::Closing => {
                             repr.control = TcpControl::Fin
                         }
                         State::Established | State::CloseWait
-                            if !repr.payload.is_empty() =>
+                            if payload_len > 0 =>
                         {
                             repr.control = TcpControl::Psh
                         }
@@ -453,8 +476,9 @@ impl<'a> Socket<'a> {
         // has expired, and we also have data in transmit buffer. Since any packet that occupies
         // sequence space will elicit an ACK, we only need to send an explicit packet if we
         // couldn't fill the sequence space with anything.
+        let payload_len = repr.payload.len() + payload_tail.len();
         let is_keep_alive;
-        if self.timer.should_keep_alive(cx.now()) && repr.is_empty() {
+        if self.timer.should_keep_alive(cx.now()) && repr.control == TcpControl::None && payload_len == 0 {
             repr.seq_number = repr.seq_number - 1;
             repr.payload = b"\x00"; // RFC 1122 says we should do this
             is_keep_alive = true;
@@ -462,17 +486,18 @@ impl<'a> Socket<'a> {
             is_keep_alive = false;
         }
 
+        let payload_len = repr.payload.len() + payload_tail.len();
         // Trace a summary of what will be sent.
         if is_keep_alive {
             tcp_trace!("sending a keep-alive");
-        } else if !repr.payload.is_empty() {
+        } else if payload_len > 0 {
             tcp_trace!(
                 "tx buffer: sending {} octets at offset {}",
-                repr.payload.len(),
+                payload_len,
                 self.flight_size()
             );
         }
-        if repr.control != TcpControl::None || repr.payload.is_empty() {
+        if repr.control != TcpControl::None || payload_len == 0 {
             let flags = match (repr.control, repr.ack_number) {
                 (TcpControl::Syn, None) => "SYN",
                 (TcpControl::Syn, Some(_)) => "SYN|ACK",
@@ -499,8 +524,9 @@ impl<'a> Socket<'a> {
         // Bailing out if the packet isn't placed in the device buffer allows us
         // to not waste time waiting for the retransmit timer on packets that we know
         // for sure will not be successfully transmitted.
-        ip_repr.set_payload_len(repr.buffer_len());
-        if let Err(err) = emit(cx, packet_meta, (ip_repr, repr)) {
+        ip_repr.set_payload_len(repr.header_len() + payload_len);
+        let segment_len = repr.segment_len() + payload_tail.len();
+        if let Err(err) = emit(cx, packet_meta, (ip_repr, repr, payload_tail)) {
             // Unlike upstream, local output backpressure must not start the
             // peer timeout before the first packet has actually been accepted.
             self.remote_last_ts = prev_last_ts;
@@ -555,7 +581,7 @@ impl<'a> Socket<'a> {
         // behind the current frontier) doesn't rewind the tracked "highest sent" sequence.
         self.remote_last_seq = self
             .remote_last_seq
-            .max(repr.seq_number + repr.segment_len());
+            .max(repr.seq_number + segment_len);
         self.remote_last_ack = repr.ack_number;
         self.remote_last_win_len = if repr.control == TcpControl::Syn {
             repr.window_len as usize
@@ -563,15 +589,15 @@ impl<'a> Socket<'a> {
             (repr.window_len as usize) << self.remote_win_shift
         };
 
-        if repr.segment_len() > 0 {
+        if segment_len > 0 {
             self.rtte
-                .on_send(cx.now(), repr.seq_number + repr.segment_len());
+                .on_send(cx.now(), repr.seq_number + segment_len);
             self.congestion_controller
                 .inner_mut()
-                .post_transmit(cx.now(), repr.segment_len());
+                .post_transmit(cx.now(), segment_len);
         }
 
-        if repr.segment_len() > 0 && !self.timer.is_retransmit() {
+        if segment_len > 0 && !self.timer.is_retransmit() {
             // RFC 6298 (5.1) Every time a packet containing data is sent (including a
             // retransmission), if the timer is not running, start it running
             // so that it will expire after RTO seconds.

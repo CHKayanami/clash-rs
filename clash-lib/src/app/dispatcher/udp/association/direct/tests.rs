@@ -52,7 +52,7 @@ fn drive(mut engine: engine::Engine, replies: mpsc::Sender<Vec<UdpPacket>>)
                     Poll::Pending => break,
                 }
                 let Some(group) = engine.take_reply() else { replies.abort_send(); break; };
-                if replies.send_item(vec![group.packet]).is_err() { return Poll::Ready(()); }
+                if replies.send_item(vec![group.group.packet]).is_err() { return Poll::Ready(()); }
                 progress = true;
             }
             if progress { cx.waker().wake_by_ref(); }
@@ -96,6 +96,7 @@ async fn direct_data_keeps_fullcone_mapping_and_releases_weak_upload_cache() {
     let mut buffer = [0; 64];
     assert!(upload(&path, &incoming, packet(&a, b"fast-a")).await.is_ok());
     let (n, peer_a) = timeout(Duration::from_secs(2), first.recv_from(&mut buffer)).await.unwrap().unwrap();
+    assert!(peer_a.is_ipv4(), "IPv4 direct association must bind a pure AF_INET socket, got {peer_a}");
     assert_eq!(&buffer[..n], b"fast-a");
     assert!(upload(&path, &incoming, packet(&b, b"fast-b")).await.is_ok());
     let (_, peer_b) = timeout(Duration::from_secs(2), second.recv_from(&mut buffer)).await.unwrap().unwrap();

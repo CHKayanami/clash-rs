@@ -25,6 +25,8 @@ impl NetstackDevice {
 
     pub fn output_available(&self) -> bool { self.output.capacity() > 0 }
 
+    pub(crate) fn has_output(&self) -> bool { self.output.len() > 0 }
+
     pub(crate) fn split(&mut self) -> (&mut VecDeque<Packet>, &mut Output) {
         (&mut self.rx_queue, &mut self.output)
     }

@@ -43,6 +43,32 @@ impl OutboundDatagramImpl {
 
     pub(crate) fn physical_socket(&self) -> (&UdpSocket, bool) { self.native.physical_socket() }
 
+    #[cfg(feature = "tun")]
+    pub(crate) fn rebind_to_current_runtime(self) -> io::Result<Self> {
+        let Self {
+            native,
+            resolver,
+            flushed,
+            pkt,
+            ip_to_logical,
+            last_sweep,
+            pending_dns,
+            resolved_dst,
+            logical,
+        } = self;
+        Ok(Self {
+            native: native.rebind_to_current_runtime()?,
+            resolver,
+            flushed,
+            pkt,
+            ip_to_logical,
+            last_sweep,
+            pending_dns,
+            resolved_dst,
+            logical,
+        })
+    }
+
     #[cfg(feature = "shadowsocks")]
     pub(crate) fn physical_recv_socket(&self) -> Option<&UdpSocket> { self.native.physical_recv_socket() }
 

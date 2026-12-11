@@ -10,9 +10,9 @@ use super::{buffers::Buffers, protocol::{Context, Socket, State}, connections::{
 use std::{convert::Infallible, net::SocketAddr};
 
 pub(crate) const OUTPUT_PACKETS: usize = 128;
-pub(crate) const OUTPUT_BYTES: usize = 256 * 1024;
-pub(crate) const OUTPUT_BURST: usize = 2;
-pub(crate) const SOLO_OUTPUT_BURST: usize = 8;
+pub(crate) const OUTPUT_BYTES: usize = 512 * 1024;
+pub(crate) const OUTPUT_BURST: usize = 4;
+pub(crate) const SOLO_OUTPUT_BURST: usize = 12;
 
 pub(crate) struct Egress {
     pub packets: usize,
@@ -49,12 +49,12 @@ impl Driver {
     #[cfg(test)]
     pub fn ingress(&mut self, now: Instant, device: &mut NetstackDevice,
         sockets: &mut SocketTable) -> IngressStatus {
-        self.ingress_with(now, device, sockets, &mut |_, _, _| false)
+        self.ingress_with(now, device, sockets, &mut |_, _, _, _| false)
     }
 
     pub fn ingress_with(&mut self, now: Instant, device: &mut NetstackDevice,
         sockets: &mut SocketTable,
-        transmit: &mut dyn FnMut(&[u8], &[u8], Option<u16>) -> bool) -> IngressStatus {
+        transmit: &mut dyn FnMut(&[u8], &[u8], &[u8], Option<u16>) -> bool) -> IngressStatus {
         self.context.set_now(now);
         let partial = self.context.tcp_gso();
         let (input, output) = device.split();
@@ -181,12 +181,12 @@ impl Driver {
     /// packet and byte budgets independent of MTU and active connection count.
     #[cfg(test)]
     pub fn poll_egress(&mut self, now: Instant, device: &mut NetstackDevice, sockets: &mut SocketTable) {
-        self.poll_egress_with(now, device, sockets, &mut |_, _, _| false);
+        self.poll_egress_with(now, device, sockets, &mut |_, _, _, _| false);
     }
 
     #[cfg(test)]
     pub fn poll_egress_with(&mut self, now: Instant, device: &mut NetstackDevice, sockets: &mut SocketTable,
-        transmit: &mut dyn FnMut(&[u8], &[u8], Option<u16>) -> bool) {
+        transmit: &mut dyn FnMut(&[u8], &[u8], &[u8], Option<u16>) -> bool) {
         let mut egress = self.begin_egress(now, device);
         self.poll_egress_from(now, device, sockets, &mut egress, transmit);
     }
@@ -203,7 +203,7 @@ impl Driver {
 
     pub fn flush_socket(&mut self, now: Instant, device: &mut NetstackDevice, handle: SocketHandle,
         socket: &mut Socket<'_>, max_packets: usize, egress: &mut Egress,
-        transmit: &mut dyn FnMut(&[u8], &[u8], Option<u16>) -> bool) -> usize {
+        transmit: &mut dyn FnMut(&[u8], &[u8], &[u8], Option<u16>) -> bool) -> usize {
         // Inline application work shares the protocol FIFO: it must not spend
         // the round's output budget ahead of an older ready connection.
         if !self.replies.is_empty() || max_packets == 0 || !self.schedule.can_dispatch(handle)
@@ -229,7 +229,7 @@ impl Driver {
     }
 
     pub fn poll_egress_from(&mut self, now: Instant, device: &mut NetstackDevice, sockets: &mut SocketTable,
-        egress: &mut Egress, transmit: &mut dyn FnMut(&[u8], &[u8], Option<u16>) -> bool) {
+        egress: &mut Egress, transmit: &mut dyn FnMut(&[u8], &[u8], &[u8], Option<u16>) -> bool) {
         self.context.set_now(now);
         if !self.replies.is_empty() {
             return;
@@ -274,7 +274,7 @@ impl Driver {
 
     fn dispatch_one(context: &mut Context, mtu: usize, peer_mss: usize,
         output: &mut Output, egress: &mut Egress, socket: &mut Socket<'_>,
-        transmit: &mut dyn FnMut(&[u8], &[u8], Option<u16>) -> bool,
+        transmit: &mut dyn FnMut(&[u8], &[u8], &[u8], Option<u16>) -> bool,
         plain_borrowed_output: bool) -> Result<bool, ()> {
         let partial = context.tcp_gso();
         let direct = output.len() == 0 && (partial || plain_borrowed_output);
@@ -283,21 +283,22 @@ impl Driver {
             return Err(());
         }
         let mut emitted = false;
-        socket.dispatch(context, |cx, _, (ip, tcp)| {
-            let length = ip.header_len() + tcp.buffer_len();
+        socket.dispatch_split(context, partial, |cx, _, (ip, tcp, tail)| {
+            let total_payload = tcp.payload.len() + tail.len();
+            let length = ip.header_len() + tcp.header_len() + total_payload;
             if egress.bytes + length > OUTPUT_BYTES { return Err(()); }
             let ip_len = ip.header_len();
             let mss = peer_mss.min(mtu - ip_len - 20)
                 .saturating_sub(tcp.header_len() - 20);
-            let segmentation = (cx.tcp_gso() && mss > 0 && tcp.payload.len() > mss)
+            let segmentation = (cx.tcp_gso() && mss > 0 && total_payload > mss)
                 .then_some(mss as u16);
             if direct {
                 let mut header = [0u8; 100];
                 let len = ip_len + tcp.header_len();
                 let header = &mut header[..len];
-                encode_header(header, ip, &tcp);
+                encode_header_with_len(header, ip, &tcp, total_payload);
                 if !partial { complete_tcp_checksum(&mut header[ip_len..], tcp.payload); }
-                if transmit(header, tcp.payload, segmentation) {
+                if transmit(header, tcp.payload, tail, segmentation) {
                     egress.bytes += length;
                     egress.packets += 1;
                     emitted = true;
@@ -307,19 +308,27 @@ impl Driver {
                 egress.bytes += length;
                 egress.packets += 1;
                 emitted = true;
-                if partial && segmentation.is_none() {
-                    complete_tcp_checksum(&mut header[ip_len..], tcp.payload);
-                }
                 let mut bytes = Vec::with_capacity(length);
                 bytes.extend_from_slice(header);
-                permit.send(own_payload(bytes, tcp.payload, segmentation));
+                bytes.extend_from_slice(tcp.payload);
+                bytes.extend_from_slice(tail);
+                if partial && segmentation.is_none() {
+                    let (hdr, body) = bytes.split_at_mut(len);
+                    complete_tcp_checksum(&mut hdr[ip_len..], body);
+                }
+                let packet = Packet::new(bytes);
+                let packet = match segmentation {
+                    Some(size) => packet.with_tcp_segmentation(size),
+                    None => packet,
+                };
+                permit.send(packet);
                 return Ok(());
             }
             let permit = output.reserve().ok_or(())?;
             egress.bytes += length;
             egress.packets += 1;
             emitted = true;
-            emit(permit, ip, tcp, segmentation);
+            emit_parts(permit, ip, tcp, tail, segmentation);
             Ok(())
         })?;
         Ok(emitted)
@@ -344,6 +353,10 @@ impl Driver {
 
     // Deferred control replies remain work even without a live socket/timer.
     pub fn has_ready(&self) -> bool { !self.replies.is_empty() || self.schedule.has_ready() }
+
+    pub(crate) fn tcp_gso_payload(&self, socket: &Socket<'_>) -> Option<usize> {
+        self.context.tcp_gso().then(|| socket.gso_frame_payload(self.mtu)).flatten()
+    }
 
     pub fn poll_delay(&self, now: Instant) -> Option<Duration> { self.schedule.delay(now) }
 }
@@ -372,8 +385,8 @@ fn parse_tcp<'a>(packet: &TcpPacket<&'a [u8]>, ip: &IpRepr, verified: bool) -> O
     TcpRepr::parse(packet, &ip.src_addr(), &ip.dst_addr(), &checksums).ok()
 }
 
-fn emit(permit: Permit<'_>, ip: IpRepr, tcp: TcpRepr<'_>, segmentation: Option<u16>) {
-    permit.send(build_packet(ip, tcp, segmentation));
+fn emit_parts(permit: Permit<'_>, ip: IpRepr, tcp: TcpRepr<'_>, tail: &[u8], segmentation: Option<u16>) {
+    permit.send(build_packet_parts(ip, tcp, tail, segmentation));
 }
 
 fn send_reply(
@@ -383,7 +396,7 @@ fn send_reply(
     plain_borrowed: bool,
     ip: IpRepr,
     tcp: TcpRepr<'_>,
-    transmit: &mut dyn FnMut(&[u8], &[u8], Option<u16>) -> bool,
+    transmit: &mut dyn FnMut(&[u8], &[u8], &[u8], Option<u16>) -> bool,
 ) {
     assert!(tcp.payload.is_empty(), "only immediate control replies may be deferred");
     if replies.is_empty() && output.len() == 0 && (partial || plain_borrowed) {
@@ -391,9 +404,9 @@ fn send_reply(
         let ip_len = ip.header_len();
         let len = ip_len + tcp.header_len();
         let header = &mut header[..len];
-        encode_header(header, ip, &tcp);
+        encode_header_with_len(header, ip, &tcp, 0);
         if !partial { complete_tcp_checksum(&mut header[ip_len..], &[]); }
-        if transmit(header, &[], None) { return; }
+        if transmit(header, &[], &[], None) { return; }
         if partial { complete_tcp_checksum(&mut header[ip_len..], &[]); }
         replies.send(Packet::new(header.to_vec()), output);
         return;
@@ -403,21 +416,22 @@ fn send_reply(
 
 fn reply_packet(ip: IpRepr, tcp: TcpRepr<'_>) -> Packet {
     assert!(tcp.payload.is_empty(), "only immediate control replies may be deferred");
-    build_packet(ip, tcp, None)
+    build_packet_parts(ip, tcp, &[], None)
 }
 
-fn build_packet(ip: IpRepr, tcp: TcpRepr<'_>, segmentation: Option<u16>) -> Packet {
+fn build_packet_parts(ip: IpRepr, tcp: TcpRepr<'_>, tail: &[u8], segmentation: Option<u16>) -> Packet {
     let ip_len = ip.header_len();
     let len = ip_len + tcp.header_len();
-    let mut bytes = Vec::with_capacity(ip_len + tcp.buffer_len());
+    let total_payload = tcp.payload.len() + tail.len();
+    let mut bytes = Vec::with_capacity(len + total_payload);
     bytes.resize(len, 0);
-    encode_header(&mut bytes, ip, &tcp);
-    if segmentation.is_none() { complete_tcp_checksum(&mut bytes[ip_len..], tcp.payload); }
-    own_payload(bytes, tcp.payload, segmentation)
-}
-
-fn own_payload(mut bytes: Vec<u8>, payload: &[u8], segmentation: Option<u16>) -> Packet {
-    bytes.extend_from_slice(payload);
+    encode_header_with_len(&mut bytes, ip, &tcp, total_payload);
+    bytes.extend_from_slice(tcp.payload);
+    bytes.extend_from_slice(tail);
+    if segmentation.is_none() {
+        let (hdr, body) = bytes.split_at_mut(len);
+        complete_tcp_checksum(&mut hdr[ip_len..], body);
+    }
     let packet = Packet::new(bytes);
     match segmentation {
         Some(size) => packet.with_tcp_segmentation(size),
@@ -429,17 +443,18 @@ fn own_payload(mut bytes: Vec<u8>, payload: &[u8], segmentation: Option<u16>) ->
 mod tests;
 
 /// Encode IP and TCP headers with the TCP pseudo-header sum as the checksum seed.
-fn encode_header(bytes: &mut [u8], mut ip: IpRepr, tcp: &TcpRepr<'_>) {
-    ip.set_payload_len(tcp.buffer_len());
-    let ip_len = ip.header_len();
+fn encode_header_with_len(bytes: &mut [u8], mut ip: IpRepr, tcp: &TcpRepr<'_>, total_payload: usize) {
     let tcp_len = tcp.header_len();
+    let total_tcp_len = tcp_len + total_payload;
+    ip.set_payload_len(total_tcp_len);
+    let ip_len = ip.header_len();
     let mut checksums = ChecksumCapabilities::default();
     checksums.tcp = Checksum::Rx;
     match ip {
         IpRepr::Ipv4(repr) => repr.emit(&mut Ipv4Packet::new_unchecked(&mut bytes[..ip_len]), &checksums),
         IpRepr::Ipv6(repr) => repr.emit(&mut Ipv6Packet::new_unchecked(&mut bytes[..ip_len])),
     }
-    let seed = checksum::pseudo_header(&ip.src_addr(), &ip.dst_addr(), IpProtocol::Tcp, tcp.buffer_len() as u32);
+    let seed = checksum::pseudo_header(&ip.src_addr(), &ip.dst_addr(), IpProtocol::Tcp, total_tcp_len as u32);
     let header = TcpRepr { payload: &[], ..tcp.clone() };
     header.emit(&mut TcpPacket::new_unchecked(&mut bytes[ip_len..ip_len + tcp_len]),
         &ip.src_addr(), &ip.dst_addr(), &checksums);

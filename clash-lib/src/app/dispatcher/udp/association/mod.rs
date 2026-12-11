@@ -96,6 +96,7 @@ struct AssociationKey {
     #[cfg(feature = "tun")]
     network_generation: u64,
     mark: Option<u32>,
+    direct_ipv6: Option<bool>,
     isolated: Option<FlowIsolation>,
 }
 
@@ -225,6 +226,11 @@ impl UdpAssociationPool {
             return Err(io::Error::new(io::ErrorKind::InvalidData,
                 "UDP target resolution returned a Fake-IP"));
         }
+        let direct_target_ipv6 = direct.then(|| {
+            resolved
+                .or_else(|| sess.destination.ip())
+                .is_some_and(|ip| ip.to_canonical().is_ipv6())
+        });
         let unresolved_fake = fake && resolved.is_none() && !direct;
         let key = AssociationKey {
             outbound: outbound.identity(), source: sess.source, inbound: sess.typ,
@@ -233,6 +239,7 @@ impl UdpAssociationPool {
             #[cfg(feature = "tun")]
             network_generation: if sess.typ == Type::Tun { network_generation() } else { 0 },
             mark: sess.so_mark,
+            direct_ipv6: direct_target_ipv6,
             isolated: FlowIsolation::select(sess.id, isolation, unresolved_fake, sess.source.port()),
         };
         let (association, reused) = loop {
@@ -250,7 +257,9 @@ impl UdpAssociationPool {
             let permit = self.config.capacity.clone().try_acquire_owned()
                 .map_err(|_| io::Error::new(ErrorKind::OutOfMemory, "UDP association limit reached"))?;
             let datagram = match outbound {
-                ProtocolOutbound::Direct(handler) => handler.connect_datagram_unpooled(sess)?,
+                ProtocolOutbound::Direct(handler) => {
+                    handler.connect_datagram_unpooled(sess, direct_target_ipv6.unwrap_or(true))?
+                }
                 _ => outbound.connect_datagram(sess, resolver.clone()).await?,
             };
             if !datagram.supports_multi_target() && slot.key.isolated.is_none() {

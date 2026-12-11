@@ -8,6 +8,8 @@ use crate::{proxy::{datagram::{UdpPacket, segments::DatagramSegments, batch::{Da
 
 #[cfg(feature = "tun")]
 use crate::proxy::datagram::segments::SegmentSendResult;
+#[cfg(all(target_os = "linux", feature = "tun"))]
+use {std::mem::MaybeUninit, bytes::Bytes, super::recv::{BorrowedPacket, ReceiveSlots}};
 
 #[derive(Default)]
 pub(crate) struct SendWorkspace {
@@ -75,6 +77,38 @@ impl NativeDatagram {
     }
 
     pub(super) fn local_is_ipv6(&self) -> bool { self.local_is_ipv6 }
+
+    #[cfg(feature = "tun")]
+    pub(crate) fn rebind_to_current_runtime(self) -> io::Result<Self> {
+        let Self {
+            inner,
+            local_is_ipv6,
+            #[cfg(target_os = "linux")]
+            gro,
+            #[cfg(target_os = "linux")]
+            receive_budget,
+            #[cfg(target_os = "linux")]
+            gso,
+            packet,
+            consecutive_recv_errors,
+            recv_queue,
+        } = self;
+        let std_socket = inner.into_std()?;
+        let inner = UdpSocket::from_std(std_socket)?;
+        Ok(Self {
+            inner,
+            local_is_ipv6,
+            #[cfg(target_os = "linux")]
+            gro,
+            #[cfg(target_os = "linux")]
+            receive_budget,
+            #[cfg(target_os = "linux")]
+            gso,
+            packet,
+            consecutive_recv_errors,
+            recv_queue,
+        })
+    }
 
     #[cfg(test)]
     pub(super) fn local_addr(&self) -> io::Result<SocketAddr> { self.inner.local_addr() }
@@ -408,6 +442,76 @@ impl NativeDatagram {
             }
         }
         if packets.is_empty() { Poll::Pending } else { Poll::Ready(Some(())) }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "tun"))]
+    pub(crate) fn poll_recv_borrowed_in(
+        &mut self,
+        cx: &mut Context<'_>,
+        slots: &mut ReceiveSlots,
+        frame_budget: usize,
+        mut consume: impl FnMut(&[BorrowedPacket<'_>], &mut dyn FnMut(usize) -> Bytes),
+    ) -> Poll<Option<usize>> {
+        if !self.recv_queue.is_empty() {
+            let count = self.recv_queue.len().min(MAX_BATCH_PACKETS).min(frame_budget);
+            let mut borrowed = [const { MaybeUninit::<BorrowedPacket<'_>>::uninit() }; MAX_BATCH_PACKETS];
+            let mut original = [0; MAX_BATCH_PACKETS];
+            let mut valid = 0usize;
+            for (index, item) in self.recv_queue.iter().take(count).enumerate() {
+                if let SocksAddr::Ip(mut peer) = item.packet.src_addr {
+                    peer.set_ip(peer.ip().to_canonical());
+                    borrowed[valid].write(BorrowedPacket {
+                        data: &item.packet.data,
+                        peer,
+                        size: None,
+                    });
+                    original[valid] = index;
+                    valid += 1;
+                }
+            }
+            if valid > 0 {
+                // SAFETY: `borrowed[..valid]` was initialized above.
+                let borrowed = unsafe {
+                    std::slice::from_raw_parts(borrowed.as_ptr().cast::<BorrowedPacket<'_>>(), valid)
+                };
+                let mut freeze = |idx: usize| self.recv_queue[original[idx]].packet.data.clone();
+                consume(borrowed, &mut freeze);
+            }
+            drop(self.recv_queue.drain(..count));
+            return Poll::Ready(Some(valid));
+        }
+        if self.consecutive_recv_errors >= MAX_CONSECUTIVE_RECV_ERRORS { return Poll::Ready(None); }
+        for _ in 0..MAX_CONSECUTIVE_RECV_ERRORS {
+            let requested = self.receive_budget.limit();
+            let limit = requested.min(frame_budget);
+            let mut usable = 0usize;
+            let result = ready!(self.inner.poll_recv_ready(cx)).and_then(|()| {
+                super::recv::recv_borrowed_in(&self.inner, limit, self.gro, slots, |packets, freeze| {
+                    usable = packets.len();
+                    consume(packets, freeze);
+                })
+            });
+            match result {
+                Ok(count) => {
+                    if limit == requested { self.receive_budget.observe(limit, count); }
+                    if !self.observe_receive(usable > 0) {
+                        warn!(gro = self.gro, "Direct UDP socket reached unusable receive batch limit");
+                        return Poll::Ready(None);
+                    }
+                    if usable > 0 { return Poll::Ready(Some(usable)); }
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {},
+                Err(error) => {
+                    self.consecutive_recv_errors += 1;
+                    if self.consecutive_recv_errors >= MAX_CONSECUTIVE_RECV_ERRORS {
+                        warn!("Direct UDP socket reached receive error limit: {error}");
+                        return Poll::Ready(None);
+                    }
+                }
+            }
+        }
+        cx.waker().wake_by_ref();
+        Poll::Pending
     }
 
 }

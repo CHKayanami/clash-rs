@@ -76,3 +76,53 @@ async fn invalid_receive_budget_survives_pending_and_resets_only_on_usable_data(
     for _ in 0..31 { assert!(native.observe_receive(false)); }
     assert!(!native.observe_receive(false));
 }
+
+#[cfg(feature = "tun")]
+#[test]
+fn rebind_to_current_runtime_transfers_reactor_across_runtimes() {
+    use tokio::runtime::Builder as RuntimeBuilder;
+    use crate::proxy::utils::new_ipv4_udp_socket;
+
+    let runtime_a = RuntimeBuilder::new_current_thread().enable_all().build().unwrap();
+    let (datagram, peer) = runtime_a.block_on(async {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = server.local_addr().unwrap();
+        let socket = new_ipv4_udp_socket(
+            None,
+            #[cfg(target_os = "linux")]
+            None,
+        )
+        .unwrap();
+        (NativeDatagram::new(socket).unwrap(), (server, peer_addr))
+    });
+    let (server, peer_addr) = peer;
+    let std_server = server.into_std().unwrap();
+    drop(runtime_a);
+
+    let runtime_b = RuntimeBuilder::new_current_thread().enable_all().build().unwrap();
+    runtime_b.block_on(async move {
+        let server = UdpSocket::from_std(std_server).unwrap();
+        let mut datagram = datagram.rebind_to_current_runtime().unwrap();
+        let target: SocksAddr = peer_addr.into();
+        datagram
+            .send(UdpPacket::new(
+                Bytes::from_static(b"rebound"),
+                SocksAddr::any_ipv4(),
+                target,
+            ))
+            .await
+            .unwrap();
+        let mut buf = [0u8; 32];
+        let (n, src) = timeout(Duration::from_secs(2), server.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], b"rebound");
+        server.send_to(b"reply", src).await.unwrap();
+        let reply = timeout(Duration::from_secs(2), datagram.next())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply.data.as_ref(), b"reply");
+    });
+}

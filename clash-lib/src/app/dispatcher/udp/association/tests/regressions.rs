@@ -62,7 +62,7 @@ async fn old_worker_cannot_remove_slot_while_replacement_dial_is_pending() {
         source: sess.source, inbound: sess.typ, user: None, interface: None,
         #[cfg(feature = "tun")]
         network_generation: 0,
-        mark: sess.so_mark, isolated: None }, &outbound);
+        mark: sess.so_mark, direct_ipv6: None, isolated: None }, &outbound);
     slot.generation.store(77, Ordering::Relaxed);
     let (outgoing, packets) = mpsc::channel(1);
     drop(packets);
@@ -94,7 +94,7 @@ async fn waiter_retries_a_slot_removed_before_it_acquires_the_dial_lock() {
         source: sess.source, inbound: sess.typ, user: None, interface: None,
         #[cfg(feature = "tun")]
         network_generation: 0,
-        mark: sess.so_mark, isolated: None }, &outbound);
+        mark: sess.so_mark, direct_ipv6: None, isolated: None }, &outbound);
     let locked = slot.association.lock().await;
     let pool = fixture.pool.clone();
     let leaf = outbound.clone();
@@ -229,6 +229,7 @@ fn association_pool_shard_distributes_same_source_port_across_clients() {
             #[cfg(feature = "tun")]
             network_generation: 0,
             mark: None,
+            direct_ipv6: None,
             isolated: None,
         };
         let mixed = mix_u32(socket_addr_hash(key.source) ^ (key.outbound as u32));

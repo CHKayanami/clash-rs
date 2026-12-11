@@ -509,7 +509,7 @@ async fn shared_routes_can_register_before_an_earlier_registration_is_acknowledg
         source: first.source, inbound: first.typ, user: None, interface: None,
         #[cfg(feature = "tun")]
         network_generation: 0,
-        mark: first.so_mark, isolated: None }, &outbound);
+        mark: first.so_mark, direct_ipv6: None, isolated: None }, &outbound);
     let (outgoing, _packets) = mpsc::channel(64);
     let (control, mut commands) = mpsc::channel(64);
     *slot.association.lock().await = Some(Arc::new(Association {

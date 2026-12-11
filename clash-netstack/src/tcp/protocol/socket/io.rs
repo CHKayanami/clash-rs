@@ -1,5 +1,6 @@
 // Derived from smoltcp; see ../LICENSE-0BSD.txt.
 use super::*;
+use smoltcp::wire::{IPV4_HEADER_LEN, IPV6_HEADER_LEN};
 
 impl<'a> Socket<'a> {
     pub(crate) fn peer_mss(&self) -> usize { self.remote_mss }
@@ -53,6 +54,14 @@ impl<'a> Socket<'a> {
         F: FnOnce(&'b mut [u8]) -> (usize, R),
     {
         self.send_impl(|tx_buffer| tx_buffer.enqueue_many_with(f))
+    }
+
+    /// Enqueue up to two contiguous slices across the ring wraparound boundary.
+    pub(crate) fn send_two<'b, F, R>(&'b mut self, f: F) -> Result<R, SendError>
+    where
+        F: FnOnce(&'b mut [u8], &'b mut [u8]) -> (usize, R),
+    {
+        self.send_impl(|tx_buffer| tx_buffer.enqueue_many_two_with(f))
     }
 
     /// Enqueue a sequence of octets to be sent, and fill it from a slice.
@@ -198,6 +207,34 @@ impl<'a> Socket<'a> {
     /// Note that the Berkeley sockets interface does not have an equivalent of this API.
     pub fn recv_queue(&self) -> usize {
         self.rx_buffer.len()
+    }
+
+    pub(super) fn aligned_gso_payload(
+        ip_header_len: usize,
+        tcp_header_len: usize,
+        effective_mss: usize,
+    ) -> Option<usize> {
+        if effective_mss == 0 {
+            return None;
+        }
+        let max_gso = 65535usize.saturating_sub(ip_header_len + tcp_header_len);
+        let aligned = (max_gso / effective_mss) * effective_mss;
+        (aligned > 0).then_some(aligned)
+    }
+
+    /// Return the MSS-aligned payload size of a full TCP GSO superpacket at `mtu`.
+    pub(crate) fn gso_frame_payload(&self, mtu: usize) -> Option<usize> {
+        let tuple = self.tuple?;
+        let ip_header_len = match tuple.local.addr {
+            IpAddress::Ipv4(_) => IPV4_HEADER_LEN,
+            IpAddress::Ipv6(_) => IPV6_HEADER_LEN,
+        };
+        let options_len = if self.tsval_generator.is_some() { 12 } else { 0 };
+        let tcp_header_len = TCP_HEADER_LEN + options_len;
+        let local_mss = mtu.saturating_sub(ip_header_len + TCP_HEADER_LEN);
+        let effective_mss =
+            local_mss.min(self.remote_mss).saturating_sub(options_len);
+        Self::aligned_gso_payload(ip_header_len, tcp_header_len, effective_mss)
     }
 
     pub(super) fn set_state(&mut self, state: State) {

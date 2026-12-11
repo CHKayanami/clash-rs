@@ -1,10 +1,11 @@
 //! Native offload frames cross the protocol owner without splitting TCP.
-use std::{collections::VecDeque, io::{self, IoSlice}, os::fd::AsRawFd, task::{Context, Poll}};
+use std::{collections::VecDeque, io::{self, IoSlice}, mem::MaybeUninit, os::fd::AsRawFd, task::{Context, Poll}};
 use clash_netstack::Packet;
 use bytes::Bytes;
 use tracing::warn;
 use tun_rs::{AsyncDevice, VIRTIO_NET_HDR_LEN};
 use super::{Reader, DEVICE_BATCH, frame::Frame, offload, receive_pool};
+use crate::app::dispatcher::udp::association::direct::BorrowedUdpReply;
 use offload::{HEADER_LEN, borrowed::{self, Framing}, receive::{self, Metadata}, write::WriteFrame};
 
 const _: () = assert!(VIRTIO_NET_HDR_LEN == offload::HEADER_LEN);
@@ -47,7 +48,7 @@ impl Reader {
         // frame after the 64 KiB byte budget. Slots stay immutable until
         // every packet slice has been sent, compacted or dropped.
         let mut buffer = self.take_buffer();
-        let mut ranges = [(0usize, 0usize, Metadata::Plain); DEVICE_BATCH];
+        let mut ranges = [const { MaybeUninit::<(usize, usize, Metadata)>::uninit() }; DEVICE_BATCH];
         let header_len = if offload { HEADER_LEN } else { 0 };
         let (mut count, mut bytes) = (0, 0);
         let mut eof = false;
@@ -81,7 +82,7 @@ impl Reader {
                     Err(error) => { warn!("dropping invalid TUN frame: {error}"); continue; },
                 }
             } else { Metadata::Plain };
-            ranges[count] = (bytes + header_len, bytes + length, metadata);
+            ranges[count].write((bytes + header_len, bytes + length, metadata));
             count += 1;
             bytes += length;
             if bytes >= 64 * 1024 { break; }
@@ -92,7 +93,9 @@ impl Reader {
             if !pending { cx.waker().wake_by_ref(); }
             return Poll::Pending;
         }
-        Poll::Ready(Ok(Self::commit_batch(buffer, &ranges[..count], bytes, packets)))
+        // SAFETY: `ranges[..count]` was initialized element-by-element above.
+        let ranges = unsafe { std::slice::from_raw_parts(ranges.as_ptr().cast::<(usize, usize, Metadata)>(), count) };
+        Poll::Ready(Ok(Self::commit_batch(buffer, ranges, bytes, packets)))
     }
 }
 
@@ -204,11 +207,17 @@ fn writev(device: &AsyncDevice, vectors: &[IoSlice<'_>]) -> io::Result<usize> {
 
 /// Borrow socket storage for one atomic nonblocking TUN write. EAGAIN leaves
 /// ownership with the caller, which can encode a queued packet instead.
-pub(super) fn try_send_tcp(device: &AsyncDevice, header: &[u8], payload: &[u8], size: Option<u16>) -> io::Result<bool> {
+pub(super) fn try_send_tcp(device: &AsyncDevice, header: &[u8], payload: &[u8], tail: &[u8], size: Option<u16>) -> io::Result<bool> {
     let framing = if device.tcp_gso() { Framing::Offload(size) }
         else if device.udp_gso() { Framing::Virtio }
         else { Framing::Plain };
-    borrowed::send(device.as_raw_fd(), header, payload, framing)
+    borrowed::send(device.as_raw_fd(), header, payload, tail, framing)
+}
+
+pub(super) fn try_send_udp(device: &AsyncDevice, replies: &[BorrowedUdpReply<'_>], mtu: usize) -> io::Result<usize> {
+    let udp_gso = device.udp_gso();
+    let offload = device.tcp_gso() || udp_gso;
+    borrowed::send_udp_batch(device.as_raw_fd(), replies, mtu, offload, udp_gso)
 }
 
 #[cfg(test)]

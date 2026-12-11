@@ -53,7 +53,7 @@ impl UdpPacket {
     pub fn into_parts(self, segmentation: Option<u16>, partial: bool) -> io::Result<UdpFrame> {
         let (header, header_len) = encode_header(&self, segmentation, partial)?;
         Ok(UdpFrame { header, header_len, payload: self.data.into_bytes(),
-            segmentation, partial: partial || segmentation.is_some() })
+            segmentation, partial: partial || segmentation.is_some(), payload_compact: false })
     }
     /// Encode a kernel-segmented UDP payload without scanning every segment.
     pub fn encode_segments(&self, size: u16) -> io::Result<Packet> { encode_packet(self, Some(size)) }
@@ -72,6 +72,7 @@ pub struct UdpFrame {
     header_len: u8,
     segmentation: Option<u16>,
     partial: bool,
+    payload_compact: bool,
 }
 
 impl UdpFrame {
@@ -84,9 +85,18 @@ impl UdpFrame {
     pub fn udp_segmentation(&self) -> Option<u16> { self.segmentation }
     pub fn udp_checksum_partial(&self) -> bool { self.partial }
 
+    /// The payload already occupies bounded storage suitable for a pending write.
+    pub fn with_compact_payload(mut self) -> Self {
+        self.payload_compact = true;
+        self
+    }
+
     /// Release a shared receive slab before parking with an unsent frame.
     pub fn compact_payload(&mut self) {
-        if !self.payload.is_unique() { self.payload = Bytes::copy_from_slice(&self.payload); }
+        if !self.payload_compact && !self.payload.is_unique() {
+            self.payload = Bytes::copy_from_slice(&self.payload);
+        }
+        self.payload_compact = true;
     }
 
     /// Materialize this frame for a consumer that requires contiguous bytes.
@@ -247,26 +257,27 @@ impl SplitWrite {
 
 }
 
-fn encode_header(packet: &UdpPacket, segmentation: Option<u16>, partial: bool) -> io::Result<([u8; 48], u8)> {
-    let payload = packet.data.data();
-    let source = IpAddress::from(packet.local_addr.ip());
-    let target = IpAddress::from(packet.remote_addr.ip());
+pub fn encode_udp_header(
+    src: SocketAddr,
+    dst: SocketAddr,
+    payload: &[u8],
+    total_payload_len: usize,
+    partial_checksum: bool,
+) -> io::Result<([u8; 48], usize)> {
+    let source = IpAddress::from(src.ip());
+    let target = IpAddress::from(dst.ip());
     let ip_len = match (source, target) {
         (IpAddress::Ipv4(_), IpAddress::Ipv4(_)) => 20,
         (IpAddress::Ipv6(_), IpAddress::Ipv6(_)) => 40,
         _ => return Err(io::Error::new(io::ErrorKind::InvalidInput,
             "UDP socket only supports homogeneous IPv4 and IPv6")),
     };
-    if let Some(size) = segmentation && (size == 0 || payload.len() <= usize::from(size)
-        || payload.len().div_ceil(usize::from(size)) > 128) {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid UDP segmentation size"));
-    }
     let header_len = ip_len + 8;
-    if payload.len() > usize::from(u16::MAX) - header_len {
+    if total_payload_len > usize::from(u16::MAX) - header_len {
         return Err(io::Error::new(io::ErrorKind::InvalidInput,
             "packet exceeds max IP packet length"));
     }
-    let udp_len = (8 + payload.len()) as u16;
+    let udp_len = (8 + total_payload_len) as u16;
     let mut header = [0u8; 48];
     let (ip, udp) = header[..header_len].split_at_mut(ip_len);
     match (source, target) {
@@ -291,15 +302,31 @@ fn encode_header(packet: &UdpPacket, segmentation: Option<u16>, partial: bool) -
         }
         _ => unreachable!("address families validated above"),
     }
-    udp[..2].copy_from_slice(&packet.local_addr.port().to_be_bytes());
-    udp[2..4].copy_from_slice(&packet.remote_addr.port().to_be_bytes());
+    udp[..2].copy_from_slice(&src.port().to_be_bytes());
+    udp[2..4].copy_from_slice(&dst.port().to_be_bytes());
     udp[4..6].copy_from_slice(&udp_len.to_be_bytes());
     let seed = checksum::pseudo_header(&source, &target, IpProtocol::Udp, u32::from(udp_len));
-    let value = if partial || segmentation.is_some() { seed } else {
+    let value = if partial_checksum { seed } else {
         let value = !checksum::combine(&[seed, checksum::data(udp), checksum::data(payload)]);
         if value == 0 { u16::MAX } else { value }
     };
     udp[6..8].copy_from_slice(&value.to_be_bytes());
+    Ok((header, header_len))
+}
+
+fn encode_header(packet: &UdpPacket, segmentation: Option<u16>, partial: bool) -> io::Result<([u8; 48], u8)> {
+    let payload = packet.data.data();
+    if let Some(size) = segmentation && (size == 0 || payload.len() <= usize::from(size)
+        || payload.len().div_ceil(usize::from(size)) > 128) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid UDP segmentation size"));
+    }
+    let (header, header_len) = encode_udp_header(
+        packet.local_addr,
+        packet.remote_addr,
+        payload,
+        payload.len(),
+        partial || segmentation.is_some(),
+    )?;
     Ok((header, header_len as u8))
 }
 

@@ -11,11 +11,19 @@ use std::{
     task::{Context, Poll},
     time::Duration,
 };
+#[cfg(all(target_os = "linux", feature = "tun"))]
+use std::mem::MaybeUninit;
 use futures::{Stream, stream::FuturesUnordered};
 use tokio::{sync::{mpsc, oneshot}, time::{Instant, Sleep, sleep}};
+#[cfg(feature = "tun")]
+use tokio::time::sleep_until;
 use tracing::warn;
 
 use crate::{proxy::datagram::{UdpPacket, batch::MAX_BATCH_PACKETS}, session::SocksAddr};
+#[cfg(all(target_os = "linux", feature = "tun"))]
+use crate::proxy::direct::recv::BorrowedPacket;
+#[cfg(all(target_os = "linux", feature = "tun"))]
+use super::direct::BorrowedUdpReply;
 use super::{AssociationConfig, Registration, Outgoing, flow::FlowState, traffic::UdpTraffic, peer::PeerTable};
 
 const CONTROL_BUDGET: usize = 32;
@@ -70,29 +78,125 @@ impl AssociationState {
         }
     }
 
-    pub(super) fn map_received(&mut self, packet: &mut UdpPacket, now: Instant) -> bool {
+    #[cfg(feature = "tun")]
+    pub(super) fn rebind_timer(&mut self) {
+        self.timer = Box::pin(sleep_until(self.last_active + self.timeout));
+    }
 
+    fn map_received_parts(&mut self, src: &mut SocksAddr, bytes: usize, now: Instant) -> bool {
         self.last_active = now;
-        self.traffic.push_download(packet.data.len());
-        if let SocksAddr::Ip(addr) = &mut packet.src_addr { addr.set_ip(addr.ip().to_canonical()); }
+        self.traffic.push_download(bytes);
+        if let SocksAddr::Ip(addr) = src { addr.set_ip(addr.ip().to_canonical()); }
         // Endpoint-independent filtering: unknown peers are admitted too.
         // This table restores addresses and attributes bytes; it is not an allowlist.
-        let (owner, original) = self.peers.reply(&packet.src_addr);
+        let (owner, original) = self.peers.reply(src);
         let flow = owner.and_then(|id| self.flows.get(&id))
             .filter(|flow| !flow.is_closed());
         if let Some(flow) = flow {
-            flow.tracker.record_download(packet.data.len());
+            flow.tracker.record_download(bytes);
         }
         let original = self.force_source.as_ref().or(original);
-        if let Some(original) = original && packet.src_addr != *original {
-            packet.src_addr = original.clone();
+        if let Some(original) = original && *src != *original {
+            *src = original.clone();
+        }
+        // Protocol policy remains separate from NAT filtering.
+        if !self.allow_quic.load(Ordering::Relaxed) && src.port() == 443 { return false; }
+        if let Some(flow) = flow { flow.activity.record_at(self.last_active); }
+        true
+    }
+
+    pub(super) fn map_received(&mut self, packet: &mut UdpPacket, now: Instant) -> bool {
+        if !self.map_received_parts(&mut packet.src_addr, packet.data.len(), now) {
+            return false;
         }
         packet.dst_addr = self.source.into();
         packet.inbound_user = self.user.clone();
-        // Protocol policy remains separate from NAT filtering.
-        if !self.allow_quic.load(Ordering::Relaxed) && packet.src_addr.port() == 443 { return false; }
-        if let Some(flow) = flow { flow.activity.record_at(self.last_active); }
         true
+    }
+
+    #[cfg(all(target_os = "linux", feature = "tun"))]
+    pub(super) fn map_received_batch<'a>(
+        &mut self,
+        packets: &[BorrowedPacket<'a>],
+        now: Instant,
+        out: &mut [MaybeUninit<BorrowedUdpReply<'a>>],
+        orig_indices: &mut [usize],
+    ) -> (usize, usize) {
+        if packets.is_empty() {
+            return (0, 0);
+        }
+        assert!(out.len() >= packets.len() && orig_indices.len() >= packets.len());
+        self.last_active = now;
+        let allow_quic = self.allow_quic.load(Ordering::Relaxed);
+        let mut last_peer: Option<SocketAddr> = None;
+        let mut last_mapped_src: Option<SocketAddr> = None;
+        let mut last_flow_id: Option<u64> = None;
+        let mut run_bytes = 0usize;
+        let mut run_admitted = false;
+        let mut total_bytes = 0usize;
+        let mut mapped_count = 0usize;
+
+        let flush_flow = |flows: &HashMap<u64, Arc<FlowState>>, flow_id: Option<u64>, bytes: usize, admitted: bool| {
+            if let Some(flow) = flow_id.and_then(|id| flows.get(&id)).filter(|flow| !flow.is_closed()) {
+                if bytes > 0 {
+                    flow.tracker.record_download(bytes);
+                }
+                if admitted {
+                    flow.activity.record_at(now);
+                }
+            }
+        };
+
+        for (idx, pkt) in packets.iter().enumerate() {
+            let mut peer = pkt.peer;
+            peer.set_ip(peer.ip().to_canonical());
+            let len = pkt.data.len();
+            total_bytes += len;
+            if last_peer == Some(peer) {
+                run_bytes += len;
+            } else {
+                flush_flow(&self.flows, last_flow_id, run_bytes, run_admitted);
+                let mut src = SocksAddr::Ip(peer);
+                let (owner, original) = self.peers.reply(&src);
+                if let Some(original) = self.force_source.as_ref().or(original)
+                    && src != *original
+                {
+                    src = original.clone();
+                }
+                let admitted = allow_quic || src.port() != 443;
+                let mapped_src = if admitted {
+                    match src {
+                        SocksAddr::Ip(addr) => Some(addr),
+                        SocksAddr::Domain(..) => None,
+                    }
+                } else {
+                    None
+                };
+                last_peer = Some(peer);
+                last_mapped_src = mapped_src;
+                last_flow_id = owner;
+                run_bytes = len;
+                run_admitted = admitted;
+            }
+            if let Some(src) = last_mapped_src {
+                out[mapped_count].write(BorrowedUdpReply {
+                    src,
+                    dst: self.source,
+                    payload: pkt.data,
+                    size: pkt.size,
+                });
+                orig_indices[mapped_count] = idx;
+                mapped_count += 1;
+            }
+        }
+        flush_flow(&self.flows, last_flow_id, run_bytes, run_admitted);
+        self.traffic.push_download(total_bytes);
+        (mapped_count, total_bytes)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "tun"))]
+    pub(super) fn user(&self) -> Option<&Arc<str>> {
+        self.user.as_ref()
     }
 
     fn remove(&mut self, id: u64) {
@@ -315,5 +419,88 @@ mod tests {
         assert_eq!(a.tracker.upload_total(), 17);
         assert_eq!(b.tracker.upload_total(), 13);
         assert!(state.sending.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn map_received_batch_merges_consecutive_peer_accounting_and_preserves_fullcone() {
+        let manager = Manager::new();
+        let (events, _events) = mpsc::unbounded_channel();
+        let client: SocketAddr = "192.0.2.1:1234".parse().unwrap();
+        let real_peer: SocketAddr = "198.51.100.10:5000".parse().unwrap();
+        let fake_ip: SocketAddr = "198.18.0.5:5000".parse().unwrap();
+        let unknown_peer: SocketAddr = "203.0.113.9:8000".parse().unwrap();
+        let quic_peer: SocketAddr = "198.51.100.11:443".parse().unwrap();
+
+        let make_flow = |id, original: SocketAddr, target: SocketAddr| {
+            let sess = Session::default();
+            Arc::new(FlowState {
+                id,
+                source: client,
+                original: original.into(),
+                target: target.into(),
+                aliases: vec![target.into()],
+                tracker: Arc::new(TrackerInfo::new(&sess, None)),
+                activity: Arc::new(ReplyActivity::new()),
+                events: events.clone(),
+                _guard: TrackGuard::new(id, manager.clone()),
+            })
+        };
+        let registered = make_flow(1, fake_ip, real_peer);
+        let quic_flow = make_flow(2, quic_peer, quic_peer);
+
+        let allow_quic = Arc::new(AtomicBool::new(false));
+        let (sender, _receiver) = replies::channel(16);
+        let config = AssociationConfig {
+            replies: sender.into(),
+            direct: None,
+            closed_flows: events,
+            manager: manager.clone(),
+            allow_quic: allow_quic.clone(),
+            timeout: Duration::from_secs(60),
+            capacity: Arc::new(Semaphore::new(1)),
+        };
+        let (_commands, commands) = mpsc::channel(1);
+        let mut state = AssociationState::new(commands, &config, client, None, None, true);
+        let (_tx1, rx1) = oneshot::channel();
+        let (_tx2, rx2) = oneshot::channel();
+        state.register(registered.clone(), rx1).unwrap();
+        state.register(quic_flow.clone(), rx2).unwrap();
+
+        let packets = [
+            BorrowedPacket { data: b"aaa", peer: real_peer, size: None },
+            BorrowedPacket { data: b"bbbb", peer: real_peer, size: None },
+            BorrowedPacket { data: b"cc", peer: unknown_peer, size: None },
+            BorrowedPacket { data: b"ddddd", peer: quic_peer, size: None },
+            BorrowedPacket { data: b"e", peer: real_peer, size: None },
+        ];
+        let mut out = [const { MaybeUninit::<BorrowedUdpReply<'_>>::uninit() }; 8];
+        let mut indices = [0usize; 8];
+        let now = Instant::now();
+        let (count, total_bytes) = state.map_received_batch(&packets, now, &mut out, &mut indices);
+        assert_eq!(total_bytes, 3 + 4 + 2 + 5 + 1);
+        assert_eq!(count, 4);
+        assert_eq!(&indices[..count], &[0, 1, 2, 4]);
+
+        // SAFETY: `map_received_batch` initialized `out[..count]`.
+        let replies = unsafe {
+            std::slice::from_raw_parts(out.as_ptr().cast::<BorrowedUdpReply<'_>>(), count)
+        };
+        assert_eq!(replies[0].src, fake_ip);
+        assert_eq!(replies[1].src, fake_ip);
+        assert_eq!(replies[2].src, unknown_peer);
+        assert_eq!(replies[3].src, fake_ip);
+        assert!(replies.iter().all(|r| r.dst == client));
+
+        assert_eq!(registered.tracker.download_total(), 8);
+        assert!(registered.activity.latest().is_some());
+        assert_eq!(quic_flow.tracker.download_total(), 5);
+        assert!(quic_flow.activity.latest().is_none());
+
+        let later = now + Duration::from_millis(1);
+        let empty_reply = [BorrowedPacket { data: b"", peer: real_peer, size: None }];
+        assert_eq!(state.map_received_batch(&empty_reply, later, &mut out, &mut indices), (1, 0));
+        assert_eq!(registered.tracker.download_total(), 8);
+        assert_eq!(registered.activity.latest(), Some(later));
     }
 }

@@ -463,36 +463,17 @@ pub fn try_create_dualstack_socket(
     Ok((socket, dualstack))
 }
 
-/// Create a dual-stack UDP socket bound to `[::]`, falling back to an IPv4
-/// socket bound to `0.0.0.0` if IPv6 is unavailable.  The resulting socket
-/// can send to both IPv4 and IPv6 destinations without EAFNOSUPPORT, which
-/// is required when one outbound socket is reused across destinations with
-/// different address families (e.g. in the DIRECT handler).
-pub fn new_dual_stack_udp_socket(
+fn configure_and_bind_udp_socket(
+    socket: Socket,
+    bind_addr: SocketAddr,
     iface: Option<&OutboundInterface>,
     #[cfg(target_os = "linux")] so_mark: Option<u32>,
 ) -> std::io::Result<UdpSocket> {
-    let dual_stack = SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0));
-    let ipv4_only = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0));
-
-    let (socket, bind_addr) =
-        match try_create_dualstack_socket(dual_stack, socket2::Type::DGRAM) {
-            Ok((s, true)) => (s, dual_stack),
-            Ok((_, false)) | Err(_) => (
-                socket2::Socket::new(
-                    socket2::Domain::IPV4,
-                    socket2::Type::DGRAM,
-                    None,
-                )?,
-                ipv4_only,
-            ),
-        };
-
     #[cfg(target_os = "android")]
     protect_socket(socket.as_raw_fd())?;
 
     if let Some(iface) = iface {
-        let family = socket2::Domain::for_address(bind_addr);
+        let family = Domain::for_address(bind_addr);
         must_bind_socket_on_interface(&socket, iface, family).inspect_err(|x| {
             error!("failed to bind socket to interface: {}", x);
         })?;
@@ -511,6 +492,52 @@ pub fn new_dual_stack_udp_socket(
     socket.set_broadcast(true)?;
     socket.set_nonblocking(true)?;
     UdpSocket::from_std(socket.into())
+}
+
+/// Create an IPv4-only UDP socket bound to `0.0.0.0:0`.
+pub fn new_ipv4_udp_socket(
+    iface: Option<&OutboundInterface>,
+    #[cfg(target_os = "linux")] so_mark: Option<u32>,
+) -> std::io::Result<UdpSocket> {
+    let bind_addr = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0));
+    let socket = Socket::new(Domain::IPV4, Type::DGRAM, None)?;
+    configure_and_bind_udp_socket(
+        socket,
+        bind_addr,
+        iface,
+        #[cfg(target_os = "linux")]
+        so_mark,
+    )
+}
+
+/// Create a dual-stack UDP socket bound to `[::]`, falling back to an IPv4
+/// socket bound to `0.0.0.0` if IPv6 is unavailable.  The resulting socket
+/// can send to both IPv4 and IPv6 destinations without EAFNOSUPPORT, which
+/// is required when one outbound socket is reused across destinations with
+/// different address families (e.g. in the DIRECT handler).
+pub fn new_dual_stack_udp_socket(
+    iface: Option<&OutboundInterface>,
+    #[cfg(target_os = "linux")] so_mark: Option<u32>,
+) -> std::io::Result<UdpSocket> {
+    let dual_stack = SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0));
+    let ipv4_only = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0));
+
+    let (socket, bind_addr) =
+        match try_create_dualstack_socket(dual_stack, Type::DGRAM) {
+            Ok((s, true)) => (s, dual_stack),
+            Ok((_, false)) | Err(_) => (
+                Socket::new(Domain::IPV4, Type::DGRAM, None)?,
+                ipv4_only,
+            ),
+        };
+
+    configure_and_bind_udp_socket(
+        socket,
+        bind_addr,
+        iface,
+        #[cfg(target_os = "linux")]
+        so_mark,
+    )
 }
 
 pub fn try_create_dualstack_tcplistener(
@@ -735,6 +762,38 @@ mod tests {
             elapsed < Duration::from_secs(2),
             "Happy Eyeballs should fallback quickly, elapsed: {elapsed:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_new_ipv4_udp_socket_binds_ipv4_and_roundtrips() {
+        let sock = new_ipv4_udp_socket(
+            None,
+            #[cfg(target_os = "linux")]
+            None,
+        )
+        .expect("failed to create IPv4 UDP socket");
+        let local = sock.local_addr().expect("local_addr failed");
+        assert!(local.is_ipv4(), "expected IPv4 socket, got {local}");
+        assert_ne!(local.port(), 0);
+
+        let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo.local_addr().unwrap();
+        let recv_task = tokio::spawn(async move {
+            let mut buf = [0u8; 32];
+            let (n, peer) = echo.recv_from(&mut buf).await.unwrap();
+            assert!(peer.is_ipv4());
+            echo.send_to(&buf[..n], peer).await.unwrap();
+        });
+
+        sock.send_to(b"v4-ping", echo_addr).await.unwrap();
+        let mut buf = [0u8; 32];
+        let (n, peer) = timeout(Duration::from_secs(2), sock.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(peer, echo_addr);
+        assert_eq!(&buf[..n], b"v4-ping");
+        recv_task.await.unwrap();
     }
 }
 

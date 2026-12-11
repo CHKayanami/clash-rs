@@ -1,7 +1,5 @@
 //! Unified transports. Concrete common paths and dynamic protocol stacks share
 //! one connection API; dispatch belongs here, not in every outbound handler.
-#[cfg(all(target_os = "linux", feature = "tun"))]
-use super::direct::recv::ReceiveSlots;
 #[cfg(feature = "tun")]
 use crate::proxy::datagram::segments::SegmentSendResult;
 use super::datagram::segments::DatagramSegments;
@@ -319,17 +317,21 @@ define_transport!($, AnyOutboundDatagram, DynamicDatagram, [OutboundDatagram], d
 
 impl AnyOutboundDatagram {
     #[cfg(feature = "tun")]
-    pub(crate) fn native_udp(&mut self) -> Option<&mut NativeDatagram> {
-        match self { Self::NativeUdp(inner) => Some(inner), _ => None }
+    pub(crate) fn rebind_to_current_runtime(self) -> io::Result<Self> {
+        match self {
+            Self::NativeUdp(inner) => Ok(Self::NativeUdp(Box::new(
+                inner.rebind_to_current_runtime()?,
+            ))),
+            Self::Udp(inner) => {
+                Ok(Self::Udp(Box::new(inner.rebind_to_current_runtime()?)))
+            }
+            other => Ok(other),
+        }
     }
 
-    #[cfg(all(target_os = "linux", feature = "tun"))]
-    pub(crate) fn poll_recv_segments_in(&mut self, cx: &mut Context<'_>, packets: &mut Vec<DatagramSegments>,
-        slots: &mut ReceiveSlots) -> Poll<Option<()>> {
-        match self {
-            Self::NativeUdp(inner) => inner.poll_segments(cx, packets, Some(slots)),
-            _ => self.poll_recv_segments(cx, packets),
-        }
+    #[cfg(feature = "tun")]
+    pub(crate) fn native_udp(&mut self) -> Option<&mut NativeDatagram> {
+        match self { Self::NativeUdp(inner) => Some(inner), _ => None }
     }
 
     #[cfg(feature = "tun")]

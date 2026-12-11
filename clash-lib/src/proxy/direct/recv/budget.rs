@@ -23,7 +23,11 @@ mod tests {
         assert_eq!(budget.limit(), MAX_GRO_PACKETS);
         budget.observe(MAX_GRO_PACKETS, 1);
         assert_eq!(budget.limit(), MAX_GRO_PACKETS / 2);
-        budget.observe(budget.limit(), 0);
+        while budget.limit() > 8 {
+            let expected = (budget.limit() / 2).max(8);
+            budget.observe(budget.limit(), 0);
+            assert_eq!(budget.limit(), expected);
+        }
         assert_eq!(budget.limit(), 8);
         budget.observe(8, 8);
         assert_eq!(budget.limit(), 16);

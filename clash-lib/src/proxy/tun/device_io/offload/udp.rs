@@ -34,7 +34,7 @@ pub(in crate::proxy::tun::device_io) fn transmit_header(data: &[u8], size: u16, 
     Ok(virtio_header(packet.ip, Some(size), true))
 }
 
-pub(super) fn virtio_header(ip_len: usize, size: Option<u16>, partial: bool) -> [u8; HEADER_LEN] {
+pub(in crate::proxy::tun::device_io) fn virtio_header(ip_len: usize, size: Option<u16>, partial: bool) -> [u8; HEADER_LEN] {
     let mut header = [0; HEADER_LEN];
     if partial {
         header[0] = 1;

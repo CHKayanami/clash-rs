@@ -12,7 +12,7 @@ use crate::{
     link::device::NetstackDevice,
     link::packet::IpPacket,
     tcp::buffers::Buffers,
-    tcp::forward::{Forward, past_handshake},
+    tcp::forward::{Forward, aligned_batch_budget, past_handshake},
     tcp::listener::{TcpStreamHandle, closed_error, new_stream},
     tcp::ready::{Ready, ReadyQueue},
     tcp::schedule::Timers,
@@ -114,7 +114,7 @@ impl Engine {
         &mut self,
         ready_batch: &mut Vec<Arc<Ready>>,
         now: Instant,
-        transmit: &mut dyn FnMut(&[u8], &[u8], Option<u16>) -> bool,
+        transmit: &mut dyn FnMut(&[u8], &[u8], &[u8], Option<u16>) -> bool,
     ) -> (bool, Option<StackDuration>) {
         // The protocol stack and Tokio timers advance on the same clock.
         let stack_now = StackInstant::ZERO
@@ -311,7 +311,7 @@ impl Engine {
             None,
             false,
             &mut egress,
-            &mut |_, _, _| false,
+            &mut |_, _, _, _| false,
         )
     }
 
@@ -322,7 +322,7 @@ impl Engine {
         stack_now: Option<StackInstant>,
         contended: bool,
         egress: &mut Egress,
-        transmit: &mut dyn FnMut(&[u8], &[u8], Option<u16>) -> bool,
+        transmit: &mut dyn FnMut(&[u8], &[u8], &[u8], Option<u16>) -> bool,
     ) -> bool {
         let Some(entry) = self
             .entries
@@ -357,7 +357,16 @@ impl Engine {
         } else if started || socket.state() != tcp::State::Listen {
             if entry.handle.forward_pending.load(Ordering::Acquire) {
                 if let Some(request) = entry.handle.forward.lock().unwrap().take() {
-                    entry.forward = Some(Forward::new(request, now));
+                    match Forward::new(request, now) {
+                        Ok(forward) => entry.forward = Some(forward),
+                        Err((done, err)) => {
+                            entry.handle.close();
+                            socket.abort();
+                            let _ = done.send(Err(err));
+                            entry.handle.forward_pending.store(false, Ordering::Relaxed);
+                            return true;
+                        }
+                    }
                 }
                 entry.handle.forward_pending.store(false, Ordering::Relaxed);
             }
@@ -371,6 +380,7 @@ impl Engine {
             } else {
                 SOLO_OUTPUT_BURST
             };
+            let gso_payload = self.driver.tcp_gso_payload(socket);
             let driver = &mut self.driver;
             let device = &mut self.device;
             let mut flush = |socket: &mut tcp::Socket<'_>| {
@@ -389,9 +399,14 @@ impl Engine {
                 n > 0
             };
             if let Some(forward) = &mut entry.forward {
-                if let Poll::Ready(result) =
-                    forward.poll(socket, &entry.handle, &mut cx, now, &mut flush)
-                {
+                if let Poll::Ready(result) = forward.poll(
+                    socket,
+                    &entry.handle,
+                    &mut cx,
+                    now,
+                    gso_payload,
+                    &mut flush,
+                ) {
                     entry.handle.close();
                     if result.is_err() {
                         socket.abort();
@@ -399,7 +414,7 @@ impl Engine {
                     entry.forward.take().unwrap().finish(result);
                 }
             } else if !entry.handle.socket_closed.load(Ordering::Acquire) {
-                pump_stream(socket, &entry.handle, &mut flush);
+                pump_stream(socket, &entry.handle, gso_payload, &mut flush);
             }
             let consumed = before.1.saturating_sub(socket.recv_queue());
             let send_capacity = socket.send_capacity();
@@ -452,6 +467,7 @@ impl Engine {
 fn pump_stream(
     socket: &mut tcp::Socket<'_>,
     handle: &TcpStreamHandle,
+    gso_payload: Option<usize>,
     flush: &mut dyn FnMut(&mut tcp::Socket<'_>) -> bool,
 ) {
     // Publish before checking ring capacity: a concurrent consumer either
@@ -484,18 +500,27 @@ fn pump_stream(
     let mut total_budget = OUTPUT_BYTES;
     let mut dequeued = false;
     let mut capped = false;
+    let batch_cap = |socket: &tcp::Socket<'_>, total_budget: usize| {
+        aligned_batch_budget(
+            Buffers::read_budget(socket).min(total_budget),
+            64 * 1024,
+            gso_payload,
+        )
+    };
     if let Some(buffer) = handle.send_buffer.get() {
         while socket.can_send() && !buffer.is_empty() && total_budget > 0 {
-            let mut budget = Buffers::read_budget(socket)
-                .min(64 * 1024)
-                .min(total_budget);
+            if gso_payload.is_some_and(|gso| {
+                total_budget < OUTPUT_BYTES && total_budget < gso
+            }) {
+                capped = true;
+                break;
+            }
+            let mut budget = batch_cap(socket, total_budget);
             if budget == 0 {
                 if !flush(socket) {
                     break;
                 }
-                budget = Buffers::read_budget(socket)
-                    .min(64 * 1024)
-                    .min(total_budget);
+                budget = batch_cap(socket, total_budget);
                 if budget == 0 {
                     break;
                 }
@@ -723,13 +748,13 @@ mod tests {
         let wake = Ready::new(SocketHandle::for_test(1), ready.clone());
         let (_stream, handle) = new_stream(local, remote, wake);
         assert_eq!(handle.send().enqueue_slice(&[b'x'; 64]), 64);
-        pump_stream(&mut socket, &handle, &mut |_| false);
+        pump_stream(&mut socket, &handle, None, &mut |_| false);
         assert_eq!(socket.send_queue(), 16);
         assert!(!handle.send().is_empty());
         assert!(ready.is_empty());
         // A second service cannot consume more adapter bytes or self-wake
         // until an ACK frees actual socket storage.
-        pump_stream(&mut socket, &handle, &mut |_| false);
+        pump_stream(&mut socket, &handle, None, &mut |_| false);
         assert_eq!(socket.send_queue(), 16);
         assert!(!handle.send().is_empty());
         assert!(ready.is_empty());
@@ -781,6 +806,23 @@ mod tests {
             payload: &[],
         };
         socket.process(&mut cx, &ip, &synack);
+        if shift > 0 {
+            let ack = TcpRepr {
+                src_port: 80,
+                dst_port: 49152,
+                control: TcpControl::None,
+                seq_number: TcpSeqNumber(101),
+                ack_number: Some(sequence.unwrap() + 1),
+                window_len: window,
+                window_scale: None,
+                max_seg_size: None,
+                sack_permitted: false,
+                sack_ranges: [None; 3],
+                timestamp: None,
+                payload: &[],
+            };
+            socket.process(&mut cx, &ip, &ack);
+        }
         socket.set_congestion_control(tcp::CongestionControl::None);
         socket.set_nagle_enabled(false);
         assert_eq!(
@@ -818,13 +860,16 @@ mod tests {
 
         let mut batch = Vec::new();
         let mut direct_bytes = 0;
-        engine.step_with_output(&mut batch, Instant::now(), &mut |_, payload, _| {
-            direct_bytes += payload.len();
-            true
-        });
+        engine.step_with_output(
+            &mut batch,
+            Instant::now(),
+            &mut |_, payload, tail, _| {
+                direct_bytes += payload.len() + tail.len();
+                true
+            },
+        );
         // Initial read_budget was 32 KiB; reading 32 KiB filled read_budget to 0,
-        // immediate send moved 32 KiB into flight and freed 32 KiB of read_budget,
-        // allowing the remaining 32 KiB in send_buffer to be read in the same step.
+        // and sending it freed enough space to read the entire next batch.
         assert_eq!(direct_bytes, 32 * 1024);
         assert!(shared.send().is_empty());
         assert_eq!(engine.sockets.get_mut(handle).send_queue(), 96 * 1024);
@@ -834,11 +879,23 @@ mod tests {
     #[test]
     fn contended_service_limits_inline_output_to_one_burst() {
         let (mut engine, _stream, _shared, _ready, handle) =
-            interleaved_engine(u16::MAX, 4, 128 * 1024);
-        let mut egress = Egress { packets: 0, bytes: 0 };
+            interleaved_engine(u16::MAX, 4, 256 * 1024);
+        let mut egress = Egress {
+            packets: 0,
+            bytes: 0,
+        };
         let mut emitted = 0;
-        engine.service_with_egress(handle, Instant::now(), Some(StackInstant::ZERO),
-            true, &mut egress, &mut |_, _, _| { emitted += 1; true });
+        engine.service_with_egress(
+            handle,
+            Instant::now(),
+            Some(StackInstant::ZERO),
+            true,
+            &mut egress,
+            &mut |_, _, _, _| {
+                emitted += 1;
+                true
+            },
+        );
         assert_eq!(emitted, OUTPUT_BURST);
         assert_eq!(egress.packets, OUTPUT_BURST);
     }
@@ -848,7 +905,7 @@ mod tests {
         let (mut engine, _stream, shared, ready, handle) =
             interleaved_engine(u16::MAX, 4, 0);
         let socket = engine.sockets.get_mut(handle);
-        pump_stream(socket, &shared, &mut |_| {
+        pump_stream(socket, &shared, None, &mut |_| {
             // Model the producer refilling the ring after this batch was read.
             assert_eq!(shared.send().enqueue_slice(&vec![b'c'; 64 * 1024]), 64 * 1024);
             false
@@ -860,22 +917,28 @@ mod tests {
     #[tokio::test]
     async fn full_forward_batch_reschedules_without_native_pending_or_ack() {
         use crate::tcp::forward::ForwardRequest;
+        use tokio::io::AsyncWriteExt;
         use tokio::net::{TcpListener, TcpStream as NativeTcpStream};
         use tokio::sync::oneshot;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let native = NativeTcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
-        let (_peer, _) = listener.accept().await.unwrap();
+        let (mut peer, _) = listener.accept().await.unwrap();
         let (mut engine, _stream, _shared, ready, handle) =
             interleaved_engine(u16::MAX, 4, 0);
+        // Adapter send_buffer holds 64 KiB; feed another 64 KiB through the native
+        // stream so pump_download hits its 128 KiB batch cap without polling to Pending.
+        peer.write_all(&vec![b'd'; 64 * 1024]).await.unwrap();
         let (done, _result) = oneshot::channel();
-        engine.entries[handle.index()].as_mut().unwrap().forward = Some(Forward::new(ForwardRequest {
+        let forward = Forward::new(ForwardRequest {
             socket: native, prefix: Vec::new(), counter: Box::new(|_, _| {}), done,
-        }, Instant::now()));
+        }, Instant::now()).unwrap();
+        forward.socket().readable().await.unwrap();
+        engine.entries[handle.index()].as_mut().unwrap().forward = Some(forward);
         // Exhausted output makes flush fail after the full adapter batch, before
         // poll_read can register a native Pending wake. No ACK is injected.
         let mut egress = Egress { packets: OUTPUT_PACKETS, bytes: OUTPUT_BYTES };
         engine.service_with_egress(handle, Instant::now(), Some(StackInstant::ZERO),
-            true, &mut egress, &mut |_, _, _| panic!("output budget exhausted"));
+            true, &mut egress, &mut |_, _, _, _| panic!("output budget exhausted"));
         assert!(Buffers::read_budget(engine.sockets.get_mut(handle)) > 0);
         assert!(!ready.is_empty(), "forward must continue reading without waiting for ACK");
     }

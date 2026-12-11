@@ -60,8 +60,12 @@ pub(crate) fn recv_batch_map<M>(
 
 #[cfg(target_os = "linux")]
 pub(super) use owned::{recv_groups, recv_groups_in};
-#[cfg(any(target_os = "linux", test))]
-pub(super) const MAX_GRO_PACKETS: usize = 32;
+#[cfg(all(target_os = "linux", feature = "tun"))]
+pub(super) use owned::recv_borrowed_in;
+#[cfg(all(target_os = "linux", feature = "tun"))]
+pub(crate) use owned::BorrowedPacket;
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+pub(crate) const MAX_GRO_PACKETS: usize = 64;
 
 
 fn recv_batch_map_impl<M>(socket: &UdpSocket, limit: usize,

@@ -45,6 +45,85 @@ impl Fixture {
         self.cold.push(outgoing); self.tasks.push(task);
         address
     }
+
+    #[cfg(target_os = "linux")]
+    async fn ready_flows<const N: usize>(&mut self, packets: usize) {
+        let mut addresses = Vec::with_capacity(N);
+        for id in 1..=N {
+            addresses.push(self.socket(id as u64).await);
+        }
+        let waker = noop_waker();
+        self.engine.poll(&mut Context::from_waker(&waker), Instant::now());
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        for (flow, address) in addresses.into_iter().enumerate() {
+            for _ in 0..packets {
+                peer.send_to(&[flow as u8; 1472], address).await.unwrap();
+            }
+        }
+        timeout(Duration::from_secs(2), poll_fn(|cx| {
+            self.engine.ready.waker.register(cx.waker());
+            if (1..=N as u64).all(|id| {
+                let entry = &self.engine.entries[&id];
+                entry.ready.generation() != entry.serviced
+            }) {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })).await.unwrap();
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn borrowed_output_keeps_four_busy_flows_inline_in_one_pass() {
+    let mut fixture = Fixture::new();
+    fixture.ready_flows::<4>(20).await;
+    let mut sent = [0; 4];
+    let waker = noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    assert!(fixture.engine.poll_with_output(&mut cx, Instant::now(), &mut |replies| {
+        for reply in replies {
+            sent[usize::from(reply.payload[0])] += 1;
+        }
+        Ok(replies.len())
+    }));
+    assert_eq!(sent, [20; 4]);
+    assert!(!fixture.engine.has_reply());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn partial_borrowed_write_queues_only_its_suffix_and_defers_other_flows() {
+    let mut fixture = Fixture::new();
+    fixture.ready_flows::<4>(4).await;
+    let waker = noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    let mut first = None;
+    assert!(fixture.engine.poll_with_output(&mut cx, Instant::now(), &mut |replies| {
+        assert!(first.replace(replies[0].payload[0]).is_none());
+        assert_eq!(replies.len(), 4);
+        Ok(1)
+    }));
+    assert_eq!(fixture.engine.pending_frames, 3);
+    assert_eq!(fixture.engine.blocked.len(), 3);
+    for _ in 0..3 {
+        let reply = fixture.engine.take_reply().unwrap();
+        assert_eq!(Some(reply.group.packet.data[0]), first);
+    }
+    assert!(!fixture.engine.has_reply());
+
+    let mut sent = [0; 4];
+    fixture.engine.poll_with_output(&mut cx, Instant::now(), &mut |replies| {
+        for reply in replies {
+            sent[usize::from(reply.payload[0])] += 1;
+        }
+        Ok(replies.len())
+    });
+    let mut expected = [4; 4];
+    expected[usize::from(first.unwrap())] = 0;
+    assert_eq!(sent, expected);
+    assert!(!fixture.engine.has_reply());
 }
 
 #[tokio::test]
@@ -62,7 +141,7 @@ async fn busy_direct_io_leaves_the_parent_budget_available_for_tun_output() {
             assert!(tokio::task::coop::has_budget_remaining());
             assert_eq!(output.poll_recv(cx), Poll::Ready(Some(1)));
             assert!(fixture.engine.pending_frames <= MAX_BATCH_PACKETS);
-            let group = fixture.engine.take_reply().unwrap();
+            let group = fixture.engine.take_reply().unwrap().group;
             assert_eq!(group.packet.data.as_ref(), &[0x5a; 512]);
             assert_eq!(group.packet.dst_addr.to_string(), "192.0.2.2:1234");
             Poll::Ready(())
@@ -98,7 +177,7 @@ async fn reply_backpressure_is_bounded_and_cancellation_releases_paused_owners()
             Poll::Ready(())
         }).await;
     }).await.unwrap();
-    assert!(fixture.engine.pending_frames <= PENDING_FRAMES + 16);
+    assert_eq!(fixture.engine.pending_frames, PENDING_FRAMES);
     assert!(fixture.engine.pending_bytes <= PENDING_BYTES);
     assert!(!fixture.engine.blocked.is_empty() || !fixture.engine.ready.is_empty() || !fixture.engine.local.is_empty());
     for task in &fixture.tasks { task.abort(); }
@@ -140,16 +219,16 @@ async fn replies_keep_one_native_batch_contiguous_then_rotate_to_the_next_flow()
     let first_id = *fixture.engine.outputs.front().unwrap();
     let first_count = fixture.engine.entries[&first_id].session.replies.len().min(MAX_BATCH_PACKETS);
     assert!(first_count > 0);
-    let first = fixture.engine.take_reply().unwrap().packet.data[0];
+    let first = fixture.engine.take_reply().unwrap().group.packet.data[0];
     for _ in 1..first_count {
-        assert_eq!(fixture.engine.take_reply().unwrap().packet.data[0], first);
+        assert_eq!(fixture.engine.take_reply().unwrap().group.packet.data[0], first);
     }
     let second_id = *fixture.engine.outputs.front().unwrap();
     assert_ne!(first_id, second_id);
     let second_count = fixture.engine.entries[&second_id].session.replies.len().min(MAX_BATCH_PACKETS);
     assert!(second_count > 0);
     for _ in 0..second_count {
-        assert_ne!(fixture.engine.take_reply().unwrap().packet.data[0], first);
+        assert_ne!(fixture.engine.take_reply().unwrap().group.packet.data[0], first);
     }
     assert!(fixture.engine.take_reply().is_none());
 }

@@ -8,7 +8,7 @@ use tokio::{sync::OwnedSemaphorePermit, task::consume_budget, time::Instant};
 use tracing::warn;
 use clash_netstack::{Packet, PacketHeaders, TcpDriver, UdpDevice, UdpFrame, UdpPacket,
     UdpPayloadSegments};
-use crate::{Error, app::dispatcher::udp::association::direct::{engine::Engine as UdpEngine},
+use crate::{Error, app::dispatcher::udp::association::direct::{BorrowedUdpReply, engine::Engine as UdpEngine},
     proxy::datagram::batch::{MAX_BATCH_PACKETS, MAX_BATCH_BYTES}};
 use super::{device_io::{DEVICE_BATCH, frame::OutboundFrame, recoverable_write_error}, packet::{Dispatch, UdpIngress}, packet_queue};
 
@@ -16,7 +16,10 @@ const MIXED_TCP_DIRECT_LIMIT: usize = 1;
 
 pub(super) trait PacketIo {
     /// Synchronous only; false means no bytes were sent.
-    fn try_send_tcp(&mut self, _header: &[u8], _payload: &[u8], _size: Option<u16>) -> io::Result<bool> { Ok(false) }
+    fn try_send_tcp(&mut self, _header: &[u8], _payload: &[u8], _tail: &[u8], _size: Option<u16>) -> io::Result<bool> { Ok(false) }
+    fn supports_borrowed_udp(&self) -> bool { false }
+    /// Synchronous only; returns the number of leading replies sent.
+    fn try_send_udp(&mut self, _replies: &[BorrowedUdpReply<'_>]) -> io::Result<usize> { Ok(0) }
     fn poll_receive(&mut self, cx: &mut Context<'_>, packets: &mut VecDeque<Packet>) -> Poll<io::Result<usize>>;
     /// Pending retains ownership of the operation, including byte credits.
     /// Ready either completes the device write or transfers ownership to the
@@ -80,14 +83,21 @@ impl<I: PacketIo, F: Fn(&[u8]) -> bool> DeviceLoop<I, F> {
         for packet in &mut self.udp_output { packet.compact_payload(); }
     }
 
+    fn has_relay_output(&self) -> bool {
+        !self.external.is_empty()
+            || self.replies.as_ref().is_some_and(packet_queue::Receiver::has_pending)
+    }
+
+    fn has_direct_output(&self) -> bool {
+        !self.udp_output.is_empty() || self.direct.has_reply()
+    }
+
     fn last_other_output_source(&self) -> Option<usize> {
         if self.protocols.udp.has_output() {
             Some(3)
-        } else if !self.udp_output.is_empty() || self.direct.has_reply() {
+        } else if self.has_direct_output() {
             Some(2)
-        } else if !self.external.is_empty()
-            || self.replies.as_ref().is_some_and(packet_queue::Receiver::has_pending)
-        {
+        } else if self.has_relay_output() {
             Some(1)
         } else {
             None
@@ -111,8 +121,30 @@ impl<I: PacketIo, F: Fn(&[u8]) -> bool> DeviceLoop<I, F> {
             self.protocols.udp.send_payloads(self.udp_uploads.drain(..));
         }
         self.direct.flush_ingress(cx, now);
-        self.direct.set_output_blocked(self.writing);
-        progress |= self.direct.poll(cx, now);
+        let uncontended_udp = self.io.supports_borrowed_udp()
+            && !self.protocols.udp.has_output()
+            && !self.has_relay_output()
+            && !self.protocols.tcp.as_ref().is_some_and(|tcp| tcp.has_pending_work(now));
+        let queued_direct = self.has_direct_output();
+        // Let a queued suffix drain before receiving more on the owned path.
+        self.direct.set_output_blocked(self.writing || (uncontended_udp && queued_direct));
+        progress |= if uncontended_udp && !queued_direct && !self.writing && self.output.is_empty() {
+            let io = &mut self.io;
+            let mut wrote = false;
+            let progress = self.direct.poll_with_output(cx, now, &mut |replies| {
+                let sent = io.try_send_udp(replies)?;
+                wrote |= sent > 0;
+                Ok(sent)
+            });
+            if wrote {
+                self.source = 3;
+                self.udp_burst = 0;
+                self.udp_bytes = 0;
+            }
+            progress
+        } else {
+            self.direct.poll(cx, now)
+        };
         let inline = !self.writing && self.output.is_empty();
         let other_source = if inline && self.protocols.tcp.is_some() {
             self.last_other_output_source()
@@ -130,9 +162,9 @@ impl<I: PacketIo, F: Fn(&[u8]) -> bool> DeviceLoop<I, F> {
             let io = &mut self.io;
             let mut failure = None;
             let mut direct_packets = 0;
-            let result = tcp.poll_with_output_at(cx, now, &mut |header, payload, size| {
+            let result = tcp.poll_with_output_at(cx, now, &mut |header, payload, tail, size| {
                 if !inline || failure.is_some() || direct_packets >= direct_limit { return false; }
-                match io.try_send_tcp(header, payload, size) {
+                match io.try_send_tcp(header, payload, tail, size) {
                     Ok(sent) => { direct_packets += usize::from(sent); sent },
                     Err(error) if recoverable_write_error(&error) => false,
                     Err(error) => { failure = Some(error); true },

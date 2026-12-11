@@ -2,7 +2,7 @@ use super::*;
 use bytes::Bytes;
 use std::{net::SocketAddr, num::NonZeroU16};
 use clash_netstack::parse_udp_packet;
-use crate::proxy::datagram::UdpPacket;
+use crate::proxy::datagram::{UdpPacket, segments::DatagramSegments};
 
 #[test]
 fn replies_encode_both_families_and_invalid_datagrams_preserve_the_valid_suffix() {
@@ -16,7 +16,7 @@ fn replies_encode_both_families_and_invalid_datagrams_preserve_the_valid_suffix(
         UdpPacket::new(Bytes::from_static(b"bad"), v4.into(), v6_client.into()),
         UdpPacket::new(Bytes::from(vec![0; 65527]), v6.into(), v6_client.into()),
         UdpPacket::new(Bytes::from_static(b"v6"), v6.into(), v6_client.into()),
-    ] { encode(packet.into(), None, &mut output); }
+    ] { encode(DirectReply { group: packet.into(), compact: false }, None, &mut output); }
     for (source, destination, payload) in [(v4, v4_client, b"v4"), (v6, v6_client, b"v6")] {
         let packet = output.pop_front().unwrap();
         let packet = packet.into_bytes();
@@ -35,7 +35,7 @@ fn gro_metadata_reaches_the_writer_and_fallback_preserves_datagram_boundaries() 
         let packet = UdpPacket::new(Bytes::from(vec![0x5a; 2501]), source.into(), destination.into());
         let group = DatagramSegments::new(packet, NonZeroU16::new(1200)).unwrap();
         let mut output = VecDeque::new();
-        encode(group, mtu, &mut output);
+        encode(DirectReply { group, compact: false }, mtu, &mut output);
         if mtu == Some(1500) {
             let packet = output.pop_front().unwrap();
             assert_eq!(packet.udp_segmentation(), Some(1200));

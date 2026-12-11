@@ -12,16 +12,17 @@ use std::{collections::{BTreeMap, HashSet, VecDeque}, future::Future, io, pin::P
     sync::Arc, task::{Context, Poll}};
 use futures::{future::poll_fn, task::waker_ref};
 use tokio::{sync::mpsc, task::unconstrained};
+use tracing::warn;
 use ready::{Queue, Ready};
 use bytes::Bytes;
 use tokio::time::Instant;
 use session::Session;
-use super::Upload;
-use crate::proxy::datagram::{segments::DatagramSegments, batch::{MAX_BATCH_PACKETS, MAX_BATCH_BYTES}};
+use super::{BorrowedUdpReply, DirectReply, Upload};
+use crate::proxy::datagram::batch::{MAX_BATCH_PACKETS, MAX_BATCH_BYTES};
 
 const ASSOCIATIONS: usize = 32;
-const FRAMES: usize = 32;
-const BYTES: usize = 512 * 1024;
+const FRAMES: usize = 256;
+const BYTES: usize = 1024 * 1024;
 const PENDING_FRAMES: usize = 512;
 const PENDING_BYTES: usize = 4 * 1024 * 1024;
 struct Entry {
@@ -76,9 +77,26 @@ impl Engine {
     }
     pub(crate) fn mtu(&self) -> Option<usize> { self.mtu }
     pub(crate) fn poll(&mut self, cx: &mut Context<'_>, now: Instant) -> bool {
+        self.poll_with_mode(cx, now, None)
+    }
+    pub(crate) fn poll_with_output(
+        &mut self,
+        cx: &mut Context<'_>,
+        now: Instant,
+        transmit: &mut dyn FnMut(&[BorrowedUdpReply<'_>]) -> io::Result<usize>,
+    ) -> bool {
+        self.poll_with_mode(cx, now, Some(transmit))
+    }
+    fn poll_with_mode(
+        &mut self,
+        cx: &mut Context<'_>,
+        now: Instant,
+        transmit: Option<&mut dyn FnMut(&[BorrowedUdpReply<'_>]) -> io::Result<usize>>,
+    ) -> bool {
         // Only this explicitly bounded step bypasses Tokio's task budget. The
         // surrounding TUN loop keeps its own budget and visits every stage.
-        let mut step = unconstrained(poll_fn(|cx| Poll::Ready(self.poll_bounded(cx, now))));
+        let mut transmit = transmit;
+        let mut step = unconstrained(poll_fn(|cx| Poll::Ready(self.poll_bounded(cx, now, &mut transmit))));
         match Pin::new(&mut step).poll(cx) {
             Poll::Ready(progress) => progress,
             Poll::Pending => unreachable!("bounded UDP step is synchronous"),
@@ -87,18 +105,31 @@ impl Engine {
     fn receive_available(&self) -> bool {
         !self.output_blocked && self.pending_bytes < PENDING_BYTES && self.pending_frames < PENDING_FRAMES
     }
-    fn poll_bounded(&mut self, cx: &mut Context<'_>, now: Instant) -> bool {
+    fn poll_bounded(
+        &mut self,
+        cx: &mut Context<'_>,
+        now: Instant,
+        transmit: &mut Option<&mut dyn FnMut(&[BorrowedUdpReply<'_>]) -> io::Result<usize>>,
+    ) -> bool {
+        let inline = transmit.is_some();
         self.ready.waker.register(cx.waker());
         let mut progress = false;
         for index in 0..ASSOCIATIONS {
             match self.incoming.poll_recv(cx) {
                 Poll::Ready(Some(session)) => {
-                    let ready = Ready::new(session.id, &self.ready);
-                    let id = session.id;
-                    self.entries.insert(session.id, Entry { session, ready, output_queued: false, output_frames: 0, output_bytes: 0, upload_head: usize::MAX, upload_tail: usize::MAX, control_generation: None, local_queued: false, compact_queued: false, serviced: 0 });
-                    self.schedule_local(id);
                     progress = true;
-                    if index + 1 == ASSOCIATIONS { cx.waker().wake_by_ref(); }
+                    if index + 1 == ASSOCIATIONS && !inline { cx.waker().wake_by_ref(); }
+                    let id = session.id;
+                    let session = match session.rebind_to_current_runtime() {
+                        Ok(session) => session,
+                        Err(error) => {
+                            warn!(id, "failed to rebind direct UDP session to TUN runtime: {error}");
+                            continue;
+                        }
+                    };
+                    let ready = Ready::new(id, &self.ready);
+                    self.entries.insert(id, Entry { session, ready, output_queued: false, output_frames: 0, output_bytes: 0, upload_head: usize::MAX, upload_tail: usize::MAX, control_generation: None, local_queued: false, compact_queued: false, serviced: 0 });
+                    self.schedule_local(id);
                 },
                 _ => break,
             }
@@ -112,6 +143,9 @@ impl Engine {
         self.ready.drain_into(&mut self.external);
         let visits = (self.local.len() + self.external.len()).min(ASSOCIATIONS);
         let (mut frames, mut bytes) = (0, 0);
+        let mut receive_paused = false;
+        #[cfg(target_os = "linux")]
+        let mut queue_reply = |_: &[BorrowedUdpReply<'_>]| Ok(0);
         for index in 0..visits {
             if frames >= FRAMES || bytes >= BYTES { break; }
             let (id, local) = if !self.local.is_empty() && (index % 2 == 0 || self.external.is_empty()) {
@@ -122,7 +156,7 @@ impl Engine {
             } else {
                 break;
             };
-            let receive = self.receive_available();
+            let receive = !receive_paused && self.receive_available();
             let Some(entry) = self.entries.get_mut(&id) else { continue; };
             let generation = entry.ready.generation();
             if !local && (entry.local_queued || generation == entry.serviced) { continue; }
@@ -133,15 +167,33 @@ impl Engine {
             let mut local = Context::from_waker(&wake);
             let before = entry.session.replies.len();
             let checked = entry.control_generation == Some(generation);
-            let work = entry.session.poll(&mut local, receive, checked, now, #[cfg(target_os = "linux")] &mut self.receive_slots);
+            let work = entry.session.poll(
+                &mut local,
+                receive,
+                checked,
+                now,
+                #[cfg(target_os = "linux")]
+                (
+                    (FRAMES - frames).min(PENDING_FRAMES.saturating_sub(self.pending_frames)),
+                    (BYTES - bytes).min(PENDING_BYTES.saturating_sub(self.pending_bytes)),
+                    &mut self.receive_slots,
+                ),
+                #[cfg(target_os = "linux")]
+                transmit.as_deref_mut().unwrap_or(&mut queue_reply),
+            );
+            if inline && entry.session.replies.len() > before {
+                // A partial direct write leaves a suffix for the queued writer.
+                // Keep servicing uploads and timers without receiving another batch.
+                receive_paused = true;
+            }
             entry.control_generation = Some(generation);
             frames += work.frames; bytes += work.bytes; progress |= work.progress;
             if work.close { self.remove(id); continue; }
-            if entry.session.replies.len() > before && !entry.compact_queued {
-                entry.compact_queued = true; self.compact.push_back(id);
-            }
-            for group in entry.session.replies.iter().skip(before) {
-                self.pending_bytes += group.packet.data.len(); self.pending_frames += 1;
+            for reply in entry.session.replies.iter().skip(before) {
+                if !reply.compact && !entry.compact_queued {
+                    entry.compact_queued = true; self.compact.push_back(id);
+                }
+                self.pending_bytes += reply.group.packet.data.len(); self.pending_frames += 1;
             }
             if !entry.session.replies.is_empty() && !entry.output_queued {
                 self.outputs.push_back(id); entry.output_queued = true;
@@ -152,23 +204,25 @@ impl Engine {
             self.track_upload(id);
             if work.again { self.schedule_local(id); }
         }
-        if !self.local.is_empty()
-            || !self.external.is_empty()
-            || !self.ready.is_empty()
-            || (self.receive_available() && !self.blocked.is_empty())
+        if !inline
+            && (!self.local.is_empty()
+                || !self.external.is_empty()
+                || !self.ready.is_empty()
+                || (self.receive_available() && !self.blocked.is_empty()))
         {
             cx.waker().wake_by_ref();
         }
         progress
     }
-    pub(crate) fn take_reply(&mut self) -> Option<DatagramSegments> {
+    pub(crate) fn take_reply(&mut self) -> Option<DirectReply> {
         while let Some(id) = self.outputs.pop_front() {
             let Some(entry) = self.entries.get_mut(&id) else {
                 continue;
             };
-            let group = entry.session.replies.pop_front().expect("UDP reply frame");
-            self.pending_bytes -= group.packet.data.len(); self.pending_frames -= 1;
-            entry.output_frames += 1; entry.output_bytes += group.packet.data.len();
+            let reply = entry.session.replies.pop_front().expect("UDP reply frame");
+            let len = reply.group.packet.data.len();
+            self.pending_bytes -= len; self.pending_frames -= 1;
+            entry.output_frames += 1; entry.output_bytes += len;
             if entry.session.replies.is_empty() {
                 entry.output_queued = false; entry.output_frames = 0; entry.output_bytes = 0;
                 self.schedule_local(id);
@@ -179,13 +233,14 @@ impl Engine {
             } else {
                 entry.output_frames = 0; entry.output_bytes = 0; self.outputs.push_back(id);
             }
-            return Some(group);
+            return Some(reply);
         }
         None
     }
     pub(crate) fn needs_poll(&self) -> bool {
         !self.local.is_empty()
             || !self.external.is_empty()
+            || !self.ready.is_empty()
             || (self.receive_available() && !self.blocked.is_empty())
     }
     pub(crate) fn compact_pending(&mut self) {
@@ -196,10 +251,12 @@ impl Engine {
         while let Some(id) = self.compact.pop_front() {
             if let Some(entry) = self.entries.get_mut(&id) {
                 entry.compact_queued = false;
-                for group in &mut entry.session.replies {
-                    if !group.packet.data.is_unique() {
-                        group.packet.data = Bytes::copy_from_slice(&group.packet.data);
+                for reply in &mut entry.session.replies {
+                    let data = &mut reply.group.packet.data;
+                    if !reply.compact && !data.is_unique() {
+                        *data = Bytes::copy_from_slice(data);
                     }
+                    reply.compact = true;
                 }
             }
         }
@@ -207,8 +264,8 @@ impl Engine {
     fn remove(&mut self, id: u64) {
         if let Some(entry) = self.entries.remove(&id) {
             entry.ready.close();
-            for group in &entry.session.replies {
-                self.pending_bytes -= group.packet.data.len(); self.pending_frames -= 1;
+            for reply in &entry.session.replies {
+                self.pending_bytes -= reply.group.packet.data.len(); self.pending_frames -= 1;
             }
         }
         self.pending_uploads.remove(&id);

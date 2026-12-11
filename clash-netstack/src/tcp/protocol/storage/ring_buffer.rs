@@ -235,6 +235,29 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
         (size, result)
     }
 
+    /// Call `f` with up to two contiguous slices of unallocated buffer elements
+    /// spanning a wraparound boundary, and enqueue the amount returned by `f`.
+    pub fn enqueue_many_two_with<'b, R, F>(&'b mut self, f: F) -> (usize, R)
+    where
+        F: FnOnce(&'b mut [T], &'b mut [T]) -> (usize, R),
+    {
+        if self.length == 0 {
+            self.read_at = 0;
+        }
+        let free = self.window();
+        if free == 0 {
+            return f(&mut [], &mut []);
+        }
+        let write_at = self.get_idx(self.length);
+        let first_len = cmp::min(free, self.capacity() - write_at);
+        let second_len = free - first_len;
+        let (head, tail) = self.storage.split_at_mut(write_at);
+        let (size, result) = f(&mut tail[..first_len], &mut head[..second_len]);
+        assert!(size <= free);
+        self.length += size;
+        (size, result)
+    }
+
     /// Enqueue a slice of elements up to the given size into the buffer,
     /// and return a reference to them.
     ///
@@ -406,6 +429,26 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
         }
 
         &self.storage[start_at..start_at + size]
+    }
+
+    /// Return up to two contiguous slices of allocated buffer elements starting
+    /// at `offset` past the first allocated element, up to `size` elements.
+    #[must_use]
+    pub fn get_allocated_two(&self, offset: usize, size: usize) -> (&[T], &[T]) {
+        if offset >= self.length || size == 0 {
+            return (&[], &[]);
+        }
+        let avail = cmp::min(size, self.length - offset);
+        let start_at = self.get_idx(offset);
+        let first_len = cmp::min(avail, self.capacity() - start_at);
+        let second_len = avail - first_len;
+        let first = &self.storage[start_at..start_at + first_len];
+        let second = if second_len > 0 {
+            &self.storage[..second_len]
+        } else {
+            &[]
+        };
+        (first, second)
     }
 
     /// Read as many elements from allocated buffer elements into the given slice
@@ -838,5 +881,30 @@ mod test {
 
         let large = ring.enqueue_many(8);
         assert_eq!(large.len(), 8);
+    }
+
+    #[test]
+    fn test_buffer_two_slice_wraparound() {
+        let mut ring = RingBuffer::new(vec![b'.'; 8]);
+        assert_eq!(ring.enqueue_slice(b"abcdef"), 6);
+        assert_eq!(ring.dequeue_slice(&mut [0; 4]), 4);
+        // read_at = 4, length = 2 ("ef"), write_at = 6, free = 6 (2 at tail, 4 at head)
+        let (written, ()) = ring.enqueue_many_two_with(|first, second| {
+            assert_eq!(first.len(), 2);
+            assert_eq!(second.len(), 4);
+            first.copy_from_slice(b"gh");
+            second[..3].copy_from_slice(b"ijk");
+            (5, ())
+        });
+        assert_eq!(written, 5);
+        assert_eq!(ring.len(), 7);
+        let (p1, p2) = ring.get_allocated_two(0, 7);
+        assert_eq!(p1, b"efgh");
+        assert_eq!(p2, b"ijk");
+        let (p1_off, p2_off) = ring.get_allocated_two(3, 3);
+        assert_eq!(p1_off, b"h");
+        assert_eq!(p2_off, b"ij");
+        assert_eq!(ring.get_allocated_two(7, 2), (&[][..], &[][..]));
+        assert_eq!(ring.get_allocated_two(0, 0), (&[][..], &[][..]));
     }
 }

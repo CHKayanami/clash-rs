@@ -1,16 +1,30 @@
 //! TUN-owned data shortcuts retain the association's routing and mapping lease.
-use std::{collections::{HashMap, hash_map::Entry}, net::SocketAddr, ops::Range, sync::{Arc, Weak, atomic::{AtomicBool, AtomicU64, Ordering}}};
+use std::{collections::{HashMap, hash_map::Entry}, net::SocketAddr, num::NonZeroU16, ops::Range, sync::{Arc, Weak, atomic::{AtomicBool, AtomicU64, Ordering}}};
 use bytes::Bytes;
 use dashmap::DashMap;
 use tokio::time::Instant;
 use clash_netstack::Packet;
 #[cfg(test)]
 use clash_netstack::parse_udp_packet;
-use crate::{app::net::network_generation, proxy::datagram::UdpPacket, session::SocksAddr};
+use crate::{app::net::network_generation, proxy::datagram::{UdpPacket, segments::DatagramSegments}, session::SocksAddr};
 use super::{Association, Outgoing, flow::{FlowState, ReplyActivity}, task::DirectState};
 use parking_lot::Mutex;
 pub(crate) mod engine;
 use super::super::is_short_flow_port;
+
+#[cfg_attr(not(all(target_os = "linux", feature = "tun")), allow(dead_code))]
+#[derive(Clone, Copy)]
+pub(crate) struct BorrowedUdpReply<'a> {
+    pub src: SocketAddr,
+    pub dst: SocketAddr,
+    pub payload: &'a [u8],
+    pub size: Option<NonZeroU16>,
+}
+
+pub(crate) struct DirectReply {
+    pub group: DatagramSegments,
+    pub compact: bool,
+}
 
 pub(crate) struct Upload {
     association: u64,

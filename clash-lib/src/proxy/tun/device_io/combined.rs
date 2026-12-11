@@ -8,6 +8,7 @@ use super::{Reader, Writer, frame::OutboundFrame};
 use tokio::task::unconstrained;
 use tokio::sync::OwnedSemaphorePermit;
 use super::super::device_loop::PacketIo;
+use crate::app::dispatcher::udp::association::direct::BorrowedUdpReply;
 
 #[cfg(not(target_os = "linux"))]
 type ReceiveCompletion = (Reader, VecDeque<Packet>, io::Result<usize>);
@@ -43,14 +44,26 @@ impl DeviceIo {
 }
 
 impl PacketIo for DeviceIo {
-    fn try_send_tcp(&mut self, header: &[u8], payload: &[u8], size: Option<u16>) -> io::Result<bool> {
+    fn try_send_tcp(&mut self, header: &[u8], payload: &[u8], tail: &[u8], size: Option<u16>) -> io::Result<bool> {
         #[cfg(target_os = "linux")]
-        { super::linux::try_send_tcp(&self.device, header, payload, size) }
+        { super::linux::try_send_tcp(&self.device, header, payload, tail, size) }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (header, payload, size);
+            let _ = (header, payload, tail, size);
             Ok(false)
         }
+    }
+
+    fn supports_borrowed_udp(&self) -> bool { cfg!(target_os = "linux") }
+
+    fn try_send_udp(&mut self, replies: &[BorrowedUdpReply<'_>]) -> io::Result<usize> {
+        #[cfg(target_os = "linux")]
+        if let Some(writer) = &self.writer {
+            return super::linux::try_send_udp(&self.device, replies, writer.mtu);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = replies;
+        Ok(0)
     }
 
     fn poll_receive(&mut self, cx: &mut Context<'_>, packets: &mut VecDeque<Packet>) -> Poll<io::Result<usize>> {

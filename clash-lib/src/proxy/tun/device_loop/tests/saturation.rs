@@ -24,13 +24,14 @@ impl LimitedDirectIo {
 }
 
 impl PacketIo for LimitedDirectIo {
-    fn try_send_tcp(&mut self, header: &[u8], payload: &[u8], _: Option<u16>) -> io::Result<bool> {
+    fn try_send_tcp(&mut self, header: &[u8], payload: &[u8], tail: &[u8], _: Option<u16>) -> io::Result<bool> {
         if self.budget.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)).is_err() {
             return Err(io::ErrorKind::WouldBlock.into());
         }
-        let mut frame = Vec::with_capacity(header.len() + payload.len());
+        let mut frame = Vec::with_capacity(header.len() + payload.len() + tail.len());
         frame.extend_from_slice(header);
         frame.extend_from_slice(payload);
+        frame.extend_from_slice(tail);
         self.written.push(Bytes::from(frame));
         self.direct_tcp_sent += 1;
         Ok(true)

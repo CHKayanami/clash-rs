@@ -1,12 +1,17 @@
-use std::sync::Arc;
+use std::{sync::Arc, thread};
 #[cfg(not(target_os = "android"))]
 use std::time::Duration;
 
-use tokio::{sync::Mutex, task::JoinHandle};
+use tokio::{
+    runtime::{Builder as RuntimeBuilder, Handle, Runtime},
+    sync::{Mutex, oneshot},
+    task::{JoinHandle, spawn_blocking},
+};
+use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use tracing::debug;
-use tun_rs::AsyncDevice;
+use tun_rs::{AsyncDevice, SyncDevice};
 use clash_netstack::{TcpDriver, UdpDevice};
 
 use crate::{
@@ -55,10 +60,39 @@ const TUN_VISIBILITY_MAX_ATTEMPTS: u32 = 40;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 const TUN_VISIBILITY_POLL_INTERVAL_MS: u64 = 50;
 
+struct CancelOnDrop(CancellationToken);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+// Startup can fail or be cancelled before the device thread takes ownership.
+struct PendingDeviceRuntime(Option<Runtime>);
+
+impl PendingDeviceRuntime {
+    fn handle(&self) -> Handle {
+        self.0.as_ref().expect("pending TUN runtime").handle().clone()
+    }
+
+    fn take(mut self) -> Runtime {
+        self.0.take().expect("pending TUN runtime")
+    }
+}
+
+impl Drop for PendingDeviceRuntime {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.0.take() {
+            runtime.shutdown_background();
+        }
+    }
+}
+
 struct PreparedDevice {
     #[cfg(not(any(target_os = "macos", target_os = "android")))]
     routes: routes::Routes,
-    device: AsyncDevice,
+    device: SyncDevice,
     manage_network: bool,
     frame_size: usize,
 }
@@ -165,7 +199,7 @@ impl TunRunner {
         })
     }
 
-    fn open_fd(fd: u32) -> Result<AsyncDevice, Error> {
+    fn open_fd(fd: u32) -> Result<SyncDevice, Error> {
         #[cfg(target_os = "android")]
         let fd = {
             use std::os::fd::IntoRawFd;
@@ -180,7 +214,7 @@ impl TunRunner {
             info!("tun started with fd {}", fd);
             // SAFETY: the host transfers ownership of a valid TUN descriptor.
             // Registered Android descriptors are removed from the owner registry above.
-            Ok(unsafe { AsyncDevice::from_fd(fd as _)? })
+            Ok(unsafe { SyncDevice::from_fd(fd as _)? })
         }
         #[cfg(not(target_family = "unix"))]
         Err(Error::InvalidConfig(format!(
@@ -190,7 +224,7 @@ impl TunRunner {
 
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     async fn open_interface(cfg: &TunConfig, tun_name: String,
-        #[cfg(windows)] guid: Option<u128>) -> Result<AsyncDevice, Error> {
+        #[cfg(windows)] guid: Option<u128>) -> Result<SyncDevice, Error> {
         use network_interface::{NetworkInterface, NetworkInterfaceConfig};
         use tun_rs::DeviceBuilder;
 
@@ -266,10 +300,10 @@ impl TunRunner {
             tun_builder = tun_builder.device_guid(guid);
         }
 
-        let dev = tun_builder.build_async()?;
+        let dev = tun_builder.build_sync()?;
 
         if !tun_exist {
-            // After build_async(), the new TUN interface may not be
+            // After build_sync(), the new TUN interface may not be
             // immediately visible via NetworkInterface::show(). Poll up
             // to TUN_VISIBILITY_MAX_ATTEMPTS times (≈2 s) before
             // setting up routes, but never sleep after the final check.
@@ -395,17 +429,30 @@ impl AsyncService for TunRunner {
             socket
         };
 
+        // Register the TUN descriptor and its async I/O adapters on the
+        // dedicated single-threaded runtime so the hot data path never relays
+        // readiness across worker threads.
+        let device_runtime = PendingDeviceRuntime(Some(RuntimeBuilder::new_current_thread()
+            .enable_all()
+            .build()?));
+        let device_handle = device_runtime.handle();
+
         // Externally supplied descriptors belong to their platform host; it
         // remains responsible for routes and DNS (e.g. NetworkExtension).
-        let tun = Arc::new(tun);
+        let tun = {
+            let _enter = device_handle.enter();
+            Arc::new(AsyncDevice::new(tun)?)
+        };
         #[cfg(target_os = "macos")]
         let platform = if manage_network || cfg.auto_detect_interface {
             Some(super::macos::start(cfg.clone(), tun.clone(),
                 manage_network, ctx, &cancellation_token).await?)
         } else { None };
 
-        let (device_reader, device_writer) =
-            device_io::split(&tun, frame_size, manage_network)?;
+        let (device_reader, device_writer) = {
+            let _enter = device_handle.enter();
+            device_io::split(&tun, frame_size, manage_network)?
+        };
         #[cfg(target_os = "linux")]
         let address_sets = self.address_sets.clone();
         #[cfg(target_os = "linux")]
@@ -512,14 +559,47 @@ impl AsyncService for TunRunner {
                 false
             };
             let device_tun = tun.clone();
-            pipeline.spawn("device", async move {
-                let device = DeviceLoop::new(
-                    DeviceIo::new(device_tun, device_reader, device_writer),
-                    Protocols { tcp: tcp_driver, udp: udp_device },
-                    packets, udp_engine, tun_rx, intercept,
-                );
-                device.run().await
-            });
+            let device_cancel = cancellation_token.child_token();
+            let thread_cancel = device_cancel.clone();
+            let (device_tx, device_rx) = oneshot::channel();
+            let device_thread = match thread::Builder::new()
+                .name("tun-device".to_owned())
+                .spawn(move || {
+                    let device_runtime = device_runtime.take();
+                    let result = device_runtime.block_on(async move {
+                        let device = DeviceLoop::new(
+                            DeviceIo::new(device_tun, device_reader, device_writer),
+                            Protocols { tcp: tcp_driver, udp: udp_device },
+                            packets,
+                            udp_engine,
+                            tun_rx,
+                            intercept,
+                        );
+                        tokio::select! {
+                            biased;
+                            _ = thread_cancel.cancelled() => Ok(()),
+                            result = device.run() => result,
+                        }
+                    });
+                    let _ = device_tx.send(result);
+                }) {
+                Ok(thread) => {
+                    let stop_cancel = device_cancel.clone();
+                    pipeline.spawn("device", async move {
+                        let _stop_guard = CancelOnDrop(stop_cancel);
+                        device_rx.await.unwrap_or_else(|_| {
+                            Err(Error::Operation(
+                                "TUN device thread panicked".to_owned(),
+                            ))
+                        })
+                    });
+                    Some(thread)
+                }
+                Err(error) => {
+                    pipeline.spawn("device", async move { Err(Error::Io(error)) });
+                    None
+                }
+            };
 
             let strict_route = cfg.strict_route;
             let exclude_routes = Arc::new(cfg.route_exclude_address.clone());
@@ -556,11 +636,20 @@ impl AsyncService for TunRunner {
 
             let run_res = pipeline.run(cancellation_token).await;
 
+            device_cancel.cancel();
+            if let Some(thread) = device_thread {
+                match spawn_blocking(move || thread.join()).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(_)) => warn!("TUN device thread panicked during shutdown"),
+                    Err(error) => warn!("failed to join TUN device thread: {error}"),
+                }
+            }
+
             if let Err(ref e) = run_res {
                 error!("tun runner error: {}", e);
             }
             #[cfg(target_os = "linux")]
-            let cleanup = tokio::task::spawn_blocking(move || {
+            let cleanup = spawn_blocking(move || {
                 let mut network = network;
                 network.close()
             }).await.map_err(|error| Error::Operation(format!(
@@ -653,6 +742,14 @@ mod shutdown_tests {
         config::def::RunMode,
     };
     use super::*;
+
+    #[tokio::test]
+    async fn pending_device_runtime_can_drop_during_async_startup() {
+        let runtime = PendingDeviceRuntime(Some(
+            RuntimeBuilder::new_current_thread().enable_all().build().unwrap(),
+        ));
+        drop(runtime);
+    }
 
     fn rules() -> String {
         let output = Command::new("ip").args(["rule", "show"]).output().unwrap();

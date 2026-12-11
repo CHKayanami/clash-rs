@@ -11,11 +11,15 @@ impl From<UdpPacket> for DatagramSegments {
     fn from(packet: UdpPacket) -> Self { Self { packet, size: None } }
 }
 impl DatagramSegments {
-    pub fn new(packet: UdpPacket, size: Option<NonZeroU16>) -> io::Result<Self> {
-        if size.is_some_and(|size| packet.data.len().div_ceil(usize::from(size.get())) > 128) {
+    pub fn normalize_gro_size(data_len: usize, size: Option<NonZeroU16>) -> io::Result<Option<NonZeroU16>> {
+        if size.is_some_and(|size| data_len.div_ceil(usize::from(size.get())) > 128) {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "UDP GRO segment limit exceeded"));
         }
-        let size = size.filter(|size| usize::from(size.get()) < packet.data.len());
+        Ok(size.filter(|size| usize::from(size.get()) < data_len))
+    }
+
+    pub fn new(packet: UdpPacket, size: Option<NonZeroU16>) -> io::Result<Self> {
+        let size = Self::normalize_gro_size(packet.data.len(), size)?;
         Ok(Self { packet, size })
     }
     pub fn count(&self) -> usize {

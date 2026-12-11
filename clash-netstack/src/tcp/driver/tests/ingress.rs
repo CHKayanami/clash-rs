@@ -206,8 +206,8 @@ fn immediate_control_replies_transmit_inline_and_fall_back_preserving_order() {
         device.inject(syn(false));
         let mut direct = Vec::new();
         assert_eq!(driver.ingress_with(Instant::ZERO, &mut device, &mut sockets,
-            &mut |header, payload, size| {
-                assert!(payload.is_empty());
+            &mut |header, payload, tail, size| {
+                assert!(payload.is_empty() && tail.is_empty());
                 assert_eq!(size, None);
                 direct.push(header.to_vec());
                 true
@@ -232,7 +232,7 @@ fn immediate_control_replies_transmit_inline_and_fall_back_preserving_order() {
         // Complete handshake then inject an out-of-window packet to trigger immediate ACK.
         let ack = client_packet(49152, Some(synack.seq_number() + 1));
         device.inject(ack);
-        driver.ingress_with(Instant::ZERO, &mut device, &mut sockets, &mut |_, _, _| true);
+        driver.ingress_with(Instant::ZERO, &mut device, &mut sockets, &mut |_, _, _, _| true);
         assert_eq!(sockets.get_mut(handle).state(), State::Established);
 
         let ack_template = client_packet(49152, Some(synack.seq_number() + 1));
@@ -246,8 +246,8 @@ fn immediate_control_replies_transmit_inline_and_fall_back_preserving_order() {
         device.inject(build_packet(ip, oow_repr, None));
         direct.clear();
         driver.ingress_with(Instant::ZERO, &mut device, &mut sockets,
-            &mut |header, payload, size| {
-                assert!(payload.is_empty());
+            &mut |header, payload, tail, size| {
+                assert!(payload.is_empty() && tail.is_empty());
                 assert_eq!(size, None);
                 direct.push(header.to_vec());
                 true
@@ -270,7 +270,7 @@ fn immediate_control_replies_transmit_inline_and_fall_back_preserving_order() {
         device.inject(client_packet(50001, Some(TcpSeqNumber(10))));
         device.inject(client_packet(50002, Some(TcpSeqNumber(10))));
         driver.ingress_with(Instant::ZERO, &mut device, &mut sockets,
-            &mut |_, _, _| { attempts += 1; false });
+            &mut |_, _, _, _| { attempts += 1; false });
         assert_eq!(attempts, 1);
         for port in [50001, 50002] {
             let queued = device.pop_output().unwrap();
