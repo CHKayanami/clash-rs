@@ -9,6 +9,7 @@ use yaml_serde::{Error as YamlError, Value};
 use crate::proxy::shadowquic::config::CongestionControl as SQCongestionControl;
 use std::{
     collections::HashMap,
+    path::Path,
     fmt::{Display, Formatter},
 };
 use uuid::Uuid;
@@ -94,6 +95,17 @@ pub enum OutboundProxyProtocol {
 }
 
 impl OutboundProxyProtocol {
+    pub(crate) fn resolve_paths(self, _cwd: &Path) -> Self {
+        #[cfg(feature = "tailscale")]
+        if let Self::Tailscale(mut ts) = self {
+            ts.state_dir = ts.state_dir.map(|dir| {
+                _cwd.join(dir).to_string_lossy().into_owned()
+            });
+            return Self::Tailscale(ts);
+        }
+        self
+    }
+
     pub fn name(&self) -> &str {
         match &self {
             OutboundProxyProtocol::Direct(direct) => &direct.name,
@@ -1019,6 +1031,26 @@ mod tailscale_tests {
     use super::{OutboundProxyProtocol, OutboundTailscale};
     use yaml_serde::Value;
     use std::collections::HashMap;
+
+    #[test]
+    fn tailscale_state_dir_respects_working_directory() {
+        use tempfile::tempdir;
+
+        let base = tempdir().unwrap();
+        let cwd = base.path().join("config");
+        let expected = cwd.join("state");
+        for path in ["state".into(), expected.clone()] {
+            let proxy = OutboundProxyProtocol::Tailscale(OutboundTailscale {
+                state_dir: Some(path.to_string_lossy().into_owned()),
+                ..Default::default()
+            });
+            let OutboundProxyProtocol::Tailscale(ts) = proxy.resolve_paths(&cwd)
+            else {
+                panic!("expected tailscale");
+            };
+            assert_eq!(ts.state_dir.as_deref(), expected.to_str());
+        }
+    }
 
     #[test]
     fn parse_tailscale_outbound_proxy_protocol() {

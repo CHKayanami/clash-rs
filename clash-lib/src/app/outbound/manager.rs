@@ -1147,6 +1147,7 @@ impl OutboundManager {
             interval_secs: u64,
             hc: HealthCheck,
             registry: &OutboundNodeRegistry,
+            cwd: PathBuf,
         ) -> Result<ArcProxyProvider, Error> {
             ProxySetProvider::new(
                 name.to_owned(),
@@ -1154,6 +1155,7 @@ impl OutboundManager {
                 vehicle,
                 hc,
                 Some(registry.clone()),
+                cwd,
             )
             .map(|p| Arc::new(p) as ArcProxyProvider)
             .map_err(|x| {
@@ -1217,10 +1219,14 @@ impl OutboundManager {
                 proxy_manager.clone(),
             );
 
-            let provider =
-                make_proxy_set_provider(
-                    &name, vehicle, interval_secs, hc, &self.registry,
-                )?;
+            let provider = make_proxy_set_provider(
+                &name,
+                vehicle,
+                interval_secs,
+                hc,
+                &self.registry,
+                PathBuf::from(&cwd),
+            )?;
             provider_registry.insert(name, provider);
         }
 

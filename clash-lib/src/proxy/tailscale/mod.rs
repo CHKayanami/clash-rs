@@ -1,6 +1,8 @@
 mod datagram;
+mod state;
 
 pub(crate) use datagram::TailscaleDatagramOutbound;
+use state::prepare_key_state_file;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -9,12 +11,13 @@ use std::{
     net::IpAddr,
     path::PathBuf,
     sync::{Arc, Mutex as StdMutex},
+    time::Duration,
 };
 
 use erased_serde::Serialize as ErasedSerialize;
 use tailscale::config::{BadFormatBehavior, load_key_file};
-use tailscale::Device as TailscaleDevice;
-use tokio::sync::OnceCell;
+use tailscale::{AuthState, Config, Device as TailscaleDevice, Error as DeviceError};
+use tokio::{sync::OnceCell, time::timeout};
 
 use crate::{
     app::dns::ThreadSafeDNSResolver,
@@ -64,61 +67,31 @@ fn reserve_udp_port(
     Err(io::Error::other("no tailscale UDP ports available"))
 }
 
-fn normalize_state_path(path: &std::path::Path) -> PathBuf {
-    if path.is_relative()
-        && path
-            .parent()
-            .is_none_or(|parent| parent.as_os_str().is_empty())
-    {
-        std::path::Path::new(".").join(path)
-    } else {
-        path.to_path_buf()
+const DEVICE_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn check_authorization(result: Result<AuthState, DeviceError>) -> io::Result<()> {
+    match result {
+        Ok(AuthState::Authorized) => Ok(()),
+        Ok(AuthState::NotAuthorized(_)) => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "tailscale device requires interactive authorization",
+        )),
+        Err(DeviceError::AuthKeyRejected) => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "tailscale auth key rejected",
+        )),
+        Err(e) => Err(io::Error::other(e)),
     }
 }
 
-async fn prepare_key_state_file(path: &std::path::Path) -> io::Result<PathBuf> {
-    let path = normalize_state_path(path);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        use tokio::io::AsyncWriteExt;
-
-        if let Some(parent) = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-        {
-            tokio::fs::create_dir_all(parent).await?;
-        }
-        let mut options = tokio::fs::OpenOptions::new();
-        options.write(true).create_new(true).mode(0o600);
-        match options.open(&path).await {
-            Ok(mut file) => {
-                let state = ::tailscale::keys::PersistState::default();
-                let data =
-                    serde_json::to_vec(&serde_json::json!({ "key_state": state }))
-                        .map_err(io::Error::other)?;
-                file.write_all(&data).await?;
-                file.flush().await?;
-            }
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                let metadata = tokio::fs::symlink_metadata(&path).await?;
-                if !metadata.file_type().is_file() {
-                    return Err(io::Error::other(
-                        "tailscale state path is not a regular file",
-                    ));
-                }
-                if metadata.permissions().mode() & 0o777 != 0o600 {
-                    tokio::fs::set_permissions(
-                        &path,
-                        std::fs::Permissions::from_mode(0o600),
-                    )
-                    .await?;
-                }
-            }
-            Err(err) => return Err(err),
-        }
-    }
-    Ok(path)
+async fn with_timeout<T>(
+    operation: &str,
+    future: impl Future<Output = io::Result<T>>,
+) -> io::Result<T> {
+    timeout(DEVICE_TIMEOUT, future).await.map_err(|_| {
+        let message = format!("tailscale {operation} timed out");
+        io::Error::new(io::ErrorKind::TimedOut, message)
+    })?
 }
 
 #[derive(Clone)]
@@ -134,7 +107,7 @@ pub struct HandlerOptions {
 
 pub struct Handler {
     opts: HandlerOptions,
-    device: OnceCell<Arc<TailscaleDevice>>,
+    device: OnceCell<TailscaleDevice>,
     udp_ports: Arc<StdMutex<HashSet<u16>>>,
 }
 
@@ -155,21 +128,19 @@ impl Handler {
         }
     }
 
-    /// Lazily initialise and return the shared [`tailscale::Device`].
-    ///
-    /// **State persistence**: when `state_dir` is set the device identity is
-    /// loaded from a JSON file so it survives process restarts. When
-    /// `state_dir` is `None` the identity is
-    /// held in memory only; the device will register a fresh node on every
-    /// startup unless `ephemeral: true` is also set.
-    async fn get_device(&self) -> io::Result<Arc<TailscaleDevice>> {
-        self.device
-            .get_or_try_init(|| self.initialize_device())
-            .await
-            .cloned()
+    async fn get_device(&self) -> io::Result<&TailscaleDevice> {
+        with_timeout("device startup and authorization", async {
+            // Keep interactive registration alive across connection attempts.
+            let device = self.device
+                .get_or_try_init(|| self.initialize_device())
+                .await?;
+            check_authorization(device.is_authorized().await)?;
+            Ok(device)
+        })
+        .await
     }
 
-    async fn initialize_device(&self) -> io::Result<Arc<TailscaleDevice>> {
+    async fn device_config(&self) -> io::Result<Config> {
         let key_state = if self.opts.ephemeral {
             Default::default()
         } else if let Some(state_dir) = self.opts.state_dir.as_ref() {
@@ -196,7 +167,8 @@ impl Handler {
             Default::default()
         };
 
-        let mut config = ::tailscale::Config {
+        let mut config = Config {
+            ephemeral: self.opts.ephemeral,
             key_state,
             ..Default::default()
         };
@@ -215,6 +187,10 @@ impl Handler {
             })?;
         }
 
+        Ok(config)
+    }
+
+    async fn initialize_device(&self) -> io::Result<TailscaleDevice> {
         if std::env::var("TS_RS_EXPERIMENT").as_deref()
             != Ok("this_is_unstable_software")
         {
@@ -223,16 +199,10 @@ impl Handler {
             ));
         }
 
-        let device = Arc::new(
-            ::tailscale::Device::new(&config, self.opts.auth_key.clone())
-                .await
-                .map_err(|e| {
-                    io::Error::other(format!(
-                        "failed to initialize tailscale-rs device: {e}"
-                    ))
-                })?,
-        );
-        Ok(device)
+        let config = self.device_config().await?;
+        TailscaleDevice::new(&config, self.opts.auth_key.clone())
+            .await
+            .map_err(io::Error::other)
     }
 }
 
@@ -265,16 +235,13 @@ impl OutboundHandler for Handler {
                 .ok_or_else(|| io::Error::other("no dns result"))?,
         };
         let device = self.get_device().await?;
-        let s = device
-            .tcp_connect((remote_ip, sess.destination.port()).into())
-            .await
-            .map_err(|e| {
-                io::Error::other(format!(
-                    "failed to connect over tailscale-rs to {}:{}: {e}",
-                    remote_ip,
-                    sess.destination.port()
-                ))
-            })?;
+        let remote = (remote_ip, sess.destination.port()).into();
+        let s = with_timeout("TCP connect", async {
+            device.tcp_connect(remote).await.map_err(|e| {
+                io::Error::other(format!("tailscale TCP connect to {remote}: {e}"))
+            })
+        })
+        .await?;
 
         sess.push_chain(self.name());
         Ok(AnyStream::new(s))
@@ -302,42 +269,32 @@ impl OutboundHandler for Handler {
                 }
             }
         };
-        let local_ip: IpAddr = match destination_ip {
-            // Bind to the same address family as the resolved destination.
-            IpAddr::V6(_) => {
-                device.ipv6_addr().await.map(IpAddr::V6).map_err(|e| {
-                    io::Error::other(format!(
-                        "failed to fetch tailscale ipv6 address for ipv6 \
-                         destination: {e}"
-                    ))
-                })?
-            }
-            IpAddr::V4(_) => {
-                device.ipv4_addr().await.map(IpAddr::V4).map_err(|e| {
-                    io::Error::other(format!(
-                        "failed to fetch tailscale ipv4 address for ipv4 \
-                         destination: {e}"
-                    ))
-                })?
-            }
-        };
         let port_reservation = reserve_udp_port(&self.udp_ports)?;
-        let udp = device
-            .udp_bind((local_ip, port_reservation.port).into())
-            .await
-            .map_err(|e| {
-                io::Error::other(format!(
-                    "failed to bind tailscale udp socket on {local_ip}: {e}"
-                ))
-            })?;
+        let udp = with_timeout("UDP bind", async {
+            let local_ip = match destination_ip {
+                IpAddr::V6(_) => device.ipv6_addr().await.map(IpAddr::V6),
+                IpAddr::V4(_) => device.ipv4_addr().await.map(IpAddr::V4),
+            }
+            .map_err(io::Error::other)?;
+            device
+                .udp_bind((local_ip, port_reservation.port).into())
+                .await
+                .map_err(|e| {
+                    io::Error::other(format!("tailscale UDP bind on {local_ip}: {e}"))
+                })
+        })
+        .await?;
 
-        let d = TailscaleDatagramOutbound::new(udp, resolver, port_reservation);
+        let d = TailscaleDatagramOutbound::new(
+            udp,
+            resolver,
+            port_reservation,
+            sess.destination.clone(),
+            destination_ip,
+        );
         sess.push_chain(self.name());
         Ok(AnyOutboundDatagram::new(d))
     }
-
-
-
 }
 
 impl PlainProxyAPIResponse for Handler {
@@ -373,7 +330,12 @@ impl PlainProxyAPIResponse for Handler {
 
 #[cfg(test)]
 mod tests {
-    use super::{Handler, HandlerOptions, reserve_udp_port};
+    use super::{
+        AuthState, DeviceError, Handler, HandlerOptions, TAILSCALE_STATE_FILE_NAME,
+        check_authorization, reserve_udp_port, with_timeout,
+    };
+    use std::{fs, future::pending, io::ErrorKind};
+    use tempfile::tempdir;
     use crate::proxy::{OutboundHandler, PlainProxyAPIResponse};
     use std::{
         collections::HashSet,
@@ -394,6 +356,57 @@ mod tests {
     const DNS_TEST_TXID: u16 = 0xBEEF;
 
     #[test]
+    fn tailscale_authorization_errors_are_distinct() {
+        check_authorization(Ok(AuthState::Authorized)).unwrap();
+        let rejected = check_authorization(Err(DeviceError::AuthKeyRejected))
+            .unwrap_err();
+        assert_eq!(rejected.kind(), ErrorKind::PermissionDenied);
+        let url = "https://example.test/login".parse().unwrap();
+        let interactive = check_authorization(Ok(AuthState::NotAuthorized(url)))
+            .unwrap_err();
+        assert_eq!(interactive.kind(), ErrorKind::PermissionDenied);
+        assert_ne!(interactive.to_string(), rejected.to_string());
+        assert!(!interactive.to_string().contains("example.test"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tailscale_unresponsive_device_times_out() {
+        let err = with_timeout::<()>("authorization", pending()).await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn tailscale_ephemeral_and_persistent_registration() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join(TAILSCALE_STATE_FILE_NAME);
+        let mut handler = Handler::new(HandlerOptions {
+            name: "ts".to_owned(),
+            state_dir: Some(dir.path().to_string_lossy().into_owned()),
+            auth_key: None,
+            hostname: None,
+            control_url: None,
+            client_name: None,
+            ephemeral: true,
+        });
+        assert!(handler.device_config().await.unwrap().ephemeral);
+        assert!(!path.exists());
+
+        handler.opts.ephemeral = false;
+        let (a, b) = tokio::join!(handler.device_config(), handler.device_config());
+        let a = a.unwrap();
+        let b = b.unwrap();
+        assert!(!a.ephemeral);
+        assert!(
+            serde_json::to_vec(&a.key_state).unwrap()
+                == serde_json::to_vec(&b.key_state).unwrap()
+        );
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        fs::write(&path, b"invalid").unwrap();
+        assert!(handler.device_config().await.is_err());
+        assert_eq!(fs::read(path).unwrap(), b"invalid");
+    }
+
+    #[test]
     fn tailscale_udp_ports_do_not_collide() {
         let ports = Arc::new(Mutex::new(HashSet::new()));
         let reservations: Vec<_> = (0..1024)
@@ -402,17 +415,6 @@ mod tests {
         assert_eq!(ports.lock().unwrap().len(), reservations.len());
         drop(reservations);
         assert!(ports.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn tailscale_relative_state_file_has_parent_directory() {
-        let path = super::normalize_state_path(std::path::Path::new("state.json"));
-        assert_eq!(path.parent(), Some(std::path::Path::new(".")));
-        #[cfg(unix)]
-        assert_eq!(
-            super::normalize_state_path(std::path::Path::new("/")),
-            std::path::Path::new("/")
-        );
     }
 
     #[cfg(unix)]

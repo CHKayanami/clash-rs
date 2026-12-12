@@ -8,132 +8,128 @@ use std::{
     task::{Context, Poll},
 };
 
-use futures::{Sink, SinkExt, Stream, ready};
-use tokio::sync::oneshot;
-use tokio_util::sync::{CancellationToken, PollSender};
+use futures::{Sink, Stream, ready};
+use tailscale::netstack::UdpSocket;
+use tokio_util::sync::ReusableBoxFuture;
 
 use super::UdpPortReservation;
 use crate::{
     app::dns::ThreadSafeDNSResolver,
-    common::errors::{map_io_error, new_io_error},
+    common::errors::map_io_error,
     proxy::datagram::UdpPacket,
     session::SocksAddr,
 };
 
-#[derive(Debug)]
-struct SendRequest {
-    packet: UdpPacket,
-    result: oneshot::Sender<io::Result<()>>,
-}
-
 const UDP_SEND_QUEUE_SIZE: usize = 32;
 
-#[derive(Debug)]
-pub struct TailscaleDatagramOutbound {
-    send_tx: PollSender<SendRequest>,
-    pending_sends: VecDeque<oneshot::Receiver<io::Result<()>>>,
-    recv_rx: tokio::sync::mpsc::Receiver<UdpPacket>,
-    port_reservation: Option<UdpPortReservation>,
-    cancel: CancellationToken,
-    send_task: Option<tokio::task::JoinHandle<()>>,
-    recv_task: Option<tokio::task::JoinHandle<()>>,
+struct Endpoint {
+    socket: UdpSocket,
+    // Fields drop in declaration order, after both I/O futures release their Arc.
+    _port: UdpPortReservation,
+    resolver: ThreadSafeDNSResolver,
+    destination: SocksAddr,
+    ip: IpAddr,
 }
 
-impl TailscaleDatagramOutbound {
-    pub(super) fn new(
-        socket: ::tailscale::netstack::UdpSocket,
-        resolver: ThreadSafeDNSResolver,
-        port_reservation: UdpPortReservation,
-    ) -> Self {
-        let local_addr = socket.local_addr();
-        let local_addr_socks: SocksAddr = local_addr.into();
-        let socket = Arc::new(socket);
-        let (send_tx, mut send_rx) =
-            tokio::sync::mpsc::channel::<SendRequest>(UDP_SEND_QUEUE_SIZE);
-        let (recv_tx, recv_rx) = tokio::sync::mpsc::channel::<UdpPacket>(32);
-        let cancel = CancellationToken::new();
+impl Endpoint {
+    async fn send(self: Arc<Self>, packet: UdpPacket) -> io::Result<()> {
+        let dst = resolve_destination(
+            &packet.dst_addr,
+            &self.resolver,
+            (&self.destination, self.ip),
+        )
+        .await?;
+        self.socket.send_to(dst, &packet.data).await.map_err(|err| {
+            io::Error::other(format!("tailscale udp send_to failed for {dst}: {err}"))
+        })
+    }
 
-        let send_task = {
-            let socket = Arc::clone(&socket);
-            let resolver = resolver.clone();
-            let cancel = cancel.clone();
-            tokio::spawn(async move {
-                loop {
-                    let request = tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => break,
-                        pkt = send_rx.recv() => match pkt {
-                            Some(p) => p,
-                            None => break,
-                        },
-                    };
-
-                    let result =
-                        send_packet(&socket, &request.packet, &resolver).await;
-                    let _ = request.result.send(result);
-                }
-            })
-        };
-
-        let recv_task = {
-            let cancel = cancel.clone();
-            tokio::spawn(async move {
-                loop {
-                    let recv = tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => break,
-                        r = socket.recv_from_bytes() => r,
-                    };
-                    let (remote, data) = match recv {
-                        Ok(recv) => recv,
-                        Err(err) => {
-                            tracing::warn!("tailscale udp recv_from failed: {err}");
-                            break;
-                        }
-                    };
-
-                    if recv_tx
-                        .send(UdpPacket {
-                            data: data.into(),
-                            src_addr: remote.into(),
-                            dst_addr: local_addr_socks.clone(),
-                            inbound_user: None,
-                        })
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            })
-        };
-
-        Self {
-            send_tx: PollSender::new(send_tx),
-            pending_sends: VecDeque::new(),
-            recv_rx,
-            port_reservation: Some(port_reservation),
-            cancel,
-            send_task: Some(send_task),
-            recv_task: Some(recv_task),
+    async fn receive(self: Arc<Self>) -> Option<UdpPacket> {
+        match self.socket.recv_from_bytes().await {
+            Ok((remote, data)) => Some(UdpPacket {
+                data: data.into(),
+                src_addr: remote.into(),
+                dst_addr: self.socket.local_addr().into(),
+                inbound_user: None,
+            }),
+            Err(err) => {
+                tracing::warn!("tailscale udp recv_from failed: {err}");
+                None
+            }
         }
     }
 }
 
-impl Drop for TailscaleDatagramOutbound {
-    fn drop(&mut self) {
-        self.cancel.cancel();
-        let send_task = self.send_task.take().unwrap();
-        let recv_task = self.recv_task.take().unwrap();
-        send_task.abort();
-        recv_task.abort();
-        let reservation = self.port_reservation.take().unwrap();
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(async move {
-                let _ = tokio::join!(send_task, recv_task);
-                drop(reservation);
-            });
+#[derive(Default)]
+struct SendQueue {
+    packets: VecDeque<UdpPacket>,
+    sending: Option<ReusableBoxFuture<'static, io::Result<()>>>,
+    active: bool,
+}
+
+impl SendQueue {
+    fn poll_drain<F>(
+        &mut self,
+        cx: &mut Context<'_>,
+        limit: usize,
+        mut send: impl FnMut(UdpPacket) -> F,
+    ) -> Poll<io::Result<()>>
+    where
+        F: Future<Output = io::Result<()>> + Send + 'static,
+    {
+        while self.packets.len() + usize::from(self.active) > limit {
+            if !self.active {
+                let future = send(self.packets.pop_front().unwrap());
+                match &mut self.sending {
+                    Some(slot) => slot.set(future),
+                    None => self.sending = Some(ReusableBoxFuture::new(future)),
+                }
+                self.active = true;
+            }
+            let result = ready!(self.sending.as_mut().unwrap().poll(cx));
+            self.active = false;
+            result?;
         }
+        Poll::Ready(Ok(()))
+    }
+}
+
+pub struct TailscaleDatagramOutbound {
+    endpoint: Arc<Endpoint>,
+    queue: SendQueue,
+    receiving: Option<ReusableBoxFuture<'static, Option<UdpPacket>>>,
+    closed: bool,
+}
+
+impl TailscaleDatagramOutbound {
+    pub(super) fn new(
+        socket: UdpSocket,
+        resolver: ThreadSafeDNSResolver,
+        port: UdpPortReservation,
+        destination: SocksAddr,
+        ip: IpAddr,
+    ) -> Self {
+        let endpoint = Arc::new(Endpoint {
+            socket,
+            resolver,
+            _port: port,
+            destination,
+            ip,
+        });
+        Self {
+            receiving: Some(ReusableBoxFuture::new(endpoint.clone().receive())),
+            endpoint,
+            queue: SendQueue::default(),
+            closed: false,
+        }
+    }
+
+    fn poll_drain(
+        &mut self,
+        cx: &mut Context<'_>,
+        limit: usize,
+    ) -> Poll<io::Result<()>> {
+        self.queue.poll_drain(cx, limit, |p| self.endpoint.clone().send(p))
     }
 }
 
@@ -143,89 +139,65 @@ impl Sink<UdpPacket> for TailscaleDatagramOutbound {
     fn poll_ready(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-    ) -> Poll<Result<(), Self::Error>> {
-        if self.pending_sends.len() >= UDP_SEND_QUEUE_SIZE {
-            ready!(poll_oldest_send(&mut self.pending_sends, cx))?;
+    ) -> Poll<io::Result<()>> {
+        if self.closed {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
-        self.send_tx
-            .poll_ready_unpin(cx)
-            .map_err(|_| new_io_error("tailscale udp send channel not ready"))
+        self.poll_drain(cx, UDP_SEND_QUEUE_SIZE - 1)
     }
 
-    fn start_send(
-        mut self: Pin<&mut Self>,
-        item: UdpPacket,
-    ) -> Result<(), Self::Error> {
-        let (tx, rx) = oneshot::channel();
-        self.send_tx
-            .start_send_unpin(SendRequest {
-                packet: item,
-                result: tx,
-            })
-            .map_err(|_| new_io_error("tailscale udp send channel closed"))?;
-        self.pending_sends.push_back(rx);
+    fn start_send(mut self: Pin<&mut Self>, item: UdpPacket) -> io::Result<()> {
+        self.queue.packets.push_back(item);
         Ok(())
     }
 
     fn poll_flush(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-    ) -> Poll<Result<(), Self::Error>> {
-        ready!(
-            self.send_tx.poll_flush_unpin(cx).map_err(|_| new_io_error(
-                "tailscale udp send channel flush failed"
-            ))
-        )?;
-        while !self.pending_sends.is_empty() {
-            ready!(poll_oldest_send(&mut self.pending_sends, cx))?;
-        }
-        Poll::Ready(Ok(()))
+    ) -> Poll<io::Result<()>> {
+        self.poll_drain(cx, 0)
     }
 
     fn poll_close(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-    ) -> Poll<Result<(), Self::Error>> {
-        ready!(self.as_mut().poll_flush(cx))?;
-        self.send_tx
-            .poll_close_unpin(cx)
-            .map_err(|_| new_io_error("tailscale udp send channel close failed"))
+    ) -> Poll<io::Result<()>> {
+        ready!(self.poll_drain(cx, 0))?;
+        self.closed = true;
+        Poll::Ready(Ok(()))
     }
 }
 
-fn poll_oldest_send(
-    pending: &mut VecDeque<oneshot::Receiver<io::Result<()>>>,
-    cx: &mut Context<'_>,
-) -> Poll<io::Result<()>> {
-    let Some(oldest) = pending.front_mut() else {
-        return Poll::Ready(Ok(()));
-    };
-    let result = ready!(Pin::new(oldest).poll(cx));
-    pending.pop_front();
-    Poll::Ready(result.map_err(|_| new_io_error("tailscale udp send task stopped"))?)
-}
+impl Stream for TailscaleDatagramOutbound {
+    type Item = UdpPacket;
 
-async fn send_packet(
-    socket: &::tailscale::netstack::UdpSocket,
-    packet: &UdpPacket,
-    resolver: &ThreadSafeDNSResolver,
-) -> io::Result<()> {
-    let dst = resolve_destination(
-        &packet.dst_addr,
-        socket.local_addr().is_ipv6(),
-        resolver,
-    )
-    .await?;
-    socket.send_to(dst, &packet.data).await.map_err(|err| {
-        io::Error::other(format!("tailscale udp send_to failed for {dst}: {err}"))
-    })
+    fn poll_next(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        let Some(receive) = &mut this.receiving else {
+            return Poll::Ready(None);
+        };
+        let packet = ready!(receive.poll(cx));
+        if packet.is_some() {
+            receive.set(this.endpoint.clone().receive());
+        } else {
+            this.receiving = None;
+        }
+        Poll::Ready(packet)
+    }
 }
 
 async fn resolve_destination(
     dst: &SocksAddr,
-    is_ipv6: bool,
     resolver: &ThreadSafeDNSResolver,
+    initial: (&SocksAddr, IpAddr),
 ) -> io::Result<SocketAddr> {
+    let is_ipv6 = initial.1.is_ipv6();
+    if dst == initial.0 && matches!(dst, SocksAddr::Domain(..)) {
+        return Ok((initial.1, dst.port()).into());
+    }
     let addr = match dst {
         SocksAddr::Ip(addr) => *addr,
         SocksAddr::Domain(domain, port) => {
@@ -259,79 +231,61 @@ async fn resolve_destination(
     Ok(addr)
 }
 
-impl Stream for TailscaleDatagramOutbound {
-    type Item = UdpPacket;
-
-    fn poll_next(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Self::Item>> {
-        self.recv_rx.poll_recv(cx)
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{
-        TailscaleDatagramOutbound, UDP_SEND_QUEUE_SIZE, resolve_destination,
-    };
+    use super::{SendQueue, UDP_SEND_QUEUE_SIZE, resolve_destination};
     use crate::{
         app::dns::ThreadSafeDNSResolver,
         proxy::{datagram::UdpPacket, utils::test_utils::noop::NoopResolver},
         session::SocksAddr,
     };
-    use futures::SinkExt;
-    use std::{
-        collections::{HashSet, VecDeque},
-        io,
-        net::SocketAddr,
-        sync::{Arc, Mutex},
-        time::Duration,
-    };
-    use tokio_util::sync::{CancellationToken, PollSender};
+    use std::{future::poll_fn, io, net::SocketAddr, sync::Arc};
 
     #[tokio::test]
     async fn tailscale_udp_buffers_multiple_sends_and_reports_errors_on_flush() {
-        let (send_tx, mut send_rx) = tokio::sync::mpsc::channel(UDP_SEND_QUEUE_SIZE);
-        let (_recv_tx, recv_rx) = tokio::sync::mpsc::channel(1);
-        let ports = Arc::new(Mutex::new(HashSet::new()));
-        let mut outbound = TailscaleDatagramOutbound {
-            send_tx: PollSender::new(send_tx),
-            pending_sends: VecDeque::new(),
-            recv_rx,
-            port_reservation: Some(super::super::reserve_udp_port(&ports).unwrap()),
-            cancel: CancellationToken::new(),
-            send_task: Some(tokio::spawn(std::future::pending::<()>())),
-            recv_task: Some(tokio::spawn(std::future::pending::<()>())),
+        let mut queue = SendQueue::default();
+        let mut count = 0;
+        let mut send = |_: UdpPacket| {
+            count += 1;
+            let n = count;
+            async move {
+                tokio::task::yield_now().await;
+                if n == 2 {
+                    Err(io::Error::other("send failed"))
+                } else {
+                    Ok(())
+                }
+            }
         };
-
-        tokio::time::timeout(Duration::from_secs(1), async {
-            outbound.feed(UdpPacket::default()).await.unwrap();
-            outbound.feed(UdpPacket::default()).await.unwrap();
-        })
-        .await
-        .expect(
-            "sending a second packet must not wait for the first acknowledgement",
-        );
-        assert_eq!(outbound.pending_sends.len(), 2);
-
-        send_rx.recv().await.unwrap().result.send(Ok(())).unwrap();
-        send_rx
-            .recv()
+        for _ in 0..UDP_SEND_QUEUE_SIZE {
+            queue.packets.push_back(UdpPacket::default());
+        }
+        poll_fn(|cx| queue.poll_drain(cx, UDP_SEND_QUEUE_SIZE - 1, &mut send))
             .await
-            .unwrap()
-            .result
-            .send(Err(io::Error::other("send failed")))
             .unwrap();
-        let err = outbound.flush().await.unwrap_err();
-        assert!(err.to_string().contains("send failed"));
+        assert_eq!(queue.packets.len(), UDP_SEND_QUEUE_SIZE - 1);
+        let err = poll_fn(|cx| queue.poll_drain(cx, 0, &mut send))
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "send failed");
+        poll_fn(|cx| queue.poll_drain(cx, 0, &mut send)).await.unwrap();
+        assert_eq!(count, UDP_SEND_QUEUE_SIZE);
     }
 
     #[tokio::test]
-    async fn tailscale_rejects_destination_from_another_address_family() {
+    async fn tailscale_udp_reuses_only_initial_destination() {
         let resolver: ThreadSafeDNSResolver = Arc::new(NoopResolver);
-        let ipv6: SocketAddr = "[fd7a:115c:a1e0::1]:53".parse().unwrap();
-        let err = resolve_destination(&SocksAddr::Ip(ipv6), false, &resolver)
+        let dst = SocksAddr::Domain("example.test".into(), 53);
+        let remote: SocketAddr = "192.0.2.1:53".parse().unwrap();
+        let initial = (&dst, remote.ip());
+        assert_eq!(
+            resolve_destination(&dst, &resolver, initial).await.unwrap(),
+            remote
+        );
+        let other = SocksAddr::Domain("other.test".into(), 53);
+        assert!(resolve_destination(&other, &resolver, initial).await.is_err());
+        let ipv6 = SocksAddr::Ip("[fd7a:115c:a1e0::1]:53".parse().unwrap());
+        let err = resolve_destination(&ipv6, &resolver, initial)
             .await
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);

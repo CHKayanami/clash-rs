@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use yaml_serde::Value;
 use std::{
     collections::HashMap,
+    path::PathBuf,
     sync::{Arc, Weak},
     time::Duration,
 };
@@ -59,6 +60,7 @@ impl ProxySetProvider {
         vehicle: ThreadSafeProviderVehicle,
         hc: HealthCheck,
         registry: Option<OutboundNodeRegistry>,
+        cwd: PathBuf,
     ) -> anyhow::Result<Self> {
         let hc = Arc::new(hc);
 
@@ -126,7 +128,7 @@ impl ProxySetProvider {
                             .into_iter()
                             .filter_map(|x| {
                                 match OutboundProxyProtocol::try_from(x) {
-                                    Ok(p) => Some(p),
+                                    Ok(p) => Some(p.resolve_paths(&cwd)),
                                     Err(e) => {
                                         warn!(
                                             provider = n.as_str(),
@@ -289,7 +291,15 @@ mod tests {
         vehicle.expect_typ().return_const(ProviderVehicleType::Http);
         let manager = ProxyManager::new(Arc::new(NoopResolver), None);
         let hc = HealthCheck::new(vec![], "invalid-url".to_owned(), 0, true, manager);
-        let provider = ProxySetProvider::new("snapshot".to_owned(), Duration::ZERO, Arc::new(vehicle), hc, None).unwrap();
+        let provider = ProxySetProvider::new(
+            "snapshot".to_owned(),
+            Duration::ZERO,
+            Arc::new(vehicle),
+            hc,
+            None,
+            ".".into(),
+        )
+        .unwrap();
         provider.initialize().await.unwrap();
         let mut changes = provider.route_changes().unwrap().subscribe();
         let original = provider.proxies();
@@ -363,6 +373,7 @@ proxies:
             vehicle,
             hc,
             None,
+            ".".into(),
         )
         .unwrap();
 
@@ -420,6 +431,7 @@ proxies:
             vehicle,
             hc,
             None,
+            ".".into(),
         )
         .unwrap();
 
