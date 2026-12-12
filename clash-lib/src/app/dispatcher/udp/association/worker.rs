@@ -1,5 +1,5 @@
 //! Adapter for proxy relays. TUN DIRECT drives the same policy state itself.
-use std::{io, mem, net::SocketAddr, sync::Arc, task::{Context, Poll}};
+use std::{io, net::SocketAddr, sync::Arc, task::{Context, Poll}};
 use tokio::{sync::mpsc, time::Instant};
 use tracing::warn;
 use crate::{common::io::datagram_relay::RelayContext,
@@ -72,11 +72,14 @@ impl RelayContext for AssociationRelay {
         cx.waker().wake_by_ref();
         Poll::Pending
     }
-    fn sent(&mut self, result: io::Result<usize>) -> bool { self.state.sent(result, self.now) }
+    fn sent_batch(&mut self, lengths: impl Iterator<Item = usize>) {
+        self.state.sent_batch(lengths, self.now);
+    }
+    fn failed(&mut self, error: io::Error) -> bool { self.state.failed(error) }
     fn received_batch(&mut self, packets: &mut Vec<UdpPacket>) -> bool {
-        packets.retain_mut(|packet| self.state.map_received(packet, self.now));
+        self.state.map_replies(packets, self.now);
         match &mut self.replies {
-            Replies::Queued(sender) => reply_result(sender.send_batch(mem::take(packets))),
+            Replies::Queued(sender) => reply_result(sender.send_batch(packets)),
             #[cfg(feature = "tun")]
             Replies::Tun(writer) => {
                 let result = submit_udp_replies(writer, packets);

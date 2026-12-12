@@ -2,6 +2,7 @@
 use std::{
     collections::VecDeque,
     io::{self, ErrorKind},
+    mem,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -11,6 +12,7 @@ use std::{
 #[cfg(test)]
 use futures::future::poll_fn;
 use tracing::debug;
+use parking_lot::Mutex;
 use tokio::sync::mpsc::{self, error::TrySendError};
 #[cfg(test)]
 use tokio::task::yield_now;
@@ -52,32 +54,56 @@ impl ReplyTarget {
 #[derive(Clone)]
 pub(crate) struct Sender {
     channel: mpsc::Sender<Batch>,
-    credits: Arc<AtomicUsize>,
+    queue: Arc<Queue>,
 }
 
 pub(crate) struct Receiver {
     channel: mpsc::Receiver<Batch>,
     #[cfg(all(test, feature = "tun"))]
-    credits: Arc<AtomicUsize>,
+    queue: Arc<Queue>,
     #[cfg(test)]
     pending: Option<Batch>,
 }
 
+const MAX_CACHED_BATCHES: usize = 8;
+
+struct Queue {
+    credits: AtomicUsize,
+    buffers: Mutex<Vec<Vec<UdpPacket>>>,
+}
+
+enum Packets {
+    Single(Option<UdpPacket>),
+    Multiple(VecDeque<UdpPacket>),
+}
+
+impl Packets {
+    fn pop_front(&mut self) -> Option<UdpPacket> {
+        match self {
+            Self::Single(slot) => slot.take(),
+            Self::Multiple(packets) => packets.pop_front(),
+        }
+    }
+}
+
 pub(crate) struct Batch {
-    packets: VecDeque<UdpPacket>,
+    packets: Packets,
     reserved: usize,
-    credits: Arc<AtomicUsize>,
+    queue: Arc<Queue>,
 }
 
 pub(crate) fn channel(capacity: usize) -> (Sender, Receiver) {
     assert!(capacity > 0);
-    let credits = Arc::new(AtomicUsize::new(capacity));
+    let queue = Arc::new(Queue {
+        credits: AtomicUsize::new(capacity),
+        buffers: Mutex::new(Vec::new()),
+    });
     let (sender, receiver) = mpsc::channel(capacity);
-    (Sender { channel: sender, credits: credits.clone() },
+    (Sender { channel: sender, queue: queue.clone() },
         Receiver {
             channel: receiver,
             #[cfg(all(test, feature = "tun"))]
-            credits,
+            queue,
             #[cfg(test)]
             pending: None,
         })
@@ -94,29 +120,30 @@ impl Sender {
                 return Err(ErrorKind::BrokenPipe.into());
             }
             if self
-                .credits
+                .queue.credits
                 .try_update(Ordering::AcqRel, Ordering::Acquire, |free| {
                     free.checked_sub(1)
                 })
                 .is_ok()
             {
-                return self.publish(vec![packet], 1);
+                return self.publish(Packets::Single(Some(packet)), 1);
             }
             yield_now().await;
         }
     }
 
-    pub fn send_batch(&self, mut packets: Vec<UdpPacket>) -> io::Result<()> {
+    pub fn send_batch(&self, packets: &mut Vec<UdpPacket>) -> io::Result<()> {
         if packets.is_empty() { return Ok(()); }
         // Logical UDP payload lengths are bounded; Bytes may share storage.
         if packets.len() > MAX_BATCH_PACKETS || packets.iter().any(|p| p.data.len() > MAX_PACKET_BYTES) {
             return Err(io::Error::new(ErrorKind::InvalidData, "UDP receive batch exceeds bounds"));
         }
         let len = packets.len();
-        let Ok(previous) = self.credits.try_update(Ordering::AcqRel, Ordering::Acquire, |free| {
+        let Ok(previous) = self.queue.credits.try_update(Ordering::AcqRel, Ordering::Acquire, |free| {
             (free != 0).then(|| free - len.min(free))
         }) else {
             if self.is_closed() { return Err(ErrorKind::BrokenPipe.into()); }
+            packets.clear();
             debug!(dropped = len, "UDP inbound reply queue full");
             return Ok(());
         };
@@ -124,11 +151,19 @@ impl Sender {
         let dropped = len - admitted;
         if dropped > 0 { debug!(dropped, "UDP inbound reply queue full"); }
         packets.truncate(admitted);
-        self.publish(packets, admitted)
+        let payload = if admitted == 1 {
+            Packets::Single(packets.pop())
+        } else {
+            // Never wait for another worker to return a buffer.
+            let spare = self.queue.buffers.try_lock().and_then(|mut pool| pool.pop())
+                .unwrap_or_default();
+            Packets::Multiple(mem::replace(packets, spare).into())
+        };
+        self.publish(payload, admitted)
     }
 
-    fn publish(&self, packets: Vec<UdpPacket>, reserved: usize) -> io::Result<()> {
-        let batch = Batch { packets: packets.into(), reserved, credits: self.credits.clone() };
+    fn publish(&self, packets: Packets, reserved: usize) -> io::Result<()> {
+        let batch = Batch { packets, reserved, queue: self.queue.clone() };
         match self.channel.try_send(batch) {
             Ok(()) => Ok(()),
             Err(TrySendError::Closed(_)) => Err(ErrorKind::BrokenPipe.into()),
@@ -142,7 +177,13 @@ impl Batch {
     pub fn fill(&mut self, sending: &mut PacketBatch) {
         while !sending.is_full() {
             let Some(packet) = self.packets.pop_front() else { break; };
-            if let Err(packet) = sending.push(packet) { self.packets.push_front(packet); break; }
+            if let Err(packet) = sending.push(packet) {
+                match &mut self.packets {
+                    Packets::Single(slot) => *slot = Some(packet),
+                    Packets::Multiple(packets) => packets.push_front(packet),
+                }
+                break;
+            }
         }
     }
 
@@ -151,24 +192,36 @@ impl Batch {
         let returned = count.min(self.reserved);
         if returned > 0 {
             self.reserved -= returned;
-            self.credits.fetch_add(returned, Ordering::Release);
+            self.queue.credits.fetch_add(returned, Ordering::Release);
         }
     }
 
-    pub fn is_empty(&self) -> bool { self.packets.is_empty() }
+    pub fn is_empty(&self) -> bool {
+        match &self.packets {
+            Packets::Single(slot) => slot.is_none(),
+            Packets::Multiple(packets) => packets.is_empty(),
+        }
+    }
 }
 
 impl Drop for Batch {
     fn drop(&mut self) {
+        if let Packets::Multiple(packets) = &mut self.packets
+            && packets.is_empty() && packets.capacity() <= MAX_BATCH_PACKETS
+            && let Some(mut pool) = self.queue.buffers.try_lock()
+            && pool.len() < MAX_CACHED_BATCHES
+        {
+            pool.push(mem::take(packets).into());
+        }
         if self.reserved > 0 {
-            self.credits.fetch_add(self.reserved, Ordering::Release);
+            self.queue.credits.fetch_add(self.reserved, Ordering::Release);
         }
     }
 }
 
 impl Receiver {
     #[cfg(all(test, feature = "tun"))]
-    pub fn available_credits(&self) -> usize { self.credits.load(Ordering::Acquire) }
+    pub fn available_credits(&self) -> usize { self.queue.credits.load(Ordering::Acquire) }
     pub fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Option<Batch>> { self.channel.poll_recv(cx) }
     pub fn close(&mut self) { self.channel.close(); }
 

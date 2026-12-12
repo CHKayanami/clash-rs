@@ -87,7 +87,10 @@ impl RoutePackets {
     }
 }
 
+const CREDIT_BATCH: usize = 4;
+
 struct RouteBatch {
+    pending_release: usize,
     packets: RoutePackets,
     credits: Arc<AtomicUsize>,
 }
@@ -95,14 +98,22 @@ struct RouteBatch {
 impl RouteBatch {
     fn pop_front(&mut self) -> Option<UdpPacket> {
         let packet = self.packets.pop_front()?;
-        self.credits.fetch_add(1, Ordering::Release);
+        self.pending_release += 1;
+        // A saturated shard needs its next slot immediately. Otherwise
+        // amortize the atomic update and release any tail on batch drop.
+        if self.packets.len() != 0 && (self.pending_release == CREDIT_BATCH
+            || self.credits.load(Ordering::Relaxed) == 0)
+        {
+            self.credits.fetch_add(self.pending_release, Ordering::Release);
+            self.pending_release = 0;
+        }
         Some(packet)
     }
 }
 
 impl Drop for RouteBatch {
     fn drop(&mut self) {
-        let remaining = self.packets.len();
+        let remaining = self.packets.len() + self.pending_release;
         if remaining != 0 { self.credits.fetch_add(remaining, Ordering::Release); }
     }
 }
@@ -127,7 +138,7 @@ impl RouteSender {
         };
         let admitted = previous.min(len);
         packets.rest.truncate(admitted - 1);
-        let batch = RouteBatch { packets, credits: self.credits.clone() };
+        let batch = RouteBatch { pending_release: 0, packets, credits: self.credits.clone() };
         // Each queued batch owns at least one packet credit. The channel
         // has that many slots, including when each message is a singleton.
         match self.channel.try_send(batch) {
@@ -320,6 +331,21 @@ mod tests {
         assert_eq!(next(receiver), 7);
         drop(receivers);
         assert_eq!(sender.credits.load(Ordering::Acquire), 3);
+    }
+
+    #[test]
+    fn releases_credits_in_groups_and_returns_pending_and_unread_on_drop() {
+        let (sender, mut receiver) = route_channel(16);
+        let mut batch = RoutePackets::default();
+        for _ in 0..8 { batch.push_back(UdpPacket::default()); }
+        assert_eq!(sender.send(batch), Some(0));
+        let mut cx = Context::from_waker(noop_waker_ref());
+        for expected in [8, 8, 8, 12, 12] {
+            assert!(matches!(receiver.poll_packet(&mut cx), Poll::Ready(Some(_))));
+            assert_eq!(sender.credits.load(Ordering::Acquire), expected);
+        }
+        drop(receiver);
+        assert_eq!(sender.credits.load(Ordering::Acquire), 16);
     }
 
     #[test]

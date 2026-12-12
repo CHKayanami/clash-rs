@@ -40,7 +40,7 @@ pub(super) enum TransferState<C> {
 }
 
 struct DirectionContext<'a> {
-    idle_timeout: &'a mut IdleTimeout,
+    active: &'a mut bool,
     tracker: &'a TrafficTracker,
     direction: Direction,
 }
@@ -55,14 +55,12 @@ impl<C> TransferState<C> {
         R: ?Sized,
         W: AsyncWrite + Unpin + ?Sized,
     {
-        let DirectionContext { idle_timeout, tracker, direction } = context;
+        let DirectionContext { active, tracker, direction } = context;
         loop {
             match self {
                 Self::Running(buffer) => {
                     let before = buffer.amount_transferred();
-                    let mut active = false;
-                    let result = buffer.poll_copy(cx, reader, writer, &mut active, direction);
-                    idle_timeout.record_activity(active);
+                    let result = buffer.poll_copy(cx, reader, writer, active, direction);
                     let written = buffer.amount_transferred() - before;
                     // Account successful writes even if a later I/O operation
                     // in the same poll fails.
@@ -110,6 +108,7 @@ impl<C> CopyState<C> {
 
     fn poll_direction<R, W>(
         &mut self, a: &mut R, b: &mut W, cx: &mut Context<'_>, direction: Direction,
+        active: &mut bool,
     ) -> Result<(), CopyBidirectionalError>
     where
         C: Buffer<R, W> + Buffer<W, R>,
@@ -117,7 +116,7 @@ impl<C> CopyState<C> {
         W: AsyncRead + AsyncWrite + Unpin + ?Sized,
     {
         let context = DirectionContext {
-            idle_timeout: &mut self.idle_timeout,
+            active,
             tracker: &self.tracker,
             direction,
         };
@@ -147,8 +146,10 @@ impl<C> CopyState<C> {
             [Direction::Upload, Direction::Download]
         };
         self.download_first = !self.download_first;
-        self.poll_direction(a, b, cx, first)?;
-        self.poll_direction(a, b, cx, second)?;
+        let mut active = false;
+        self.poll_direction(a, b, cx, first, &mut active)?;
+        self.poll_direction(a, b, cx, second, &mut active)?;
+        self.idle_timeout.record_activity(active);
         if let (TransferState::Done(upload), TransferState::Done(download)) =
             (&self.upload, &self.download)
         {

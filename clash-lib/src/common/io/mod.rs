@@ -87,6 +87,13 @@ impl Default for CopyBuffer {
     }
 }
 
+// Both indices are bounded by the buffer length, so at most one wrap
+// is needed, including for non-power-of-two capacities.
+#[inline]
+fn wrap_index(index: usize, capacity: usize) -> usize {
+    if index >= capacity { index - capacity } else { index }
+}
+
 impl CopyBuffer {
     #[allow(unused)]
     pub fn new() -> Self {
@@ -134,7 +141,7 @@ impl CopyBuffer {
             // 1. Read as much as possible into the circular buffer.
             while !self.read_done && self.cache_length < capacity {
                 let unused_start_index =
-                    (self.start_index + self.cache_length) % capacity;
+                    wrap_index(self.start_index + self.cache_length, capacity);
                 let unused_end_index_exclusive =
                     if unused_start_index < self.start_index {
                         self.start_index
@@ -200,7 +207,7 @@ impl CopyBuffer {
                                 self.start_index = 0;
                             } else {
                                 self.start_index =
-                                    (self.start_index + written) % capacity;
+                                    wrap_index(self.start_index + written, capacity);
                             }
                             self.amt += written as u64;
                             self.need_flush = true;
@@ -310,6 +317,14 @@ mod vectored_tests;
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn wrap_non_power_of_two_indices() {
+        let capacity = 1501;
+        for index in 0..2 * capacity {
+            assert_eq!(wrap_index(index, capacity), index % capacity);
+        }
+    }
 
     #[test]
     fn test_copy_buffer_initialization() {

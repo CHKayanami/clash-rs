@@ -206,8 +206,8 @@ pub fn copy_bidirectional(
             Ok((stream, prefix)) => {
                 tracing::trace!("handing native TCP relay to TUN stack");
                 let counter = Box::new(move |upload, download| {
-                    tracker.push_upload(upload);
-                    tracker.push_download(download);
+                    if upload != 0 { tracker.push_upload(upload); }
+                    if download != 0 { tracker.push_download(download); }
                 });
                 return BidirectionalCopy::Tun(Box::pin(async move {
                     stream.forward(socket, prefix, counter)

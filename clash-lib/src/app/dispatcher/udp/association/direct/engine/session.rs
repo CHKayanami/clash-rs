@@ -277,7 +277,7 @@ impl Session {
 
             if let Some(error) = result.error {
                 self.sending.complete(); work.frames += 1;
-                if !self.state.sent(Err(error), now) || result.fatal { work.close = true; return work; }
+                if !self.state.failed(error) || result.fatal { work.close = true; return work; }
             }
             work.progress = true;
             // A short syscall result need not register write readiness.

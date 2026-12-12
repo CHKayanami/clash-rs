@@ -1141,11 +1141,12 @@ async fn relay_datagram<D, W, R>(
             }))
         }
 
-        fn sent(&mut self, result: io::Result<usize>) -> bool {
-            match result {
-                Ok(len) => (self.on_sent)(len),
-                Err(err) => warn!("failed to send packet to remote: {err:?}"),
-            }
+        fn sent_batch(&mut self, lengths: impl Iterator<Item = usize>) {
+            lengths.for_each(&mut self.on_sent);
+        }
+
+        fn failed(&mut self, err: io::Error) -> bool {
+            warn!("failed to send packet to remote: {err:?}");
             true
         }
 

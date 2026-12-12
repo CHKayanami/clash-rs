@@ -6,7 +6,9 @@ use crate::proxy::{OutboundDatagram, datagram::{UdpPacket,
 /// State belongs to the relay task; neither direction needs a shared lock.
 pub(crate) trait RelayContext {
     fn poll_outgoing(&mut self, cx: &mut Context<'_>) -> Poll<Option<UdpPacket>>;
-    fn sent(&mut self, result: io::Result<usize>) -> bool;
+    /// Consume every length: advancing the iterator retires the successful prefix.
+    fn sent_batch(&mut self, lengths: impl Iterator<Item = usize>);
+    fn failed(&mut self, error: io::Error) -> bool;
     fn received_batch(&mut self, packets: &mut Vec<UdpPacket>) -> bool;
     fn poll_control(&mut self, _cx: &mut Context<'_>) -> bool { true }
     /// An outstanding local write pauses remote reads while upload and
@@ -56,18 +58,15 @@ pub(crate) async fn relay<D: OutboundDatagram, C: RelayContext>(mut datagram: D,
                 datagram.poll_send_batch(cx, &mut sending).map(Event::Sent)
             } else { Poll::Pending }
         }).await;
-        let mut processed = 0;
+        let mut processed;
         match event {
             Event::Sent(result) => {
                 assert!(result.sent > 0 || result.error.is_some(), "batch send made no progress");
-                for _ in 0..result.sent {
-                    let len = sending.complete();
-                    if !context.sent(Ok(len)) { return; }
-                    processed += 1;
-                }
+                context.sent_batch((0..result.sent).map(|_| sending.complete()));
+                processed = result.sent;
                 if let Some(error) = result.error {
                     sending.complete();
-                    if !context.sent(Err(error)) || result.fatal { return; }
+                    if !context.failed(error) || result.fatal { return; }
                     processed += 1;
                 }
             }
@@ -104,10 +103,10 @@ mod tests {
         fn poll_outgoing(&mut self, cx: &mut Context<'_>) -> Poll<Option<UdpPacket>> {
             self.upload.poll_recv(cx)
         }
-        fn sent(&mut self, result: io::Result<usize>) -> bool {
-            result.unwrap();
-            true
+        fn sent_batch(&mut self, lengths: impl Iterator<Item = usize>) {
+            lengths.for_each(drop);
         }
+        fn failed(&mut self, error: io::Error) -> bool { panic!("{error}") }
         fn received_batch(&mut self, packets: &mut Vec<UdpPacket>) -> bool {
             for packet in packets.drain(..) { self.observed.try_send(packet).unwrap(); }
             self.blocked = self.release.is_some();
