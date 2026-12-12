@@ -32,7 +32,7 @@ use crate::{
 #[derive(Debug)]
 enum ProxyClientStreamWriteState {
     Connect(Address),
-    Connecting { buffer: BytesMut, payload_len: usize, written: usize },
+    Connecting { buffer: BytesMut, written: usize },
     Connected,
 }
 
@@ -44,6 +44,9 @@ enum ProxyClientStreamReadState {
 }
 
 /// A stream for sending / receiving data stream from remote server via shadowsocks' proxy server
+///
+/// Writes can be buffered under backpressure. Flush before waiting for a
+/// response or extracting the underlying stream.
 #[derive(Debug)]
 #[pin_project]
 pub struct ProxyClientStream<S> {
@@ -51,7 +54,6 @@ pub struct ProxyClientStream<S> {
     stream: CryptoStream<S>,
     writer_state: ProxyClientStreamWriteState,
     reader_state: ProxyClientStreamReadState,
-    pending_payload_len: Option<usize>,
     context: SharedContext,
 }
 
@@ -89,7 +91,6 @@ impl<S> ProxyClientStream<S> {
             stream,
             writer_state: ProxyClientStreamWriteState::Connect(addr),
             reader_state,
-            pending_payload_len: None,
             context,
         }
     }
@@ -230,16 +231,23 @@ where
     // None drains an existing request without starting one on an idle flush.
     fn poll_request(
         self: Pin<&mut Self>, cx: &mut task::Context<'_>, payload: Option<&[u8]>,
-    ) -> Poll<io::Result<()>> {
+    ) -> Poll<io::Result<usize>> {
         let mut this = self.project();
+        let mut accepted = 0;
         if let ProxyClientStreamWriteState::Connect(addr) = this.writer_state {
-            let Some(payload) = payload else { return Poll::Ready(Ok(())); };
+            let Some(payload) = payload else { return Poll::Ready(Ok(0)); };
             let (buffer, payload_len) = make_first_packet_buffer(this.stream.method(), addr, payload);
-            *this.writer_state = ProxyClientStreamWriteState::Connecting { buffer, payload_len, written: 0 };
+            accepted = payload_len;
+            *this.writer_state = ProxyClientStreamWriteState::Connecting { buffer, written: 0 };
         }
-        if let ProxyClientStreamWriteState::Connecting { buffer, payload_len, written } = this.writer_state {
+        if let ProxyClientStreamWriteState::Connecting { buffer, written } = this.writer_state {
             while *written < buffer.len() {
-                let n = ready!(this.stream.as_mut().poll_write_encrypted(cx, &buffer[*written..]))?;
+                let n = match this.stream.as_mut().poll_write_encrypted(cx, &buffer[*written..]) {
+                    Poll::Ready(result) => result?,
+                    // Only the call that copied this payload can acknowledge it.
+                    Poll::Pending if accepted > 0 => return Poll::Ready(Ok(accepted)),
+                    Poll::Pending => return Poll::Pending,
+                };
                 if n == 0 {
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::WriteZero, "failed to write shadowsocks request",
@@ -247,14 +255,9 @@ where
                 }
                 *written += n;
             }
-            // Flush/shutdown may complete a Pending write's request. Leave its
-            // payload count for poll_write to acknowledge without resending it.
-            if *payload_len > 0 {
-                *this.pending_payload_len = Some(*payload_len);
-            }
             *this.writer_state = ProxyClientStreamWriteState::Connected;
         }
-        Poll::Ready(Ok(()))
+        Poll::Ready(Ok(accepted))
     }
 }
 
@@ -263,15 +266,9 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut task::Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-        let starting_request = !matches!(self.writer_state, ProxyClientStreamWriteState::Connected);
-        ready!(self.as_mut().poll_request(cx, Some(buf)))?;
-        if let Some(len) = self.as_mut().project().pending_payload_len.take() {
-            return Poll::Ready(Ok(len));
-        }
-        // An empty first write sends ADDR; an application write following
-        // an already-sent header must still send its own payload.
-        if starting_request && buf.is_empty() {
-            return Poll::Ready(Ok(0));
+        let accepted = ready!(self.as_mut().poll_request(cx, Some(buf)))?;
+        if accepted > 0 || buf.is_empty() {
+            return Poll::Ready(Ok(accepted));
         }
         self.project().stream.poll_write_encrypted(cx, buf).map_err(Into::into)
     }

@@ -63,6 +63,7 @@ use super::{
     crypto_io::StreamType,
     proxy_stream::protocol::v2::{Aead2022TcpRequestHeader, SERVER_STREAM_TIMESTAMP_MAX_DIFF},
 };
+use super::write::PendingWrite;
 use crate::{
     config::{ServerUserManager, method_support_eih},
     context::Context,
@@ -512,19 +513,14 @@ impl DecryptedReader {
     }
 }
 
-enum EncryptWriteState {
-    AssembleHeader,
-    AssemblePacket,
-    Writing { pos: usize, plaintext_len: usize },
-}
-
 /// Writer wrapper that will encrypt data automatically
 pub struct EncryptedWriter {
     stream_ty: StreamType,
     cipher: TcpCipher,
     method: CipherKind,
     buffer: BytesMut,
-    state: EncryptWriteState,
+    pending: PendingWrite,
+    first: bool,
     salt: Bytes,
     request_salt: Option<Bytes>,
 }
@@ -590,7 +586,8 @@ impl EncryptedWriter {
             cipher: TcpCipher::new(method, key, nonce),
             method,
             buffer,
-            state: EncryptWriteState::AssembleHeader,
+            pending: PendingWrite::default(),
+            first: true,
             salt: Bytes::copy_from_slice(nonce),
             request_salt: None,
         }
@@ -617,6 +614,12 @@ impl EncryptedWriter {
         self.cipher.encrypt_packet(&mut self.buffer[start..]);
     }
 
+    pub(super) fn poll_drain<S: AsyncWrite + Unpin + ?Sized>(
+        &mut self, cx: &mut task::Context<'_>, stream: &mut S,
+    ) -> Poll<io::Result<()>> {
+        self.pending.poll_drain(cx, stream, &mut self.buffer)
+    }
+
     /// Attempt to write encrypted data into the writer
     pub fn poll_write_encrypted<S>(
         &mut self,
@@ -631,58 +634,38 @@ impl EncryptedWriter {
             buf = &buf[..MAX_PACKET_SIZE];
         }
 
-        loop {
-            match self.state {
-                EncryptWriteState::AssembleHeader | EncryptWriteState::AssemblePacket => {
-                    let first = matches!(self.state, EncryptWriteState::AssembleHeader);
-                    let tag_len = self.cipher.tag_len();
-                    let header_len = if first {
-                        1 + 8 + self.request_salt.as_ref().map_or(0, Bytes::len)
-                    } else {
-                        0
-                    };
-                    self.buffer.reserve(header_len + 2 + buf.len() + 2 * tag_len);
+        ready!(self.poll_drain(cx, stream))?;
+        let first = self.first;
+        self.first = false;
+        let tag_len = self.cipher.tag_len();
+        let header_len = if first {
+            1 + 8 + self.request_salt.as_ref().map_or(0, Bytes::len)
+        } else {
+            0
+        };
+        self.buffer.reserve(header_len + 2 + buf.len() + 2 * tag_len);
 
-                    let start = self.buffer.len();
-                    if first {
-                        let stream_ty = match self.stream_ty {
-                            StreamType::Client => 0,
-                            StreamType::Server => 1,
-                        };
-                        self.buffer.put_u8(stream_ty);
-                        self.buffer.put_u64(get_now_timestamp());
-                        if let Some(ref salt) = self.request_salt {
-                            self.buffer.put_slice(salt);
-                        }
-                    }
-                    self.buffer.put_u16(buf.len() as u16);
-                    self.encrypt_chunk(start);
-
-                    let start = self.buffer.len();
-                    self.buffer.put_slice(buf);
-                    self.encrypt_chunk(start);
-
-                    self.state = EncryptWriteState::Writing { pos: 0, plaintext_len: buf.len() };
-                }
-                EncryptWriteState::Writing { ref mut pos, plaintext_len } => {
-                    while *pos < self.buffer.len() {
-                        let n = ready!(Pin::new(&mut *stream).poll_write(cx, &self.buffer[*pos..]))?;
-                        if n == 0 {
-                            return Err(ErrorKind::UnexpectedEof.into()).into();
-                        }
-                        *pos += n;
-                    }
-
-                    // Reset state
-                    self.state = EncryptWriteState::AssemblePacket;
-                    self.buffer.clear();
-
-                    // The caller may append input while this encrypted frame
-                    // is backpressured. Only the saved frame was consumed.
-                    return Ok(plaintext_len).into();
-                }
+        let start = self.buffer.len();
+        if first {
+            let stream_ty = match self.stream_ty {
+                StreamType::Client => 0,
+                StreamType::Server => 1,
+            };
+            self.buffer.put_u8(stream_ty);
+            self.buffer.put_u64(get_now_timestamp());
+            if let Some(ref salt) = self.request_salt {
+                self.buffer.put_slice(salt);
             }
         }
+        self.buffer.put_u16(buf.len() as u16);
+        self.encrypt_chunk(start);
+
+        let start = self.buffer.len();
+        self.buffer.put_slice(buf);
+        self.encrypt_chunk(start);
+
+        self.pending.submit(cx, stream, &mut self.buffer)?;
+        Poll::Ready(Ok(buf.len()))
     }
 }
 

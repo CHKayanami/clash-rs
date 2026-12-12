@@ -40,7 +40,6 @@ bytes = "1"
 cfg-if = "1"
 byte_string = "1.0"
 base64 = "0.23"
-spin = { version = "0.12", features = ["std"] }
 pin-project = "1.1"
 thiserror = "2.0"
 rand = { version = "0.10", optional = true }

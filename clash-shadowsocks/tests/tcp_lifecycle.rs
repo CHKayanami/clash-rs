@@ -113,20 +113,26 @@ fn idle_flush_preserves_header_and_payload_coalescing() {
 }
 
 #[test]
-fn flush_drains_pending_request_and_preserves_write_completion() {
+fn flush_drains_request_without_acknowledging_cancelled_input() {
     for payload in [&b""[..], &b"request"[..]] {
         let (mut client, state) = controlled_client(1);
         let wake = noop_waker();
         let mut cx = TaskContext::from_waker(&wake);
-        assert!(Pin::new(&mut client).poll_write(&mut cx, payload).is_pending());
+        let result = Pin::new(&mut client).poll_write(&mut cx, payload);
+        if payload.is_empty() {
+            assert!(result.is_pending());
+        } else {
+            assert!(matches!(result, Poll::Ready(Ok(7))));
+        }
+        assert!(Pin::new(&mut client).poll_write(&mut cx, b"cancelled").is_pending());
         assert!(Pin::new(&mut client).poll_flush(&mut cx).is_pending());
         release(&state);
         assert!(matches!(Pin::new(&mut client).poll_flush(&mut cx), Poll::Ready(Ok(()))));
         assert_eq!(state.lock().unwrap().bytes, request(payload));
-        if !payload.is_empty() {
-            assert!(matches!(Pin::new(&mut client).poll_write(&mut cx, payload), Poll::Ready(Ok(7))));
-            assert_eq!(state.lock().unwrap().bytes, request(payload));
-        }
+        assert!(matches!(Pin::new(&mut client).poll_write(&mut cx, b"x"), Poll::Ready(Ok(1))));
+        let mut expected = request(payload);
+        expected.push(b'x');
+        assert_eq!(state.lock().unwrap().bytes, expected);
     }
 }
 
@@ -136,7 +142,13 @@ fn shutdown_drains_pending_request_before_closing_transport() {
         let (mut client, state) = controlled_client(1);
         let wake = noop_waker();
         let mut cx = TaskContext::from_waker(&wake);
-        assert!(Pin::new(&mut client).poll_write(&mut cx, payload).is_pending());
+        let result = Pin::new(&mut client).poll_write(&mut cx, payload);
+        if payload.is_empty() {
+            assert!(result.is_pending());
+        } else {
+            assert!(matches!(result, Poll::Ready(Ok(7))));
+        }
+        assert!(Pin::new(&mut client).poll_write(&mut cx, b"cancelled").is_pending());
         assert!(Pin::new(&mut client).poll_shutdown(&mut cx).is_pending());
         assert!(!state.lock().unwrap().shutdown);
         release(&state);
@@ -254,4 +266,44 @@ async fn aead_half_close_allows_response() {
 async fn aead2022_half_close_allows_response() {
     use base64::{Engine, engine::general_purpose::STANDARD};
     half_close_allows_response(CipherKind::AEAD2022_BLAKE3_AES_256_GCM, &STANDARD.encode([7; 32])).await;
+}
+
+#[cfg(feature = "aead-cipher")]
+#[tokio::test]
+async fn encrypted_backpressure_preserves_only_accepted_data() {
+    let method = CipherKind::AES_256_GCM;
+    let cfg = ServerConfig::new(("127.0.0.1", 8388), "test-password", method).unwrap();
+    let (client_io, server_io) = duplex(1);
+    let mut client = ProxyClientStream::from_stream(
+        Context::new_shared(ServerType::Local), client_io, &cfg, target(),
+    );
+    let mut server = ProxyServerStream::from_stream(
+        Context::new_shared(ServerType::Server), server_io, method, cfg.key(),
+    );
+
+    // With no reader yet, only one byte of the encrypted request can leave.
+    let wake = noop_waker();
+    let mut cx = TaskContext::from_waker(&wake);
+    assert!(matches!(Pin::new(&mut client).poll_write(&mut cx, b"request"), Poll::Ready(Ok(7))));
+    assert!(Pin::new(&mut client).poll_write(&mut cx, b"cancelled").is_pending());
+    let send = async {
+        client.flush().await?;
+        assert_eq!(client.write(b"x").await?, 1);
+        client.shutdown().await?;
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).await?;
+        assert_eq!(response, b"reply");
+        Ok::<(), io::Error>(())
+    };
+    let receive = async {
+        assert_eq!(server.handshake().await?, target());
+        let mut request = Vec::new();
+        server.read_to_end(&mut request).await?;
+        assert_eq!(request, b"requestx");
+        server.write_all(b"reply").await?;
+        server.shutdown().await
+    };
+    timeout(Duration::from_secs(5), async {
+        tokio::try_join!(send, receive)
+    }).await.unwrap().unwrap();
 }

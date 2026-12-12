@@ -11,6 +11,9 @@ pub mod proxy_stream;
 #[cfg(feature = "stream-cipher")]
 mod stream;
 
+#[cfg(any(feature = "stream-cipher", feature = "aead-cipher", feature = "aead-cipher-2022"))]
+mod write;
+
 /// Connection direction type
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamType {

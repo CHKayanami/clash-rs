@@ -41,19 +41,18 @@ fn check_pending_write(mut write: impl FnMut(&mut Context<'_>, &mut Backpressure
     for value in [42, 43] {
         output.block_next = true;
         let short = vec![value; 128];
-        assert!(write(&mut cx, &mut output, &short).is_pending());
-        let grown = vec![value; 4096];
-        let Poll::Ready(Ok(consumed)) = write(&mut cx, &mut output, &grown) else {
-            panic!("pending ciphertext did not finish writing");
-        };
-        assert_eq!(consumed, short.len(), "new plaintext must not be counted before it is encrypted");
-        assert!(matches!(write(&mut cx, &mut output, &grown[consumed..]), Poll::Ready(Ok(3968))));
+        assert!(matches!(write(&mut cx, &mut output, &short), Poll::Ready(Ok(128))));
+        output.block_next = true;
+        // Cancel a blocked write, then supply a different, shorter buffer.
+        assert!(write(&mut cx, &mut output, &[value; 4096]).is_pending());
+        assert!(matches!(write(&mut cx, &mut output, b"x"), Poll::Ready(Ok(1))));
+        assert!(matches!(write(&mut cx, &mut output, &[value; 4096]), Poll::Ready(Ok(4096))));
     }
 }
 
 #[cfg(feature = "aead-cipher-2022")]
 #[test]
-fn aead2022_pending_write_does_not_consume_newly_appended_plaintext() {
+fn aead2022_pending_write_only_counts_current_input() {
     let mut writer = Aead2022EncryptedWriter::new(StreamType::Client,
         CipherKind::AEAD2022_BLAKE3_AES_128_GCM, &[7; 16], &[9; 16]);
     check_pending_write(|cx, output, data| writer.poll_write_encrypted(cx, output, data));
@@ -61,14 +60,14 @@ fn aead2022_pending_write_does_not_consume_newly_appended_plaintext() {
 
 #[cfg(feature = "aead-cipher")]
 #[test]
-fn aead_pending_write_does_not_consume_newly_appended_plaintext() {
+fn aead_pending_write_only_counts_current_input() {
     let mut writer = AeadEncryptedWriter::new(CipherKind::AES_256_GCM, &[7; 32], &[9; 32]);
     check_pending_write(|cx, output, data| writer.poll_write_encrypted(cx, output, data));
 }
 
 #[cfg(feature = "stream-cipher")]
 #[test]
-fn stream_pending_write_does_not_consume_newly_appended_plaintext() {
+fn stream_pending_write_only_counts_current_input() {
     let mut writer = StreamEncryptedWriter::new(CipherKind::AES_128_CTR, &[7; 16], &[9; 16]);
     check_pending_write(|cx, output, data| writer.poll_write_encrypted(cx, output, data).map_err(Into::into));
 }

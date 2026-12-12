@@ -13,6 +13,7 @@ use futures::ready;
 use log::trace;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+use super::write::PendingWrite;
 use crate::{
     context::Context,
     crypto::{CipherKind, v1::Cipher},
@@ -194,16 +195,11 @@ impl DecryptedReader {
     }
 }
 
-enum EncryptWriteState {
-    AssemblePacket,
-    Writing { pos: usize, plaintext_len: usize },
-}
-
 /// Writer wrapper that will encrypt data automatically
 pub struct EncryptedWriter {
     cipher: Cipher,
     buffer: BytesMut,
-    state: EncryptWriteState,
+    pending: PendingWrite,
     iv: Bytes,
 }
 
@@ -217,7 +213,7 @@ impl EncryptedWriter {
         Self {
             cipher: Cipher::new(method, key, nonce),
             buffer,
-            state: EncryptWriteState::AssemblePacket,
+            pending: PendingWrite::default(),
             iv: Bytes::copy_from_slice(nonce),
         }
     }
@@ -225,6 +221,12 @@ impl EncryptedWriter {
     /// IV
     pub fn iv(&self) -> &[u8] {
         self.iv.as_ref()
+    }
+
+    pub(super) fn poll_drain<S: AsyncWrite + Unpin + ?Sized>(
+        &mut self, cx: &mut task::Context<'_>, stream: &mut S,
+    ) -> Poll<io::Result<()>> {
+        self.pending.poll_drain(cx, stream, &mut self.buffer)
     }
 
     /// Attempt to write encrypted data into the writer
@@ -237,32 +239,12 @@ impl EncryptedWriter {
     where
         S: AsyncWrite + Unpin + ?Sized,
     {
-        loop {
-            match self.state {
-                EncryptWriteState::AssemblePacket => {
-                    let n = self.buffer.len();
-                    self.buffer.put_slice(buf);
-                    self.cipher.encrypt_packet(&mut self.buffer[n..]);
-                    self.state = EncryptWriteState::Writing { pos: 0, plaintext_len: buf.len() };
-                }
-                EncryptWriteState::Writing { ref mut pos, plaintext_len } => {
-                    while *pos < self.buffer.len() {
-                        let n = ready!(Pin::new(&mut *stream).poll_write(cx, &self.buffer[*pos..]))?;
-                        if n == 0 {
-                            return Err(io::Error::from(ErrorKind::UnexpectedEof).into()).into();
-                        }
-                        *pos += n;
-                    }
+        ready!(self.poll_drain(cx, stream))?;
+        let n = self.buffer.len();
+        self.buffer.put_slice(buf);
+        self.cipher.encrypt_packet(&mut self.buffer[n..]);
 
-                    // Reset state
-                    self.state = EncryptWriteState::AssemblePacket;
-                    self.buffer.clear();
-
-                    // The caller may append input while this encrypted frame
-                    // is backpressured. Only the saved frame was consumed.
-                    return Ok(plaintext_len).into();
-                }
-            }
-        }
+        self.pending.submit(cx, stream, &mut self.buffer)?;
+        Poll::Ready(Ok(buf.len()))
     }
 }

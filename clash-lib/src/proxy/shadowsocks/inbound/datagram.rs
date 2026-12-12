@@ -143,17 +143,15 @@ impl InboundShadowsocksDatagram {
     fn new_logical_addr(
         client_addr: SocketAddr,
         address_sessions: &HashMap<SocketAddr, ClientSessionKey>,
-    ) -> SocketAddr {
+    ) -> Option<SocketAddr> {
         if !address_sessions.contains_key(&client_addr) {
-            return client_addr;
+            return Some(client_addr);
         }
-        loop {
-            let port = rand::random::<u16>();
-            let addr = SocketAddr::new(client_addr.ip(), port);
-            if port != 0 && !address_sessions.contains_key(&addr) {
-                return addr;
-            }
-        }
+        // Visit each nonzero port at most once, even if this IP is full.
+        let start = rand::random::<u16>().max(1);
+        (start..=u16::MAX).chain(1..start)
+            .map(|port| SocketAddr::new(client_addr.ip(), port))
+            .find(|addr| !address_sessions.contains_key(addr))
     }
 }
 
@@ -251,8 +249,12 @@ impl futures::Stream for InboundShadowsocksDatagram {
                     let entry = match client_controls.entry(session_key) {
                         Entry::Occupied(entry) => entry.into_mut(),
                         Entry::Vacant(entry) => {
-                            let new_logical_addr =
-                                Self::new_logical_addr(src, address_sessions);
+                            let Some(new_logical_addr) =
+                                Self::new_logical_addr(src, address_sessions)
+                            else {
+                                debug!("no free Shadowsocks UDP logical port");
+                                continue;
+                            };
                             address_sessions
                                 .insert(new_logical_addr, *entry.key());
                             let server_session_id =
@@ -381,7 +383,13 @@ impl futures::Sink<UdpPacket> for InboundShadowsocksDatagram {
         // A validated packet may move an active session while a response is pending.
         let result = match this.client_controls.get(&pending.session) {
             Some(client) if client.ctrl.server_session_id == pending.server_session_id => {
-                ready!(this.socket.poll_send_encoded(client.client_addr, &pending.packet, cx))
+                let sent = ready!(this.socket.poll_send_encoded(
+                    client.client_addr, &pending.packet, cx,
+                ));
+                if sent.is_ok() {
+                    this.expirations.reset(&client.expiry, CLIENT_CONTROL_TTL);
+                }
+                sent
             }
             _ => Ok(()),
         };

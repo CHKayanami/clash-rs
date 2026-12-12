@@ -36,6 +36,9 @@ enum ProxyServerStreamWriteState {
 }
 
 /// A stream for communicating with shadowsocks' proxy client
+///
+/// Writes can be buffered under backpressure. Flush before waiting for a
+/// response or extracting the underlying stream.
 #[derive(Debug)]
 #[pin_project]
 pub struct ProxyServerStream<S> {

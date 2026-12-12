@@ -269,7 +269,26 @@ impl EncryptedWriter {
         }
     }
 
-    /// Attempt to write encrypted data to `stream`
+    /// Finish buffered ciphertext before flushing or closing the transport.
+    pub fn poll_drain<S: AsyncWrite + Unpin + ?Sized>(
+        &mut self, cx: &mut task::Context<'_>, stream: &mut S,
+    ) -> Poll<io::Result<()>> {
+        match self {
+            #[cfg(feature = "stream-cipher")]
+            Self::Stream(writer) => writer.poll_drain(cx, stream),
+            #[cfg(feature = "aead-cipher")]
+            Self::Aead(writer) => writer.poll_drain(cx, stream),
+            #[cfg(feature = "aead-cipher-2022")]
+            Self::Aead2022(writer) => writer.poll_drain(cx, stream),
+            Self::None => {
+                let _ = (cx, stream);
+                Poll::Ready(Ok(()))
+            }
+        }
+    }
+
+    /// Accept plaintext, buffering one encrypted write under backpressure.
+    /// Call `poll_drain` before flushing the underlying stream.
     #[inline]
     pub fn poll_write_encrypted<S>(
         &mut self,
@@ -615,12 +634,14 @@ where
     /// Polls `flush` on the underlying stream
     #[inline]
     pub fn poll_flush(&mut self, cx: &mut task::Context<'_>) -> Poll<ProtocolResult<()>> {
+        ready!(self.enc.poll_drain(cx, &mut self.stream))?;
         Pin::new(&mut self.stream).poll_flush(cx).map_err(Into::into)
     }
 
     /// Polls `shutdown` on the underlying stream
     #[inline]
     pub fn poll_shutdown(&mut self, cx: &mut task::Context<'_>) -> Poll<ProtocolResult<()>> {
+        ready!(self.enc.poll_drain(cx, &mut self.stream))?;
         Pin::new(&mut self.stream).poll_shutdown(cx).map_err(Into::into)
     }
 }

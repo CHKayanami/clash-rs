@@ -29,8 +29,19 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin + 'static> crate::proxy::ProxyStre
     for ProxyServerStream<S>
 {
 }
-use std::{net::SocketAddr, sync::Arc};
+use std::{io, net::SocketAddr, sync::Arc, time::Duration};
+use tokio::time::timeout;
 use tracing::{debug, info, warn};
+
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
+    socket: &mut ProxyServerStream<S>,
+) -> io::Result<Address> {
+    timeout(HANDSHAKE_TIMEOUT, socket.handshake())
+        .await
+        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+}
 
 pub struct ShadowsocksInbound {
     addr: SocketAddr,
@@ -161,7 +172,7 @@ impl InboundHandlerTrait for ShadowsocksInbound {
                                 mgr,
                             );
 
-                        let Ok(target) = socket.handshake().await else {
+                        let Ok(target) = handshake(&mut socket).await else {
                             warn!("Failed to perform Shadowsocks handshake");
                             return;
                         };
@@ -331,6 +342,22 @@ mod tests {
     use super::*;
 
     use shadowsocks::config::{ServerUser, ServerUserManager};
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_tcp_handshake_times_out() {
+        use shadowsocks::{config::ServerType, crypto::CipherKind};
+        use tokio::io::duplex;
+
+        let (_peer, stream) = duplex(64);
+        let mut socket = ProxyServerStream::from_stream(
+            Context::new_shared(ServerType::Server),
+            stream,
+            CipherKind::AES_256_GCM,
+            &[0; 32],
+        );
+        let err = handshake(&mut socket).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
 
     #[tokio::test]
     async fn test_classic_udp_inbound() -> anyhow::Result<()> {

@@ -1,6 +1,6 @@
 use super::*;
 use bytes::BytesMut;
-use futures::{StreamExt, future::poll_fn};
+use futures::{SinkExt, StreamExt, future::poll_fn};
 use shadowsocks::{
     config::{ServerConfig, ServerType},
     context::Context as SsContext,
@@ -131,5 +131,38 @@ async fn wildcard_local_only_udp_accepts_loopback() -> io::Result<()> {
     client.send_to(&packet(101, 0), target).await?;
     assert!(timeout(Duration::from_secs(1), inbound.next())
         .await.unwrap().is_some());
+    Ok(())
+}
+
+#[test]
+fn logical_ports_handle_exhaustion_and_reuse() {
+    let src: SocketAddr = "127.0.0.1:1234".parse().unwrap();
+    let mut sessions: HashMap<_, _> = (1..=u16::MAX)
+        .map(|port| (SocketAddr::new(src.ip(), port), ClientSessionKey::Legacy(src)))
+        .collect();
+    let allocate = InboundShadowsocksDatagram::new_logical_addr;
+    assert_eq!(allocate(src, &sessions), None);
+    let last = SocketAddr::new(src.ip(), u16::MAX);
+    sessions.remove(&last);
+    assert_eq!(allocate(src, &sessions), Some(last));
+}
+
+#[tokio::test]
+async fn successful_response_renews_idle_timer() -> io::Result<()> {
+    let (mut inbound, address) = fixture(true, "127.0.0.1:0").await?;
+    let peer = UdpSocket::bind("127.0.0.1:0").await?;
+    peer.send_to(&packet(101, 0), address).await?;
+    let request = timeout(Duration::from_secs(1), inbound.next()).await.unwrap().unwrap();
+    let key = ClientSessionKey::Aead2022 { client_session_id: 101, user_hash: None };
+    let expiry = inbound.client_controls[&key].expiry;
+    inbound.expirations.reset(&expiry, Duration::from_secs(1));
+    let before = inbound.expirations.deadline(&expiry);
+    inbound.send(UdpPacket {
+        src_addr: request.dst_addr,
+        dst_addr: request.src_addr,
+        data: Bytes::from_static(b"reply"),
+        ..Default::default()
+    }).await?;
+    assert!(inbound.expirations.deadline(&expiry) > before);
     Ok(())
 }
