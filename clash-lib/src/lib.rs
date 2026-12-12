@@ -670,7 +670,7 @@ async fn create_components(
             .proxies
             .into_values()
             .filter_map(|x| match x {
-                OutboundProxy::ProxyServer(s) => Some(s.resolve_paths(&cwd)),
+                OutboundProxy::ProxyServer(s) => Some(s.resolve_paths(&cwd, None)),
                 _ => None,
             })
             .collect(),

@@ -1,7 +1,9 @@
 mod datagram;
+mod destination;
 mod state;
 
 pub(crate) use datagram::TailscaleDatagramOutbound;
+use destination::DestinationResolver;
 use state::prepare_key_state_file;
 
 use std::{
@@ -21,9 +23,9 @@ use tokio::{sync::OnceCell, time::timeout};
 
 use crate::{
     app::dns::ThreadSafeDNSResolver,
-    common::errors::map_io_error,
+    config::internal::proxy::TailscaleIpVersion,
     proxy::{AnyOutboundDatagram, AnyStream},
-    session::{Session, SocksAddr},
+    session::Session,
 };
 
 use super::{
@@ -74,7 +76,8 @@ fn check_authorization(result: Result<AuthState, DeviceError>) -> io::Result<()>
         Ok(AuthState::Authorized) => Ok(()),
         Ok(AuthState::NotAuthorized(_)) => Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "tailscale device requires interactive authorization",
+            "tailscale device requires interactive authorization, see the \
+             ts_runtime login URL in the local logs",
         )),
         Err(DeviceError::AuthKeyRejected) => Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -97,17 +100,20 @@ async fn with_timeout<T>(
 #[derive(Clone)]
 pub struct HandlerOptions {
     pub name: String,
-    pub state_dir: Option<String>,
+    pub state_dir: Option<PathBuf>,
     pub auth_key: Option<String>,
     pub hostname: Option<String>,
     pub control_url: Option<String>,
     pub client_name: Option<String>,
-    pub ephemeral: bool,
+    pub udp: bool,
+    pub accept_routes: bool,
+    pub ip_version: TailscaleIpVersion,
 }
 
 pub struct Handler {
     opts: HandlerOptions,
-    device: OnceCell<TailscaleDevice>,
+    device: OnceCell<Arc<TailscaleDevice>>,
+    auth_status: StdMutex<&'static str>,
     udp_ports: Arc<StdMutex<HashSet<u16>>>,
 }
 
@@ -124,32 +130,45 @@ impl Handler {
         Self {
             opts,
             device: OnceCell::new(),
+            auth_status: StdMutex::new("not-started"),
             udp_ports: Arc::new(StdMutex::new(HashSet::new())),
         }
     }
 
-    async fn get_device(&self) -> io::Result<&TailscaleDevice> {
-        with_timeout("device startup and authorization", async {
+    async fn get_device(&self) -> io::Result<Arc<TailscaleDevice>> {
+        let result = with_timeout("device startup and authorization", async {
             // Keep interactive registration alive across connection attempts.
             let device = self.device
-                .get_or_try_init(|| self.initialize_device())
+                .get_or_try_init(|| async {
+                    self.initialize_device().await.map(Arc::new)
+                })
                 .await?;
-            check_authorization(device.is_authorized().await)?;
-            Ok(device)
+            let auth = device.is_authorized().await;
+            *self.auth_status.lock().unwrap() = match &auth {
+                Ok(AuthState::Authorized) => "authorized",
+                Ok(AuthState::NotAuthorized(_)) => "interactive-required",
+                Err(DeviceError::AuthKeyRejected) => "key-rejected",
+                Err(_) => "error",
+            };
+            check_authorization(auth)?;
+            Ok(device.clone())
         })
-        .await
+        .await;
+        if let Err(err) = &result {
+            if err.kind() == io::ErrorKind::TimedOut {
+                *self.auth_status.lock().unwrap() = "timeout";
+            } else if self.device.get().is_none() {
+                *self.auth_status.lock().unwrap() = "error";
+            }
+        }
+        result
     }
 
     async fn device_config(&self) -> io::Result<Config> {
-        let key_state = if self.opts.ephemeral {
-            Default::default()
-        } else if let Some(state_dir) = self.opts.state_dir.as_ref() {
-            // load_key_file reads persisted key material so the device keeps
-            // the same Tailscale identity across restarts.
-            let state_file =
-                PathBuf::from(state_dir).join(TAILSCALE_STATE_FILE_NAME);
-            let state_file = prepare_key_state_file(&state_file).await?;
-            load_key_file(state_file, BadFormatBehavior::Error)
+        let key_state = if let Some(dir) = &self.opts.state_dir {
+            let path = prepare_key_state_file(&dir.join(TAILSCALE_STATE_FILE_NAME))
+                .await?;
+            load_key_file(path, BadFormatBehavior::Error)
                 .await
                 .map_err(|e| {
                     io::Error::other(format!(
@@ -157,18 +176,11 @@ impl Handler {
                     ))
                 })?
         } else {
-            // ephemeral: false but no state_dir — identity is in-memory only
-            // and will be lost when the process exits.  Log so users are aware.
-            tracing::warn!(
-                name = %self.opts.name,
-                "tailscale: ephemeral is false but no state-dir is configured; \
-                 device identity will not be persisted across restarts"
-            );
             Default::default()
         };
 
         let mut config = Config {
-            ephemeral: self.opts.ephemeral,
+            ephemeral: self.opts.state_dir.is_none(),
             key_state,
             ..Default::default()
         };
@@ -218,7 +230,7 @@ impl OutboundHandler for Handler {
     }
 
     fn support_udp(&self) -> bool {
-        true
+        self.opts.udp
     }
 
     async fn connect_stream(
@@ -226,16 +238,12 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> std::io::Result<AnyStream> {
-        let remote_ip = match &sess.destination {
-            SocksAddr::Ip(addr) => addr.ip(),
-            SocksAddr::Domain(host, _) => resolver
-                .resolve(host, false)
-                .await
-                .map_err(map_io_error)?
-                .ok_or_else(|| io::Error::other("no dns result"))?,
-        };
         let device = self.get_device().await?;
-        let remote = (remote_ip, sess.destination.port()).into();
+        let remote = DestinationResolver::new(
+            device.clone(), resolver, self.opts.accept_routes,
+        )
+        .resolve(&sess.destination, self.opts.ip_version)
+        .await?;
         let s = with_timeout("TCP connect", async {
             device.tcp_connect(remote).await.map_err(|e| {
                 io::Error::other(format!("tailscale TCP connect to {remote}: {e}"))
@@ -252,26 +260,19 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> std::io::Result<AnyOutboundDatagram> {
+        if !self.opts.udp {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported, "tailscale UDP disabled",
+            ));
+        }
         let device = self.get_device().await?;
-        let destination_ip = match &sess.destination {
-            SocksAddr::Ip(addr) => addr.ip(),
-            SocksAddr::Domain(host, _) => {
-                match resolver.resolve_v4(host, false).await {
-                    Ok(Some(ip)) => IpAddr::V4(ip),
-                    _ => resolver
-                        .resolve_v6(host, false)
-                        .await
-                        .map_err(map_io_error)?
-                        .map(IpAddr::V6)
-                        .ok_or_else(|| {
-                            io::Error::other(format!("no DNS result for {host}"))
-                        })?,
-                }
-            }
-        };
+        let resolver = DestinationResolver::new(
+            device.clone(), resolver, self.opts.accept_routes,
+        );
+        let remote = resolver.resolve(&sess.destination, self.opts.ip_version).await?;
         let port_reservation = reserve_udp_port(&self.udp_ports)?;
         let udp = with_timeout("UDP bind", async {
-            let local_ip = match destination_ip {
+            let local_ip = match remote.ip() {
                 IpAddr::V6(_) => device.ipv6_addr().await.map(IpAddr::V6),
                 IpAddr::V4(_) => device.ipv4_addr().await.map(IpAddr::V4),
             }
@@ -290,7 +291,7 @@ impl OutboundHandler for Handler {
             resolver,
             port_reservation,
             sess.destination.clone(),
-            destination_ip,
+            remote,
         );
         sess.push_chain(self.name());
         Ok(AnyOutboundDatagram::new(d))
@@ -319,7 +320,13 @@ impl PlainProxyAPIResponse for Handler {
                     .to_owned(),
             ) as _,
         );
-        m.insert("ephemeral".to_owned(), Box::new(self.opts.ephemeral) as _);
+        m.insert("ephemeral".to_owned(), Box::new(self.opts.state_dir.is_none()) as _);
+        m.insert("accept-routes".to_owned(), Box::new(self.opts.accept_routes) as _);
+        m.insert("ip-version".to_owned(), Box::new(self.opts.ip_version) as _);
+        m.insert(
+            "auth-status".to_owned(),
+            Box::new(*self.auth_status.lock().unwrap()) as _,
+        );
         m.insert(
             "auth-key-set".to_owned(),
             Box::new(self.opts.auth_key.is_some()) as _,
@@ -381,17 +388,19 @@ mod tests {
         let path = dir.path().join(TAILSCALE_STATE_FILE_NAME);
         let mut handler = Handler::new(HandlerOptions {
             name: "ts".to_owned(),
-            state_dir: Some(dir.path().to_string_lossy().into_owned()),
+            state_dir: None,
             auth_key: None,
             hostname: None,
             control_url: None,
             client_name: None,
-            ephemeral: true,
+            udp: true,
+            accept_routes: true,
+            ip_version: Default::default(),
         });
         assert!(handler.device_config().await.unwrap().ephemeral);
         assert!(!path.exists());
 
-        handler.opts.ephemeral = false;
+        handler.opts.state_dir = Some(dir.path().to_owned());
         let (a, b) = tokio::join!(handler.device_config(), handler.device_config());
         let a = a.unwrap();
         let b = b.unwrap();
@@ -477,7 +486,9 @@ mod tests {
             hostname: None,
             control_url: None,
             client_name: None,
-            ephemeral: false,
+            udp: true,
+            accept_routes: true,
+            ip_version: Default::default(),
         });
         assert!(h.support_udp());
     }
@@ -491,7 +502,9 @@ mod tests {
             hostname: None,
             control_url: None,
             client_name: None,
-            ephemeral: false,
+            udp: true,
+            accept_routes: true,
+            ip_version: Default::default(),
         });
         let map = h.as_map().await;
         assert!(
@@ -538,7 +551,9 @@ mod tests {
             hostname: None,
             control_url: None,
             client_name: None,
-            ephemeral: true,
+            udp: true,
+            accept_routes: true,
+            ip_version: Default::default(),
         });
 
         let device = h.get_device().await.expect("tailscale device init failed");

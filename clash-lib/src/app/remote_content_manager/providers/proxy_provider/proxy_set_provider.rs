@@ -128,7 +128,9 @@ impl ProxySetProvider {
                             .into_iter()
                             .filter_map(|x| {
                                 match OutboundProxyProtocol::try_from(x) {
-                                    Ok(p) => Some(p.resolve_paths(&cwd)),
+                                    Ok(p) => Some(p.resolve_paths(
+                                        &cwd, Some(&n),
+                                    )),
                                     Err(e) => {
                                         warn!(
                                             provider = n.as_str(),

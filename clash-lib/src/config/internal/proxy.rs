@@ -12,6 +12,8 @@ use std::{
     path::Path,
     fmt::{Display, Formatter},
 };
+#[cfg(feature = "tailscale")]
+use std::path::PathBuf;
 use uuid::Uuid;
 
 pub const PROXY_DIRECT: &str = "DIRECT";
@@ -95,12 +97,17 @@ pub enum OutboundProxyProtocol {
 }
 
 impl OutboundProxyProtocol {
-    pub(crate) fn resolve_paths(self, _cwd: &Path) -> Self {
+    pub(crate) fn resolve_paths(
+        self,
+        _cwd: &Path,
+        _provider: Option<&str>,
+    ) -> Self {
         #[cfg(feature = "tailscale")]
         if let Self::Tailscale(mut ts) = self {
-            ts.state_dir = ts.state_dir.map(|dir| {
-                _cwd.join(dir).to_string_lossy().into_owned()
-            });
+            if !ts.ephemeral || ts.state_dir.is_some() {
+                let dir = ts.state_path(_provider);
+                ts.state_dir = Some(_cwd.join(dir).to_string_lossy().into_owned());
+            }
             return Self::Tailscale(ts);
         }
         self
@@ -644,8 +651,20 @@ pub struct OutboundSsh {
 }
 
 #[cfg(feature = "tailscale")]
-#[derive(serde::Serialize, serde::Deserialize, Debug, Default, Clone)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
+pub enum TailscaleIpVersion {
+    #[default]
+    Dual,
+    Ipv4,
+    Ipv6,
+    Ipv4Prefer,
+    Ipv6Prefer,
+}
+
+#[cfg(feature = "tailscale")]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Default, Clone)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct OutboundTailscale {
     pub name: String,
     pub state_dir: Option<String>,
@@ -655,6 +674,32 @@ pub struct OutboundTailscale {
     pub client_name: Option<String>,
     #[serde(default)]
     pub ephemeral: bool,
+    pub udp: Option<bool>,
+    pub accept_routes: Option<bool>,
+    #[serde(default)]
+    pub ip_version: TailscaleIpVersion,
+}
+
+#[cfg(feature = "tailscale")]
+impl OutboundTailscale {
+    pub(crate) fn state_path(&self, provider: Option<&str>) -> PathBuf {
+        use blake3::Hasher;
+
+        if let Some(dir) = self.state_dir.as_deref().filter(|s| !s.is_empty()) {
+            return PathBuf::from(dir);
+        }
+        // Never use untrusted provider or proxy names as path components.
+        let mut hash = Hasher::new();
+        for part in [provider, Some(self.name.as_str()), self.control_url.as_deref()] {
+            if let Some(value) = part {
+                hash.update(&(value.len() as u64).to_le_bytes());
+                hash.update(value.as_bytes());
+            } else {
+                hash.update(&u64::MAX.to_le_bytes());
+            }
+        }
+        PathBuf::from("tailscale").join(&hash.finalize().to_hex()[..32])
+    }
 }
 
 #[cfg(feature = "ssh")]
@@ -1028,9 +1073,52 @@ impl TryFrom<HashMap<String, Value>> for OutboundProxyProviderDef {
 
 #[cfg(all(test, feature = "tailscale"))]
 mod tailscale_tests {
-    use super::{OutboundProxyProtocol, OutboundTailscale};
+    use super::{OutboundProxyProtocol, OutboundTailscale, TailscaleIpVersion};
     use yaml_serde::Value;
     use std::collections::HashMap;
+
+    #[test]
+    fn tailscale_default_state_is_stable_and_isolated() {
+        use std::path::Path;
+
+        let mut ts = OutboundTailscale {
+            name: "../node".into(),
+            ..Default::default()
+        };
+        let dir = ts.state_path(None);
+        assert_eq!(dir.parent(), Some(Path::new("tailscale")));
+        assert_ne!(dir, ts.state_path(Some("provider")));
+        ts.auth_key = Some("dummy".into());
+        assert_eq!(dir, ts.state_path(None));
+        ts.name = "other".into();
+        assert_ne!(dir, ts.state_path(None));
+    }
+
+    #[test]
+    fn tailscale_parses_policy_and_rejects_unsupported_options() {
+        let yaml = "type: tailscale\nname: node\nudp: false\naccept-routes: false\n";
+        let parse = |extra: &str| {
+            yaml_serde::from_str::<OutboundProxyProtocol>(&format!("{yaml}{extra}"))
+        };
+        let OutboundProxyProtocol::Tailscale(ts) =
+            parse("ip-version: ipv6-prefer").unwrap()
+        else {
+            panic!("expected tailscale");
+        };
+        assert_eq!(ts.ip_version, TailscaleIpVersion::Ipv6Prefer);
+        assert_eq!(ts.udp, Some(false));
+        assert_eq!(ts.accept_routes, Some(false));
+        for extra in [
+            "exit-node: auto:any",
+            "exit-node-allow-lan-access: true",
+            "dialer-proxy: ss1",
+            "interface-name: eth0",
+            "routing-mark: 42",
+            "ip-version: invalid",
+        ] {
+            assert!(parse(extra).is_err(), "{extra}");
+        }
+    }
 
     #[test]
     fn tailscale_state_dir_respects_working_directory() {
@@ -1044,7 +1132,7 @@ mod tailscale_tests {
                 state_dir: Some(path.to_string_lossy().into_owned()),
                 ..Default::default()
             });
-            let OutboundProxyProtocol::Tailscale(ts) = proxy.resolve_paths(&cwd)
+            let OutboundProxyProtocol::Tailscale(ts) = proxy.resolve_paths(&cwd, None)
             else {
                 panic!("expected tailscale");
             };
@@ -1078,8 +1166,8 @@ mod tailscale_tests {
             auth_key,
             hostname,
             control_url,
-            client_name: _,
             ephemeral,
+            ..
         }) = protocol
         else {
             panic!("expected tailscale variant")
