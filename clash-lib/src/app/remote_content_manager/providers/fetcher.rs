@@ -7,7 +7,12 @@ use std::{
 
 use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
-use tokio::sync::RwLock;
+use parking_lot::Mutex;
+use tokio::{
+    sync::Mutex as AsyncMutex,
+    task::JoinHandle,
+    time::{Instant, MissedTickBehavior, interval_at},
+};
 use tracing::{info, trace, warn};
 
 use crate::common::utils;
@@ -15,15 +20,15 @@ use crate::common::utils;
 use super::{ProviderVehicleType, ThreadSafeProviderVehicle};
 
 struct Inner {
-    updated_at: SystemTime,
-    hash: [u8; 16],
-
-    thread_handle: Option<tokio::task::JoinHandle<()>>,
+    // Serialize downloads through publication without blocking metadata readers.
+    hash: AsyncMutex<Option<[u8; 16]>>,
+    updated_at: Mutex<SystemTime>,
+    thread_handle: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Drop for Inner {
     fn drop(&mut self) {
-        if let Some(handle) = self.thread_handle.take() {
+        if let Some(handle) = self.thread_handle.get_mut().take() {
             handle.abort();
         }
     }
@@ -33,8 +38,7 @@ pub struct Fetcher<U, P> {
     name: String,
     interval: Duration,
     vehicle: ThreadSafeProviderVehicle,
-    ticker_interval: Duration,
-    inner: Arc<RwLock<Inner>>,
+    inner: Arc<Inner>,
     parser: Arc<P>,
     pub on_update: Option<Arc<U>>,
     cancellation_token: tokio_util::sync::CancellationToken,
@@ -66,12 +70,11 @@ where
             name,
             interval,
             vehicle,
-            ticker_interval: interval,
-            inner: Arc::new(tokio::sync::RwLock::new(Inner {
-                updated_at: SystemTime::UNIX_EPOCH,
-                hash: [0; 16],
-                thread_handle: None,
-            })),
+            inner: Arc::new(Inner {
+                updated_at: Mutex::new(SystemTime::UNIX_EPOCH),
+                hash: AsyncMutex::new(None),
+                thread_handle: Mutex::new(None),
+            }),
             parser: Arc::new(parser),
             on_update: on_update.map(Arc::new),
             cancellation_token: tokio_util::sync::CancellationToken::new(),
@@ -92,53 +95,34 @@ where
         self.vehicle.typ()
     }
 
-    pub async fn updated_at(&self) -> DateTime<Utc> {
-        self.inner.read().await.updated_at.into()
+    pub fn updated_at(&self) -> DateTime<Utc> {
+        (*self.inner.updated_at.lock()).into()
     }
 
     /// Finish an in-flight update before stopping, so its listener handles
     /// remain available for the inbound manager to clean up.
     pub async fn stop_and_wait(&self) {
         self.cancellation_token.cancel();
-        let handle = self.inner.write().await.thread_handle.take();
+        let handle = self.inner.thread_handle.lock().take();
         if let Some(handle) = handle {
             let _ = handle.await;
         }
     }
 
-    pub async fn initial(&self) -> anyhow::Result<T> {
-        let mut is_local = false;
-        let mut immediately_update = false;
-        let mut should_save_cache = false;
-
-        let vehicle_path = self.vehicle.path().to_owned();
-
-        let mut inner = self.inner.write().await;
-
-        let mut content = match metadata(&vehicle_path) {
-            Ok(meta) if meta.is_file() => {
-                let content = fs::read(&vehicle_path)?;
-                is_local = true;
-                inner.updated_at = meta.modified()?;
-                immediately_update = SystemTime::now()
-                    .duration_since(inner.updated_at)
-                    .map(|d| d > self.interval)
-                    .unwrap_or(true);
-                content
-            }
-            _ => {
-                should_save_cache = true;
-                inner.updated_at = SystemTime::now();
-                self.vehicle.read().await?
-            }
+    /// Publish the returned snapshot before starting polling, since a stale
+    /// cache may trigger a refresh immediately.
+    pub async fn load_initial(&self) -> anyhow::Result<T> {
+        let mut hash = self.inner.hash.lock().await;
+        let path = self.vehicle.path();
+        let (mut content, mut cached_at) = match metadata(path) {
+            Ok(meta) if meta.is_file() => (fs::read(path)?, Some(meta.modified()?)),
+            _ => (self.vehicle.read().await?, None),
         };
 
-        let parser_guard = &self.parser;
-
-        let items = match (parser_guard)(&content) {
+        let items = match (self.parser)(&content) {
             Ok(proxies) => proxies,
             Err(e) => {
-                if !is_local {
+                if cached_at.is_none() {
                     return Err(e);
                 }
                 warn!(
@@ -146,187 +130,148 @@ where
                     self.name, e
                 );
                 let fetched = self.vehicle.read().await?;
-                let proxies = (parser_guard)(&fetched)?;
+                let proxies = (self.parser)(&fetched)?;
                 content = fetched;
-                should_save_cache = true;
-                inner.updated_at = SystemTime::now();
+                cached_at = None;
                 proxies
             }
         };
 
-        if self.vehicle_type() != ProviderVehicleType::File && should_save_cache {
-            let p = self.vehicle.path().to_owned();
-            let path = Path::new(p.as_str());
-            if let Some(prefix) = path.parent() {
-                if !prefix.as_os_str().is_empty() && !prefix.exists() {
-                    fs::create_dir_all(prefix)?;
-                }
-            }
-            fs::write(self.vehicle.path(), &content)?;
+        if cached_at.is_none() {
+            Self::save_cache(&self.vehicle, &content)?;
         }
 
-        inner.hash = utils::md5(&content)[..16]
-            .try_into()
-            .expect("md5 must be 16 bytes");
-
-        drop(inner);
-
-        if !self.ticker_interval.is_zero() {
-            self.pull_loop(
-                immediately_update,
-                tokio::time::interval(self.ticker_interval),
-            )
-            .await;
-        }
-
+        *hash = Some(Self::content_hash(&content));
+        *self.inner.updated_at.lock() = cached_at.unwrap_or_else(SystemTime::now);
         Ok(items)
     }
 
-    pub async fn update(&self) -> anyhow::Result<(T, bool)> {
-        Fetcher::<U, P>::update_inner(
-            self.inner.clone(),
-            self.vehicle.clone(),
-            self.parser.clone(),
-        )
-        .await
+    fn content_hash(content: &[u8]) -> [u8; 16] {
+        utils::md5(content).try_into().expect("md5 must be 16 bytes")
     }
 
-    async fn update_inner(
-        inner: Arc<RwLock<Inner>>,
-        vehicle: ThreadSafeProviderVehicle,
-        parser: Arc<P>,
-    ) -> anyhow::Result<(T, bool)> {
-        let mut this = inner.write().await;
+    fn save_cache(
+        vehicle: &ThreadSafeProviderVehicle,
+        content: &[u8],
+    ) -> anyhow::Result<()> {
+        if vehicle.typ() != ProviderVehicleType::File {
+            let path = Path::new(vehicle.path());
+            if let Some(prefix) = path.parent()
+                && !prefix.as_os_str().is_empty() && !prefix.exists()
+            {
+                fs::create_dir_all(prefix)?;
+            }
+            fs::write(path, content)?;
+        }
+        Ok(())
+    }
+
+    pub async fn update(&self) -> anyhow::Result<()> {
+        let mut hash = self.inner.hash.lock().await;
+        let items = Self::fetch(
+            &self.inner, &mut hash, &self.vehicle, &self.parser,
+            self.update_retry.as_deref(),
+        ).await?;
+        if let (Some(items), Some(updater)) = (items, &self.on_update) {
+            updater(items).await;
+        }
+        Ok(())
+    }
+
+    async fn fetch(
+        inner: &Inner,
+        previous: &mut Option<[u8; 16]>,
+        vehicle: &ThreadSafeProviderVehicle,
+        parser: &P,
+        retry: Option<&AtomicBool>,
+    ) -> anyhow::Result<Option<T>> {
         let content = vehicle.read().await?;
-        let proxies = parser(&content)?;
-
+        let hash = Self::content_hash(&content);
         let now = SystemTime::now();
-        let hash = utils::md5(&content)[..16]
-            .try_into()
-            .expect("md5 must be 16 bytes");
-
-        if hash == this.hash {
-            this.updated_at = now;
+        let items = if Some(hash) == *previous {
+            // An inbound listener update can fail after the cache was committed.
+            let items = if retry.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                Some(parser(&content)?)
+            } else {
+                None
+            };
             fs::File::options()
                 .write(true)
                 .open(vehicle.path())?
                 .set_times(FileTimes::new().set_accessed(now).set_modified(now))?;
-            return Ok((proxies, true));
-        }
-
-        if vehicle.typ() != ProviderVehicleType::File {
-            let p = vehicle.path().to_owned();
-            let path = Path::new(p.as_str());
-            if let Some(prefix) = path.parent() {
-                if !prefix.as_os_str().is_empty() && !prefix.exists() {
-                    fs::create_dir_all(prefix)?;
-                }
-            }
-
-            fs::write(vehicle.path(), &content)?;
-        }
-
-        this.hash = hash;
-        this.updated_at = now;
-
-        Ok((proxies, false))
-    }
-
-    #[cfg(test)]
-    pub async fn destroy(&mut self) {
-        if let Some(handle) = self.inner.write().await.thread_handle.take() {
-            handle.abort();
-        }
+            items
+        } else {
+            let items = parser(&content)?;
+            Self::save_cache(vehicle, &content)?;
+            *previous = Some(hash);
+            Some(items)
+        };
+        *inner.updated_at.lock() = now;
+        Ok(items)
     }
 
     pub async fn stop(&self) {
         self.cancellation_token.cancel();
-        if let Some(handle) = self.inner.write().await.thread_handle.take() {
+        if let Some(handle) = self.inner.thread_handle.lock().take() {
             handle.abort();
         }
     }
 
-    async fn pull_loop(
-        &self,
-        immediately_update: bool,
-        mut ticker: tokio::time::Interval,
-    ) {
+    pub fn start_polling(&self) {
+        if self.interval.is_zero() {
+            return;
+        }
+        let age = self.inner.updated_at.lock().elapsed().unwrap_or_default();
+        let first = Instant::now() + self.interval.saturating_sub(age);
+        let mut ticker = interval_at(first, self.interval);
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let weak_inner = Arc::downgrade(&self.inner);
         let vehicle = self.vehicle.clone();
         let parser = self.parser.clone();
         let on_update = self.on_update.clone();
         let name = self.name.clone();
-        let fire_immediately = immediately_update;
         let cancel = self.cancellation_token.clone();
         let update_retry = self.update_retry.clone();
 
-        let thread_handle = Some(tokio::spawn(async move {
+        let thread_handle = tokio::spawn(async move {
             loop {
-                if cancel.is_cancelled() {
-                    break;
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = ticker.tick() => {}
                 }
-
                 let Some(inner) = weak_inner.upgrade() else {
                     break;
                 };
-                let vehicle = vehicle.clone();
-                let parser = parser.clone();
-                let name = name.clone();
-                let on_update = on_update.clone();
-                let update_retry = update_retry.clone();
-                trace!("fetcher {} tick", &name);
-
-                let update_cancel = cancel.clone();
-                let update = || async move {
-                    // Cancelling fetch/parse is safe before the listener update
-                    // callback starts. Once started, let that transaction finish.
-                    let result = tokio::select! {
-                        biased;
-                        _ = update_cancel.cancelled() => return,
-                        result = Fetcher::<U, P>::update_inner(inner, vehicle, parser) => result,
-                    };
-                    let (elm, same) = match result {
-                        Ok(result) => result,
-                        Err(e) => {
-                            warn!("{} update failed: {}", &name, e);
-                            return;
-                        }
-                    };
-
-                    if same && !update_retry.as_ref()
-                        .is_some_and(|retry| retry.load(Ordering::Acquire))
-                    {
-                        trace!("fetcher {} no update", &name);
-                        return;
-                    }
-
-                    if let Some(on_update) = on_update {
-                        info!("fetcher {} updated", &name);
-                        on_update(elm).await;
-                    }
+                // Cancellation may interrupt the download, but an update callback
+                // must finish before the next refresh or graceful shutdown.
+                let mut hash = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    hash = inner.hash.lock() => hash,
                 };
-
-                if fire_immediately {
-                    update().await;
-                    tokio::select! {
-                        _ = cancel.cancelled() => break,
-                        _ = ticker.tick() => {}
+                let result = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    result = Self::fetch(
+                        &inner, &mut hash, &vehicle, &parser, update_retry.as_deref(),
+                    ) => result,
+                };
+                match result {
+                    Ok(Some(items)) => {
+                        if let Some(updater) = &on_update {
+                            info!("fetcher {} updated", name);
+                            updater(items).await;
+                        }
                     }
-                } else {
-                    tokio::select! {
-                        _ = cancel.cancelled() => break,
-                        _ = ticker.tick() => {}
-                    }
-                    update().await;
+                    Ok(None) => trace!("fetcher {} no update", name),
+                    Err(e) => warn!("{} update failed: {}", name, e),
                 }
             }
-        }));
+        });
 
-        let mut inner_guard = self.inner.write().await;
-        if let Some(old_handle) = inner_guard.thread_handle.take() {
+        if let Some(old_handle) = self.inner.thread_handle.lock().replace(thread_handle) {
             old_handle.abort();
         }
-        inner_guard.thread_handle = thread_handle;
     }
 }
 
@@ -334,12 +279,12 @@ where
 mod tests {
     use std::{
         fs::{File, FileTimes},
-        path::Path,
-        sync::Arc,
+        sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}},
         time::{Duration, SystemTime},
     };
 
     use futures::future::BoxFuture;
+    use tempfile::tempdir;
     use tokio::time::sleep;
 
     use crate::{
@@ -377,8 +322,10 @@ mod tests {
                 Box::pin(async { panic!("cancelled download reached callback") })
             }),
         );
-        fetcher.pull_loop(true, tokio::time::interval(Duration::from_secs(3600))).await;
+        fetcher.start_polling();
         vehicle.started.notified().await;
+        assert!(fetcher.inner.hash.try_lock().is_err());
+        assert_eq!(SystemTime::from(fetcher.updated_at()), SystemTime::UNIX_EPOCH);
         tokio::time::timeout(Duration::from_secs(1), fetcher.stop_and_wait())
             .await.expect("stop waited for the blocked download");
     }
@@ -412,7 +359,7 @@ mod tests {
                 })
             }),
         ));
-        fetcher.pull_loop(true, tokio::time::interval(Duration::from_secs(3600))).await;
+        fetcher.start_polling();
         started.notified().await;
         let stopping_fetcher = fetcher.clone();
         let stop = tokio::spawn(async move { stopping_fetcher.stop_and_wait().await });
@@ -423,7 +370,49 @@ mod tests {
         committed_rx.await.expect("stop interrupted the update transaction");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
+    async fn first_refresh_respects_cache_age_and_repair() {
+        for (age, corrupt, startup_reads, next_tick) in [
+            (None, false, 1, 60),
+            (Some(30), false, 0, 30),
+            (Some(90), false, 1, 60),
+            (Some(90), true, 1, 60),
+        ] {
+            let dir = tempdir().unwrap();
+            let path = dir.path().join("provider.yaml");
+            if let Some(seconds) = age {
+                let file = File::create(&path).unwrap();
+                file.set_modified(SystemTime::now() - Duration::from_secs(seconds))
+                    .unwrap();
+            }
+            let reads = Arc::new(AtomicUsize::new(0));
+            let counter = reads.clone();
+            let mut vehicle = MockProviderVehicle::new();
+            vehicle.expect_path().return_const(path.to_string_lossy().into_owned());
+            vehicle.expect_typ().return_const(ProviderVehicleType::Http);
+            vehicle.expect_read().returning(move || {
+                counter.fetch_add(1, Ordering::Relaxed);
+                Ok(b"remote".to_vec())
+            });
+            let fetcher = Fetcher::new(
+                "startup".to_owned(), Duration::from_secs(60), Arc::new(vehicle),
+                move |input: &[u8]| -> anyhow::Result<()> {
+                    anyhow::ensure!(!corrupt || !input.is_empty(), "bad cache");
+                    Ok(())
+                },
+                None::<fn(()) -> BoxFuture<'static, ()>>,
+            );
+            fetcher.load_initial().await.unwrap();
+            fetcher.start_polling();
+            sleep(Duration::from_secs(next_tick - 2)).await;
+            assert_eq!(reads.load(Ordering::Relaxed), startup_reads);
+            sleep(Duration::from_secs(3)).await;
+            assert_eq!(reads.load(Ordering::Relaxed), startup_reads + 1);
+            fetcher.stop_and_wait().await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn dropping_fetcher_releases_sleeping_update_resources() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("provider.yaml");
@@ -447,7 +436,8 @@ mod tests {
             "drop-test".into(), Duration::from_secs(3600), Arc::new(vehicle),
             parser, None::<fn(Vec<u8>) -> BoxFuture<'static, ()>>,
         );
-        fetcher.initial().await.unwrap();
+        fetcher.load_initial().await.unwrap();
+        fetcher.start_polling();
         ticked.notified().await;
         tokio::task::yield_now().await;
         drop(fetcher);
@@ -459,66 +449,44 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_fetcher() {
-        let (tx, mut rx) = tokio::sync::mpsc::channel(32);
-        let tx1 = tx.clone();
+    async fn unchanged_content_skips_parsing_except_for_pending_retry() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("provider.yaml");
+        std::fs::write(&path, b"original").unwrap();
+        let mut vehicle = MockProviderVehicle::new();
+        vehicle.expect_path().return_const(path.to_string_lossy().into_owned());
+        vehicle.expect_typ().return_const(ProviderVehicleType::Http);
+        vehicle.expect_read().returning(|| Ok(b"updated".to_vec()));
 
-        let mut mock_vehicle = MockProviderVehicle::new();
-        let mock_file = std::env::temp_dir().join(format!(
-            "{}-{}",
-            "mock_provider_vehicle",
-            uuid::Uuid::new_v4()
-        ));
-        if Path::new(mock_file.to_str().unwrap()).exists() {
-            std::fs::remove_file(&mock_file).unwrap();
-        }
-        std::fs::write(&mock_file, vec![1, 2, 3]).unwrap();
+        let parses = Arc::new(AtomicUsize::new(0));
+        let calls = parses.clone();
+        let retry = Arc::new(AtomicBool::new(false));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let fetcher = Fetcher::new(
+            "retry-test".to_owned(),
+            Duration::ZERO,
+            Arc::new(vehicle),
+            move |input: &[u8]| -> anyhow::Result<Vec<u8>> {
+                calls.fetch_add(1, Ordering::Relaxed);
+                Ok(input.to_vec())
+            },
+            Some(move |input: Vec<u8>| -> BoxFuture<'static, ()> {
+                tx.send(input).unwrap();
+                Box::pin(async {})
+            }),
+        ).with_update_retry(retry.clone());
 
-        mock_vehicle
-            .expect_path()
-            .return_const(mock_file.to_str().unwrap().to_owned());
-        mock_vehicle.expect_read().returning(|| Ok(vec![4, 5, 6]));
-        mock_vehicle
-            .expect_typ()
-            .return_const(ProviderVehicleType::File);
+        assert_eq!(fetcher.load_initial().await.unwrap(), b"original");
+        fetcher.update().await.unwrap();
+        assert_eq!(rx.try_recv().unwrap(), b"updated");
+        fetcher.update().await.unwrap();
+        assert!(rx.try_recv().is_err());
+        assert_eq!(parses.load(Ordering::Relaxed), 2);
 
-        let parser = move |i: &[u8]| -> anyhow::Result<String> {
-            let copy = i.to_owned();
-            tx1.try_send(copy).unwrap();
-            Ok("parsed".to_owned())
-        };
-
-        let updater = move |input: String| -> BoxFuture<'static, ()> {
-            Box::pin(async move {
-                assert_eq!(input, "parsed".to_owned());
-            })
-        };
-
-        let mut f = Fetcher::new(
-            "test_fetcher".to_string(),
-            Duration::from_secs(1),
-            Arc::new(mock_vehicle),
-            parser,
-            Some(updater),
-        );
-
-        let _ = f.initial().await;
-
-        sleep(Duration::from_secs_f64(5.5)).await;
-        f.destroy().await;
-
-        drop(tx);
-        drop(f);
-
-        let mut parsed = vec![];
-
-        while let Some(message) = rx.recv().await {
-            parsed.push(message);
-        }
-
-        assert!(parsed.len() > 5);
-        assert_eq!(parsed[0], vec![1, 2, 3]);
-        assert_eq!(parsed[1], vec![4, 5, 6]);
+        retry.store(true, Ordering::Release);
+        fetcher.update().await.unwrap();
+        assert_eq!(rx.try_recv().unwrap(), b"updated");
+        assert_eq!(parses.load(Ordering::Relaxed), 3);
     }
 
     #[tokio::test]
@@ -549,7 +517,7 @@ mod tests {
             Ok(String::from_utf8_lossy(i).to_string())
         };
 
-        let mut f = Fetcher::new(
+        let f = Fetcher::new(
             "test_corrupt_cache".to_string(),
             Duration::from_secs(60),
             Arc::new(mock_vehicle),
@@ -557,7 +525,7 @@ mod tests {
             None::<fn(String) -> BoxFuture<'static, ()>>,
         );
 
-        let res = f.initial().await;
+        let res = f.load_initial().await;
         assert!(res.is_ok());
         assert_eq!(res.unwrap(), "repaired content");
 
@@ -569,9 +537,9 @@ mod tests {
         let expected_hash: [u8; 16] = utils::md5(b"repaired content")[..16]
             .try_into()
             .unwrap();
-        assert_eq!(f.inner.read().await.hash, expected_hash);
+        assert_eq!(*f.inner.hash.lock().await, Some(expected_hash));
 
-        f.destroy().await;
+        f.stop().await;
         let _ = std::fs::remove_file(&mock_file);
     }
 
@@ -612,7 +580,7 @@ mod tests {
             Ok(String::from_utf8_lossy(i).to_string())
         };
 
-        let mut f = Fetcher::new(
+        let f = Fetcher::new(
             "test_future_ts".to_string(),
             Duration::from_secs(60),
             Arc::new(mock_vehicle),
@@ -620,12 +588,13 @@ mod tests {
             None::<fn(String) -> BoxFuture<'static, ()>>,
         );
 
-        // initial() should succeed without panicking on duration_since
-        let res = f.initial().await;
+        // Future timestamps must not underflow when scheduling the first tick.
+        let res = f.load_initial().await;
         assert!(res.is_ok());
         assert_eq!(res.unwrap(), "valid content");
+        f.start_polling();
 
-        f.destroy().await;
+        f.stop().await;
         let _ = std::fs::remove_file(&mock_file);
     }
 }

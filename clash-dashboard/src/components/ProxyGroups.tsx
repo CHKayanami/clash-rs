@@ -1,20 +1,10 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { getProxies, getProxyProviders, selectProxy, getGroupDelay } from '../lib/api';
 import { RefreshCw, ChevronDown, ChevronUp, Check } from 'lucide-react';
 import type { Proxy } from '../lib/api';
 import { useI18n } from '../hooks/useI18n';
-
-const TEST_URL = 'http://www.gstatic.com/generate_204';
-const TEST_TIMEOUT = 5000;
-const GROUP_TYPES = ['Selector', 'URLTest', 'Fallback', 'LoadBalance', 'Smart'];
-
-function getLatencyColor(delay: number | undefined): string {
-  if (!delay || delay === 0) return '#8e8e93';
-  if (delay < 200) return '#34c759';
-  if (delay < 500) return '#ff9500';
-  return '#ff3b30';
-}
+import { TEST_URL, TEST_TIMEOUT, getLastDelay, getLatencyColor, proxiesInConfigOrder } from '../lib/proxies';
 
 function getGroupAccentColor(type: string): string {
   if (type === 'Selector') return '#0071e3';
@@ -32,11 +22,6 @@ function getTypeBadgeStyle(type: string): { background: string; color: string } 
   if (type === 'LoadBalance') return { background: 'rgba(175,82,222,0.1)', color: '#af52de' };
   if (type === 'Smart') return { background: 'rgba(0,199,190,0.1)', color: '#00c7be' };
   return { background: 'var(--color-fill-medium)', color: 'var(--color-text-secondary)' };
-}
-
-function getLastDelay(history: Proxy['history']): number | undefined {
-  if (!history || history.length === 0) return undefined;
-  return history[history.length - 1]?.delay;
 }
 
 interface ProxyGroupsProps {
@@ -82,32 +67,14 @@ export function ProxyGroups({ mode }: ProxyGroupsProps) {
     },
   });
 
-  const proxies = data?.proxies ?? {};
-
-  // Merge provider proxies so group chips show latency for provider-sourced members
-  const mergedProxies: Record<string, Proxy> = {};
-  for (const p of Object.values(providersData?.providers ?? {})) {
-    for (const px of p.proxies ?? []) mergedProxies[px.name] = px;
-  }
-  Object.assign(mergedProxies, proxies); // registry entries take precedence
-
-  const globalGroup = proxies['GLOBAL'];
-  const sortIndex: string[] = globalGroup?.all ?? [];
-
-  function sortByConfig<T extends { name: string }>(items: T[]): T[] {
-    return [...items].sort((a, b) => {
-      const ia = sortIndex.indexOf(a.name);
-      const ib = sortIndex.indexOf(b.name);
-      if (ia !== -1 && ib !== -1) return ia - ib;
-      if (ia !== -1) return -1;
-      if (ib !== -1) return 1;
-      return a.name.localeCompare(b.name);
-    });
-  }
-
-  const allGroups = sortByConfig(
-    Object.values(proxies).filter((p) => GROUP_TYPES.includes(p.type))
-  );
+  const allGroups = useMemo(() => proxiesInConfigOrder(data?.proxies ?? {}, 'groups'), [data]);
+  const mergedProxies = useMemo(() => {
+    const merged: Record<string, Proxy> = {};
+    for (const p of Object.values(providersData?.providers ?? {})) {
+      for (const px of p.proxies ?? []) merged[px.name] = px;
+    }
+    return Object.assign(merged, data?.proxies);
+  }, [data, providersData]);
 
   const groups = mode === 'global'
     ? allGroups.filter((g) => g.name.toUpperCase() === 'GLOBAL')

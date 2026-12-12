@@ -490,10 +490,11 @@ impl Provider for RuleProviderImpl {
 
         if let Some(fetcher) = &self.fetcher {
             trace!("initializing rule provider {} with fetcher", self.name());
-            let ele = fetcher.initial().await.map_err(map_io_error)?;
+            let ele = fetcher.load_initial().await.map_err(map_io_error)?;
             if let Some(updater) = fetcher.on_update.as_ref() {
-                updater(ele).await; // Directly pass RuleContent
+                updater(ele).await;
             }
+            fetcher.start_polling();
         } else {
             trace!("initializing inline rule provider {}", self.name());
             let rules = make_rules(
@@ -524,11 +525,7 @@ impl Provider for RuleProviderImpl {
 
     async fn update(&self) -> std::io::Result<()> {
         if let Some(fetcher) = &self.fetcher {
-            let (ele, same) = fetcher.update().await.map_err(map_io_error)?;
-            debug!("rule provider {} updated. same? {}", self.name(), same);
-            if !same && let Some(updater) = fetcher.on_update.as_ref() {
-                updater(ele).await; // Directly pass RuleContent
-            }
+            fetcher.update().await.map_err(map_io_error)?;
         } else {
             trace!("no fetcher for rule provider {}", self.name());
         }
@@ -547,7 +544,7 @@ impl Provider for RuleProviderImpl {
         );
 
         if let Some(fetcher) = &self.fetcher {
-            m.insert("updatedAt".to_owned(), Box::new(fetcher.updated_at().await));
+            m.insert("updatedAt".to_owned(), Box::new(fetcher.updated_at()));
         }
 
         m.insert("behavior".to_owned(), Box::new(self.behavior().to_string()));

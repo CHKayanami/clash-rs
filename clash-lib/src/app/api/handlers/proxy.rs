@@ -6,7 +6,7 @@ use axum::{
     http::Request,
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
 };
 
 use http::{HeaderMap, StatusCode, header};
@@ -41,6 +41,7 @@ pub fn routes(
     };
     Router::new()
         .route("/", get(get_proxies))
+        .route("/batch/healthcheck", post(batch_healthcheck))
         .nest(
             "/{name}",
             Router::new()
@@ -61,6 +62,37 @@ async fn get_proxies(State(state): State<ProxyState>) -> impl IntoResponse {
     let proxies = outbound_manager.get_proxies().await;
     res.insert("proxies".to_owned(), proxies);
     axum::response::Json(res)
+}
+
+#[derive(Deserialize)]
+struct BatchHealthcheck {
+    names: Vec<String>,
+    #[serde(flatten)]
+    test: DelayRequest,
+}
+
+async fn batch_healthcheck(
+    State(state): State<ProxyState>,
+    Json(batch): Json<BatchHealthcheck>,
+) -> Result<Json<HashMap<String, Option<u128>>>, (StatusCode, String)> {
+    let manager = &state.outbound_manager;
+    let mut nodes = Vec::with_capacity(batch.names.len());
+    for name in &batch.names {
+        let Some(node) = manager.get_outbound(name) else {
+            return Err((StatusCode::NOT_FOUND, format!("proxy {name} not found")));
+        };
+        if node.as_group().is_some() {
+            return Err((StatusCode::BAD_REQUEST, format!("{name} is a group")));
+        }
+        nodes.push(node);
+    }
+
+    let timeout = Duration::from_millis(batch.test.timeout.into());
+    let results = manager.url_test(&nodes, &batch.test.url, timeout).await;
+    let delays = results.into_iter().map(|result| {
+        result.ok().map(|(actual, _)| actual.as_millis())
+    });
+    Ok(Json(batch.names.into_iter().zip(delays).collect()))
 }
 
 async fn find_proxy_by_name(

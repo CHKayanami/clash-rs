@@ -1187,28 +1187,23 @@ async fn test_update_proxy_selector_invalid() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn test_update_non_selector_proxy_returns_not_found() {
+    use http::{Method, StatusCode, header::{AUTHORIZATION, CONTENT_TYPE}};
+    use hyper::Request;
+
     let (_clash, api_port) = start_client_clash();
+    for name in ["DIRECT", "url-test"] {
+        let url = format!("http://127.0.0.1:{api_port}/proxies/{name}");
+        let req = Request::builder()
+            .uri(&url)
+            .header(AUTHORIZATION, "Bearer clash-rs")
+            .header(CONTENT_TYPE, "application/json")
+            .method(Method::PUT)
+            .body(r#"{"name": "DIRECT"}"#.to_string())
+            .unwrap();
 
-    // "DIRECT" is not a Selector; the PUT endpoint should return 404.
-    let url = format!("http://127.0.0.1:{}/proxies/DIRECT", api_port);
-    let body = r#"{"name": "DIRECT"}"#.to_string();
-    let req = hyper::Request::builder()
-        .uri(&url)
-        .header(hyper::header::AUTHORIZATION, "Bearer clash-rs")
-        .header(hyper::header::CONTENT_TYPE, "application/json")
-        .method(http::method::Method::PUT)
-        .body(body)
-        .expect("Failed to build request");
-
-    let response = send_http_request::<String>(url.parse().unwrap(), req)
-        .await
-        .expect("Failed to send PUT /proxies/DIRECT");
-
-    assert_eq!(
-        response.status(),
-        http::StatusCode::NOT_FOUND,
-        "PUT /proxies/{{non-selector}} should return 404"
-    );
+        let response = send_http_request(url.parse().unwrap(), req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{name}");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1826,6 +1821,43 @@ async fn test_proxy_delay_direct() {
         json.get("overall").and_then(|v| v.as_u64()).is_some(),
         "response should have a numeric 'overall' field"
     );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_static_proxy_batch_healthcheck() {
+    use http::{Method, StatusCode, header::{AUTHORIZATION, CONTENT_TYPE}};
+    use httpmock::MockServer;
+    use hyper::Request;
+    use serde_json::json;
+
+    let server = MockServer::start();
+    server.mock(|when, then| {
+        when.path("/");
+        then.status(204);
+    });
+    let (_clash, port) = start_client_clash();
+    let url = format!("http://127.0.0.1:{port}/proxies/batch/healthcheck");
+    for (names, expected) in [
+        (vec!["DIRECT", "REJECT"], StatusCode::OK),
+        (vec!["DIRECT", "url-test"], StatusCode::BAD_REQUEST),
+        (vec!["missing"], StatusCode::NOT_FOUND),
+    ] {
+        let body = json!({"names": names, "url": server.url("/"), "timeout": 5000});
+        let request = Request::builder()
+            .uri(&url)
+            .header(AUTHORIZATION, "Bearer clash-rs")
+            .header(CONTENT_TYPE, "application/json")
+            .method(Method::POST)
+            .body(body.to_string())
+            .unwrap();
+        let response = send_http_request(url.parse().unwrap(), request).await.unwrap();
+        assert_eq!(response.status(), expected);
+        if expected == StatusCode::OK {
+            let delays = parse_json(response).await;
+            assert!(delays["DIRECT"].is_number());
+            assert!(delays.get("REJECT").unwrap().is_null());
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

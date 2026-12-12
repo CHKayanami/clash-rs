@@ -94,11 +94,9 @@ impl InboundSetProvider {
     }
 
     pub async fn initialize(&self) -> anyhow::Result<Vec<InboundOpts>> {
-        let items = self.fetcher.initial().await?;
-        if let Err(e) = (self.on_update)(items.clone()).await {
-            self.fetcher.stop_and_wait().await;
-            return Err(e.into());
-        }
+        let items = self.fetcher.load_initial().await?;
+        (self.on_update)(items.clone()).await?;
+        self.fetcher.start_polling();
         Ok(items)
     }
 

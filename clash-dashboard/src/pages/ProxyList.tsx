@@ -1,398 +1,165 @@
-import { useState } from 'react';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
-import {
-  getProxies, getProxyProviders, getProxyDelay, getProviderProxyDelay,
-  updateProxyProvider, healthcheckProvider,
-} from '../lib/api';
-import { Activity, RefreshCw, Zap } from 'lucide-react';
-import type { Proxy, ProxyProvider } from '../lib/api';
+import { useDeferredValue, useMemo, useState } from 'react';
+import { useQuery } from '@tanstack/react-query';
+import { Activity, ChevronDown, RefreshCw, Search, Zap } from 'lucide-react';
+import { getProxies, getProxyProviders, type Proxy, type ProxyProvider } from '../lib/api';
+import { getLastDelay, proxiesInConfigOrder } from '../lib/proxies';
 import { useI18n } from '../hooks/useI18n';
+import { useProxyActions } from '../hooks/useProxyActions';
+import { ProxyGrid } from '../components/ProxyGrid';
 
-const TEST_URL = 'http://www.gstatic.com/generate_204';
-const TEST_TIMEOUT = 5000;
-
-const GROUP_TYPES = ['Selector', 'URLTest', 'Fallback', 'LoadBalance', 'Smart'];
-
-function getLastDelay(history: Proxy['history']): number | undefined {
-  if (!history || history.length === 0) return undefined;
-  return history[history.length - 1]?.delay;
+interface Section {
+  provider?: ProxyProvider;
+  nodes: Proxy[];
 }
 
-function getLatencyColor(delay: number | undefined): string {
-  if (!delay || delay === 0) return '#8e8e93';
-  if (delay < 200) return '#34c759';
-  if (delay < 500) return '#ff9500';
-  return '#ff3b30';
-}
+const control = 'rounded-xl border border-[var(--color-separator)] bg-[var(--color-proxy-card-bg)] px-3 py-2 text-[13px]';
+const button = 'flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium disabled:opacity-50';
+const secondary = 'text-[var(--color-text-secondary)] text-[13px]';
 
-function getProxyTypeBadgeStyle(type: string): { background: string; color: string } {
-  const t = type.toLowerCase();
-  if (t === 'ss' || t === 'shadowsocks') return { background: 'rgba(175,82,222,0.1)', color: '#af52de' };
-  if (t === 'vmess') return { background: 'rgba(0,113,227,0.1)', color: '#0071e3' };
-  if (t === 'vless') return { background: 'rgba(50,173,230,0.1)', color: '#32ade6' };
-  if (t === 'trojan') return { background: 'rgba(255,149,0,0.1)', color: '#ff9500' };
-  if (t === 'socks5') return { background: 'rgba(52,199,89,0.1)', color: '#34c759' };
-  if (t === 'http') return { background: 'rgba(255,69,58,0.1)', color: '#ff453a' };
-  if (t === 'direct') return { background: 'rgba(52,199,89,0.1)', color: '#34c759' };
-  if (t === 'reject') return { background: 'rgba(255,59,48,0.1)', color: '#ff3b30' };
-  if (t === 'dns') return { background: 'rgba(100,100,100,0.1)', color: '#636366' };
-  if (t === 'wireguard') return { background: 'rgba(88,86,214,0.1)', color: '#5856d6' };
-  if (t === 'hysteria' || t === 'hysteria2') return { background: 'rgba(255,149,0,0.12)', color: '#ff9500' };
-  if (t === 'tuic') return { background: 'rgba(0,149,255,0.1)', color: '#0095ff' };
-  return { background: 'var(--color-fill-medium)', color: 'var(--color-text-secondary)' };
-}
-
-interface ProxyCardProps {
-  proxy: Proxy;
-  onTest: () => void;
-  testing?: boolean;
-}
-
-function ProxyCard({ proxy, onTest, testing }: ProxyCardProps) {
-  const { t } = useI18n();
-  const delay = getLastDelay(proxy.history);
-  const latencyColor = getLatencyColor(delay);
-  const typeStyle = getProxyTypeBadgeStyle(proxy.type);
-
-  return (
-    <div
-      className="flex items-center gap-3 px-4 py-3 rounded-xl border"
-      style={{ background: 'var(--color-proxy-card-bg)', borderColor: 'var(--color-separator)' }}
-    >
-      <div className="flex-1 min-w-0">
-        <div className="text-[13px] font-medium truncate" style={{ color: 'var(--color-text-primary)' }}>
-          {proxy.name}
-        </div>
-        <div className="flex items-center gap-1.5 mt-0.5">
-          <span
-            className="text-[10px] font-semibold px-1.5 py-0.5 rounded-full"
-            style={typeStyle}
-          >
-            {proxy.type}
-          </span>
-          <div className="w-1.5 h-1.5 rounded-full flex-shrink-0" style={{ background: latencyColor }} />
-          <span className="text-[11px] font-mono" style={{ color: latencyColor }}>
-            {delay === undefined ? '—' : delay === 0 ? t('common.timeout') : `${delay}ms`}
-          </span>
-        </div>
-      </div>
-      <button
-        onClick={onTest}
-        disabled={testing}
-        title={t('proxies.testLatency')}
-        aria-label={t('proxies.testLatencyAria', { name: proxy.name })}
-        className="flex-shrink-0 p-1.5 rounded-full disabled:opacity-40 transition-colors"
-        style={{ background: 'rgba(52,199,89,0.1)', color: '#34c759' }}
-      >
-        <Activity size={12} className={testing ? 'animate-pulse' : ''} />
-      </button>
-    </div>
-  );
-}
-
-interface ProviderSectionProps {
-  provider: ProxyProvider;
-  testingProxies: Set<string>;
-  testingProviders: Set<string>;
-  updatingProviders: Set<string>;
-  onTestProxy: (providerName: string, proxy: Proxy) => void;
-  onTestAll: (provider: ProxyProvider) => void;
-  onUpdate: (provider: ProxyProvider) => void;
-}
-
-function ProviderSection({
-  provider, testingProxies, testingProviders, updatingProviders,
-  onTestProxy, onTestAll, onUpdate,
-}: ProviderSectionProps) {
-  const { t, dateLocale } = useI18n();
-  const isTesting = testingProviders.has(provider.name);
-  const isUpdating = updatingProviders.has(provider.name);
-  const proxies = provider.proxies ?? [];
-
-  return (
-    <div className="space-y-3">
-      <div className="flex items-center justify-between">
-        <div className="flex items-center gap-2.5">
-          <h2 className="text-[17px] font-semibold" style={{ color: 'var(--color-text-primary)' }}>{provider.name}</h2>
-          <span
-            className="text-[11px] font-semibold px-2 py-0.5 rounded-full"
-            style={{ background: 'var(--color-fill-medium)', color: 'var(--color-text-secondary)' }}
-          >
-            {provider.vehicleType}
-          </span>
-          <span className="text-[11px]" style={{ color: 'var(--color-text-tertiary)' }}>
-            {t(proxies.length === 1 ? 'proxies.proxyCountOne' : 'proxies.proxyCountMany', { count: proxies.length })}
-          </span>
-          {provider.updatedAt && (
-            <span className="text-[11px] hidden sm:inline" style={{ color: 'var(--color-text-tertiary)' }}>
-              {t('proxies.updatedAt', { time: new Date(provider.updatedAt).toLocaleTimeString(dateLocale) })}
-            </span>
-          )}
-        </div>
-        <div className="flex items-center gap-2">
-          <button
-            onClick={() => onTestAll(provider)}
-            disabled={isTesting}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[12px] font-medium disabled:opacity-50 transition-colors"
-            style={{ background: 'rgba(52,199,89,0.1)', color: '#34c759' }}
-          >
-            <Activity size={12} className={isTesting ? 'animate-pulse' : ''} />
-            {isTesting ? t('common.testing') : t('common.testAll')}
-          </button>
-          <button
-            onClick={() => onUpdate(provider)}
-            disabled={isUpdating}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[12px] font-medium disabled:opacity-50 transition-colors"
-            style={{ background: 'rgba(0,113,227,0.1)', color: '#0071e3' }}
-          >
-            <RefreshCw size={12} className={isUpdating ? 'animate-spin' : ''} />
-            {isUpdating ? t('common.updating') : t('common.update')}
-          </button>
-        </div>
-      </div>
-
-      {proxies.length === 0 ? (
-        <div className="text-[13px] italic" style={{ color: 'var(--color-text-tertiary)' }}>{t('proxies.noProxiesInProvider')}</div>
-      ) : (
-        <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-2">
-          {proxies.map((proxy) => (
-            <ProxyCard
-              key={proxy.name}
-              proxy={proxy}
-              testing={testingProxies.has(`${provider.name}::${proxy.name}`)}
-              onTest={() => onTestProxy(provider.name, proxy)}
-            />
-          ))}
-        </div>
-      )}
-    </div>
-  );
+function latency(proxy: Proxy) {
+  return getLastDelay(proxy.history) || Infinity;
 }
 
 export function ProxyList() {
-  const { t } = useI18n();
-  const queryClient = useQueryClient();
-  const [testingProxies, setTestingProxies] = useState<Set<string>>(new Set());
-  const [testingProviders, setTestingProviders] = useState<Set<string>>(new Set());
-  const [updatingProviders, setUpdatingProviders] = useState<Set<string>>(new Set());
-  const [testingAll, setTestingAll] = useState(false);
-  const [batchFailedProviders, setBatchFailedProviders] = useState<string[]>([]);
+  const { t, dateLocale } = useI18n();
+  const [search, setSearch] = useState('');
+  const [protocol, setProtocol] = useState('');
+  const [aliveOnly, setAliveOnly] = useState(false);
+  const [sort, setSort] = useState('default');
+  const [collapsed, setCollapsed] = useState(new Set<string>());
+  const proxies = useQuery({ queryKey: ['proxies'], queryFn: getProxies, refetchInterval: 30000 });
+  const sources = useQuery({ queryKey: ['providers'], queryFn: getProxyProviders, refetchInterval: 60000 });
 
-  const { data: proxiesData, isLoading: proxiesLoading, isError: proxiesError } = useQuery({
-    queryKey: ['proxies'],
-    queryFn: getProxies,
-    refetchInterval: 30000,
-  });
+  const nodes = useMemo(() => proxiesInConfigOrder(proxies.data?.proxies ?? {}, 'static'), [proxies.data]);
+  const { providers, sections, protocols } = useMemo(() => {
+    const providers = Object.values(sources.data?.providers ?? {})
+      .filter(p => p.vehicleType !== 'Compatible')
+      .sort((a, b) => a.name.localeCompare(b.name));
+    const sections: Section[] = [{ nodes }, ...providers.map(provider => ({ provider, nodes: provider.proxies ?? [] }))];
+    const types = new Set<string>();
+    for (const section of sections) for (const p of section.nodes) types.add(p.type);
+    return { providers, sections, protocols: [...types].sort() };
+  }, [nodes, sources.data]);
 
-  const { data: providersData, isLoading: providersLoading, isError: providersError } = useQuery({
-    queryKey: ['providers'],
-    queryFn: getProxyProviders,
-    refetchInterval: 60000,
-  });
-
-  const allProxies = proxiesData?.proxies ?? {};
-  const staticProxies = Object.values(allProxies).filter(
-    (p) => !GROUP_TYPES.includes(p.type)
-  );
-
-  const providers = Object.values(providersData?.providers ?? {})
-    .filter((p) => p.name !== 'default' && p.vehicleType !== 'Compatible')
-    .sort((a, b) => a.name.localeCompare(b.name));
-
-  // Provider proxy names to exclude from static list (avoid duplicates)
-  const providerProxyNames = new Set<string>(
-    providers.flatMap((p) => (p.proxies ?? []).map((px) => px.name))
-  );
-  const configProxies = staticProxies.filter((p) => !providerProxyNames.has(p.name));
-
-  async function testStaticProxy(proxy: Proxy) {
-    const key = `static::${proxy.name}`;
-    setTestingProxies((s) => new Set(s).add(key));
-    try {
-      await getProxyDelay(proxy.name, TEST_URL, TEST_TIMEOUT);
-    } catch {
-      // Failed tests also update history.
-    } finally {
-      await queryClient.refetchQueries({ queryKey: ['proxies'] });
-      setTestingProxies((s) => { const next = new Set(s); next.delete(key); return next; });
+  const actions = useProxyActions(nodes, providers);
+  const query = useDeferredValue(search.trim().toLowerCase());
+  const filtering = !!(query || protocol || aliveOnly);
+  const visible = useMemo(() => sections.map(({ provider, nodes }) => {
+    const matches = filtering ? nodes.filter(p =>
+      (!query || p.name.toLowerCase().includes(query)) &&
+      (!protocol || p.type === protocol) &&
+      (!aliveOnly || p.alive === true)
+    ) : nodes;
+    if (sort !== 'default' && !collapsed.has(provider?.name ?? '')) {
+      const sorted = filtering ? matches : [...nodes];
+      if (sort === 'delay') sorted.sort((a, b) => latency(a) - latency(b));
+      else sorted.sort((a, b) => a.name.localeCompare(b.name));
+      return { provider, matches: sorted, total: nodes.length };
     }
+    return { provider, matches, total: nodes.length };
+  }).filter(section => !filtering || section.matches.length),
+  [sections, query, protocol, aliveOnly, sort, filtering, collapsed]);
+
+  function toggle(name: string) {
+    setCollapsed(previous => {
+      const next = new Set(previous);
+      if (next.has(name)) next.delete(name);
+      else next.add(name);
+      return next;
+    });
   }
 
-  async function testProviderProxy(providerName: string, proxy: Proxy) {
-    const key = `${providerName}::${proxy.name}`;
-    setTestingProxies((s) => new Set(s).add(key));
-    try {
-      await getProviderProxyDelay(providerName, proxy.name, TEST_URL, TEST_TIMEOUT);
-    } catch {
-      // Failed tests also update history.
-    } finally {
-      await queryClient.refetchQueries({ queryKey: ['providers'] });
-      setTestingProxies((s) => { const next = new Set(s); next.delete(key); return next; });
-    }
-  }
-
-  async function testAllInProvider(provider: ProxyProvider) {
-    setTestingProviders((s) => new Set(s).add(provider.name));
-    try {
-      await healthcheckProvider(provider.name);
-    } catch {
-      // Failed tests also update history.
-    } finally {
-      await queryClient.refetchQueries({ queryKey: ['providers'] });
-      setTestingProviders((s) => { const next = new Set(s); next.delete(provider.name); return next; });
-    }
-  }
-
-  async function testAllProxies() {
-    setTestingAll(true);
-    setBatchFailedProviders([]);
-    try {
-      const proxyKeys = configProxies.map((p) => `static::${p.name}`);
-      proxyKeys.forEach((k) => setTestingProxies((s) => new Set(s).add(k)));
-      const [providerResults] = await Promise.all([
-        Promise.allSettled(providers.map((p) => healthcheckProvider(p.name))),
-        Promise.allSettled(configProxies.map((proxy) =>
-          getProxyDelay(proxy.name, TEST_URL, TEST_TIMEOUT).catch(() => {})
-        )),
-      ]);
-      proxyKeys.forEach((k) => setTestingProxies((s) => { const next = new Set(s); next.delete(k); return next; }));
-      const failed = providers.filter((_, i) => providerResults[i].status === 'rejected').map((p) => p.name);
-      if (failed.length > 0) setBatchFailedProviders(failed);
-      await Promise.all([
-        queryClient.refetchQueries({ queryKey: ['proxies'] }),
-        queryClient.refetchQueries({ queryKey: ['providers'] }),
-      ]);
-    } finally {
-      setTestingAll(false);
-    }
-  }
-
-  async function updateProvider(provider: ProxyProvider) {
-    setUpdatingProviders((s) => new Set(s).add(provider.name));
-    try {
-      await updateProxyProvider(provider.name);
-      await queryClient.invalidateQueries({ queryKey: ['providers'] });
-    } finally {
-      setUpdatingProviders((s) => { const next = new Set(s); next.delete(provider.name); return next; });
-    }
-  }
-
-  const isLoading = proxiesLoading || providersLoading;
-  const isError = proxiesError || providersError;
-  const providerSummary = t(
-    providers.length === 1 ? 'proxies.providerCountOne' : 'proxies.providerCountMany',
-    { count: providers.length },
-  );
+  const loading = proxies.isLoading || sources.isLoading;
+  const failed = proxies.isError || sources.isError;
+  const providerSummary = t(providers.length === 1 ? 'proxies.providerCountOne' : 'proxies.providerCountMany', { count: providers.length });
+  const canTest = !loading && !failed && sections.some(s => s.nodes.length > 0);
+  const filterKey = JSON.stringify([query, protocol, aliveOnly, sort]);
 
   return (
-    <div className="p-6 space-y-8">
-      <div className="flex items-center justify-between">
-        <h1 className="text-2xl font-bold tracking-tight" style={{ color: 'var(--color-text-primary)' }}>{t('proxies.title')}</h1>
-        <div className="flex items-center gap-3">
-          <span className="text-[13px]" style={{ color: 'var(--color-text-tertiary)' }}>
-            {t('proxies.summary', { staticCount: configProxies.length, providerSummary })}
-          </span>
-          <button
-            onClick={testAllProxies}
-            disabled={testingAll}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[12px] font-medium disabled:opacity-50 transition-opacity"
-            style={{ background: 'var(--color-fill-subtle)', color: 'var(--color-text-secondary)' }}
-          >
-            <Zap size={12} className={testingAll ? 'animate-pulse' : ''} />
-            {testingAll ? t('common.testingAll') : t('common.testAll')}
-          </button>
-          {batchFailedProviders.length > 0 && !testingAll && (
-            <span
-              className="text-[11px] px-2 py-0.5 rounded-full"
-              style={{ background: 'rgba(255,149,0,0.1)', color: '#ff9500' }}
-              title={t('proxies.batchFailedTitle', { names: batchFailedProviders.join(', ') })}
-            >
-              {t(
-                batchFailedProviders.length === 1 ? 'proxies.batchFailedOne' : 'proxies.batchFailedMany',
-                { count: batchFailedProviders.length },
-              )}
-            </span>
-          )}
+    <div className="p-4 sm:p-6 space-y-6 text-[var(--color-text-primary)]">
+      <div className="flex items-center justify-between gap-3 flex-wrap">
+        <div>
+          <h1 className="text-2xl font-bold tracking-tight">{t('proxies.title')}</h1>
+          {!loading && !failed && <p className={secondary}>{t('proxies.summary', { staticCount: nodes.length, providerSummary })}</p>}
         </div>
+        <button
+          className={`${button} bg-[var(--color-fill-subtle)]`}
+          onClick={() => actions.mutate({ kind: 'all' })}
+          disabled={!canTest || actions.busy}
+        >
+          <Zap size={14} className={actions.testingAll ? 'animate-pulse' : ''} />
+          {actions.testingAll ? t('common.testingAll') : t('common.testAll')}
+        </button>
       </div>
 
-      {isLoading ? (
-        <div className="text-[15px]" style={{ color: 'var(--color-text-secondary)' }}>{t('proxies.loading')}</div>
-      ) : isError ? (
-        <div className="text-[15px]" style={{ color: '#ff3b30' }}>{t('proxies.loadError')}</div>
-      ) : (
-        <>
-          {/* Proxies */}
-          <div className="space-y-3">
-            <div className="flex items-center gap-2">
-              <h2 className="text-[17px] font-semibold" style={{ color: 'var(--color-text-primary)' }}>{t('proxies.staticSection')}</h2>
-              <span className="text-[11px]" style={{ color: 'var(--color-text-tertiary)' }}>
-                {t(configProxies.length === 1 ? 'proxies.proxyCountOne' : 'proxies.proxyCountMany', { count: configProxies.length })}
-              </span>
-            </div>
-
-            {configProxies.length === 0 ? (
-              <div
-                className="liquid-glass-card rounded-2xl p-8 flex flex-col items-center gap-2 text-center"
-              >
-                <div className="text-3xl">🔌</div>
-                <div className="text-[15px] font-semibold" style={{ color: 'var(--color-text-primary)' }}>{t('proxies.noStaticTitle')}</div>
-                <div className="text-[13px]" style={{ color: 'var(--color-text-secondary)' }}>
-                  {t('proxies.noStaticDesc')}
-                </div>
-              </div>
-            ) : (
-              <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-2">
-                {configProxies.map((proxy) => (
-                  <ProxyCard
-                    key={proxy.name}
-                    proxy={proxy}
-                    testing={testingProxies.has(`static::${proxy.name}`)}
-                    onTest={() => testStaticProxy(proxy)}
-                  />
-                ))}
-              </div>
-            )}
-          </div>
-
-          {/* Provider sections */}
-          {providers.length === 0 ? (
-            <div
-              className="liquid-glass-card rounded-2xl p-8 flex flex-col items-center gap-2 text-center"
-            >
-              <div className="text-3xl">📦</div>
-              <div className="text-[15px] font-semibold" style={{ color: 'var(--color-text-primary)' }}>{t('proxies.noProvidersTitle')}</div>
-              <div className="text-[13px]" style={{ color: 'var(--color-text-secondary)' }}>
-                {t('proxies.noProvidersDesc')}
-              </div>
-            </div>
-          ) : (
-            <>
-              <div className="w-full h-px" style={{ background: 'var(--color-separator)' }} />
-              <div className="flex items-center gap-2">
-                <h2 className="text-[17px] font-semibold" style={{ color: 'var(--color-text-primary)' }}>{t('proxies.providersSection')}</h2>
-                <span className="text-[11px]" style={{ color: 'var(--color-text-tertiary)' }}>
-                  {providerSummary}
+      {loading && <p className={secondary}>{t('proxies.loading')}</p>}
+      {failed && <p role="alert" className="text-sm text-red-500">{t('proxies.loadError')}</p>}
+      {actions.error && <p role="alert" className="break-words text-sm text-red-500">{actions.error}</p>}
+      {proxies.data && sources.data && <>
+        <div className="flex gap-2 items-center flex-wrap">
+          <label className={`${control} flex flex-1 min-w-44 items-center gap-2`}>
+            <Search size={15} />
+            <input type="search" aria-label={t('proxies.search')} placeholder={t('proxies.search')}
+              className="w-full min-w-0 bg-transparent outline-none" value={search} onChange={e => setSearch(e.target.value)} />
+          </label>
+          <select className={control} aria-label={t('proxies.protocol')} value={protocol} onChange={e => setProtocol(e.target.value)}>
+            <option value="">{t('proxies.protocol')}</option>
+            {protocol && !protocols.includes(protocol) && <option>{protocol}</option>}
+            {protocols.map(type => <option key={type}>{type}</option>)}
+          </select>
+          <select className={control} aria-label={t('proxies.sort')} value={sort} onChange={e => setSort(e.target.value)}>
+            <option value="default">{t('proxies.defaultOrder')}</option>
+            <option value="delay">{t('proxies.byDelay')}</option>
+            <option value="name">{t('proxies.byName')}</option>
+          </select>
+          <label className="flex gap-1.5 items-center text-[13px] px-1">
+            <input type="checkbox" checked={aliveOnly} onChange={e => setAliveOnly(e.target.checked)} />
+            {t('proxies.aliveOnly')}
+          </label>
+        </div>
+        {!visible.length && <p className={secondary}>{t('proxies.noMatches')}</p>}
+        {visible.map(({ provider, matches, total }) => {
+          const name = provider?.name;
+          const state = actions.forSection(name);
+          const busy = state.updating || state.testing || state.pending.size > 0;
+          const folded = provider && collapsed.has(provider.name);
+          const title = name ?? t('proxies.staticSection');
+          return (
+            <section key={provider ? 'provider:' + name : 'static'} className="space-y-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-[17px] font-semibold min-w-0 break-all">
+                  {provider ? (
+                    <button className="flex items-center gap-1" aria-expanded={!folded} onClick={() => toggle(provider.name)}>
+                      <ChevronDown size={16} className={folded ? '-rotate-90' : ''} />{title}
+                    </button>
+                  ) : title}
+                </h2>
+                {provider && <span className="text-[11px] bg-[var(--color-fill-medium)] rounded-full px-2">{provider.vehicleType}</span>}
+                <span className={secondary}>
+                  {t(total === 1 ? 'proxies.proxyCountOne' : 'proxies.proxyCountMany', { count: filtering ? `${matches.length}/${total}` : total })}
                 </span>
+                {provider?.updatedAt && <span className={secondary}>{t('proxies.updatedAt', { time: new Date(provider.updatedAt).toLocaleTimeString(dateLocale) })}</span>}
+                {provider && <div className="flex gap-2 ml-auto">
+                  <button className={`${button} bg-green-500/10 text-green-500`} disabled={busy || !total}
+                    onClick={() => actions.mutate({ kind: 'test', provider: provider.name })}>
+                    <Activity size={13} className={state.testing ? 'animate-pulse' : ''} />
+                    {state.testing ? t('common.testing') : t('common.testAll')}
+                  </button>
+                  <button className={`${button} bg-blue-500/10 text-blue-500`} disabled={busy}
+                    onClick={() => actions.mutate({ kind: 'update', provider: provider.name })}>
+                    <RefreshCw size={13} className={state.updating ? 'animate-spin' : ''} />
+                    {state.updating ? t('common.updating') : t('common.update')}
+                  </button>
+                </div>}
               </div>
-              <div className="space-y-8">
-                {providers.map((provider) => (
-                  <ProviderSection
-                    key={provider.name}
-                    provider={provider}
-                    testingProxies={testingProxies}
-                    testingProviders={testingProviders}
-                    updatingProviders={updatingProviders}
-                    onTestProxy={testProviderProxy}
-                    onTestAll={testAllInProvider}
-                    onUpdate={updateProvider}
-                  />
-                ))}
-              </div>
-            </>
-          )}
-        </>
-      )}
+              {!folded && (matches.length
+                ? <ProxyGrid filterKey={filterKey} proxies={matches} {...state} />
+                : <p className={secondary}>{provider ? t('proxies.noProxiesInProvider') : t('proxies.noStaticDesc')}</p>)}
+            </section>
+          );
+        })}
+        {!providers.length && !filtering && <p className={secondary}>{t('proxies.noProvidersDesc')}</p>}
+      </>}
     </div>
   );
 }

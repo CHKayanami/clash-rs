@@ -12,12 +12,14 @@ use tokio::{
     runtime::Handle,
     sync::watch,
     task::JoinHandle,
-    time::{Instant, interval},
+    time::{Instant, interval_at},
 };
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
-use crate::proxy::OutboundNode;
+use crate::{
+    config::internal::proxy::HealthCheck as HealthCheckConfig, proxy::OutboundNode,
+};
 
 use super::ProxyManager;
 
@@ -152,6 +154,7 @@ impl Drop for HealthCheckInner {
 }
 
 pub struct HealthCheck {
+    enabled: bool,
     url: String,
     interval: u64,
     lazy: bool,
@@ -163,6 +166,21 @@ pub struct HealthCheck {
 }
 
 impl HealthCheck {
+    pub(crate) fn for_provider(
+        config: HealthCheckConfig,
+        manager: ProxyManager,
+    ) -> Self {
+        let mut check = Self::new(
+            Vec::new(),
+            config.url,
+            config.interval,
+            config.lazy.unwrap_or_default(),
+            manager,
+        );
+        check.enabled = config.enable;
+        check
+    }
+
     pub fn new(
         proxies: Vec<OutboundNode>,
         url: String,
@@ -174,6 +192,7 @@ impl HealthCheck {
             proxy_manager.register_probe_url(&url);
         }
         Self {
+            enabled: true,
             url,
             interval,
             lazy,
@@ -440,14 +459,12 @@ impl HealthCheck {
     }
 
     pub async fn kick_off(&self) {
-        if self.interval == 0 {
+        if !self.auto() {
             return;
         }
-        let proxy_manager = self.proxy_manager.clone();
-        let interval_secs = self.interval;
-        let lazy = self.lazy;
+        self.start_periodic();
+        let pm = self.proxy_manager.clone();
         let url = self.url.clone();
-        let pm = proxy_manager.clone();
         let inner = self.inner.clone();
         let state = self.state.clone();
         let pass_sync = self.pass_sync.clone();
@@ -464,7 +481,16 @@ impl HealthCheck {
             )
             .await;
         });
+    }
 
+    pub(super) fn start_periodic(&self) {
+        if !self.auto() {
+            return;
+        }
+        let interval_secs = self.interval;
+        let period = Duration::from_secs(interval_secs);
+        let mut ticker = interval_at(Instant::now() + period, period);
+        let lazy = self.lazy;
         let weak_inner = Arc::downgrade(&self.inner);
         let proxy_manager = self.proxy_manager.clone();
         let url = self.url.clone();
@@ -472,9 +498,6 @@ impl HealthCheck {
         let state = self.state.clone();
         let pass_sync = self.pass_sync.clone();
         let task_handle = tokio::spawn(async move {
-            let mut ticker = interval(Duration::from_secs(interval_secs));
-            // Skip immediate first tick since initial check was already spawned above.
-            ticker.tick().await;
             loop {
                 tokio::select! {
                     _ = cancel.cancelled() => break,
@@ -535,8 +558,12 @@ impl HealthCheck {
         inner.proxies = proxies;
     }
 
+    pub(super) fn enabled(&self) -> bool {
+        self.enabled
+    }
+
     pub fn auto(&self) -> bool {
-        self.interval != 0
+        self.enabled && self.interval != 0
     }
 
     pub fn url(&self) -> &str {

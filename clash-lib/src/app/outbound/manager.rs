@@ -1211,13 +1211,7 @@ impl OutboundManager {
                 }
             };
 
-            let hc = HealthCheck::new(
-                vec![],
-                health_check.url,
-                health_check.interval,
-                health_check.lazy.unwrap_or_default(),
-                proxy_manager.clone(),
-            );
+            let hc = HealthCheck::for_provider(health_check, proxy_manager.clone());
 
             let provider = make_proxy_set_provider(
                 &name,

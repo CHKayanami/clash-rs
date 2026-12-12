@@ -235,8 +235,13 @@ export const getProxyDelay = (name: string, url: string, timeout: number) =>
     `/proxies/${encodeURIComponent(name)}/delay?url=${encodeURIComponent(url)}&timeout=${timeout}`
   );
 
+export const batchHealthcheck = (names: string[], url: string, timeout: number) =>
+  request<Record<string, number | null>>('/proxies/batch/healthcheck', {
+    method: 'POST',
+    body: JSON.stringify({ names, url, timeout }),
+  });
+
 // Groups
-export const getGroup = (name: string) => request<Proxy>(`/group/${encodeURIComponent(name)}`);
 export const getGroupDelay = (name: string, url: string, timeout: number) =>
   request<Record<string, number>>(
     `/group/${encodeURIComponent(name)}/delay?url=${encodeURIComponent(url)}&timeout=${timeout}`
@@ -249,9 +254,9 @@ export const updateProxyProvider = (name: string) =>
   request<void>(`/providers/proxies/${encodeURIComponent(name)}`, { method: 'PUT' });
 export const healthcheckProvider = (name: string) =>
   request<void>(`/providers/proxies/${encodeURIComponent(name)}/healthcheck`);
-export const getProviderProxyDelay = (providerName: string, proxyName: string, url: string, timeout: number) =>
+export const getProviderProxyDelay = (providerName: string, proxyName: string, fallback: string, timeout: number) =>
   request<{ delay: number }>(
-    `/providers/proxies/${encodeURIComponent(providerName)}/${encodeURIComponent(proxyName)}/healthcheck?url=${encodeURIComponent(url)}&timeout=${timeout}`
+    `/providers/proxies/${encodeURIComponent(providerName)}/${encodeURIComponent(proxyName)}/healthcheck?fallback=${encodeURIComponent(fallback)}&timeout=${timeout}`
   );
 
 // Rule Providers

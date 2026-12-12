@@ -184,6 +184,8 @@ async fn get_proxy(
 struct ProviderProxyDelayRequest {
     #[serde(default)]
     url: String,
+    #[serde(default)]
+    fallback: String,
     timeout: u16,
 }
 
@@ -200,6 +202,8 @@ async fn get_proxy_delay(
         q.url.as_str()
     } else if let Some(configured) = provider.healthcheck_url() {
         configured
+    } else if !q.fallback.is_empty() {
+        q.fallback.as_str()
     } else {
         return (
             StatusCode::BAD_REQUEST,

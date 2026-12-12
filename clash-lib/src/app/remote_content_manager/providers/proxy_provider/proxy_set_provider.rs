@@ -64,14 +64,6 @@ impl ProxySetProvider {
     ) -> anyhow::Result<Self> {
         let hc = Arc::new(hc);
 
-        if hc.auto() {
-            let hc = hc.clone();
-            debug!("kicking off healthcheck for: {}", &name);
-            tokio::spawn(async move {
-                hc.kick_off().await;
-            });
-        }
-
         let proxies = Arc::new(ArcSwap::from_pointee(ProviderSnapshot::default()));
         let proxies_clone = proxies.clone();
         let changes = RouteChange::default();
@@ -90,9 +82,11 @@ impl ProxySetProvider {
                     proxies.store(Arc::new(ProviderSnapshot::new(input.clone())));
                     changes.notify();
                     hc.update(input).await;
-                    tokio::spawn(async move {
-                        hc.check().await;
-                    });
+                    if hc.enabled() {
+                        tokio::spawn(async move {
+                            hc.check().await;
+                        });
+                    }
                 })
             },
         );
@@ -190,26 +184,19 @@ impl Provider for ProxySetProvider {
     }
 
     async fn initialize(&self) -> std::io::Result<()> {
-        let ele = self.fetcher.initial().await.map_err(map_io_error)?;
+        let ele = self.fetcher.load_initial().await.map_err(map_io_error)?;
         debug!("{} initialized with {} proxies", self.name(), ele.len());
         if let Some(updater) = self.fetcher.on_update.as_ref() {
             updater(ele).await;
         }
+        // Publishing a snapshot already schedules its initial health check.
+        self.hc.start_periodic();
+        self.fetcher.start_polling();
         Ok(())
     }
 
     async fn update(&self) -> std::io::Result<()> {
-        let (ele, same) = self.fetcher.update().await.map_err(map_io_error)?;
-        debug!(
-            "{} updated with {} proxies, same? {}",
-            self.name(),
-            ele.len(),
-            same
-        );
-        if !same && let Some(updater) = self.fetcher.on_update.as_ref() {
-            updater(ele).await;
-        }
-        Ok(())
+        self.fetcher.update().await.map_err(map_io_error)
     }
 
     async fn as_map(&self) -> HashMap<String, Box<dyn ESerialize + Send>> {
@@ -224,7 +211,7 @@ impl Provider for ProxySetProvider {
 
         m.insert(
             "updatedAt".to_owned(),
-            Box::new(self.fetcher.updated_at().await),
+            Box::new(self.fetcher.updated_at()),
         );
 
         m
@@ -274,6 +261,68 @@ mod tests {
             },
         },
     };
+
+    #[tokio::test(start_paused = true)]
+    async fn disabled_healthcheck_only_probes_on_manual_request() {
+        check_provider_probes(false, 10).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn published_snapshot_is_probed_once_before_periodic_checks() {
+        check_provider_probes(true, 10).await;
+        check_provider_probes(true, 0).await;
+    }
+
+    async fn check_provider_probes(enable: bool, interval: u64) {
+        use crate::{
+            config::internal::proxy::HealthCheck as HealthCheckConfig,
+            proxy::utils::test_utils::noop::NoopResolver,
+        };
+        use tempfile::tempdir;
+
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("provider.yaml");
+        std::fs::write(&path, b"proxies: [{type: direct, name: first}]").unwrap();
+        let mut vehicle = MockProviderVehicle::new();
+        vehicle.expect_path().return_const(path.to_string_lossy().into_owned());
+        vehicle.expect_typ().return_const(ProviderVehicleType::File);
+        vehicle.expect_read().returning(|| {
+            Ok(b"proxies: [{type: direct, name: second}]".to_vec())
+        });
+        let manager = ProxyManager::new(Arc::new(NoopResolver), None);
+        let hc = HealthCheck::for_provider(
+            HealthCheckConfig {
+                enable,
+                // Fail locally so each attempted probe records a timeout.
+                url: "invalid url".to_owned(),
+                interval,
+                lazy: Some(false),
+            },
+            manager.clone(),
+        );
+        let periodic = enable && interval > 0;
+        assert_eq!(hc.auto(), periodic);
+        let provider = ProxySetProvider::new(
+            "probe-count".to_owned(), Duration::ZERO, Arc::new(vehicle), hc,
+            None, ".".into(),
+        ).unwrap();
+
+        provider.initialize().await.unwrap();
+        sleep(Duration::from_secs(2)).await;
+        let initial = usize::from(enable);
+        assert_eq!(manager.delay_history("first").await.len(), initial);
+        sleep(Duration::from_secs(9)).await;
+        assert_eq!(
+            manager.delay_history("first").await.len(),
+            initial + usize::from(periodic),
+        );
+        provider.update().await.unwrap();
+        sleep(Duration::from_secs(2)).await;
+        assert_eq!(manager.delay_history("second").await.len(), initial);
+
+        provider.healthcheck().await;
+        assert_eq!(manager.delay_history("second").await.len(), initial + 1);
+    }
 
     #[tokio::test]
     async fn dialer_snapshot_changes_only_after_successful_commit() {
