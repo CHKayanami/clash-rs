@@ -4,19 +4,17 @@
 //! syscall() entry point is deprecated; verify both numbers and layout when
 //! updating supported macOS versions. CLASH_RS_MACOS_TUN_NATIVE_IO=0 selects tun-rs
 //! ordinary reads and writes without either private batch syscall.
-use std::{collections::VecDeque, io, mem::{MaybeUninit, replace, size_of, zeroed}, os::fd::{AsRawFd, BorrowedFd, OwnedFd}, ptr::null_mut, slice::from_raw_parts_mut, sync::Arc,
-    time::Duration};
+use std::{collections::VecDeque, io, mem::{MaybeUninit, replace, size_of, zeroed}, os::fd::{AsRawFd, BorrowedFd, OwnedFd}, ptr::null_mut, slice::from_raw_parts_mut, sync::Arc};
 
 use bytes::{Bytes, BytesMut};
 use clash_netstack::Packet;
 use libc::{iovec, msghdr};
 use socket2::SockRef;
 use tokio::io::unix::AsyncFd;
-use tokio::time::sleep;
 use tun_rs::AsyncDevice;
 use tracing::debug;
 
-use super::{DEVICE_BATCH, frame::Frame, receive_pool::{Buffer as PoolBuffer, Pool}, valid_packet};
+use super::{congestion::{self, Backoff}, DEVICE_BATCH, frame::Frame, receive_pool::{Buffer as PoolBuffer, Pool}, valid_packet};
 
 const RECVMSG_X: i32 = 480;
 const SENDMSG_X: i32 = 481;
@@ -294,6 +292,8 @@ impl Writer {
 
     pub(super) async fn send<P: Frame>(&mut self, packets: &[P]) -> io::Result<()> {
         let mut start = 0;
+        let mut backoff = Backoff::default();
+        let mut dropped = None;
         while start < packets.len() {
             if !valid_packet(packets[start].slices().0) { start += 1; continue; }
             let count = batch_len(&packets[start..], self.max_bytes);
@@ -301,14 +301,18 @@ impl Writer {
             let result = ready.try_io(|fd| transmit(fd.as_raw_fd(), &packets[start..start + count]));
             match result {
                 Ok(Ok(0)) => return Err(io::Error::new(io::ErrorKind::WriteZero, "Darwin batch made no progress")),
-                Ok(Ok(sent)) => start += sent,
+                Ok(Ok(sent)) => { start += sent; backoff.progress(); }
                 // XNU returns a positive count for a prefix followed by
                 // ENOBUFS/EINTR/EWOULDBLOCK (uipc_syscalls.c sendmsg_x done).
                 // These errors with no count therefore have no sent prefix.
                 // ENOBUFS need not change kqueue writability, so yield using a
                 // bounded delay rather than spinning on a writable socket.
-                Ok(Err(error)) if error.raw_os_error() == Some(libc::ENOBUFS) => {
-                    sleep(Duration::from_millis(1)).await;
+                Ok(Err(error)) if congestion::full(&error) => {
+                    drop(ready);
+                    if !backoff.wait().await {
+                        dropped.get_or_insert(error);
+                        start += 1;
+                    }
                 }
                 Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => continue,
                 // Never replay an errored suffix: a non-retryable error may
@@ -317,7 +321,7 @@ impl Writer {
                 Err(_) => continue,
             }
         }
-        Ok(())
+        dropped.map_or(Ok(()), Err)
     }
 }
 

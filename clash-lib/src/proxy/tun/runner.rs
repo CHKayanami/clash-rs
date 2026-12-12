@@ -416,6 +416,12 @@ impl AsyncService for TunRunner {
                 else { driver.enable_plain_tcp_output(); }
                 driver
             };
+            #[cfg(target_os = "android")]
+            let driver = {
+                let mut driver = driver;
+                driver.enable_plain_tcp_output();
+                driver
+            };
             (Some(driver), Some(listener))
         } else { (None, None) };
         let (udp_device, udp_socket) = UdpDevice::new(frame_size)?;

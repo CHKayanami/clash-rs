@@ -42,12 +42,34 @@ impl Packet {
         self
     }
 
+    fn needs_compaction(&self, len: usize) -> bool {
+        let capacity = self.backing_capacity();
+        capacity > 4096 && len < capacity / 4
+    }
+
     /// Extract a payload without pinning a disproportionately large receive
     /// allocation in a downstream datagram queue.
     pub fn into_payload(self, range: Range<usize>) -> Bytes {
-        if self.backing_capacity() > 4096 && range.len() < self.backing_capacity() / 4 {
+        if self.needs_compaction(range.len()) {
             Bytes::copy_from_slice(&self.data()[range])
         } else { self.into_bytes().slice(range) }
+    }
+
+    /// Pack small queued payloads into bounded shared storage. A split view
+    /// cannot be overwritten when the writer reclaims or replaces its tail.
+    pub fn into_pooled_payload(self, range: Range<usize>, storage: &mut BytesMut) -> Bytes {
+        const PAGE: usize = 4096;
+        if range.is_empty() { return Bytes::new(); }
+        if !self.needs_compaction(range.len()) {
+            return self.into_bytes().slice(range);
+        }
+        if range.len() > PAGE / 2 { return Bytes::copy_from_slice(&self.data()[range]); }
+        storage.clear();
+        if storage.capacity() < range.len() && !storage.try_reclaim(PAGE) {
+            *storage = BytesMut::with_capacity(PAGE);
+        }
+        storage.extend_from_slice(&self.data()[range]);
+        storage.split().freeze()
     }
 
     /// Segment size for a TCP frame whose checksum is completed by the device.

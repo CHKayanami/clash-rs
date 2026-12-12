@@ -8,7 +8,7 @@ use crate::{proxy::{datagram::{UdpPacket, segments::DatagramSegments, batch::{Da
 
 #[cfg(feature = "tun")]
 use crate::proxy::datagram::segments::SegmentSendResult;
-#[cfg(all(target_os = "linux", feature = "tun"))]
+#[cfg(all(any(target_os = "linux", target_os = "android"), feature = "tun"))]
 use {std::mem::MaybeUninit, bytes::Bytes, super::recv::{BorrowedPacket, ReceiveSlots}};
 
 #[derive(Default)]
@@ -54,9 +54,9 @@ impl Received {
 pub struct NativeDatagram {
     inner: UdpSocket,
     local_is_ipv6: bool,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "android", feature = "tun")))]
     gro: bool,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "android", feature = "tun")))]
     receive_budget: super::recv::ReceiveBudget,
     #[cfg(target_os = "linux")]
     gso: bool,
@@ -69,8 +69,8 @@ impl NativeDatagram {
     pub fn new(inner: UdpSocket) -> io::Result<Self> {
         let local_is_ipv6 = inner.local_addr()?.is_ipv6();
         Ok(Self { inner, local_is_ipv6,
-            #[cfg(target_os = "linux")] gro: false,
-            #[cfg(target_os = "linux")] receive_budget: Default::default(),
+            #[cfg(any(target_os = "linux", all(target_os = "android", feature = "tun")))] gro: false,
+            #[cfg(any(target_os = "linux", all(target_os = "android", feature = "tun")))] receive_budget: Default::default(),
             #[cfg(target_os = "linux")] gso: false,
             packet: None, consecutive_recv_errors: 0,
             recv_queue: VecDeque::with_capacity(MAX_BATCH_RECV_PACKETS) })
@@ -83,9 +83,9 @@ impl NativeDatagram {
         let Self {
             inner,
             local_is_ipv6,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", all(target_os = "android", feature = "tun")))]
             gro,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", all(target_os = "android", feature = "tun")))]
             receive_budget,
             #[cfg(target_os = "linux")]
             gso,
@@ -98,9 +98,9 @@ impl NativeDatagram {
         Ok(Self {
             inner,
             local_is_ipv6,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", all(target_os = "android", feature = "tun")))]
             gro,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", all(target_os = "android", feature = "tun")))]
             receive_budget,
             #[cfg(target_os = "linux")]
             gso,
@@ -212,7 +212,7 @@ impl NativeDatagram {
         }
         result
     }
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(target_os = "linux", all(target_os = "android", feature = "tun"), test))]
     fn observe_receive(&mut self, usable: bool) -> bool {
         if usable { self.consecutive_recv_errors = 0; }
         else { self.consecutive_recv_errors = self.consecutive_recv_errors.saturating_add(1); }
@@ -444,7 +444,7 @@ impl NativeDatagram {
         if packets.is_empty() { Poll::Pending } else { Poll::Ready(Some(())) }
     }
 
-    #[cfg(all(target_os = "linux", feature = "tun"))]
+    #[cfg(all(any(target_os = "linux", target_os = "android"), feature = "tun"))]
     pub(crate) fn poll_recv_borrowed_in(
         &mut self,
         cx: &mut Context<'_>,

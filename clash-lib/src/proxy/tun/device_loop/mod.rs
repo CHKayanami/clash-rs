@@ -197,13 +197,21 @@ impl<I: PacketIo, F: Fn(&[u8]) -> bool> DeviceLoop<I, F> {
         if progress { Poll::Ready(Ok(())) } else { self.prepare_wait(); Poll::Pending }
     }
 
+    // Release the aggregate on its last segment, even at the exact batch
+    // boundary. The next poll must arm the device before it can park.
+    fn take_udp_segment(&mut self) -> Option<UdpPacket> {
+        let segments = self.udp_input.as_mut()?;
+        let packet = segments.next();
+        if segments.is_exhausted() { self.udp_input = None; }
+        packet
+    }
+
     fn collect_input(&mut self, now: Instant) -> io::Result<bool> {
         let mut progress = false;
         for _ in 0..DEVICE_BATCH {
-            if let Some(packet) = self.udp_input.as_mut().and_then(Iterator::next) {
+            if let Some(packet) = self.take_udp_segment() {
                 self.udp_uploads.push(packet); progress = true; continue;
             }
-            self.udp_input = None;
             let Some(packet) = self.input.pop_front() else { break; };
             progress = true;
             match PacketHeaders::peek_protocol(packet.data()) {
@@ -221,11 +229,10 @@ impl<I: PacketIo, F: Fn(&[u8]) -> bool> DeviceLoop<I, F> {
             match self.packets.prepare_udp(packet, now) {
                 Dispatch::Drop => {},
                 Dispatch::Split(packet, parsed) => {
-                    let mut segments = UdpPayloadSegments::from_parsed(packet, parsed)?;
-                    if let Some(packet) = segments.next() {
+                    self.udp_input = Some(UdpPayloadSegments::from_parsed(packet, parsed)?);
+                    if let Some(packet) = self.take_udp_segment() {
                         self.udp_uploads.push(packet);
                     }
-                    self.udp_input = Some(segments);
                 },
                 Dispatch::Direct(upload) => self.direct.queue_upload(upload),
                 Dispatch::Udp(packet) => self.udp_uploads.push(packet),

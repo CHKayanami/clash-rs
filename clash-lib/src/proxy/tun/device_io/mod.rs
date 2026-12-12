@@ -1,24 +1,34 @@
 //! Device batches retain IP packet boundaries. Native Linux offload frames carry
 //! explicit segmentation metadata through protocol processing and device I/O.
+#[cfg(any(target_os = "android", all(test, unix)))]
+mod android;
 mod combined;
+mod congestion;
+#[cfg(not(target_os = "linux"))]
+use congestion::Backoff;
 pub(super) mod frame;
 #[cfg(any(target_os = "linux", test))]
 mod offload;
 #[cfg(target_os = "linux")]
 mod linux;
-#[cfg(any(target_os = "linux", target_os = "macos", test))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", test))]
 mod receive_pool;
 pub(super) use combined::DeviceIo;
-use std::{collections::VecDeque, io};
-#[cfg(target_os = "linux")]
-use std::task::{Context, Poll};
+use std::io;
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+use std::collections::VecDeque;
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+mod native;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use native::Reader;
 #[cfg(any(target_os = "macos", target_os = "android"))]
 use std::io::IoSlice;
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 use bytes::BytesMut;
 #[cfg(test)]
 use bytes::Bytes;
 use tun_rs::AsyncDevice;
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 use clash_netstack::Packet;
 #[cfg(not(target_os = "linux"))]
 use frame::Frame;
@@ -34,7 +44,7 @@ pub(super) const DEVICE_BATCH: usize = 32;
 
 pub(super) fn recoverable_write_error(error: &io::Error) -> bool {
     matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-        | io::ErrorKind::InvalidInput) || error.raw_os_error() == Some(libc::ENOBUFS)
+        | io::ErrorKind::InvalidInput) || congestion::full(error)
 }
 
 #[cfg(target_os = "macos")]
@@ -67,62 +77,32 @@ pub(super) fn split(device: &AsyncDevice, frame_size: usize, native_batch: bool)
     Ok((reader, writer))
 }
 
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 pub(super) struct Reader {
-    #[cfg(target_os = "linux")]
-    mtu: usize,
     #[cfg(target_os = "macos")]
     darwin: Option<DarwinReader>,
-    #[cfg(not(target_os = "linux"))]
     original: Vec<u8>,
-    #[cfg(target_os = "linux")]
-    pending_error: Option<io::Error>,
-    #[cfg(target_os = "linux")]
-    pool: receive_pool::Pool,
-    #[cfg(target_os = "linux")]
-    scratch: Option<receive_pool::Buffer>,
-    #[cfg(target_os = "linux")]
-    frame_capacity: usize,
 }
 
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 impl Reader {
-    pub(super) fn new(device: &AsyncDevice, frame_size: usize, native_io: bool) -> io::Result<Self> {
+    fn new(device: &AsyncDevice, frame_size: usize, native_io: bool) -> io::Result<Self> {
         #[cfg(target_os = "macos")]
         if frame_size == 0 || frame_size > 65535 {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid TUN frame capacity"));
         }
-        #[cfg(target_os = "linux")]
-        { let _ = native_io; Ok(Self::new_native(frame_size, device.tcp_gso() || device.udp_gso())) }
-        #[cfg(not(target_os = "linux"))]
-        {
+        #[cfg(not(target_os = "macos"))]
+        let _ = (frame_size, native_io, device);
+        Ok(Self {
+            #[cfg(target_os = "macos")]
+            darwin: native_io.then(|| DarwinReader::new(device, frame_size)).transpose()?,
+            #[cfg(target_os = "macos")]
+            original: if native_io { Vec::new() } else { vec![0; frame_size + 1] },
             #[cfg(not(target_os = "macos"))]
-            let _ = (frame_size, native_io);
-            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-            let _ = device;
-            Ok(Self {
-                #[cfg(target_os = "macos")]
-                darwin: native_io.then(|| DarwinReader::new(device, frame_size)).transpose()?,
-                #[cfg(target_os = "macos")]
-                original: if native_io { Vec::new() } else { vec![0; frame_size + 1] },
-                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-                original: vec![0; 65535 + 80],
-            })
-        }
+            original: vec![0; 65535 + 80],
+        })
     }
 
-    #[cfg(target_os = "linux")]
-    fn new_native(frame_size: usize, offload: bool) -> Self {
-        let frame_capacity = if offload { 65535 + 80 } else { frame_size + 1 };
-        Self { mtu: frame_size, pending_error: None,
-            pool: receive_pool::Pool::new(frame_capacity + 64 * 1024),
-            scratch: None, frame_capacity }
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(super) fn poll_recv(&mut self, cx: &mut Context<'_>, device: &AsyncDevice, packets: &mut VecDeque<Packet>) -> Poll<io::Result<usize>> {
-        self.poll_recv_native(cx, device, packets, device.tcp_gso() || device.udp_gso())
-    }
-
-    #[cfg(not(target_os = "linux"))]
     pub(super) async fn recv(&mut self, device: &AsyncDevice, packets: &mut VecDeque<Packet>) -> io::Result<usize> {
         #[cfg(target_os = "macos")]
         if let Some(reader) = &mut self.darwin {
@@ -139,7 +119,7 @@ impl Reader {
                 break;
             }
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(target_os = "macos"))]
         {
             let count = device.recv(&mut self.original).await?;
             if count > 0 { packets.push_back(Packet::from(BytesMut::from(&self.original[..count]))); }
@@ -192,6 +172,31 @@ fn valid_packet(packet: &[u8]) -> bool {
 
 #[cfg(not(target_os = "linux"))]
 async fn send_plain<P: Frame>(device: &AsyncDevice, packets: &[P]) -> io::Result<()> {
+    send_frames(packets, |header, payload| async move {
+        if let Some(payload) = payload {
+            #[cfg(any(target_os = "macos", target_os = "android"))]
+            { device.send_vectored(&[IoSlice::new(header), IoSlice::new(payload)]).await }
+            #[cfg(not(any(target_os = "macos", target_os = "android")))]
+            {
+                let mut bytes = BytesMut::with_capacity(header.len() + payload.len());
+                bytes.extend_from_slice(header);
+                bytes.extend_from_slice(payload);
+                device.send(&bytes).await
+            }
+        } else {
+            device.send(header).await
+        }
+    }).await
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn send_frames<'a, P: Frame, F>(packets: &'a [P],
+    mut send: impl FnMut(&'a [u8], Option<&'a [u8]>) -> F,
+) -> io::Result<()>
+where
+    F: Future<Output = io::Result<usize>>,
+{
+    let mut backoff = Backoff::default();
     let mut error = None;
     for packet in packets {
         let (header, payload) = packet.slices();
@@ -199,26 +204,19 @@ async fn send_plain<P: Frame>(device: &AsyncDevice, packets: &[P]) -> io::Result
         if packet.udp_partial() || packet.udp_segmentation().is_some() {
             return Err(io::Error::new(io::ErrorKind::Unsupported, "UDP frame requires TUN offload"));
         }
-        let (result, expected) = if let Some(payload) = payload {
-            #[cfg(any(target_os = "macos", target_os = "android"))]
-            let result = device.send_vectored(&[IoSlice::new(header), IoSlice::new(payload)]).await;
-            #[cfg(not(any(target_os = "macos", target_os = "android")))]
-            let result = {
-                let mut bytes = BytesMut::with_capacity(header.len() + payload.len());
-                bytes.extend_from_slice(header);
-                bytes.extend_from_slice(payload);
-                device.send(&bytes).await
-            };
-            (result, header.len() + payload.len())
-        } else {
-            (device.send(header).await, header.len())
-        };
-        match result {
-            Ok(count) if count == expected => {},
-            Ok(_) => return Err(io::Error::new(io::ErrorKind::WriteZero, "partial TUN packet write")),
-            Err(err) if matches!(err.kind(), io::ErrorKind::InvalidInput
-                | io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => { error.get_or_insert(err); },
-            Err(err) => return Err(err),
+        let expected = header.len() + payload.map_or(0, <[u8]>::len);
+        loop {
+            match send(header, payload).await {
+                Ok(count) if count == expected => { backoff.progress(); break; }
+                Ok(_) => return Err(io::Error::new(io::ErrorKind::WriteZero, "partial TUN packet write")),
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) if recoverable_write_error(&err) => {
+                    if congestion::full(&err) && backoff.wait().await { continue; }
+                    error.get_or_insert(err);
+                    break;
+                }
+                Err(err) => return Err(err),
+            }
         }
     }
     error.map_or(Ok(()), Err)

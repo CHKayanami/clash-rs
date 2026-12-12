@@ -91,6 +91,20 @@ mod payload_tests {
     use super::*;
 
     #[test]
+    fn pooled_udp_slices_survive_page_replacement() {
+        let mut storage = bytes::BytesMut::new();
+        let mut extract = |value| Packet::new(vec![value; 1500]).with_backing_capacity(65536)
+            .into_pooled_payload(28..1500, &mut storage);
+        let first = extract(1);
+        let second = extract(2);
+        assert_eq!(first.as_ptr().wrapping_add(first.len()), second.as_ptr());
+        let third = extract(3);
+        for (index, data) in [first, second, third].iter().enumerate() {
+            assert_eq!(&data[..], &[(index + 1) as u8; 1472]);
+        }
+    }
+
+    #[test]
     fn payload_compaction_depends_on_retained_storage_not_just_frame_length() {
         let packet = Packet::new(vec![0x5a; 1500]);
         let pointer = packet.data()[28..].as_ptr();

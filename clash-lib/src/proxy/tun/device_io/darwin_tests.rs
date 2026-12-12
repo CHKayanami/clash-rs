@@ -1,5 +1,5 @@
 use std::{os::{fd::IntoRawFd, unix::net::UnixDatagram}, time::Duration};
-use tokio::{net::UnixDatagram as AsyncDatagram, time::timeout};
+use tokio::{net::UnixDatagram as AsyncDatagram, time::{sleep, timeout}};
 use tokio::net::UdpSocket;
 use tun_rs::DeviceBuilder;
 use smoltcp::wire::{IpAddress, IpProtocol, Ipv6Packet, UdpPacket as WireUdp};

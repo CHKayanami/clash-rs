@@ -3,7 +3,6 @@ use std::{net::{Ipv4Addr, SocketAddr}, ops::Range, sync::Arc};
 use ipnet::Ipv4Net;
 use tokio::time::Instant;
 use clash_netstack::{Packet, UdpPacket, parse_udp_packet};
-#[cfg(test)]
 use bytes::BytesMut;
 #[cfg(test)]
 use smoltcp::wire::{IpProtocol, Ipv4Packet, Ipv6Packet};
@@ -13,6 +12,7 @@ use crate::app::dispatcher::udp::association::direct::{DirectPath, Upload, Uploa
 pub(super) struct UdpIngress {
     direct: Arc<DirectPath>,
     uploads: UploadCache,
+    small_payloads: BytesMut,
     broadcast: Option<Ipv4Addr>,
 }
 
@@ -27,7 +27,7 @@ impl UdpIngress {
     pub(super) fn new(direct: Arc<DirectPath>, subnet: Option<Ipv4Net>) -> Self {
         let broadcast = subnet.filter(|net| net.prefix_len() < 31)
             .map(|net| net.broadcast());
-        Self { direct, uploads: UploadCache::default(), broadcast }
+        Self { direct, uploads: UploadCache::default(), small_payloads: BytesMut::new(), broadcast }
     }
 
     pub(super) fn prepare_udp(&mut self, packet: Packet, now: Instant) -> Dispatch {
@@ -44,7 +44,7 @@ impl UdpIngress {
             Ok(None) => Dispatch::Drop,
             Err(packet) if packet.udp_segmentation().is_some() => Dispatch::Split(packet, udp),
             Err(packet) => Dispatch::Udp(UdpPacket {
-                data: Packet::new(packet.into_payload(udp.2)),
+                data: Packet::new(packet.into_pooled_payload(udp.2, &mut self.small_payloads)),
                 local_addr: udp.0,
                 remote_addr: udp.1,
             }),

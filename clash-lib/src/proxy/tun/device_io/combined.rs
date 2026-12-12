@@ -10,16 +10,16 @@ use tokio::sync::OwnedSemaphorePermit;
 use super::super::device_loop::PacketIo;
 use crate::app::dispatcher::udp::association::direct::BorrowedUdpReply;
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 type ReceiveCompletion = (Reader, VecDeque<Packet>, io::Result<usize>);
 
 pub(crate) struct DeviceIo {
     device: Arc<AsyncDevice>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     reader: Reader,
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     reader: Option<Reader>,
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     receiving: Option<ReusableBoxFuture<'static, ReceiveCompletion>>,
     writer: Option<Writer>,
     sending: Option<ReusableBoxFuture<'static, SendCompletion>>,
@@ -31,11 +31,11 @@ impl DeviceIo {
     pub(in crate::proxy::tun) fn new(device: Arc<AsyncDevice>, reader: Reader, writer: Writer) -> Self {
         Self {
             device,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             reader,
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
             reader: Some(reader),
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
             receiving: None,
             writer: Some(writer),
             sending: None,
@@ -47,29 +47,40 @@ impl PacketIo for DeviceIo {
     fn try_send_tcp(&mut self, header: &[u8], payload: &[u8], tail: &[u8], size: Option<u16>) -> io::Result<bool> {
         #[cfg(target_os = "linux")]
         { super::linux::try_send_tcp(&self.device, header, payload, tail, size) }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "android")]
+        {
+            if size.is_some() { return Ok(false); }
+            super::android::write(&self.device, header, payload, tail)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
         {
             let _ = (header, payload, tail, size);
             Ok(false)
         }
     }
 
-    fn supports_borrowed_udp(&self) -> bool { cfg!(target_os = "linux") }
+    fn supports_borrowed_udp(&self) -> bool { cfg!(any(target_os = "linux", target_os = "android")) }
 
     fn try_send_udp(&mut self, replies: &[BorrowedUdpReply<'_>]) -> io::Result<usize> {
         #[cfg(target_os = "linux")]
         if let Some(writer) = &self.writer {
             return super::linux::try_send_udp(&self.device, replies, writer.mtu);
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "android")]
+        if self.writer.is_some() {
+            return super::android::send_udp(replies, |header, data| {
+                super::android::write(&self.device, header, data, &[])
+            });
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
         let _ = replies;
         Ok(0)
     }
 
     fn poll_receive(&mut self, cx: &mut Context<'_>, packets: &mut VecDeque<Packet>) -> Poll<io::Result<usize>> {
-        #[cfg(target_os = "linux")]
-        { self.reader.poll_recv(cx, &self.device, packets) }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        { self.reader.poll_recv(cx, self.device.as_ref(), packets) }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
         {
             if let Some(mut reader) = self.reader.take() {
                 let device = self.device.clone();
@@ -106,6 +117,15 @@ impl PacketIo for DeviceIo {
                 Err(error) => return Poll::Ready(Err(error)),
             }
         }
+        #[cfg(target_os = "android")]
+        let mut first_pending = 0;
+        #[cfg(target_os = "android")]
+        if self.writer.is_some() {
+            first_pending = super::android::send_prefix(packets, |header, data| {
+                super::android::write(&self.device, header, data, &[])
+            })?;
+            if first_pending == packets.len() { return Poll::Ready(Ok(())); }
+        }
         if let Some(owner) = self.writer.take() {
             let device = self.device.clone();
             let batch = mem::take(packets);
@@ -120,7 +140,9 @@ impl PacketIo for DeviceIo {
                 #[cfg(not(target_os = "linux"))]
                 let (owner, result) = {
                     let mut owner = owner;
-                    let result = unconstrained(owner.send(&device, &batch)).await;
+                    #[cfg(not(target_os = "android"))]
+                    let first_pending = 0;
+                    let result = unconstrained(owner.send(&device, &batch[first_pending..])).await;
                     (owner, result)
                 };
                 (owner, batch, budget, result)

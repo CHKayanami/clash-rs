@@ -2,6 +2,7 @@
 use std::{io::{self, IoSlice}, os::fd::RawFd};
 use clash_netstack::encode_udp_header;
 use crate::app::dispatcher::udp::association::direct::BorrowedUdpReply;
+use super::super::congestion;
 use super::{HEADER_LEN, udp::virtio_header};
 
 const MAX_UDP_SEGMENTS: usize = 64;
@@ -25,7 +26,7 @@ fn writev_all(fd: RawFd, vectors: &[IoSlice<'_>], expected: usize, partial_err: 
         }
         let error = io::Error::last_os_error();
         if error.kind() == io::ErrorKind::Interrupted { continue; }
-        if error.kind() == io::ErrorKind::WouldBlock { return Ok(false); }
+        if error.kind() == io::ErrorKind::WouldBlock || congestion::full(&error) { return Ok(false); }
         return Err(error);
     }
 }
@@ -192,7 +193,6 @@ mod tests {
             match send(writer.as_raw_fd(), &header, &payload, &[], Framing::Plain) {
                 Ok(true) => count += 1,
                 Ok(false) => break,
-                Err(error) if error.raw_os_error() == Some(libc::ENOBUFS) => break,
                 result => panic!("unexpected nonblocking write result: {result:?}"),
             }
             assert!(count < 4096, "nonblocking socket must eventually backpressure");

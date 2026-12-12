@@ -1,6 +1,6 @@
 //! One bounded step, never an async forwarding loop. Policy state is shared
 //! with ordinary proxy associations; only packet transport differs.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use {
     std::mem::MaybeUninit,
     crate::proxy::direct::recv::{MAX_GRO_PACKETS, ReceiveSlots},
@@ -19,14 +19,14 @@ pub(in crate::app::dispatcher::udp::association::direct::engine) mod borrowed;
 use super::super::super::{Outgoing, DirectLifetime, state::AssociationState, task::DirectState};
 use super::super::DirectReply;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 const DIRECT_DRAIN_BATCHES: usize = 4;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 const DIRECT_DRAIN_BYTES: usize = 256 * 1024;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 const SMALL_REPLY_BYTES: usize = 2048;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn retain_replies(
     queue: &mut VecDeque<DirectReply>,
     replies: &[BorrowedUdpReply<'_>],
@@ -135,8 +135,8 @@ impl Session {
         self.closed.as_mut().poll(cx).is_pending() && self.state.poll_control(cx)
     }
     pub(super) fn poll(&mut self, cx: &mut Context<'_>, receive: bool, checked: bool, now: Instant,
-        #[cfg(target_os = "linux")] receive_budget: (usize, usize, &mut ReceiveSlots),
-        #[cfg(target_os = "linux")] transmit: &mut dyn FnMut(&[BorrowedUdpReply<'_>]) -> io::Result<usize>,
+        #[cfg(any(target_os = "linux", target_os = "android"))] receive_budget: (usize, usize, &mut ReceiveSlots),
+        #[cfg(any(target_os = "linux", target_os = "android"))] transmit: &mut dyn FnMut(&[BorrowedUdpReply<'_>]) -> io::Result<usize>,
     ) -> Work {
         // The engine may skip control only when no event has advanced this
         // session's readiness generation since the previous control poll.
@@ -144,7 +144,7 @@ impl Session {
         let mut work = if checked && !self.has_upload() { Work::default() } else { self.poll_send(cx, now) };
         if work.close { return work; }
         if receive && self.replies.is_empty() {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             if let Some(native) = self.datagram.native_udp() {
                 let (frame_budget, byte_budget, slots) = receive_budget;
                 let frame_budget = frame_budget.saturating_sub(work.frames);
@@ -298,7 +298,7 @@ fn compact(packet: &mut UdpPacket) {
 mod tests {
     use super::*;
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn pending_small_replies_share_compact_storage_and_only_large_replies_freeze() {
         let src = "192.0.2.1:80".parse().unwrap();

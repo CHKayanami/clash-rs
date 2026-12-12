@@ -11,7 +11,7 @@ use std::{
     task::{Context, Poll},
     time::Duration,
 };
-#[cfg(all(target_os = "linux", feature = "tun"))]
+#[cfg(all(any(target_os = "linux", target_os = "android"), feature = "tun"))]
 use std::mem::MaybeUninit;
 use futures::{Stream, stream::FuturesUnordered};
 use tokio::{sync::{mpsc, oneshot}, time::{Instant, Sleep, sleep}};
@@ -20,9 +20,9 @@ use tokio::time::sleep_until;
 use tracing::warn;
 
 use crate::{proxy::datagram::{UdpPacket, batch::MAX_BATCH_PACKETS}, session::SocksAddr};
-#[cfg(all(target_os = "linux", feature = "tun"))]
+#[cfg(all(any(target_os = "linux", target_os = "android"), feature = "tun"))]
 use crate::proxy::direct::recv::BorrowedPacket;
-#[cfg(all(target_os = "linux", feature = "tun"))]
+#[cfg(all(any(target_os = "linux", target_os = "android"), feature = "tun"))]
 use super::direct::BorrowedUdpReply;
 use super::{AssociationConfig, Registration, Outgoing, flow::FlowState, traffic::UdpTraffic, peer::PeerTable};
 
@@ -114,7 +114,7 @@ impl AssociationState {
         true
     }
 
-    #[cfg(all(target_os = "linux", feature = "tun"))]
+    #[cfg(all(any(target_os = "linux", target_os = "android"), feature = "tun"))]
     pub(super) fn map_received_batch<'a>(
         &mut self,
         packets: &[BorrowedPacket<'a>],
@@ -194,7 +194,7 @@ impl AssociationState {
         (mapped_count, total_bytes)
     }
 
-    #[cfg(all(target_os = "linux", feature = "tun"))]
+    #[cfg(all(any(target_os = "linux", target_os = "android"), feature = "tun"))]
     pub(super) fn user(&self) -> Option<&Arc<str>> {
         self.user.as_ref()
     }
@@ -421,7 +421,7 @@ mod tests {
         assert!(state.sending.is_empty());
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[tokio::test]
     async fn map_received_batch_merges_consecutive_peer_accounting_and_preserves_fullcone() {
         let manager = Manager::new();

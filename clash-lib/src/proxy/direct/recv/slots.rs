@@ -3,9 +3,9 @@
 use std::{mem::MaybeUninit, sync::Arc};
 use bytes::Bytes;
 use super::MAX_DATAGRAM_SIZE;
-#[cfg(any(all(target_os = "linux", feature = "tun"), test))]
+#[cfg(any(all(any(target_os = "linux", target_os = "android"), feature = "tun"), test))]
 use super::MAX_GRO_PACKETS;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "android", feature = "tun")))]
 use super::native::RecvWorkspace;
 
 const MAX_CACHED_SLOTS: usize = 128;
@@ -28,7 +28,7 @@ impl Loan {
     ///
     /// # Safety
     /// The caller must have initialized `..length` through `pointer()`.
-    #[cfg(any(all(target_os = "linux", feature = "tun"), test))]
+    #[cfg(any(all(any(target_os = "linux", target_os = "android"), feature = "tun"), test))]
     pub unsafe fn as_bytes(&self, length: usize) -> &[u8] {
         assert!(length <= MAX_DATAGRAM_SIZE);
         // SAFETY: caller guarantees `..length` was initialized by the receive syscall.
@@ -43,18 +43,18 @@ impl Loan {
 #[derive(Default)]
 pub(crate) struct ReceiveSlots {
     pool: Vec<Loan>,
-    #[cfg(any(all(target_os = "linux", feature = "tun"), test))]
+    #[cfg(any(all(any(target_os = "linux", target_os = "android"), feature = "tun"), test))]
     active: Vec<Loan>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "android", feature = "tun")))]
     workspace: Box<RecvWorkspace>,
 }
 impl ReceiveSlots {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "android", feature = "tun")))]
     pub(super) fn workspace_mut(&mut self) -> &mut RecvWorkspace {
         &mut self.workspace
     }
 
-    #[cfg(all(target_os = "linux", feature = "tun"))]
+    #[cfg(all(any(target_os = "linux", target_os = "android"), feature = "tun"))]
     pub(super) fn workspace(&self) -> &RecvWorkspace {
         &self.workspace
     }
@@ -72,7 +72,7 @@ impl ReceiveSlots {
         Loan(Arc::new(Slot(Box::new_uninit_slice(MAX_DATAGRAM_SIZE))))
     }
 
-    #[cfg(any(all(target_os = "linux", feature = "tun"), test))]
+    #[cfg(any(all(any(target_os = "linux", target_os = "android"), feature = "tun"), test))]
     pub(super) fn prepare_active_ptrs(
         &mut self,
         limit: usize,
@@ -93,11 +93,12 @@ impl ReceiveSlots {
         }
     }
 
-    #[cfg(any(all(target_os = "linux", feature = "tun"), test))]
+    #[cfg(any(all(any(target_os = "linux", target_os = "android"), feature = "tun"), test))]
     pub(super) fn active_slot(&self, index: usize) -> &Loan {
         &self.active[index]
     }
 
+    #[cfg(any(target_os = "linux", test))]
     pub fn acquire<const N: usize>(&mut self, limit: usize) -> [Option<Loan>; N] {
         assert!(limit <= N);
         let mut slots = std::array::from_fn(|_| None);

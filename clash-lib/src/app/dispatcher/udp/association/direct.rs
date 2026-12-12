@@ -12,7 +12,7 @@ use parking_lot::Mutex;
 pub(crate) mod engine;
 use super::super::is_short_flow_port;
 
-#[cfg_attr(not(all(target_os = "linux", feature = "tun")), allow(dead_code))]
+#[cfg_attr(not(all(any(target_os = "linux", target_os = "android"), feature = "tun")), allow(dead_code))]
 #[derive(Clone, Copy)]
 pub(crate) struct BorrowedUdpReply<'a> {
     pub src: SocketAddr,

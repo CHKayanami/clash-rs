@@ -1,9 +1,9 @@
 use super::*;
-use std::{io::Write, mem::size_of, net::{SocketAddr, TcpListener, TcpStream},
+use std::{collections::VecDeque, io::Write, mem::size_of, net::{SocketAddr, TcpListener, TcpStream},
     os::fd::{AsRawFd, RawFd}, sync::Arc, task::{Context, Poll}, time::Duration};
 use futures::{StreamExt, future::poll_fn, task::noop_waker};
 use tokio::{io::{Interest, unix::AsyncFd}, net::UdpSocket, time::timeout};
-use super::linux::NativeReceive;
+use super::native::NativeReceive;
 use tun_rs::DeviceBuilder;
 use socket2::SockRef;
 use clash_netstack::{UdpDevice, UdpPacket, parse_udp_packet, split_udp_packet};
@@ -49,10 +49,10 @@ async fn receive_error_after_progress_is_delivered_on_next_read() {
     let device = unsafe { AsyncFd::register(stream) }.unwrap();
     let mut reader = Reader::new_native(65535, false);
     let mut packets = VecDeque::new();
-    assert_eq!(poll_fn(|cx| reader.poll_recv_native(cx, &device, &mut packets, false)).await.unwrap(), 1);
+    assert_eq!(poll_fn(|cx| reader.poll_recv(cx, &device, &mut packets)).await.unwrap(), 1);
     assert_eq!(packets[0].data(), b"prefix");
     packets.clear();
-    let error = timeout(Duration::from_secs(2), poll_fn(|cx| reader.poll_recv_native(cx, &device, &mut packets, false)))
+    let error = timeout(Duration::from_secs(2), poll_fn(|cx| reader.poll_recv(cx, &device, &mut packets)))
         .await.unwrap().unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
 }
@@ -223,13 +223,13 @@ async fn native_receive_drains_one_ready_batch_and_rearms_after_eagain() {
     let mut reader = Reader::new_native(1500, false);
     sender.send(b"first").unwrap(); sender.send(b"second").unwrap();
     let mut packets = VecDeque::new();
-    assert_eq!(poll_fn(|cx| reader.poll_recv_native(cx, &device, &mut packets, false)).await.unwrap(), 2);
+    assert_eq!(poll_fn(|cx| reader.poll_recv(cx, &device, &mut packets)).await.unwrap(), 2);
     assert_eq!(packets[0].data(), b"first");
     assert_eq!(packets[1].data(), b"second");
     packets.clear();
-    assert!(timeout(Duration::from_millis(10), poll_fn(|cx| reader.poll_recv_native(cx, &device, &mut packets, false))).await.is_err());
+    assert!(timeout(Duration::from_millis(10), poll_fn(|cx| reader.poll_recv(cx, &device, &mut packets))).await.is_err());
     sender.send(b"third").unwrap();
-    assert_eq!(timeout(Duration::from_secs(1), poll_fn(|cx| reader.poll_recv_native(cx, &device, &mut packets, false))).await.unwrap().unwrap(), 1);
+    assert_eq!(timeout(Duration::from_secs(1), poll_fn(|cx| reader.poll_recv(cx, &device, &mut packets))).await.unwrap().unwrap(), 1);
     assert_eq!(packets[0].data(), b"third");
 }
 
@@ -247,7 +247,7 @@ async fn poll_recv_drains_burst_waits_when_empty_and_reports_pending_errors() {
     let mut cx = Context::from_waker(&waker);
 
     // Unready AsyncFd returns Pending synchronously and retains its scratch buffer.
-    assert!(reader.poll_recv_native(&mut cx, &device, &mut packets, false).is_pending());
+    assert!(reader.poll_recv(&mut cx, &device, &mut packets).is_pending());
     assert!(reader.scratch.is_some());
 
     // Fill more than one batch: the first poll consumes DEVICE_BATCH without
@@ -255,23 +255,23 @@ async fn poll_recv_drains_burst_waits_when_empty_and_reports_pending_errors() {
     for index in 0..(DEVICE_BATCH + 4) {
         sender.send(&[index as u8; 32]).unwrap();
     }
-    assert_eq!(timeout(Duration::from_secs(1), poll_fn(|cx| reader.poll_recv_native(cx, &device, &mut packets, false))).await.unwrap().unwrap(), DEVICE_BATCH);
-    assert!(matches!(reader.poll_recv_native(&mut cx, &device, &mut packets, false), Poll::Ready(Ok(4))));
-    assert!(reader.poll_recv_native(&mut cx, &device, &mut packets, false).is_pending());
+    assert_eq!(timeout(Duration::from_secs(1), poll_fn(|cx| reader.poll_recv(cx, &device, &mut packets))).await.unwrap().unwrap(), DEVICE_BATCH);
+    assert!(matches!(reader.poll_recv(&mut cx, &device, &mut packets), Poll::Ready(Ok(4))));
+    assert!(reader.poll_recv(&mut cx, &device, &mut packets).is_pending());
     assert_eq!(packets.len(), DEVICE_BATCH + 4);
     for (index, packet) in packets.iter().enumerate() {
         assert_eq!(packet.data(), &[index as u8; 32]);
     }
 
-    // After EAGAIN cleared readiness, subsequent data still wakes poll_recv_native.
+    // After EAGAIN cleared readiness, subsequent data still wakes poll_recv.
     packets.clear();
     sender.send(b"wake").unwrap();
-    assert_eq!(timeout(Duration::from_secs(1), poll_fn(|cx| reader.poll_recv_native(cx, &device, &mut packets, false))).await.unwrap().unwrap(), 1);
+    assert_eq!(timeout(Duration::from_secs(1), poll_fn(|cx| reader.poll_recv(cx, &device, &mut packets))).await.unwrap().unwrap(), 1);
     assert_eq!(packets.pop_front().unwrap().data(), b"wake");
 
-    // Pending errors queued during a previous read are surfaced immediately by poll_recv_native.
+    // Pending errors queued during a previous read are surfaced immediately by poll_recv.
     reader.pending_error = Some(io::Error::new(io::ErrorKind::ConnectionReset, "injected"));
-    assert!(matches!(reader.poll_recv_native(&mut cx, &device, &mut packets, false), Poll::Ready(Err(err)) if err.kind() == io::ErrorKind::ConnectionReset));
+    assert!(matches!(reader.poll_recv(&mut cx, &device, &mut packets), Poll::Ready(Err(err)) if err.kind() == io::ErrorKind::ConnectionReset));
 }
 
 #[tokio::test]
@@ -285,5 +285,5 @@ async fn poll_recv_reports_eof() {
     let device = unsafe { AsyncFd::register(stream) }.unwrap();
     let mut reader = Reader::new_native(1500, false);
     let mut packets = VecDeque::new();
-    assert_eq!(timeout(Duration::from_secs(1), poll_fn(|cx| reader.poll_recv_native(cx, &device, &mut packets, false))).await.unwrap().unwrap(), 0);
+    assert_eq!(timeout(Duration::from_secs(1), poll_fn(|cx| reader.poll_recv(cx, &device, &mut packets))).await.unwrap().unwrap(), 0);
 }

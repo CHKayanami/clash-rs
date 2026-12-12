@@ -105,6 +105,8 @@ pub fn udp_payload_segments(packet: Packet) -> io::Result<UdpPayloadSegments> {
 }
 
 impl UdpPayloadSegments {
+    pub fn is_exhausted(&self) -> bool { self.offset == self.data.len() }
+
     /// Use the addresses and payload range already checked by parse_udp_packet.
     pub fn from_parsed(packet: Packet, (source, destination, range):
         (SocketAddr, SocketAddr, Range<usize>)) -> io::Result<Self> {
@@ -119,7 +121,7 @@ impl UdpPayloadSegments {
 impl Iterator for UdpPayloadSegments {
     type Item = PayloadPacket;
     fn next(&mut self) -> Option<Self::Item> {
-        if self.offset == self.data.len() { return None; }
+        if self.is_exhausted() { return None; }
         let end = (self.offset + self.size).min(self.data.len());
         let data = if self.backing > 4096 && end - self.offset < self.backing / 4 {
             Bytes::copy_from_slice(&self.data[self.offset..end])

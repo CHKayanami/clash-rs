@@ -6,13 +6,15 @@ use tokio::net::UdpSocket;
 mod native;
 #[cfg(target_os = "linux")]
 mod owned;
-#[cfg(any(target_os = "linux", test))]
+#[cfg(all(any(target_os = "linux", target_os = "android"), feature = "tun"))]
+mod borrowed;
+#[cfg(any(target_os = "linux", all(target_os = "android", feature = "tun"), test))]
 mod slots;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "android", feature = "tun")))]
 pub(crate) use slots::ReceiveSlots;
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", all(target_os = "android", feature = "tun"), test))]
 mod budget;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "android", feature = "tun")))]
 pub(super) use budget::ReceiveBudget;
 
 type ReceivedPacket = (usize, usize, SocketAddr, Option<NonZeroU16>);
@@ -60,10 +62,10 @@ pub(crate) fn recv_batch_map<M>(
 
 #[cfg(target_os = "linux")]
 pub(super) use owned::{recv_groups, recv_groups_in};
-#[cfg(all(target_os = "linux", feature = "tun"))]
-pub(super) use owned::recv_borrowed_in;
-#[cfg(all(target_os = "linux", feature = "tun"))]
-pub(crate) use owned::BorrowedPacket;
+#[cfg(all(any(target_os = "linux", target_os = "android"), feature = "tun"))]
+pub(super) use borrowed::recv_borrowed_in;
+#[cfg(all(any(target_os = "linux", target_os = "android"), feature = "tun"))]
+pub(crate) use borrowed::BorrowedPacket;
 #[cfg(any(target_os = "linux", target_os = "android", test))]
 pub(crate) const MAX_GRO_PACKETS: usize = 64;
 

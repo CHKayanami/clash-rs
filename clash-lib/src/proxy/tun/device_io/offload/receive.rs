@@ -1,27 +1,9 @@
 //! Decode virtio metadata while the receive slab is still writable.
 use std::io;
-use bytes::Bytes;
-use clash_netstack::{Packet, PacketHeaders};
+use super::super::native::Metadata;
+use clash_netstack::PacketHeaders;
 use smoltcp::wire::{IpProtocol, Ipv4Packet, Ipv6Packet, UdpPacket, checksum};
 use super::{DATA_VALID, HEADER_LEN, NEEDS_CSUM, invalid, validate_tcp};
-
-#[derive(Clone, Copy)]
-pub(in crate::proxy::tun::device_io) enum Metadata {
-    Plain,
-    VerifiedTcp,
-    UdpSegments(u16),
-}
-
-impl Metadata {
-    pub fn packet(self, bytes: Bytes, capacity: usize) -> Packet {
-        let packet = Packet::new(bytes).with_backing_capacity(capacity);
-        match self {
-            Self::Plain => packet,
-            Self::VerifiedTcp => packet.with_verified_rx_checksum(),
-            Self::UdpSegments(size) => packet.with_udp_segmentation(size),
-        }
-    }
-}
 
 pub(in crate::proxy::tun::device_io) fn prepare(frame: &mut [u8]) -> io::Result<Metadata> {
     if frame.len() <= HEADER_LEN { return Err(invalid("truncated virtio frame")); }

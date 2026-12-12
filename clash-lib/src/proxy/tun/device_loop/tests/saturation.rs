@@ -248,3 +248,34 @@ async fn single_write_slot_follows_output_rotation() {
         }
     }
 }
+
+#[tokio::test]
+async fn exact_udp_segment_budget_polls_device_again_without_an_external_wake() {
+    for batches in 1..=4 {
+        let (udp, socket) = UdpDevice::new(1500).unwrap();
+        let (mut upload, _send) = socket.split();
+        let (path, engine) = DirectPath::integrated(None);
+        let io = MockIo { input: VecDeque::new(), pending: Vec::new(), written: Arc::default(),
+            blocked: Arc::new(AtomicBool::new(false)), wake: Arc::new(AtomicWaker::new()) };
+        let mut driver = DeviceLoop::new(io, Protocols { tcp: None, udp },
+            UdpIngress::new(path, None), engine, None, |_| false);
+        let source = "192.0.2.2:53000".parse().unwrap();
+        let target = "198.51.100.2:9000".parse().unwrap();
+        let packet = |data| StackUdpPacket::from((data, source, target));
+        driver.input.push_back(packet(Bytes::from(vec![1; batches * DEVICE_BATCH]))
+            .encode_segments(1).unwrap());
+        let next = packet(Bytes::from_static(b"next")).encode().unwrap();
+        driver.io.input.push_back(BytesMut::from(next.data()));
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        for _ in 0..batches {
+            assert!(matches!(driver.poll(&mut cx), Poll::Ready(Ok(()))));
+            let mut batch = Vec::new();
+            assert_eq!(upload.poll_recv_many(&mut cx, &mut batch, DEVICE_BATCH),
+                Poll::Ready(DEVICE_BATCH));
+            assert!(batch.iter().all(|packet| packet.data() == [1]));
+        }
+        assert!(matches!(driver.poll(&mut cx), Poll::Ready(Ok(()))));
+        assert_eq!(upload.recv().now_or_never().flatten().unwrap().data(), b"next");
+    }
+}

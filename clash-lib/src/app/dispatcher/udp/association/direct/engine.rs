@@ -1,6 +1,6 @@
 //! Owner-local UDP I/O. Each ready association gets one send and receive batch;
 //! a whole relay future is never polled inside the device task.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use crate::proxy::direct::recv::ReceiveSlots;
 mod ready;
 mod entries;
@@ -30,7 +30,7 @@ struct Entry {
     output_frames: usize, output_bytes: usize, upload_head: usize, upload_tail: usize, control_generation: Option<u64>, local_queued: bool, compact_queued: bool, serviced: u64,
 }
 pub(crate) struct Engine {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     receive_slots: ReceiveSlots,
     incoming: mpsc::UnboundedReceiver<Session>,
     entries: Entries,
@@ -52,7 +52,7 @@ pub(in crate::app::dispatcher::udp::association) struct Sender { channel: mpsc::
 
 pub(super) fn channel(mtu: Option<usize>) -> (Sender, Engine) {
     let (sender, incoming) = mpsc::unbounded_channel();
-    (Sender { channel: sender, offload: mtu.is_some() }, Engine { #[cfg(target_os = "linux")] receive_slots: Default::default(), incoming, entries: Entries::default(), ingress: Uploads::new(), ready: Arc::default(),
+    (Sender { channel: sender, offload: mtu.is_some() }, Engine { #[cfg(any(target_os = "linux", target_os = "android"))] receive_slots: Default::default(), incoming, entries: Entries::default(), ingress: Uploads::new(), ready: Arc::default(),
         external: VecDeque::new(), outputs: VecDeque::new(), local: VecDeque::new(), compact: VecDeque::new(), blocked: BTreeMap::new(), pending_uploads: HashSet::new(), output_blocked: false, pending_bytes: 0, pending_frames: 0, mtu })
 }
 impl Sender {
@@ -144,7 +144,7 @@ impl Engine {
         let visits = (self.local.len() + self.external.len()).min(ASSOCIATIONS);
         let (mut frames, mut bytes) = (0, 0);
         let mut receive_paused = false;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         let mut queue_reply = |_: &[BorrowedUdpReply<'_>]| Ok(0);
         for index in 0..visits {
             if frames >= FRAMES || bytes >= BYTES { break; }
@@ -172,13 +172,13 @@ impl Engine {
                 receive,
                 checked,
                 now,
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "android"))]
                 (
                     (FRAMES - frames).min(PENDING_FRAMES.saturating_sub(self.pending_frames)),
                     (BYTES - bytes).min(PENDING_BYTES.saturating_sub(self.pending_bytes)),
                     &mut self.receive_slots,
                 ),
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "android"))]
                 transmit.as_deref_mut().unwrap_or(&mut queue_reply),
             );
             if inline && entry.session.replies.len() > before {

@@ -5,7 +5,7 @@ use std::mem::MaybeUninit;
 use std::{mem::take, sync::{Arc, Weak}};
 use parking_lot::Mutex;
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "android", test))]
 const DEFAULT_MAX_CACHED: usize = 8;
 
 #[cfg(test)]
@@ -32,7 +32,7 @@ pub(super) struct Buffer {
     pool: Weak<Mutex<Cache>>,
 }
 impl Pool {
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(target_os = "linux", target_os = "android", test))]
     pub fn new(capacity: usize) -> Self { Self::with_limit(capacity, DEFAULT_MAX_CACHED) }
 
     pub fn with_limit(capacity: usize, max_cached: usize) -> Self {
@@ -55,7 +55,7 @@ impl Pool {
 impl Buffer {
     pub fn capacity(&self) -> usize { self.bytes.capacity() }
 
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(target_os = "linux", target_os = "android", test))]
     pub fn writable(&mut self, offset: usize, len: usize) -> &mut [u8] {
         let required = offset + len;
         if self.bytes.len() < required {
@@ -67,13 +67,13 @@ impl Buffer {
         &mut self.bytes[offset..required]
     }
 
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(target_os = "linux", target_os = "android", test))]
     pub fn truncate(&mut self, length: usize) {
         debug_assert!(length <= self.bytes.len());
         self.length = length;
     }
 
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(target_os = "linux", target_os = "android", test))]
     pub fn reset(&mut self) { self.length = self.bytes.len(); }
 
     #[cfg(any(target_os = "macos", test))]
