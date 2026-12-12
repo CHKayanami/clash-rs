@@ -21,7 +21,7 @@ use crate::{
 
 use super::{
     HystStreamLease, HysteriaConnection,
-    codec::{Defragger, HysUdpPacket},
+    codec::{Defragger, HysUdpPacket, UdpDestination},
 };
 
 const UDP_SESSION_QUEUE_CAP: usize = 256;
@@ -31,6 +31,7 @@ pub struct HysteriaDatagramOutbound {
     session_id: u32,
     local_addr: SocksAddr,
     next_pkt_id: u16,
+    destination: Option<UdpDestination>,
     closed: bool,
     defragger: Defragger,
     receiver: DatagramReceiver<HysUdpPacket>,
@@ -73,6 +74,7 @@ impl HysteriaDatagramOutbound {
             session_id,
             local_addr,
             next_pkt_id: 0,
+            destination: None,
             closed: !registered,
             defragger: Defragger::default(),
             receiver: DatagramReceiver::new(recv_rx),
@@ -108,8 +110,9 @@ impl HysteriaDatagramOutbound {
     fn send(&mut self, item: &UdpPacket, max_frag_size: usize) -> io::Result<()> {
         let pkt_id = self.next_pkt_id;
         self.next_pkt_id = pkt_id.wrapping_add(1);
+        let dest = UdpDestination::cached(&mut self.destination, &item.dst_addr)?;
         self.conn.send_packet(
-            &item.data, &item.dst_addr, self.session_id, pkt_id, max_frag_size,
+            &item.data, dest, self.session_id, pkt_id, max_frag_size,
         )
     }
 

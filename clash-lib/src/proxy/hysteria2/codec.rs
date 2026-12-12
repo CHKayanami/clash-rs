@@ -14,12 +14,6 @@ use std::{
 };
 #[cfg(test)]
 use std::cell::Cell;
-#[cfg(test)]
-use tokio_util::codec::{Decoder, Encoder};
-
-#[cfg(test)]
-pub struct Hy2TcpCodec;
-
 const TCP_REQ_ID: VarInt = VarInt::from_u32(0x401);
 const TCP_REQ_PADDING_MIN: u32 = 64;
 const TCP_REQ_PADDING_MAX: u32 = 512;
@@ -132,87 +126,6 @@ async fn read_varint<R: tokio::io::AsyncRead + Unpin>(
     }
 }
 
-#[cfg(test)]
-impl Decoder for Hy2TcpCodec {
-    type Error = std::io::Error;
-    type Item = Hy2TcpResp;
-
-    fn decode(
-        &mut self,
-        src: &mut BytesMut,
-    ) -> Result<Option<Self::Item>, Self::Error> {
-        if src.is_empty() {
-            return Ok(None);
-        }
-
-        // Peek over a borrowed slice — `src.clone()` deep-copied the whole
-        // buffer on every call just to answer "is the frame complete yet?".
-        let mut peek: &[u8] = &src[..];
-
-        if !peek.has_remaining() {
-            return Ok(None);
-        }
-        let _status = peek.get_u8();
-
-        let Ok(msg_len_var) = VarInt::decode(&mut peek) else {
-            return Ok(None);
-        };
-        let msg_len = msg_len_var.into_inner();
-        if msg_len > MAX_RESP_MSG_LEN as u64 {
-            return Err(std::io::Error::new(
-                ErrorKind::InvalidData,
-                format!(
-                    "hysteria2 response message too long: {} > {}",
-                    msg_len, MAX_RESP_MSG_LEN
-                ),
-            ));
-        }
-        let msg_len = msg_len as usize;
-
-        if peek.remaining() < msg_len {
-            return Ok(None);
-        }
-        peek.advance(msg_len);
-
-        let Ok(padding_len_var) = VarInt::decode(&mut peek) else {
-            return Ok(None);
-        };
-        let padding_len = padding_len_var.into_inner();
-        if padding_len > MAX_RESP_PADDING_LEN {
-            return Err(std::io::Error::new(
-                ErrorKind::InvalidData,
-                format!(
-                    "hysteria2 response padding too long: {} > {}",
-                    padding_len, MAX_RESP_PADDING_LEN
-                ),
-            ));
-        }
-        let padding_len = padding_len as usize;
-
-        if peek.remaining() < padding_len {
-            return Ok(None);
-        }
-
-        // The peek above proved every field is present, so the destructive
-        // pass below cannot run off the end.
-        let status = src.get_u8();
-        let msg_len = VarInt::decode(src)
-            .map_err(|_| ErrorKind::InvalidData)?
-            .into_inner() as usize;
-
-        let msg_bytes = src.split_to(msg_len);
-        let msg = String::from_utf8(msg_bytes.to_vec())
-            .map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e))?;
-
-        let padding_len = VarInt::decode(src)
-            .map_err(|_| ErrorKind::InvalidData)?
-            .into_inner() as usize;
-        src.advance(padding_len);
-
-        Ok(Some(Hy2TcpResp { status, msg }))
-    }
-}
-
 #[derive(Clone, Copy, Debug)]
 pub struct EncodedAddr {
     buf: [u8; MAX_ADDR_LEN],
@@ -221,7 +134,14 @@ pub struct EncodedAddr {
 
 impl EncodedAddr {
     pub fn from_socksaddr(addr: &SocksAddr) -> io::Result<Self> {
-        let mut buf = [0u8; MAX_ADDR_LEN];
+        let mut encoded = Self { buf: [0; MAX_ADDR_LEN], len: 0 };
+        encoded.write(addr)?;
+        Ok(encoded)
+    }
+
+    // Validate before touching the buffer so a failed update keeps the cache valid.
+    fn write(&mut self, addr: &SocksAddr) -> io::Result<()> {
+        let buf = &mut self.buf;
         let len = match addr {
             SocksAddr::Domain(domain, port) => {
                 let domain_bytes = domain.as_bytes();
@@ -244,10 +164,8 @@ impl EncodedAddr {
                 cursor.position() as usize
             }
         };
-        Ok(Self {
-            buf,
-            len: len as u16,
-        })
+        self.len = len as u16;
+        Ok(())
     }
 
     #[inline]
@@ -317,35 +235,6 @@ pub fn encode_tcp_request(
         &mut cursor,
     );
     Ok(start_rem - cursor.remaining_mut())
-}
-
-#[cfg(test)]
-impl Encoder<&'_ SocksAddr> for Hy2TcpCodec {
-    type Error = std::io::Error;
-
-    fn encode(
-        &mut self,
-        item: &'_ SocksAddr,
-        buf: &mut BytesMut,
-    ) -> Result<(), Self::Error> {
-        let encoded_addr = EncodedAddr::from_socksaddr(item)?;
-        let addr_var = VarInt::from_u32(encoded_addr.len() as u32);
-
-        let pad_len = random_range(TCP_REQ_PADDING_MIN..=TCP_REQ_PADDING_MAX) as usize;
-        let padding_var = VarInt::from_u32(pad_len as u32);
-
-        buf.reserve(
-            var_size(TCP_REQ_ID)
-                + var_size(padding_var)
-                + var_size(addr_var)
-                + encoded_addr.len()
-                + pad_len,
-        );
-
-        write_tcp_req_fields(&encoded_addr, addr_var, pad_len, padding_var, buf);
-
-        Ok(())
-    }
 }
 
 /// Compute the number of bytes needed to encode this value
@@ -526,37 +415,67 @@ fn to_socksaddr(bytes: &[u8]) -> std::io::Result<SocksAddr> {
     Ok(SocksAddr::Domain(host.into(), port))
 }
 
-/// Iterator over fragments of a packet
 #[derive(Debug)]
-pub struct Fragments<'a, P> {
-    session_id: u32,
-    pkt_id: u16,
-    addr: (EncodedAddr, VarInt),
-    frag_total: u8,
-    next_frag_id: u8,
-    next_frag_start: usize,
-    payload: P,
-    // used for fragment, not a actual field of packet
-    max_pkt_size: usize,
+pub struct UdpDestination {
+    addr: SocksAddr,
+    encoded: EncodedAddr,
+    addr_len: VarInt,
     fixed_size: usize,
-    _marker: std::marker::PhantomData<&'a P>,
 }
 
-impl<'a, P> Fragments<'a, P>
-where
-    P: AsRef<[u8]> + 'a,
-{
+impl UdpDestination {
+    fn header_size(encoded: &EncodedAddr) -> (VarInt, usize) {
+        let addr_len = VarInt::from_u32(encoded.len() as u32);
+        (addr_len, 8 + var_size(addr_len) + encoded.len())
+    }
+
+    pub fn new(addr: &SocksAddr) -> io::Result<Self> {
+        let encoded = EncodedAddr::from_socksaddr(addr)?;
+        let (addr_len, fixed_size) = Self::header_size(&encoded);
+        Ok(Self {
+            addr: addr.clone(),
+            fixed_size,
+            encoded,
+            addr_len,
+        })
+    }
+
+    pub fn cached<'a>(
+        cache: &'a mut Option<Self>, addr: &SocksAddr,
+    ) -> io::Result<&'a Self> {
+        let Some(dest) = cache else {
+            return Ok(cache.insert(Self::new(addr)?));
+        };
+        if dest.addr != *addr {
+            dest.encoded.write(addr)?;
+            dest.addr.clone_from(addr);
+            (dest.addr_len, dest.fixed_size) = Self::header_size(&dest.encoded);
+        }
+        Ok(dest)
+    }
+}
+
+/// Iterator over fragments of a packet
+#[derive(Debug)]
+pub struct Fragments<'a> {
+    session_id: u32,
+    pkt_id: u16,
+    dest: &'a UdpDestination,
+    frag_total: u8,
+    next_frag_id: u8,
+    payload: &'a [u8],
+    max_data_size: usize,
+}
+
+impl<'a> Fragments<'a> {
     pub fn new(
         session_id: u32,
         pkt_id: u16,
-        addr: &SocksAddr,
+        dest: &'a UdpDestination,
         max_pkt_size: usize,
-        payload: P,
+        payload: &'a [u8],
     ) -> anyhow::Result<Self> {
-        let addr = EncodedAddr::from_socksaddr(addr)?;
-        let addr_var = VarInt::from_u32(addr.len() as u32);
-
-        let fixed_size = 4 + 2 + 1 + 1 + addr.len() + var_size(addr_var);
+        let fixed_size = dest.fixed_size;
         // A long destination plus a small configured `udp_mtu` made this
         // subtraction underflow.
         let Some(max_data_size) =
@@ -574,7 +493,7 @@ where
         // one fragment claiming to be the whole packet (257 -> 1), which the
         // peer's defragmenter accepted as complete but truncated data.
         // Empty UDP payloads still need one frame carrying the destination.
-        let frag_total = payload.as_ref().len().div_ceil(max_data_size).max(1);
+        let frag_total = payload.len().div_ceil(max_data_size).max(1);
         if frag_total > u8::MAX as usize {
             return Err(anyhow!(
                 "hysteria2 udp packet needs {} fragments, exceeding the {} the \
@@ -588,22 +507,16 @@ where
         Ok(Self {
             session_id,
             pkt_id,
-            addr: (addr, addr_var),
+            dest,
             frag_total,
             next_frag_id: 0,
-            next_frag_start: 0,
             payload,
-            max_pkt_size,
-            fixed_size,
-            _marker: std::marker::PhantomData,
+            max_data_size,
         })
     }
 }
 
-impl<'a, P> Iterator for Fragments<'a, P>
-where
-    P: AsRef<[u8]> + 'a,
-{
+impl Iterator for Fragments<'_> {
     type Item = Bytes;
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -613,26 +526,21 @@ where
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.next_frag_id < self.frag_total {
-            let max_payload_size = self.max_pkt_size - self.fixed_size;
-            let next_frag_end = (self.next_frag_start + max_payload_size)
-                .min(self.payload.as_ref().len());
-            let payload =
-                &self.payload.as_ref()[self.next_frag_start..next_frag_end];
-
-            let mut buf =
-                BytesMut::with_capacity(self.fixed_size + payload.len());
+            let len = self.max_data_size.min(self.payload.len());
+            let (payload, rest) = self.payload.split_at(len);
+            let mut buf = BytesMut::with_capacity(self.dest.fixed_size + len);
 
             buf.put_u32(self.session_id);
             buf.put_u16(self.pkt_id);
             buf.put_u8(self.next_frag_id);
             buf.put_u8(self.frag_total);
-            self.addr.1.encode(&mut buf);
-            buf.put_slice(self.addr.0.as_slice());
+            self.dest.addr_len.encode(&mut buf);
+            buf.put_slice(self.dest.encoded.as_slice());
             buf.put_slice(payload);
             let frag = buf.freeze();
 
             self.next_frag_id += 1;
-            self.next_frag_start = next_frag_end;
+            self.payload = rest;
 
             Some(frag)
         } else {
@@ -641,23 +549,30 @@ where
     }
 }
 
-impl<P> ExactSizeIterator for Fragments<'_, P>
-where
-    P: AsRef<[u8]>,
-{
-    fn len(&self) -> usize {
-        (self.frag_total - self.next_frag_id) as usize
-    }
-}
+impl ExactSizeIterator for Fragments<'_> {}
 
 const DEFRAG_MAX_PENDING: usize = 64;
 const DEFRAG_MAX_FRAGMENTS: usize = 64;
 const DEFRAG_MAX_AGE: Duration = Duration::from_secs(5);
 
 struct DefragEntry {
-    frags: Vec<Option<HysUdpPacket>>,
+    addr: Option<SocksAddr>,
+    frags: Vec<Option<Bytes>>,
+    total_len: usize,
     count: usize,
     updated: Instant,
+}
+
+impl DefragEntry {
+    fn new(frag_count: usize, updated: Instant) -> Self {
+        Self {
+            addr: None,
+            frags: vec![None; frag_count],
+            total_len: 0,
+            count: 0,
+            updated,
+        }
+    }
 }
 
 pub struct Defragger {
@@ -704,11 +619,7 @@ impl Defragger {
             Entry::Occupied(occ) => occ,
             Entry::Vacant(vac) => {
                 if !is_full {
-                    vac.insert_entry(DefragEntry {
-                        frags: vec![None; frag_count],
-                        count: 0,
-                        updated: now,
-                    })
+                    vac.insert_entry(DefragEntry::new(frag_count, now))
                 } else {
                     drop(vac);
                     self.pending.retain(|_, entry| {
@@ -725,11 +636,9 @@ impl Defragger {
                         self.pending.remove(&oldest);
                     }
                     match self.pending.entry(pkt_id) {
-                        Entry::Vacant(vac) => vac.insert_entry(DefragEntry {
-                            frags: vec![None; frag_count],
-                            count: 0,
-                            updated: now,
-                        }),
+                        Entry::Vacant(vac) => {
+                            vac.insert_entry(DefragEntry::new(frag_count, now))
+                        }
                         Entry::Occupied(occ) => occ,
                     }
                 }
@@ -741,51 +650,51 @@ impl Defragger {
         if now.saturating_duration_since(state.updated) >= DEFRAG_MAX_AGE
             || state.frags.len() != frag_count
         {
-            state.frags = vec![None; frag_count];
-            state.count = 0;
+            *state = DefragEntry::new(frag_count, now);
         }
 
-        if frag_id >= state.frags.len() || state.frags[frag_id].is_some() {
-            // 重复分片或非法索引
+        let slot = &mut state.frags[frag_id];
+        if slot.is_some() {
             return None;
         }
-
-        state.frags[frag_id] = Some(pkt);
+        if frag_id == 0 {
+            state.addr = Some(pkt.addr);
+        }
+        state.total_len += pkt.data.len();
+        *slot = Some(pkt.data);
         state.count += 1;
         state.updated = now;
 
-        if state.count == state.frags.len() {
-            let entry = entry.remove();
-            let total_len: usize = entry
-                .frags
-                .iter()
-                .filter_map(|p| p.as_ref().map(|x| x.data.len()))
-                .sum();
-            let mut iters = entry.frags.into_iter().map(|x| x.unwrap());
-            let mut pkt0 = iters.next().unwrap();
-            let mut data_buf = BytesMut::with_capacity(total_len);
-            data_buf.extend_from_slice(&pkt0.data);
-            for p in iters {
-                data_buf.extend_from_slice(&p.data);
-            }
-            pkt0.data = data_buf.freeze();
-            Some(pkt0)
-        } else {
-            None
+        if state.count != frag_count {
+            return None;
         }
+        let complete = entry.remove();
+        let mut data = BytesMut::with_capacity(complete.total_len);
+        for fragment in complete.frags {
+            data.extend_from_slice(&fragment?);
+        }
+        Some(HysUdpPacket {
+            session_id: pkt.session_id,
+            pkt_id,
+            frag_id: 0,
+            frag_count: pkt.frag_count,
+            addr: complete.addr?,
+            data: data.freeze(),
+        })
     }
 }
 
-#[test]
-fn hy2_resp_parse() {
-    let mut src = BytesMut::from(&[0x00, 0x03, 0x61, 0x62, 0x63, 0x00][..]);
-    let msg = Hy2TcpCodec.decode(&mut src).unwrap().unwrap();
-    assert!(msg.status == 0);
-    assert!(msg.msg == "abc");
+#[tokio::test]
+async fn hy2_resp_parse() {
+    let mut src = &b"\x00\x03abc\x02xydata"[..];
+    let msg = read_hy2_resp(&mut src).await.unwrap();
+    assert_eq!(msg.status, 0);
+    assert_eq!(msg.msg, "abc");
+    assert_eq!(src, b"data");
 
-    let mut src = BytesMut::from(&[0x01, 0x00, 0x00][..]);
-    let msg = Hy2TcpCodec.decode(&mut src).unwrap().unwrap();
-    assert!(msg.status == 0x1);
+    let mut src = &b"\x01\x00\x00"[..];
+    let msg = read_hy2_resp(&mut src).await.unwrap();
+    assert_eq!(msg.status, 1);
     assert!(msg.msg.is_empty());
 }
 
@@ -819,10 +728,50 @@ fn test_encoded_addr() {
 }
 
 #[test]
+fn cached_destination_tracks_address_port_and_header_size() {
+    let mut cache = None;
+    let ip = SocksAddr::Ip("192.0.2.1:53".parse().unwrap());
+    let long = SocksAddr::Domain("a".repeat(64).into(), 443);
+    let other_port = SocksAddr::Domain("a".repeat(64).into(), 8443);
+    let invalid = SocksAddr::Domain("a".repeat(256).into(), 443);
+    for addr in [&ip, &ip, &long, &other_port, &ip] {
+        let dest = UdpDestination::cached(&mut cache, addr).unwrap();
+        let mut frames = Fragments::new(1, 2, dest, 128, &[1; 128]).unwrap();
+        let first = frames.next().unwrap();
+        assert_eq!(first.len(), 128);
+        assert_eq!(&HysUdpPacket::decode(first).unwrap().addr, addr);
+        assert!(UdpDestination::cached(&mut cache, &invalid).is_err());
+    }
+}
+
+#[test]
+fn defrag_ignores_duplicates_and_uses_fragment_zero_address() {
+    let mut defrag = Defragger::new();
+    let mut packet = HysUdpPacket {
+        session_id: 1,
+        pkt_id: 2,
+        frag_id: 1,
+        frag_count: 2,
+        addr: SocksAddr::any_ipv4(),
+        data: Bytes::from_static(b"tail"),
+    };
+    assert!(defrag.feed(packet.clone()).is_none());
+    assert!(defrag.feed(packet.clone()).is_none());
+    assert_eq!(defrag.pending[&2].total_len, 4);
+    packet.frag_id = 0;
+    packet.addr = SocksAddr::Domain("example.test".into(), 443);
+    packet.data = Bytes::from_static(b"head");
+    let complete = defrag.feed(packet.clone()).unwrap();
+    assert_eq!(complete.addr, packet.addr);
+    assert_eq!(complete.data, b"headtail"[..]);
+}
+
+#[test]
 fn test_udp_roundtrip() {
     let addr = SocksAddr::Domain("example.com".into(), 1234);
     let payload = Bytes::from_static(b"hello world hysteria2");
-    let mut frags = Fragments::new(0x12345678, 42, &addr, 1500, payload.clone()).unwrap();
+    let dest = UdpDestination::new(&addr).unwrap();
+    let mut frags = Fragments::new(0x12345678, 42, &dest, 1500, &payload).unwrap();
     let encoded = frags.next().unwrap();
     let decoded = HysUdpPacket::decode(encoded).unwrap();
     assert_eq!(decoded.session_id, 0x12345678);
@@ -890,16 +839,16 @@ fn test_defragger_interleaved_packets() {
 #[test]
 fn oversized_destination_is_rejected_before_encoding() {
     let addr = SocksAddr::Domain("x".repeat(300).into(), 443);
-    let error = Hy2TcpCodec.encode(&addr, &mut BytesMut::new()).unwrap_err();
+    let error = UdpDestination::new(&addr).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::InvalidInput);
-    assert!(Fragments::new(1, 0, &addr, 1200, &[]).is_err());
 }
 
 #[test]
 fn fragment_iterator_reports_remaining_frames() {
-    let addr = SocksAddr::any_ipv4();
+    let dest = UdpDestination::new(&SocksAddr::any_ipv4()).unwrap();
     for size in [0, 4096] {
-        let mut fragments = Fragments::new(1, 0, &addr, 1200, vec![0; size]).unwrap();
+        let payload = vec![0; size];
+        let mut fragments = Fragments::new(1, 0, &dest, 1200, &payload).unwrap();
         let mut remaining = fragments.len();
         assert!(remaining > 0);
         while fragments.next().is_some() {

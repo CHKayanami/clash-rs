@@ -9,11 +9,10 @@ impl TuicConnection {
         Ok(recv)
     }
 
-    pub async fn accept_bi_stream(
-        &self,
-    ) -> anyhow::Result<(quinn::SendStream, quinn::RecvStream)> {
-        let (send, recv) = self.conn.accept_bi().await?;
-        Ok((send, recv))
+    pub async fn reject_bi_stream(&self) -> anyhow::Result<()> {
+        drop(self.conn.accept_bi().await?);
+        tracing::warn!("[relay] unexpected bidirectional stream");
+        Ok(())
     }
 
     pub async fn accept_datagram(&self) -> anyhow::Result<Bytes> {
@@ -22,11 +21,6 @@ impl TuicConnection {
 
     pub async fn handle_uni_stream(self: Arc<Self>, mut recv: quinn::RecvStream) {
         tracing::debug!("[relay] incoming unidirectional stream");
-
-        if self.udp_relay_mode != UdpRelayMode::Quic {
-            tracing::warn!("[relay] received uni stream in non-quic relay mode");
-            return;
-        }
 
         match recv.read_to_end(super::proto::MAX_PACKET_FRAME_SIZE).await {
             Ok(data) => {
@@ -48,16 +42,6 @@ impl TuicConnection {
                 );
             }
         }
-    }
-
-    pub async fn handle_bi_stream(
-        self: Arc<Self>,
-        _send: quinn::SendStream,
-        _recv: quinn::RecvStream,
-    ) {
-        tracing::warn!(
-            "[relay] incoming bidirectional stream: a client shouldn't receive bi stream"
-        );
     }
 
     pub fn handle_datagram(&self, dg: Bytes) {

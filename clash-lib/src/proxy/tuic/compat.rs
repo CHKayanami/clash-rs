@@ -208,9 +208,10 @@ impl TuicDatagramOutbound {
             .ok_or_else(|| new_io_error("QUIC datagrams unavailable"))
     }
 
-    fn send_native(&self, item: &UdpPacket, max_size: usize) -> io::Result<()> {
+    fn send_native(&mut self, item: &UdpPacket, max_size: usize) -> io::Result<()> {
         self.conn.send_native_packet(
-            &item.data, &item.dst_addr, self.assoc_id, max_size,
+            &item.data, &item.dst_addr, self.assoc_id, self.native_pkt_id.take(),
+            max_size,
         )
     }
 

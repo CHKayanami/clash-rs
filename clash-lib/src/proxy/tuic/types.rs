@@ -12,7 +12,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     sync::{
         Arc, Weak,
-        atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -111,7 +111,6 @@ pub struct TuicConnection {
     pub password: Arc<[u8]>,
     pub udp_relay_mode: UdpRelayMode,
     pub(crate) udp_sessions: Arc<RwLock<UdpSessionTable<u16, ParsedPacket>>>,
-    pub next_pkt_id: AtomicU16,
     pub gc_interval: Duration,
     pub gc_lifetime: Duration,
     active_streams: AtomicUsize,
@@ -257,7 +256,6 @@ impl TuicConnection {
             password,
             udp_relay_mode,
             udp_sessions: Arc::new(RwLock::new(UdpSessionTable::default())),
-            next_pkt_id: AtomicU16::new(0),
             gc_interval,
             gc_lifetime,
             active_streams: AtomicUsize::new(0),
@@ -309,16 +307,14 @@ impl TuicConnection {
                         tokio::select! {
                             res = aux_conn.accept_uni_stream() => match res {
                                 Ok(recv) => {
-                                    tokio::spawn(aux_conn.clone().handle_uni_stream(recv));
+                                    drop(recv);
+                                    tracing::warn!("[relay] received uni stream in non-quic relay mode");
                                     consume_budget().await;
                                 }
                                 Err(_) => break,
                             },
-                            res = aux_conn.accept_bi_stream() => match res {
-                                Ok((send, recv)) => {
-                                    tokio::spawn(aux_conn.clone().handle_bi_stream(send, recv));
-                                    consume_budget().await;
-                                }
+                            res = aux_conn.reject_bi_stream() => match res {
+                                Ok(()) => consume_budget().await,
                                 Err(_) => break,
                             },
                         }
@@ -346,11 +342,8 @@ impl TuicConnection {
                                 }
                                 Err(_) => break,
                             },
-                            res = aux_conn.accept_bi_stream() => match res {
-                                Ok((send, recv)) => {
-                                    tokio::spawn(aux_conn.clone().handle_bi_stream(send, recv));
-                                    consume_budget().await;
-                                }
+                            res = aux_conn.reject_bi_stream() => match res {
+                                Ok(()) => consume_budget().await,
                                 Err(_) => break,
                             },
                         }
@@ -376,21 +369,14 @@ impl TuicConnection {
         tracing::warn!("connection error: {err:?}");
     }
 
-    #[inline]
-    pub fn get_next_pkt_id(&self) -> u16 {
-        self.next_pkt_id.fetch_add(1, Ordering::Relaxed)
-    }
-
     #[cfg(test)]
     pub(crate) fn new_for_test(
         conn: quinn::Connection,
         udp_relay_mode: UdpRelayMode,
-        next_pkt_id: u16,
     ) -> Arc<Self> {
         Self::new_for_test_with_gc(
             conn,
             udp_relay_mode,
-            next_pkt_id,
             Duration::from_secs(10),
             Duration::from_secs(10),
         )
@@ -400,7 +386,6 @@ impl TuicConnection {
     pub(crate) fn new_for_test_with_gc(
         conn: quinn::Connection,
         udp_relay_mode: UdpRelayMode,
-        next_pkt_id: u16,
         gc_interval: Duration,
         gc_lifetime: Duration,
     ) -> Arc<Self> {
@@ -410,7 +395,6 @@ impl TuicConnection {
             password: Arc::from([]),
             udp_relay_mode,
             udp_sessions: Arc::new(RwLock::new(UdpSessionTable::default())),
-            next_pkt_id: AtomicU16::new(next_pkt_id),
             gc_interval,
             gc_lifetime,
             active_streams: AtomicUsize::new(0),

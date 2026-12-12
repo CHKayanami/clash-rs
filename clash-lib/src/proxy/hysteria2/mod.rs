@@ -41,7 +41,7 @@ use crate::{
 };
 use anyhow::{Context as _, anyhow};
 use bytes::Bytes;
-use codec::Fragments;
+use codec::{Fragments, UdpDestination};
 use erased_serde::Serialize as ErasedSerialize;
 use arc_swap::ArcSwapOption;
 use parking_lot::Mutex as SyncMutex;
@@ -988,12 +988,12 @@ impl HysteriaConnection {
     pub fn send_packet(
         &self,
         pkt: &[u8],
-        addr: &SocksAddr,
+        dest: &UdpDestination,
         session_id: u32,
         pkt_id: u16,
         max_frag_size: usize,
     ) -> io::Result<()> {
-        let fragments = Fragments::new(session_id, pkt_id, addr, max_frag_size, pkt)
+        let fragments = Fragments::new(session_id, pkt_id, dest, max_frag_size, pkt)
             .map_err(|e| IoError::new(ErrorKind::InvalidInput, e.to_string()))?;
         let mut frag_count = 0;
         for frag in fragments {

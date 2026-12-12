@@ -719,7 +719,7 @@ async fn quic_send_stream_packet_handles_empty_sliced_and_large_payloads() {
 
     // An oversized payload is rejected before opening a QUIC uni stream.
     let oversize = Bytes::from(vec![0u8; u16::MAX as usize + 1]);
-    assert!(conn.send_stream_packet(oversize, &target, 1).await.is_err());
+    assert!(conn.send_stream_packet(oversize, &target, 1, 0).await.is_err());
 
     let shared_backing = Bytes::from(vec![0x42u8; 2048]);
     let shared_slice = shared_backing.slice(0..512);
@@ -731,7 +731,7 @@ async fn quic_send_stream_packet_handles_empty_sliced_and_large_payloads() {
     ];
     for (assoc_id, payload) in &cases {
         let send = conn
-            .send_stream_packet(payload.clone(), &target, *assoc_id)
+            .send_stream_packet(payload.clone(), &target, *assoc_id, 0)
             .await
             .unwrap();
         let _ = send.stopped().await;
@@ -828,7 +828,7 @@ async fn quic_poll_send_batch_enqueues_batches_respects_32_cap_and_drains_on_clo
         async { server.accept().await.unwrap().await.unwrap() },
     );
 
-    let conn = TuicConnection::new_for_test(client_conn, UdpRelayMode::Quic, 0);
+    let conn = TuicConnection::new_for_test(client_conn, UdpRelayMode::Quic);
     let mut udp = TuicDatagramOutbound::new(77, conn.clone(), ClashSocksAddr::any_ipv4());
     let target: ClashSocksAddr = "127.0.0.1:5353".parse().unwrap();
 
@@ -972,7 +972,6 @@ async fn batch_recv_and_segments_respect_budgets_overflow_gc_and_eof() {
     let conn = TuicConnection::new_for_test_with_gc(
         lease.conn().conn.clone(),
         UdpRelayMode::Native,
-        0,
         Duration::from_millis(30),
         Duration::from_millis(60),
     );
@@ -1185,4 +1184,11 @@ async fn split_init_loops_isolate_unexpected_streams_and_reclaim_on_close() {
     .await
     .expect("both split init tasks must exit and drop TuicConnection");
     server.close(0_u32.into(), b"done");
+}
+
+#[test]
+fn packet_id_wraps() {
+    let mut id = PacketId(u16::MAX);
+    assert_eq!(id.take(), u16::MAX);
+    assert_eq!(id.take(), 0);
 }

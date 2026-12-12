@@ -485,7 +485,20 @@ impl Handler {
 
 const UDP_SESSION_QUEUE_CAP: usize = 256;
 
+// Packet IDs are scoped to one UDP association and owned by its sender.
+#[derive(Default)]
+struct PacketId(u16);
+
+impl PacketId {
+    fn take(&mut self) -> u16 {
+        let id = self.0;
+        self.0 = id.wrapping_add(1);
+        id
+    }
+}
+
 pub struct TuicDatagramOutbound {
+    native_pkt_id: PacketId,
     send_tx: Option<PollSender<UdpPacket>>,
     cancel: Option<CancellationToken>,
     conn: Arc<TuicConnection>,
@@ -541,6 +554,7 @@ impl TuicDatagramOutbound {
 
                 let _lease = lease;
                 let mut send_rx = send_rx;
+                let mut pkt_id = PacketId::default();
                 let mut in_flight = FuturesUnordered::new();
                 let mut drain_deadline: Option<Instant> = None;
 
@@ -579,6 +593,7 @@ impl TuicDatagramOutbound {
                         next_send.data,
                         &next_send.dst_addr,
                         assoc_id,
+                        pkt_id.take(),
                     );
                     tokio::pin!(send_fut);
 
@@ -653,6 +668,7 @@ impl TuicDatagramOutbound {
         let gc_interval = conn.gc_interval;
         let fragments = FragmentReassembler::new(conn.gc_lifetime);
         Self {
+            native_pkt_id: PacketId::default(),
             send_tx,
             cancel,
             conn,

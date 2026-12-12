@@ -222,7 +222,7 @@ async fn hysteria_register_udp_after_connection_close_wakes_with_none() {
 #[tokio::test]
 async fn hysteria_defragger_evicts_oldest_partial_packet_after_queue_drain() {
     use futures::FutureExt;
-    use crate::proxy::hysteria2::codec::Fragments;
+    use crate::proxy::hysteria2::codec::{Fragments, UdpDestination};
 
     let (_client, _server, raw, _peer) = pair().await;
     let conn = Arc::new(HysteriaConnection {
@@ -239,6 +239,7 @@ async fn hysteria_defragger_evicts_oldest_partial_packet_after_queue_drain() {
     });
     let mut udp = HysteriaDatagramOutbound::new(25, conn.clone(), SocksAddr::any_ipv4());
     let addr = SocksAddr::Domain("frag.test".into(), 443);
+    let dest = UdpDestination::new(&addr).unwrap();
     let partial_payload = vec![0x11u8; 1500];
 
     // Enqueue 64 distinct first fragments whose trailing fragments were lost
@@ -246,7 +247,7 @@ async fn hysteria_defragger_evicts_oldest_partial_packet_after_queue_drain() {
     // defrag slots are occupied by incomplete packets.
     for pkt_id in 0u16..64 {
         let mut frags =
-            Fragments::new(25, pkt_id, &addr, 1200, &partial_payload).unwrap();
+            Fragments::new(25, pkt_id, &dest, 1200, &partial_payload).unwrap();
         assert_eq!(frags.len(), 2);
         conn.recv_packet(frags.next().unwrap());
     }
@@ -257,7 +258,7 @@ async fn hysteria_defragger_evicts_oldest_partial_packet_after_queue_drain() {
     // without waiting 5s for DEFRAG_MAX_AGE.
     let fresh_payload = vec![0x7au8; 1500];
     let fresh_frags: Vec<Bytes> =
-        Fragments::new(25, 100, &addr, 1200, &fresh_payload)
+        Fragments::new(25, 100, &dest, 1200, &fresh_payload)
             .unwrap()
             .collect();
     assert_eq!(fresh_frags.len(), 2);
@@ -275,7 +276,7 @@ async fn hysteria_defragger_evicts_oldest_partial_packet_after_queue_drain() {
 
 #[tokio::test]
 async fn hysteria_recv_packet_detaches_payload_from_shared_slab() {
-    use crate::proxy::hysteria2::codec::Fragments;
+    use crate::proxy::hysteria2::codec::{Fragments, UdpDestination};
     use tokio::sync::mpsc;
 
     let (_client, _server, raw, _peer) = pair().await;
@@ -296,8 +297,9 @@ async fn hysteria_recv_packet_detaches_payload_from_shared_slab() {
     assert!(conn.udp_sessions.lock().insert(31, tx));
 
     let addr = SocksAddr::Ip("127.0.0.1:5353".parse().unwrap());
+    let dest = UdpDestination::new(&addr).unwrap();
     let payload = b"gro-detached-payload-1";
-    let encoded = Fragments::new(31, 1, &addr, 1200, payload.as_slice())
+    let encoded = Fragments::new(31, 1, &dest, 1200, payload.as_slice())
         .unwrap()
         .next()
         .unwrap();
@@ -319,7 +321,7 @@ async fn hysteria_recv_packet_detaches_payload_from_shared_slab() {
     // When the session queue is full, `recv_packet` drops the second packet
     // while keeping the first queued packet and releasing the shared slab.
     let payload2 = b"gro-dropped-payload-2";
-    let encoded2 = Fragments::new(31, 2, &addr, 1200, payload2.as_slice())
+    let encoded2 = Fragments::new(31, 2, &dest, 1200, payload2.as_slice())
         .unwrap()
         .next()
         .unwrap();
@@ -455,11 +457,36 @@ mod tuic {
     };
 
     fn connection(raw: Connection, mode: UdpRelayMode) -> Arc<TuicConnection> {
-        TuicConnection::new_for_test(raw, mode, u16::MAX)
+        TuicConnection::new_for_test(raw, mode)
     }
 
     #[tokio::test]
-    async fn native_batch_fragments_wrap_and_dissociate() {
+    async fn packet_ids_are_independent_per_association() {
+        for mode in [UdpRelayMode::Native, UdpRelayMode::Quic] {
+            let (_client, _server, raw, peer) = pair().await;
+            let conn = connection(raw, mode);
+            let mut first =
+                TuicDatagramOutbound::new(1, conn.clone(), SocksAddr::any_ipv4());
+            let mut second = TuicDatagramOutbound::new(2, conn, SocksAddr::any_ipv4());
+            timeout(Duration::from_secs(5), async {
+                for (udp, assoc_id) in [(&mut first, 1), (&mut second, 2)] {
+                    udp.send(UdpPacket::default()).await.unwrap();
+                    let wire = match mode {
+                        UdpRelayMode::Native => peer.read_datagram().await.unwrap(),
+                        UdpRelayMode::Quic => {
+                            let mut stream = peer.accept_uni().await.unwrap();
+                            Bytes::from(stream.read_to_end(1024).await.unwrap())
+                        }
+                    };
+                    let packet = decode_packet_frame(wire).unwrap();
+                    assert_eq!((packet.assoc_id, packet.pkt_id), (assoc_id, 0));
+                }
+            }).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn native_batch_fragments_and_dissociate() {
         let (_client, _server, raw, peer) = pair().await;
         let conn = connection(raw, UdpRelayMode::Native);
         let mut udp = TuicDatagramOutbound::new(5, conn.clone(), SocksAddr::any_ipv4());
@@ -481,7 +508,7 @@ mod tuic {
                 conn.handle_datagram(wire);
             }
             for (i, expected) in batch.packets().enumerate() {
-                let (addr, data) = &received[&u16::MAX.wrapping_add(i as u16)];
+                let (addr, data) = &received[&(i as u16)];
                 assert_eq!(*data, expected.data);
                 assert_eq!(*addr, Address::from(expected.dst_addr.clone()));
             }
@@ -590,7 +617,7 @@ mod tuic {
                 received.insert(packet.pkt_id, (packet.addr, packet.payload));
             }
             for (i, item) in expected.iter().enumerate() {
-                let (addr, payload) = &received[&u16::MAX.wrapping_add(i as u16)];
+                let (addr, payload) = &received[&(i as u16)];
                 assert_eq!(*payload, item.data);
                 assert_eq!(*addr, Address::from(item.dst_addr.clone()));
             }
@@ -814,7 +841,6 @@ mod tuic {
         let conn = TuicConnection::new_for_test_with_gc(
             raw,
             UdpRelayMode::Native,
-            0,
             Duration::from_millis(30),
             Duration::from_millis(60),
         );

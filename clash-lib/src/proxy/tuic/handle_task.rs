@@ -94,8 +94,8 @@ impl TuicConnection {
         pkt: Bytes,
         addr: &SocksAddr,
         assoc_id: u16,
+        pkt_id: u16,
     ) -> Result<quinn::SendStream> {
-        let pkt_id = self.get_next_pkt_id();
         let addr_ref = AddressRef::from(addr);
         tracing::debug!("[udp] [{assoc_id:#06x}] [to-quic] {addr_ref}");
         let wire_pkt = encode_single_packet(assoc_id, pkt_id, addr_ref, &pkt)?;
@@ -114,9 +114,9 @@ impl TuicConnection {
     }
 
     pub fn send_native_packet(
-        &self, pkt: &[u8], addr: &SocksAddr, assoc_id: u16, max_size: usize,
+        &self, pkt: &[u8], addr: &SocksAddr, assoc_id: u16, pkt_id: u16,
+        max_size: usize,
     ) -> io::Result<()> {
-        let pkt_id = self.get_next_pkt_id();
         let addr_ref = AddressRef::from(addr);
         // Constructor validation happens before any fragment is submitted.
         // Iterator or QUIC failures remain terminal: earlier fragments may exist.
