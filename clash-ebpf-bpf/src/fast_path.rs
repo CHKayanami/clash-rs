@@ -3,7 +3,7 @@
 use aya_ebpf::{EbpfContext, bindings::{__sk_buff, TC_ACT_OK, TC_ACT_SHOT, TC_ACT_UNSPEC}, programs::TcContext};
 use aya_ebpf_bindings::helpers::bpf_ktime_get_ns;
 use clash_ebpf_bpf::policy::{tcp_socket_policy_update, untracked_tcp_verdict};
-use clash_ebpf_common::{DaeParam, RedirectEntry, RedirectTuple, UdpReplyKey, tracking::Event};
+use clash_ebpf_common::{DaeParam, RedirectEntry, RedirectTuple, TcpSocketPolicy, UdpReplyKey, tracking::Event};
 use network_types::eth::EthHdr;
 use crate::{maps::FLOW_SCRATCH, tracking, udp_reply, do_redirect,
     transport::{fast::{ForwardParseError, Packet, ReplyKey, parse_forward, parse_reply, read_macs, prepare_miss}, parse_packet, dst_ip_is_special, is_fin_or_rst, forward_event, ETH_P_IP, ETH_P_IPV6, IPPROTO_TCP, IPPROTO_UDP}};
@@ -13,7 +13,7 @@ pub const FULL_PARSE: i32 = -2;
 
 #[inline(never)]
 pub fn forward<const LINK: usize, const WAN: bool>(
-    ctx: &TcContext, param: &DaeParam, tcp_policy: *mut u32,
+    ctx: &TcContext, param: &DaeParam, tcp_policy: *mut TcpSocketPolicy,
 ) -> i32 {
     let mut packet = Packet::default();
     match parse_forward::<LINK>(ctx, &mut packet) {
@@ -26,7 +26,7 @@ pub fn forward<const LINK: usize, const WAN: bool>(
     }
     let tcp = packet.tuple.proto == IPPROTO_TCP;
     if WAN && tcp && tcp_policy.is_null() { return TC_ACT_OK; }
-    let socket_proxied = WAN && tcp && unsafe { *tcp_policy == 2 };
+    let socket_proxied = WAN && tcp && unsafe { (*tcp_policy).decision == TcpSocketPolicy::PROXY };
     let now = if tcp { 0 } else { unsafe { bpf_ktime_get_ns() } };
     let event = forward_event(packet.tuple.proto, packet.flags);
     let mut flags = 0;
@@ -55,7 +55,10 @@ pub fn forward<const LINK: usize, const WAN: bool>(
             if !tracking::publish_into(&packet.tuple, &scratch.observed, Some(&route), event, &mut scratch.result) {
                 return TC_ACT_SHOT;
             }
-            if scratch.result.is_direct() { return TC_ACT_OK; }
+            // A concurrent publisher may have installed a direct route.
+            if scratch.result.is_direct() {
+                return untracked_tcp_verdict(socket_proxied);
+            }
         }
         if !tcp && !udp_reply::publish(&packet.tuple, &route, now) {
             return TC_ACT_SHOT;
@@ -65,7 +68,7 @@ pub fn forward<const LINK: usize, const WAN: bool>(
     };
     if WAN && tcp && !socket_proxied {
         if let Some(policy) = tcp_socket_policy_update(verdict) {
-            unsafe { *tcp_policy = policy; }
+            unsafe { (*tcp_policy).decision = policy; }
         }
     }
     verdict

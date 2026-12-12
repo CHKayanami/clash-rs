@@ -5,7 +5,7 @@ use aya_ebpf::btf_maps::{
 };
 use aya_ebpf::macros::btf_map;
 use clash_ebpf_common::{
-    DaeEvent, DaeParam, FlowTrackEntry, PIDName, ParseTransportCtx,
+    DaeEvent, DaeParam, FlowTrackEntry, PIDName, ParseTransportCtx, TcpSocketPolicy,
     RedirectTuple, UdpReplyKey, UdpReplyEntry, TrackingGcBatch, tracking::gate::BUCKETS,
 };
 
@@ -91,10 +91,10 @@ pub static PARSE_CTX_MAP: PerCpuArray<ParseTransportCtx, 1> = PerCpuArray::new()
 #[btf_map]
 pub static COOKIE_PID_MAP: HashMap<u64, PIDName, 65536> = HashMap::new();
 
-/// Active TCP socket decision: 1=unclassified, 2=proxy, 3=direct.
+/// Active TCP socket decision and connect-time control-plane identity.
 /// Socket-local storage survives flow-LRU eviction and is freed with the socket.
 #[btf_map]
-pub static TCP_SOCKET_POLICY: SkStorage<u32> = SkStorage::new();
+pub static TCP_SOCKET_POLICY: SkStorage<TcpSocketPolicy> = SkStorage::new();
 
 /// Process whitelist for local traffic proxying (comm name matching).
 #[btf_map]

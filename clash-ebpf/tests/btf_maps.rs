@@ -5,7 +5,7 @@
 use aya::programs::Program;
 use aya_obj::{Map, Object, generated::bpf_map_type::*};
 use clash_ebpf_common::{
-    DaeEvent, DaeParam, PIDName, ParseTransportCtx,
+    DaeEvent, DaeParam, PIDName, ParseTransportCtx, TcpSocketPolicy,
     RedirectTuple, FlowTrackEntry, UdpReplyEntry, TrackingGcBatch, tracking::gate::BUCKETS,
 };
 use std::mem::size_of;
@@ -239,6 +239,7 @@ fn cgroup_socket_identity_and_active_open_are_preserved() {
         "tproxy_wan_cg_sock_create",
         "tproxy_wan_cg_sock_release",
         "tproxy_wan_cg_connect4",
+        "tproxy_wan_cg_connect6",
         "tproxy_wan_cg_sendmsg4",
     ] {
         match bpf.program_mut(name).unwrap() {
@@ -258,9 +259,11 @@ fn cgroup_socket_identity_and_active_open_are_preserved() {
     let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let (server, _) = listener.accept().unwrap();
     let policy =
-        SkStorage::<_, u32>::try_from(bpf.map("TCP_SOCKET_POLICY").unwrap())
+        SkStorage::<_, TcpSocketPolicy>::try_from(bpf.map("TCP_SOCKET_POLICY").unwrap())
             .unwrap();
-    assert_eq!(policy.get(&client, 0).unwrap(), 1);
+    assert_eq!(policy.get(&client, 0).unwrap(), TcpSocketPolicy {
+        decision: TcpSocketPolicy::ACTIVE, control: 0, _pad: [0; 2],
+    });
     assert!(matches!(
         policy.get(&listener, 0),
         Err(aya::maps::MapError::KeyNotFound)
@@ -318,18 +321,21 @@ fn cgroup_socket_identity_and_active_open_are_preserved() {
     assert_eq!(&refreshed.pname[..12], b"ebpf-refresh");
     assert_ne!(refreshed.pname, before.pname);
 
-    std::thread::spawn(move || check_wan_tcp_direct(&mut bpf)).join().unwrap();
+    std::thread::spawn(move || check_wan_tcp_policy(&mut bpf)).join().unwrap();
 }
 
-fn check_wan_tcp_direct(bpf: &mut aya::Ebpf) {
+fn check_wan_tcp_policy(bpf: &mut aya::Ebpf) {
     use aya::{maps::{Array, HashMap, SkStorage}, programs::{SchedClassifier, TcAttachType, tc}};
-    use std::{io, net::{TcpListener, TcpStream}, process::Command, time::Duration};
+    use clash_ebpf_common::tracking::ACTIVE;
+    use socket2::{Domain, SockRef, Socket, Type};
+    use std::{io::{self, Write}, net::{IpAddr, TcpListener, TcpStream}, process::{Command, id}, time::Duration};
 
     // This worker's private namespace disappears with the thread and its sockets.
     assert_eq!(unsafe { libc::unshare(libc::CLONE_NEWNET) }, 0, "{}", io::Error::last_os_error());
     for args in [
         &["link", "set", "lo", "up"][..],
         &["addr", "add", "192.0.2.1/32", "dev", "lo"][..],
+        &["-6", "addr", "add", "2001:db8::1/128", "dev", "lo", "nodad"][..],
     ] {
         let output = Command::new("ip").args(args).output().unwrap();
         assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
@@ -352,12 +358,15 @@ fn check_wan_tcp_direct(bpf: &mut aya::Ebpf) {
     program.load().unwrap();
     program.attach(c"lo", TcAttachType::Egress).unwrap();
 
+    check_proxy_identity_refresh(bpf);
+
     let other_flow = RedirectTuple { src_port: 1, proto: 17, ip_version: 4, ..RedirectTuple::default() };
     let mut flows = HashMap::<_, RedirectTuple, FlowTrackEntry>::try_from(bpf.take_map("FLOW_TRACK").unwrap()).unwrap();
-    let policy = SkStorage::<_, u32>::try_from(bpf.map("TCP_SOCKET_POLICY").unwrap()).unwrap();
+    let mut policy = SkStorage::<_, TcpSocketPolicy>::try_from(
+        bpf.take_map("TCP_SOCKET_POLICY").unwrap()).unwrap();
     let connect = || {
         let client = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
-        assert_eq!(policy.get(&client, 0).unwrap(), 3, "socket caches the direct verdict");
+        assert_eq!(policy.get(&client, 0).unwrap().decision, TcpSocketPolicy::DIRECT, "socket caches the direct verdict");
         let _server = listener.accept().unwrap();
     };
 
@@ -367,4 +376,91 @@ fn check_wan_tcp_direct(bpf: &mut aya::Ebpf) {
     flows.insert(&other_flow, &entry, 0).unwrap();
     connect();
     assert_eq!(flows.get(&other_flow, 0).unwrap(), entry, "full table still permits local TCP direct");
+    flows.remove(&other_flow).unwrap();
+
+    // Create both sockets before enabling the PID guard to avoid the
+    // sock_create bypass mark. Seed an existing decision as on reconnect.
+    let control = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+    let mut client = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
+    let (_server, _) = listener.accept().unwrap();
+    let proxy = TcpSocketPolicy { decision: TcpSocketPolicy::PROXY,
+        control: 0, _pad: [0; 2] };
+    policy.insert(&control, &proxy, 0).unwrap();
+    policy.insert(&client, &proxy, 0).unwrap();
+    // Redirect to a nonexistent device in this isolated namespace.
+    let param = DaeParam { dae0_ifindex: 9999, proxy_local: 1,
+        control_plane_pid: id(), ..DaeParam::default() };
+    let mut params = Array::try_from(bpf.take_map("DAE_PARAM").unwrap()).unwrap();
+    params.set(0, &param, 0).unwrap();
+    control.connect_timeout(&addr.into(), Duration::from_secs(2)).unwrap();
+    let (_peer, _) = listener.accept().unwrap();
+    assert_eq!(policy.get(&control, 0).unwrap(), TcpSocketPolicy {
+        control: 1, ..proxy
+    });
+    assert_eq!(flows.keys().count(), 0);
+
+    // The cookie map now matches the control PID, but the earlier connection
+    // cached a non-control identity. Its proxy hit must still mark the flow.
+    let cookie = SockRef::from(&client).cookie().unwrap();
+    let identities = HashMap::<_, u64, PIDName>::try_from(
+        bpf.map("COOKIE_PID_MAP").unwrap()).unwrap();
+    assert_eq!(identities.get(&cookie, 0).unwrap().pid, id());
+    let ip = match addr.ip() {
+        IpAddr::V4(v4) => v4.to_ipv6_mapped().octets(),
+        _ => unreachable!(),
+    };
+    let key = RedirectTuple { src_ip: ip, dst_ip: ip,
+        src_port: client.local_addr().unwrap().port(), dst_port: addr.port(),
+        proto: 6, ip_version: 4, ..RedirectTuple::default() };
+    flows.insert(&key, &FlowTrackEntry { state: 1, generation: 2,
+        ..FlowTrackEntry::default() }, 0).unwrap();
+    client.write_all(b"proxy").unwrap();
+    assert_ne!(flows.get(&key, 0).unwrap().state & ACTIVE, 0);
+    assert_eq!(policy.get(&client, 0).unwrap(), proxy);
+}
+
+fn check_proxy_identity_refresh(bpf: &mut aya::Ebpf) {
+    use aya::maps::{Array, HashMap, RingBuf, SkStorage};
+    use clash_ebpf_common::DaeEventType;
+    use socket2::{Domain, Socket, Type};
+    use std::{mem::offset_of, net::SocketAddr, process::id};
+
+    let mut params = Array::try_from(bpf.map_mut("DAE_PARAM").unwrap()).unwrap();
+    let original: DaeParam = params.get(&0, 0).unwrap();
+    // Keep SYNs in the test namespace, without needing a listening proxy.
+    params.set(0, &DaeParam { dae0_ifindex: 9999, log_events: 1, ..original }, 0).unwrap();
+    let mut events = RingBuf::try_from(bpf.take_map("EVENT_RINGBUF").unwrap()).unwrap();
+    let proxy = TcpSocketPolicy { decision: TcpSocketPolicy::PROXY,
+        control: 0, _pad: [0; 2] };
+    for (domain, dst, version) in [
+        (Domain::IPV4, "192.0.2.1:19002", 4),
+        (Domain::IPV6, "[2001:db8::1]:19002", 6),
+    ] {
+        let addr: SocketAddr = dst.parse().unwrap();
+        let socket = Socket::new(domain, Type::STREAM, None).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        // Seed a former control caller. The real connect hook must clear
+        // only its identity byte and keep the previously cached decision.
+        let mut policies = SkStorage::try_from(
+            bpf.map_mut("TCP_SOCKET_POLICY").unwrap()).unwrap();
+        policies.insert(&socket, &TcpSocketPolicy { control: 1, ..proxy }, 0).unwrap();
+        let err = socket.connect(&addr.into()).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EINPROGRESS));
+        assert_eq!(policies.get(&socket, 0).unwrap(), proxy);
+
+        let mut flows = HashMap::<_, RedirectTuple, FlowTrackEntry>::try_from(
+            bpf.map_mut("FLOW_TRACK").unwrap()).unwrap();
+        let key = flows.keys().next().unwrap().unwrap();
+        assert_eq!((key.ip_version, key.dst_port), (version, addr.port()));
+        assert_eq!(flows.get(&key, 0).unwrap().route.from_wan, 1);
+        let event = events.next().expect("cached proxy SYN emits a redirect event");
+        let kind = offset_of!(DaeEvent, type_);
+        let pid = offset_of!(DaeEvent, pid);
+        assert_eq!(&event[kind..kind + 4], &(DaeEventType::Redirected as u32).to_ne_bytes());
+        assert_eq!(&event[pid..pid + 4], &id().to_ne_bytes());
+        drop(socket);
+        flows.remove(&key).unwrap();
+    }
+    Array::try_from(bpf.map_mut("DAE_PARAM").unwrap()).unwrap()
+        .set(0, &original, 0).unwrap();
 }

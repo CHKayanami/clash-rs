@@ -12,6 +12,26 @@ pub use event::{DaeEvent, DaeEventType, PIDName};
 pub const DAE_TPROXY_MARK: u32 = 0x1dae;
 pub const DAE_BYPASS_MARK: u32 = 0x2dae;
 
+/// Socket storage keeps independent byte writers: TC owns the decision and
+/// connect hooks refresh the loop guard even on a previously classified socket.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TcpSocketPolicy {
+    pub decision: u8,
+    pub control: u8,
+    pub _pad: [u8; 2],
+}
+
+impl TcpSocketPolicy {
+    pub const ACTIVE: u8 = 1;
+    pub const PROXY: u8 = 2;
+    pub const DIRECT: u8 = 3;
+}
+
+// SAFETY: Four explicit bytes, no implicit padding or invalid bit patterns.
+#[cfg(all(feature = "user", target_os = "linux"))]
+unsafe impl aya::Pod for TcpSocketPolicy {}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DaeParam {

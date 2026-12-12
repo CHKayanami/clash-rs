@@ -1,11 +1,12 @@
 use aya_ebpf::bindings::{TC_ACT_OK, TC_ACT_REDIRECT, TC_ACT_SHOT};
+use clash_ebpf_common::TcpSocketPolicy;
 use network_types::ip::Ipv4Hdr;
 
 #[inline(always)]
-pub fn tcp_socket_policy_update(verdict: i32) -> Option<u32> {
+pub fn tcp_socket_policy_update(verdict: i32) -> Option<u8> {
     match verdict {
-        TC_ACT_OK => Some(3),
-        TC_ACT_REDIRECT => Some(2),
+        TC_ACT_OK => Some(TcpSocketPolicy::DIRECT),
+        TC_ACT_REDIRECT => Some(TcpSocketPolicy::PROXY),
         // A dropped packet leaves the socket decision available for retransmission.
         _ => None,
     }

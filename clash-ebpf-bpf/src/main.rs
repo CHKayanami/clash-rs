@@ -47,7 +47,7 @@ use aya_ebpf_bindings::helpers::{
 use clash_ebpf_bpf::policy::{tcp_socket_policy_update, untracked_tcp_verdict};
 use clash_ebpf_common::{
     DAE_BYPASS_MARK, DAE_TPROXY_MARK, DaeEvent, DaeEventType, DaeParam, GC_BATCH_SIZE,
-    GC_FLOW, GC_UDP_REPLY, PIDName, RedirectEntry, RedirectTuple,
+    GC_FLOW, GC_UDP_REPLY, PIDName, RedirectEntry, RedirectTuple, TcpSocketPolicy,
 };
 use core::{mem, ptr::NonNull};
 use maps::*;
@@ -135,9 +135,9 @@ fn get_pid_pname(pid_pname: &mut PIDName) -> i32 {
 }
 
 #[inline(always)]
-fn update_map_elem_by_cookie(cookie: u64) -> i32 {
+fn update_map_elem_by_cookie(cookie: u64) -> u32 {
     if cookie == 0 {
-        return 0;
+        return (bpf_get_current_pid_tgid() >> 32) as u32;
     }
     let mut val: PIDName = unsafe { mem::zeroed() };
     let _ = get_pid_pname(&mut val);
@@ -145,7 +145,7 @@ fn update_map_elem_by_cookie(cookie: u64) -> i32 {
         // Keep whole-value replacement atomic when shared sockets change owner.
         let _ = COOKIE_PID_MAP.insert(&cookie, &val, 0);
     }
-    0
+    val.pid
 }
 
 #[inline(always)]
@@ -382,13 +382,19 @@ fn handle_miss_flow(
                 return TC_ACT_SHOT;
             }
             if scratch.result.is_direct() {
-                return TC_ACT_OK;
+                return untracked_tcp_verdict(socket_was_proxied);
             }
         }
         if is_udp && !udp_reply::publish(tuple, &entry, packet_now) {
             return TC_ACT_SHOT;
         }
         if is_new_flow && param.log_events != 0 {
+            // A cached proxy SYN can republish a flow. Only fetch its identity
+            // here, after publication, when we actually have an event to emit.
+            let pid_pname = if socket_was_proxied && pid_pname.is_none() {
+                let cookie = bpf_get_socket_cookie(ctx.cast());
+                if cookie == 0 { None } else { COOKIE_PID_MAP.get(&cookie) }
+            } else { pid_pname };
             let pid = pid_pname.map(|p| p.pid).unwrap_or(0);
             let pname = pid_pname.map(|p| &p.pname);
             if tuple.ip_version == 4 {
@@ -539,7 +545,8 @@ fn handle_wan_egress_impl<const LINK: usize>(tc_ctx: &TcContext) -> i32 {
         return TC_ACT_OK;
     }
 
-    let mut tcp_policy = core::ptr::null_mut::<u32>();
+    let mut tcp_policy = core::ptr::null_mut::<TcpSocketPolicy>();
+    let mut cached_proxy = false;
     let sk = unsafe { (*ctx).__bindgen_anon_2.sk };
     if sk.is_null() {
         return TC_ACT_OK;
@@ -554,24 +561,27 @@ fn handle_wan_egress_impl<const LINK: usize>(tc_ctx: &TcContext) -> i32 {
                 0,
             )
         }
-        .cast::<u32>();
+        .cast::<TcpSocketPolicy>();
         // Missing storage means passive or predating the connect hooks.
-        if tcp_policy.is_null() || unsafe { *tcp_policy } == 3 {
+        if tcp_policy.is_null() { return TC_ACT_OK; }
+        // Storage lives for this hook invocation. Each writer touches only
+        // its own byte, so a concurrent connect cannot lose the TC decision.
+        let decision = unsafe { (*tcp_policy).decision };
+        if decision == TcpSocketPolicy::DIRECT || unsafe { (*tcp_policy).control != 0 } {
             return TC_ACT_OK;
         }
+        cached_proxy = decision == TcpSocketPolicy::PROXY;
     }
 
-    let cookie = unsafe { bpf_get_socket_cookie(ctx as *mut _) };
-    if cookie == 0 {
-        return TC_ACT_OK;
-    }
-    let pid_pname = unsafe { COOKIE_PID_MAP.get(&cookie) };
-
-    // Control-plane identity remains an unconditional loop guard. User process
-    // routing rules are evaluated and cached only on a connection miss.
-    if let Some(pp) = pid_pname {
-        if param.control_plane_pid != 0 && pp.pid == param.control_plane_pid {
-            return TC_ACT_OK;
+    let mut pid_pname = None;
+    if !cached_proxy {
+        let cookie = unsafe { bpf_get_socket_cookie(ctx as *mut _) };
+        if cookie == 0 { return TC_ACT_OK; }
+        pid_pname = unsafe { COOKIE_PID_MAP.get(&cookie) };
+        if let Some(pp) = pid_pname {
+            if param.control_plane_pid != 0 && pp.pid == param.control_plane_pid {
+                return TC_ACT_OK;
+            }
         }
     }
 
@@ -584,7 +594,7 @@ fn handle_wan_egress_impl<const LINK: usize>(tc_ctx: &TcContext) -> i32 {
 
 #[inline(never)]
 fn handle_wan_miss(tc_ctx: &TcContext, param: &DaeParam, link_h_len: usize,
-    state: &(Option<&PIDName>, *mut u32, bool),
+    state: &(Option<&PIDName>, *mut TcpSocketPolicy, bool),
 ) -> i32 {
     let ctx = tc_ctx.as_ptr().cast::<__sk_buff>();
     let (pid_pname, tcp_policy, observed) = *state;
@@ -598,7 +608,7 @@ fn handle_wan_miss(tc_ctx: &TcContext, param: &DaeParam, link_h_len: usize,
         if tcp_policy.is_null() {
             return TC_ACT_OK;
         }
-        unsafe { *tcp_policy == 2 }
+        unsafe { (*tcp_policy).decision == TcpSocketPolicy::PROXY }
     } else {
         false
     };
@@ -610,9 +620,11 @@ fn handle_wan_miss(tc_ctx: &TcContext, param: &DaeParam, link_h_len: usize,
         true,
         &(pid_pname, socket_was_proxied, observed),
     );
-    if is_tcp && (verdict != TC_ACT_OK || forward_event(pkt.tuple.proto, pkt.tcp_flags).can_create()) {
+    if is_tcp && !socket_was_proxied
+        && (verdict != TC_ACT_OK || forward_event(pkt.tuple.proto, pkt.tcp_flags).can_create())
+    {
         if let Some(policy) = tcp_socket_policy_update(verdict) {
-            unsafe { *tcp_policy = policy; }
+            unsafe { (*tcp_policy).decision = policy; }
         }
     }
     verdict
@@ -786,10 +798,7 @@ fn handle_dae0_ingress_impl(tc_ctx: &TcContext) -> i32 {
 #[cgroup_sock(sock_create)]
 pub fn tproxy_wan_cg_sock_create(ctx: SockContext) -> i32 {
     let cookie = unsafe { bpf_get_socket_cookie(ctx.sock as *mut _) };
-    update_map_elem_by_cookie(cookie);
-
-    let pid_tgid = bpf_get_current_pid_tgid();
-    let pid = (pid_tgid >> 32) as u32;
+    let pid = update_map_elem_by_cookie(cookie);
 
     if let Some(param) = get_param() {
         if param.control_plane_pid != 0 && pid == param.control_plane_pid {
@@ -811,30 +820,35 @@ pub fn tproxy_wan_cg_sock_release(ctx: SockContext) -> i32 {
     1
 }
 
+#[inline(always)]
+fn wan_connect(ctx: SockAddrContext) -> i32 {
+    let cookie = unsafe { bpf_get_socket_cookie(ctx.sock_addr as *mut _) };
+    let pid = update_map_elem_by_cookie(cookie);
+    if unsafe { (*ctx.sock_addr).protocol } == IPPROTO_TCP as u32 {
+        // The loader sets control_plane_pid before attaching the hooks.
+        let control = get_param().is_some_and(|p| {
+            p.control_plane_pid != 0 && p.control_plane_pid == pid
+        }) as u8;
+        let mut initial = TcpSocketPolicy { decision: TcpSocketPolicy::ACTIVE,
+            control, _pad: [0; 2] };
+        let policy = TCP_SOCKET_POLICY.get_or_insert_ptr_mut(&ctx, Some(&mut initial));
+        if !policy.is_null() {
+            // Repeated connect on a shared socket may change the caller.
+            // Never replace the decision byte owned by TC.
+            unsafe { (*policy).control = control; }
+        }
+    }
+    1
+}
+
 #[cgroup_sock_addr(connect4)]
 pub fn tproxy_wan_cg_connect4(ctx: SockAddrContext) -> i32 {
-    if unsafe { (*ctx.sock_addr).protocol } == IPPROTO_TCP as u32 {
-        let mut active = 1u32;
-        // Preserve a decision if connect is called again on the same socket.
-        let _ = TCP_SOCKET_POLICY.get_or_insert_ptr_mut(&ctx, Some(&mut active));
-    }
-
-    let cookie = unsafe { bpf_get_socket_cookie(ctx.sock_addr as *mut _) };
-    update_map_elem_by_cookie(cookie);
-    1
+    wan_connect(ctx)
 }
 
 #[cgroup_sock_addr(connect6)]
 pub fn tproxy_wan_cg_connect6(ctx: SockAddrContext) -> i32 {
-    if unsafe { (*ctx.sock_addr).protocol } == IPPROTO_TCP as u32 {
-        let mut active = 1u32;
-        // Preserve a decision if connect is called again on the same socket.
-        let _ = TCP_SOCKET_POLICY.get_or_insert_ptr_mut(&ctx, Some(&mut active));
-    }
-
-    let cookie = unsafe { bpf_get_socket_cookie(ctx.sock_addr as *mut _) };
-    update_map_elem_by_cookie(cookie);
-    1
+    wan_connect(ctx)
 }
 
 #[cgroup_sock_addr(sendmsg4)]
