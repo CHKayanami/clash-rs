@@ -11,7 +11,7 @@ use clash_ebpf::{
 };
 use tokio::net::UdpSocket;
 use tokio::task::{JoinSet, consume_budget};
-use tracing::{Instrument, Span, debug, error, info, warn};
+use tracing::{Instrument, Span, error, info, trace, warn};
 
 use super::dns::handle_tcp_dns;
 use super::offloader::{DirectOffloader, evaluate_dns_offload};
@@ -308,7 +308,7 @@ async fn udp_listener_loop(
                                         .await
                                     {
                                         Ok(_) => {
-                                            debug!(
+                                            trace!(
                                                 "[eBPF DNS] Replied {} -> {}",
                                                 dst, src
                                             );
@@ -332,7 +332,7 @@ async fn udp_listener_loop(
                         return None;
                     }
 
-                    debug!("[eBPF UDP] Intercepted: {} -> {}", src, dst);
+                    trace!("[eBPF UDP] Intercepted: {} -> {}", src, dst);
                     Some(UdpPacket::new(payload, src.into(), dst.into()))
                 });
                 if !ingress.send_batch(incoming) {

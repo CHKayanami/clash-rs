@@ -23,7 +23,7 @@ use std::{
 use tokio::{io::ReadBuf, time::Instant};
 use tokio_util::time::DelayQueue;
 use network_interface::{NetworkInterface, NetworkInterfaceConfig};
-use tracing::{debug, error};
+use tracing::{debug, error, trace};
 
 pub(crate) struct InboundShadowsocksDatagram {
     // Per-client control data keyed by the authenticated SS2022 session.
@@ -261,7 +261,7 @@ impl futures::Stream for InboundShadowsocksDatagram {
             this.buf.resize(this.buf.capacity(), 0);
             let mut read_buf = ReadBuf::new(&mut this.buf);
             let rv = ready!(this.socket.poll_recv_from_range(cx, &mut read_buf));
-            debug!("recv udp packet from inbound: {:?}", rv);
+            trace!("recv udp packet from inbound: {:?}", rv);
 
             match rv {
                 Ok((src, (range, target, ctrl))) => {

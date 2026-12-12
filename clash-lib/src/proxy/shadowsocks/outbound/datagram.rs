@@ -19,7 +19,7 @@ use shadowsocks::{
     },
 };
 use tokio::io::ReadBuf;
-use tracing::{debug, error};
+use tracing::{debug, error, trace};
 
 use crate::{
     common::errors::new_io_error,
@@ -160,7 +160,7 @@ where
             let mut read_buf = ReadBuf::new(recv_buf.as_mut());
 
             let rv = ready!(me.inner.poll_recv_range(cx, &mut read_buf));
-            debug!("recv udp packet from remote ss server: {:?}", rv);
+            trace!("recv udp packet from remote ss server: {:?}", rv);
 
             match rv {
                 Ok((range, src, ctrl)) => {

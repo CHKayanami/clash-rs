@@ -2,7 +2,7 @@ use std::{io, pin::Pin, task::Poll};
 
 use bytes::Bytes;
 use futures::{Sink, Stream, ready};
-use tracing::{debug, error};
+use tracing::{debug, error, trace};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
@@ -99,7 +99,7 @@ impl Sink<UdpPacket> for OutboundDatagramVmess {
 
             if written.is_none() {
                 let n = ready!(inner.as_mut().poll_write(cx, pkt.data.as_ref()))?;
-                debug!(
+                trace!(
                     "send udp packet to remote vmess server, len: {}, remote_addr: \
                      {}, dst_addr: {}",
                     n, remote_addr, pkt.dst_addr

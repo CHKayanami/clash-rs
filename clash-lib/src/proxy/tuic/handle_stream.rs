@@ -2,6 +2,7 @@ use super::{proto::decode_relay_datagram, types::TuicConnection};
 use crate::proxy::tuic::types::UdpRelayMode;
 use bytes::Bytes;
 use std::sync::Arc;
+use tracing::trace;
 
 impl TuicConnection {
     pub async fn accept_uni_stream(&self) -> anyhow::Result<quinn::RecvStream> {
@@ -20,7 +21,7 @@ impl TuicConnection {
     }
 
     pub async fn handle_uni_stream(self: Arc<Self>, mut recv: quinn::RecvStream) {
-        tracing::debug!("[relay] incoming unidirectional stream");
+        trace!("[relay] incoming unidirectional stream");
 
         match recv.read_to_end(super::proto::MAX_PACKET_FRAME_SIZE).await {
             Ok(data) => {
@@ -45,7 +46,7 @@ impl TuicConnection {
     }
 
     pub fn handle_datagram(&self, dg: Bytes) {
-        tracing::debug!("[relay] incoming datagram");
+        trace!("[relay] incoming datagram");
 
         match decode_relay_datagram(dg) {
             Ok(None) => {

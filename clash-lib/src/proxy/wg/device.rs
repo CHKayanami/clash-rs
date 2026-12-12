@@ -608,7 +608,7 @@ impl DeviceManager {
                                                                     self.resolver.resolve(&domain, false).await.ok().flatten()
                                                                 };
                                                                 if let Some(ip) = ip {
-                                                                    debug!("host {} resolved to {}", domain, ip);
+                                                                    trace!("host {} resolved to {}", domain, ip);
                                                                 } else {
                                                                     warn!("failed to resolve domain on wireguard: {}", domain);
                                                                 }

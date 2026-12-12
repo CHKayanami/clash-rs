@@ -1,6 +1,7 @@
 use anyhow::{Result, anyhow};
 use bytes::Bytes;
 use std::{io, sync::Arc, time::Duration};
+use tracing::trace;
 
 use crate::session::SocksAddr;
 
@@ -97,7 +98,7 @@ impl TuicConnection {
         pkt_id: u16,
     ) -> Result<quinn::SendStream> {
         let addr_ref = AddressRef::from(addr);
-        tracing::debug!("[udp] [{assoc_id:#06x}] [to-quic] {addr_ref}");
+        trace!("[udp] [{assoc_id:#06x}] [to-quic] {addr_ref}");
         let wire_pkt = encode_single_packet(assoc_id, pkt_id, addr_ref, &pkt)?;
         // A payload slice can retain a larger allocation while we wait for a stream.
         drop(pkt);
@@ -141,7 +142,7 @@ impl TuicConnection {
         let assoc_id = parsed.assoc_id;
         let pkt_id = parsed.pkt_id;
 
-        tracing::debug!(
+        trace!(
             "[udp] [{assoc_id:#06x}] [from-native] [{pkt_id:#06x}] from {addr}",
             addr = parsed.addr
         );
@@ -171,7 +172,7 @@ impl TuicConnection {
         let assoc_id = parsed.assoc_id;
         let pkt_id = parsed.pkt_id;
 
-        tracing::debug!(
+        trace!(
             "[udp] [{assoc_id:#06x}] [from-quic] [{pkt_id:#06x}] from {addr}",
             addr = parsed.addr
         );

@@ -351,7 +351,6 @@ impl WireguardTunnel {
     }
 
     /// Determine the inner protocol of the incoming IP packet (TCP/UDP).
-    #[tracing::instrument(skip(self, packet))]
     fn route_protocol(&self, packet: &[u8]) -> Option<PortProtocol> {
         match IpVersion::of_packet(packet) {
             Ok(IpVersion::Ipv4) => Ipv4Packet::new_checked(&packet)

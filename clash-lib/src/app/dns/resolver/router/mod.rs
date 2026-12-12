@@ -17,7 +17,7 @@ use arc_swap::ArcSwapOption;
 
 use anyhow::anyhow;
 use async_trait::async_trait;
-use tracing::{debug, info, warn};
+use tracing::{debug, info, trace, warn};
 
 use std::time::Instant;
 
@@ -359,7 +359,7 @@ impl RouterResolver {
         let qname = query.qdomain().unwrap_or_default();
         let qtype = query.qtype().unwrap_or(QType::A);
 
-        debug!(domain = qname, ?qtype, "DNS query received");
+        trace!(domain = qname, ?qtype, "DNS query received");
 
         // AAAA asked for while IPv6 is globally disabled: answer NODATA (NoError + zero answers)
         if qtype == QType::AAAA && !self.ipv6() {

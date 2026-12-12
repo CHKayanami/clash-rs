@@ -452,7 +452,7 @@ impl EnhancedResolver {
         let host = query.qdomain().unwrap_or_default();
 
         let qtype = query.qtype().unwrap_or(QType::A);
-        debug!(domain = %host, ?qtype, enhanced, "DNS exchange query received");
+        trace!(domain = %host, ?qtype, enhanced, "DNS exchange query received");
 
         if self.is_blacklisted(host) {
             debug!("dns query domain in blacklist: {}", host);
@@ -521,7 +521,7 @@ impl EnhancedResolver {
         if let Some(lru) = &self.lru_cache {
             match lru.lookup(&query, Instant::now()) {
                 CacheLookup::Hit(template, remaining_ttl) => {
-                    debug!(domain = %host, ?qtype, remaining_ttl, "DNS exchange cache hit");
+                    trace!(domain = %host, ?qtype, remaining_ttl, "DNS exchange cache hit");
                     if let Ok(mut rendered) = template.render(&query) {
                         rewrite_dns_response_ttl(&mut rendered, remaining_ttl);
                         return Ok(rendered);
