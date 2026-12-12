@@ -4,7 +4,7 @@ use crate::maps::{PARSE_CTX_MAP, PARSED_PKT_MAP};
 use aya_ebpf::{EbpfContext, programs::TcContext};
 use aya_ebpf_bindings::helpers::bpf_skb_load_bytes;
 use clash_ebpf_bpf::policy::ipv4_is_fragment;
-use clash_ebpf_common::{In6Addr, ParseTransportCtx, RedirectTuple};
+use clash_ebpf_common::{tracking::Event, In6Addr, ParseTransportCtx, RedirectTuple};
 use core::{ffi::c_long, mem, ptr};
 use network_types::{
     eth::EthHdr,
@@ -43,8 +43,8 @@ pub fn ipv6_optlen(hdr_ext_len: u8) -> u32 {
 }
 
 #[inline(always)]
-pub fn is_pure_syn(flags: u8) -> bool {
-    flags & 0x12 == 0x02
+pub fn forward_event(proto: u8, flags: u8) -> Event {
+    if proto == IPPROTO_TCP { Event::tcp(flags, false) } else { Event::Udp }
 }
 
 #[inline(always)]

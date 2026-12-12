@@ -342,6 +342,11 @@ fn check_wan_tcp_direct(bpf: &mut aya::Ebpf) {
     HashMap::<_, u16, u8>::try_from(bpf.map_mut("BYPASS_DST_PORTS").unwrap()).unwrap()
         .insert(&addr.port(), &1, 0).unwrap();
     tc::qdisc_add_clsact(c"lo").unwrap();
+    // A shared LAN/WAN device must continue into the WAN classifier.
+    let observer: &mut SchedClassifier = bpf.program_mut("lan_egress_l2")
+        .unwrap().try_into().unwrap();
+    observer.load().unwrap();
+    observer.attach(c"lo", TcAttachType::Egress).unwrap();
     // Loopback emits an Ethernet header at TC egress.
     let program: &mut SchedClassifier = bpf.program_mut("wan_egress_l2").unwrap().try_into().unwrap();
     program.load().unwrap();

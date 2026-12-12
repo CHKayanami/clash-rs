@@ -1,12 +1,12 @@
 //! Cached forwarding never re-evaluates routing rules. Lifecycle mutations keep
 //! the same gates and generation checks as the full-parser fallback.
-use aya_ebpf::{EbpfContext, bindings::{__sk_buff, TC_ACT_OK, TC_ACT_SHOT}, programs::TcContext};
+use aya_ebpf::{EbpfContext, bindings::{__sk_buff, TC_ACT_OK, TC_ACT_SHOT, TC_ACT_UNSPEC}, programs::TcContext};
 use aya_ebpf_bindings::helpers::bpf_ktime_get_ns;
-use clash_ebpf_bpf::policy::tcp_socket_policy_update;
-use clash_ebpf_common::{DaeParam, RedirectEntry, RedirectTuple, UdpReplyKey};
+use clash_ebpf_bpf::policy::{tcp_socket_policy_update, untracked_tcp_verdict};
+use clash_ebpf_common::{DaeParam, RedirectEntry, RedirectTuple, UdpReplyKey, tracking::Event};
 use network_types::eth::EthHdr;
 use crate::{maps::FLOW_SCRATCH, tracking, udp_reply, do_redirect,
-    transport::{fast::{ForwardParseError, Packet, ReplyKey, parse_forward, parse_reply, read_macs, prepare_miss}, parse_packet, dst_ip_is_special, is_fin_or_rst, is_pure_syn, ETH_P_IP, ETH_P_IPV6, IPPROTO_TCP, IPPROTO_UDP}};
+    transport::{fast::{ForwardParseError, Packet, ReplyKey, parse_forward, parse_reply, read_macs, prepare_miss}, parse_packet, dst_ip_is_special, is_fin_or_rst, forward_event, ETH_P_IP, ETH_P_IPV6, IPPROTO_TCP, IPPROTO_UDP}};
 
 pub const CACHE_MISS: i32 = -1;
 pub const FULL_PARSE: i32 = -2;
@@ -28,13 +28,13 @@ pub fn forward<const LINK: usize, const WAN: bool>(
     if WAN && tcp && tcp_policy.is_null() { return TC_ACT_OK; }
     let socket_proxied = WAN && tcp && unsafe { *tcp_policy == 2 };
     let now = if tcp { 0 } else { unsafe { bpf_ktime_get_ns() } };
-    let pure_syn = is_pure_syn(packet.flags);
-    let finish = is_fin_or_rst(packet.flags);
+    let event = forward_event(packet.tuple.proto, packet.flags);
     let mut flags = 0;
-    let ptr = tracking::lookup_ref(&packet.tuple, pure_syn, finish, now, &mut flags);
+    let ptr = tracking::lookup_ref(&packet.tuple, event, tracking::Path::Forward, now, &mut flags);
     if flags & tracking::BUSY != 0 { return TC_ACT_SHOT; }
     let direct = flags & tracking::DIRECT_HIT != 0;
     if ptr.is_null() || (direct && socket_proxied) {
+        if !event.can_create() { return untracked_tcp_verdict(socket_proxied); }
         let Some(scratch) = FLOW_SCRATCH.get_ptr_mut(0) else { return TC_ACT_SHOT; };
         let scratch = unsafe { &mut *scratch };
         if !tcp { scratch.packet_now = now; }
@@ -52,7 +52,7 @@ pub fn forward<const LINK: usize, const WAN: bool>(
             let scratch = unsafe { &mut *scratch };
             // Read identity from the same RCU allocation only when replacing.
             unsafe { tracking::read_into(ptr, &mut scratch.observed); }
-            if !tracking::publish_into(&packet.tuple, &scratch.observed, Some(&route), &mut scratch.result) {
+            if !tracking::publish_into(&packet.tuple, &scratch.observed, Some(&route), event, &mut scratch.result) {
                 return TC_ACT_SHOT;
             }
             if scratch.result.is_direct() { return TC_ACT_OK; }
@@ -73,9 +73,9 @@ pub fn forward<const LINK: usize, const WAN: bool>(
 
 #[inline(never)]
 pub fn reply(ctx: &TcContext, out: &mut RedirectEntry) -> i32 {
-    let tuple = match parse_reply(ctx) {
+    let (tuple, tcp_flags) = match parse_reply::<{ EthHdr::LEN }, false>(ctx) {
         Some(ReplyKey::Pass) => return 0,
-        Some(ReplyKey::Tcp(tuple)) => tuple,
+        Some(ReplyKey::Tcp(tuple, flags)) => (tuple, flags),
         Some(ReplyKey::Udp(key)) => {
             return udp_reply::lookup_into(&key, unsafe { bpf_ktime_get_ns() }, out);
         }
@@ -92,15 +92,38 @@ pub fn reply(ctx: &TcContext, out: &mut RedirectEntry) -> i32 {
             }
             let mut tuple = RedirectTuple::default();
             reverse_reply_tuple(&pkt.tuple, &mut tuple);
-            tuple
+            (tuple, pkt.tcp_flags)
         }
     };
     let mut flags = 0;
-    let ptr = tracking::lookup_ref(&tuple, false, false, 0, &mut flags);
+    let ptr = tracking::lookup_ref(&tuple, Event::tcp(tcp_flags, true),
+        tracking::Path::ProxyReply, 0, &mut flags);
     if flags & tracking::BUSY != 0 { return -1; }
     if ptr.is_null() || flags & tracking::DIRECT_HIT != 0 { return 0; }
     *out = unsafe { tracking::route(ptr) };
     1
+}
+
+#[inline(never)]
+pub fn observe_direct<const LINK: usize>(ctx: &TcContext) -> i32 {
+    let (tuple, flags) = match parse_reply::<LINK, true>(ctx) {
+        Some(ReplyKey::Tcp(tuple, flags)) => (tuple, flags),
+        Some(_) => return TC_ACT_UNSPEC,
+        None => {
+            let Ok(pkt) = parse_packet(ctx, LINK as u32) else { return TC_ACT_UNSPEC; };
+            if pkt.tuple.proto != IPPROTO_TCP || !is_fin_or_rst(pkt.tcp_flags) {
+                return TC_ACT_UNSPEC;
+            }
+            let mut tuple = RedirectTuple::default();
+            reverse_reply_tuple(&pkt.tuple, &mut tuple);
+            (tuple, pkt.tcp_flags)
+        }
+    };
+    let mut status = 0;
+    // Missing, expired and busy entries never trigger classification on egress.
+    tracking::lookup_ref(&tuple, Event::tcp(flags, true),
+        tracking::Path::DirectReply, 0, &mut status);
+    TC_ACT_UNSPEC
 }
 
 // Keep fallback key copies out of the linear reply parser's frame.

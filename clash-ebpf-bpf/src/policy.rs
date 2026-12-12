@@ -1,4 +1,4 @@
-use aya_ebpf::bindings::{TC_ACT_OK, TC_ACT_REDIRECT};
+use aya_ebpf::bindings::{TC_ACT_OK, TC_ACT_REDIRECT, TC_ACT_SHOT};
 use network_types::ip::Ipv4Hdr;
 
 #[inline(always)]
@@ -9,6 +9,13 @@ pub fn tcp_socket_policy_update(verdict: i32) -> Option<u32> {
         // A dropped packet leaves the socket decision available for retransmission.
         _ => None,
     }
+}
+
+/// Untracked non-SYN packets may belong to pre-existing direct connections.
+/// A local socket already committed to proxying must never escape directly.
+#[inline(always)]
+pub fn untracked_tcp_verdict(socket_proxied: bool) -> i32 {
+    if socket_proxied { TC_ACT_SHOT } else { TC_ACT_OK }
 }
 
 pub const UDP_CONN_TIMEOUT_NS: u64 = 120_000_000_000;
@@ -34,8 +41,13 @@ pub fn udp_reply_refresh_due(last_seen_ns: u64, now: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aya_ebpf::bindings::TC_ACT_SHOT;
     use clash_ebpf_common::{RedirectTuple, UdpReplyEntry, UdpReplyKey};
+
+    #[test]
+    fn untracked_tcp_respects_existing_socket_policy() {
+        assert_eq!(untracked_tcp_verdict(false), TC_ACT_OK);
+        assert_eq!(untracked_tcp_verdict(true), TC_ACT_SHOT);
+    }
 
     #[test]
     fn tcp_socket_policy_is_only_cached_for_pass_or_redirect() {

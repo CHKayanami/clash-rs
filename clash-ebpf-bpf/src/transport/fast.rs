@@ -4,7 +4,7 @@ use aya_ebpf::programs::TcContext;
 use clash_ebpf_common::{RedirectTuple, UdpReplyKey};
 use crate::maps::PARSED_PKT_MAP;
 use super::{ETH_HLEN, ETH_P_IP, ETH_P_IPV6, IPPROTO_TCP, IPPROTO_UDP, TCP_FLAGS_OFFSET,
-    is_extension_header};
+    is_extension_header, is_fin_or_rst};
 
 #[derive(Default)]
 pub struct Packet {
@@ -108,30 +108,37 @@ fn parse_ports<const IPV6: bool>(
 
 pub enum ReplyKey {
     Pass,
-    Tcp(RedirectTuple),
+    Tcp(RedirectTuple, u8),
     Udp(UdpReplyKey),
 }
 
 /// Parse straight into the lookup key: TCP fields are reversed and UDP only
 /// needs the client endpoint.
 #[inline(always)]
-pub fn parse_reply(ctx: &TcContext) -> Option<ReplyKey> {
-    const LINK: usize = ETH_HLEN as usize;
-    let eth = bytes::<LINK>(ctx, 0)?;
-    match u16::from_be_bytes([eth[12], eth[13]]) {
+pub fn parse_reply<const LINK: usize, const CLOSE_ONLY: bool>(
+    ctx: &TcContext,
+) -> Option<ReplyKey> {
+    let protocol = if LINK == 0 {
+        u16::from_be(ctx.skb.protocol() as u16)
+    } else {
+        let eth = bytes::<14>(ctx, 0)?;
+        u16::from_be_bytes([eth[12], eth[13]])
+    };
+    match protocol {
         ETH_P_IP => {
             let ip = bytes::<20>(ctx, LINK)?;
             if ipv4_has_fragment(ip) || !matches!(ip[9], IPPROTO_TCP | IPPROTO_UDP) {
                 return Some(ReplyKey::Pass);
             }
+            if CLOSE_ONLY && ip[9] != IPPROTO_TCP { return Some(ReplyKey::Pass); }
             if ip[0] != 0x45 { return None; }
-            parse_reply_transport::<4, 4>(ctx, LINK + 20, ip[9],
+            parse_reply_transport::<4, 4, CLOSE_ONLY>(ctx, LINK + 20, ip[9],
                 ip[16..20].as_array().unwrap(), ip[12..16].as_array().unwrap())
         }
         ETH_P_IPV6 => {
             let ip = bytes::<40>(ctx, LINK)?;
             if ip[0] >> 4 != 6 { return None; }
-            parse_reply_transport::<6, 16>(ctx, LINK + 40, ip[6],
+            parse_reply_transport::<6, 16, CLOSE_ONLY>(ctx, LINK + 40, ip[6],
                 ip[24..40].as_array().unwrap(), ip[8..24].as_array().unwrap())
         }
         _ => Some(ReplyKey::Pass),
@@ -139,20 +146,22 @@ pub fn parse_reply(ctx: &TcContext) -> Option<ReplyKey> {
 }
 
 #[inline(always)]
-fn parse_reply_transport<const VERSION: u8, const N: usize>(
+fn parse_reply_transport<const VERSION: u8, const N: usize, const CLOSE_ONLY: bool>(
     ctx: &TcContext, offset: usize, proto: u8, client: &[u8; N], peer: &[u8; N],
 ) -> Option<ReplyKey> {
     match proto {
         IPPROTO_TCP => {
             let tcp = bytes::<20>(ctx, offset)?;
+            let flags = tcp[TCP_FLAGS_OFFSET];
+            if CLOSE_ONLY && !is_fin_or_rst(flags) { return Some(ReplyKey::Pass); }
             Some(ReplyKey::Tcp(RedirectTuple {
                 src_ip: reply_address::<N>(client), dst_ip: reply_address::<N>(peer),
                 src_port: u16::from_be_bytes([tcp[2], tcp[3]]),
                 dst_port: u16::from_be_bytes([tcp[0], tcp[1]]),
                 proto, ip_version: VERSION, _pad: [0; 2],
-            }))
+            }, flags))
         }
-        IPPROTO_UDP => {
+        IPPROTO_UDP if !CLOSE_ONLY => {
             let udp = bytes::<8>(ctx, offset)?;
             Some(ReplyKey::Udp(UdpReplyKey {
                 client_ip: reply_address::<N>(client),

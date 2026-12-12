@@ -44,7 +44,7 @@ use aya_ebpf_bindings::helpers::{
     bpf_get_current_comm, bpf_get_socket_cookie, bpf_ktime_get_ns, bpf_sk_fullsock,
     bpf_sk_storage_get, bpf_skb_change_head, bpf_skb_store_bytes,
 };
-use clash_ebpf_bpf::policy::tcp_socket_policy_update;
+use clash_ebpf_bpf::policy::{tcp_socket_policy_update, untracked_tcp_verdict};
 use clash_ebpf_common::{
     DAE_BYPASS_MARK, DAE_TPROXY_MARK, DaeEvent, DaeEventType, DaeParam, GC_BATCH_SIZE,
     GC_FLOW, GC_UDP_REPLY, PIDName, RedirectEntry, RedirectTuple,
@@ -317,8 +317,7 @@ fn handle_miss_flow(
     let (pid_pname, socket_was_proxied, observed) = *process;
     let is_tcp = tuple.proto == IPPROTO_TCP;
     let is_udp = tuple.proto == IPPROTO_UDP;
-    let pure_syn = is_tcp && is_pure_syn(pkt.tcp_flags);
-    let is_fin_rst = is_tcp && is_fin_or_rst(pkt.tcp_flags);
+    let event = forward_event(tuple.proto, pkt.tcp_flags);
 
     let Some(scratch) = FLOW_SCRATCH.get_ptr_mut(0) else {
         return TC_ACT_SHOT;
@@ -330,8 +329,7 @@ fn handle_miss_flow(
     if !observed
         && tracking::lookup_into(
             tuple,
-            pure_syn,
-            is_fin_rst,
+            event,
             packet_now,
             &mut scratch.observed,
         ) & tracking::BUSY
@@ -340,6 +338,11 @@ fn handle_miss_flow(
         return TC_ACT_SHOT;
     }
     let tracked = &scratch.observed;
+    if !event.can_create() && (tracked.activity == 0
+        || (socket_was_proxied && tracked.is_direct()))
+    {
+        return untracked_tcp_verdict(socket_was_proxied);
+    }
     let is_redirected = tracked.is_redirect() || socket_was_proxied;
     if !is_redirected && tracked.is_direct() {
         return TC_ACT_OK;
@@ -350,7 +353,7 @@ fn handle_miss_flow(
         if wan && is_tcp {
             return TC_ACT_OK;
         }
-        if !tracking::publish_into(tuple, tracked, None, &mut scratch.result) {
+        if !tracking::publish_into(tuple, tracked, None, event, &mut scratch.result) {
             return TC_ACT_SHOT;
         }
         if scratch.result.is_direct() {
@@ -374,7 +377,7 @@ fn handle_miss_flow(
     unsafe {
         let is_new_flow = tracked.activity == 0;
         if !tracked.matches_route(&entry) {
-            if !tracking::publish_into(tuple, tracked, Some(&entry), &mut scratch.result)
+            if !tracking::publish_into(tuple, tracked, Some(&entry), event, &mut scratch.result)
             {
                 return TC_ACT_SHOT;
             }
@@ -607,7 +610,7 @@ fn handle_wan_miss(tc_ctx: &TcContext, param: &DaeParam, link_h_len: usize,
         true,
         &(pid_pname, socket_was_proxied, observed),
     );
-    if is_tcp {
+    if is_tcp && (verdict != TC_ACT_OK || forward_event(pkt.tuple.proto, pkt.tcp_flags).can_create()) {
         if let Some(policy) = tcp_socket_policy_update(verdict) {
             unsafe { *tcp_policy = policy; }
         }
@@ -636,6 +639,20 @@ pub fn lan_ingress_l2(ctx: NonNull<__sk_buff>) -> i32 {
 #[unsafe(link_section = "classifier")]
 pub fn lan_ingress_l3(ctx: NonNull<__sk_buff>) -> i32 {
     handle_lan_ingress_impl::<0>(&TcContext::new(ctx))
+}
+
+// TC_ACT_UNSPEC continues classification, including WAN egress on a shared
+// interface. This observer never owns, redirects or drops the packet.
+#[unsafe(no_mangle)]
+#[unsafe(link_section = "classifier")]
+pub fn lan_egress_l2(ctx: NonNull<__sk_buff>) -> i32 {
+    fast_path::observe_direct::<{ EthHdr::LEN }>(&TcContext::new(ctx))
+}
+
+#[unsafe(no_mangle)]
+#[unsafe(link_section = "classifier")]
+pub fn lan_egress_l3(ctx: NonNull<__sk_buff>) -> i32 {
+    fast_path::observe_direct::<0>(&TcContext::new(ctx))
 }
 
 #[unsafe(no_mangle)]

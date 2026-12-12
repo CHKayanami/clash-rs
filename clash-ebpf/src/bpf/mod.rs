@@ -736,13 +736,14 @@ impl BpfProgramManager {
 
         for lan in effective_lan {
             if !lan.is_empty() {
-                let prog_name = if Self::iface_is_ethernet(lan) {
-                    "lan_ingress_l2"
+                let (ingress, egress) = if Self::iface_is_ethernet(lan) {
+                    ("lan_ingress_l2", "lan_egress_l2")
                 } else {
-                    "lan_ingress_l3"
+                    ("lan_ingress_l3", "lan_egress_l3")
                 };
-                self.attach_tc_interface(lan, true, prog_name, false)?;
-                info!("Attached TC ingress ({}) on {}", prog_name, lan);
+                self.attach_tc_interface(lan, true, ingress, false)?;
+                self.attach_tc_interface(lan, false, egress, false)?;
+                info!("Attached TC ingress ({ingress}) and egress ({egress}) on {lan}");
             }
         }
 

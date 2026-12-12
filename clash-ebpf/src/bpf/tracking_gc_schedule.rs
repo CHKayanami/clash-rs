@@ -5,6 +5,18 @@ const NORMAL: Duration = Duration::from_secs(5);
 const PRESSURE: Duration = Duration::from_secs(1);
 const IDLE_MAX: Duration = Duration::from_secs(30);
 
+#[derive(Default)]
+pub(super) struct Retry(Duration);
+
+impl Retry {
+    pub(super) fn failed(&mut self) -> Duration {
+        self.0 = (self.0 * 2).clamp(Duration::from_secs(1), Duration::from_secs(30));
+        self.0
+    }
+
+    pub(super) fn reset(&mut self) { self.0 = Duration::ZERO; }
+}
+
 pub(super) struct Schedule {
     pause: Duration,
     idle: Duration,
@@ -50,6 +62,16 @@ impl Schedule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_backoff_is_bounded_and_resets() {
+        let mut retry = Retry::default();
+        for seconds in [1, 2, 4, 8, 16, 30, 30] {
+            assert_eq!(retry.failed(), Duration::from_secs(seconds));
+        }
+        retry.reset();
+        assert_eq!(retry.failed(), Duration::from_secs(1));
+    }
 
     #[test]
     fn empty_sweeps_back_off_and_live_entries_reset_the_delay() {

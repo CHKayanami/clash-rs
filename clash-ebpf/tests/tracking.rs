@@ -3,7 +3,7 @@
 use aya::{Ebpf, EbpfLoader, maps::{Array, HashMap},
     programs::{SchedClassifier, TestRun, TestRunOptions}};
 use clash_ebpf_common::{DaeParam, FlowTrackEntry, RedirectTuple, UdpReplyEntry, UdpReplyKey,
-    tracking::gate::reply_bucket};
+    tracking::{FIN_FWD, PENDING, TCP_PHASE, token, gate::reply_bucket}};
 
 const BYTECODE: &[u8] = include_bytes!(env!("CLASH_EBPF_OBJECT"));
 
@@ -126,7 +126,11 @@ fn tcp_syn_resets_identity_and_fin_retains_reply_route_until_close_timeout() {
     Array::try_from(bpf.map_mut("DAE_PARAM").unwrap()).unwrap()
         .set(0, &DaeParam { dae0_ifindex: 1, tproxy_port: 12345, ..DaeParam::default() }, 0).unwrap();
     assert_ne!(run(&mut bpf, &tcp_packet(2)), 2);
+    let (_, syn) = state(&bpf);
+    assert_eq!(token(syn) & TCP_PHASE, PENDING);
+    assert_eq!(run(&mut bpf, &tcp_packet(16)), 7);
     let (key, initial) = state(&bpf);
+    assert_eq!(token(initial) & TCP_PHASE, 0);
     let mut states = HashMap::<_, RedirectTuple, FlowTrackEntry>::try_from(bpf.map_mut("FLOW_TRACK").unwrap()).unwrap();
     let mut entry = states.get(&key, 0).unwrap();
     entry.set_activity((initial & !0xffffffff) | 1);
@@ -140,13 +144,13 @@ fn tcp_syn_resets_identity_and_fin_retains_reply_route_until_close_timeout() {
     fin[16..18].copy_from_slice(&44u16.to_be_bytes());
     assert_ne!(run(&mut bpf, &fin), 2, "FIN with IPv4 options uses the full parser");
     let (_, closing) = state(&bpf);
-    assert_ne!(closing & (1u64 << 61), 0);
+    assert_eq!(token(closing) & TCP_PHASE, FIN_FWD);
     let (key, _) = state(&bpf);
     let states = HashMap::<_, RedirectTuple, FlowTrackEntry>::try_from(bpf.map("FLOW_TRACK").unwrap()).unwrap();
     assert_eq!(states.get(&key, 0).unwrap().route.smac[5], 10, "FIN keeps the final reply route");
     assert_ne!(run(&mut bpf, &tcp_packet(2)), 2);
     let (_, replacement) = state(&bpf);
-    assert_eq!(replacement & (1u64 << 61), 0);
+    assert_eq!(token(replacement) & TCP_PHASE, PENDING);
     assert_ne!(replacement >> 32, first >> 32);
 }
 
