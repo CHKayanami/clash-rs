@@ -8,7 +8,7 @@ use bytes::{Bytes, BytesMut};
 use futures::ready;
 use shadowsocks::{
     ProxySocket, net::UdpSocket as SsUdpSocket,
-    relay::{Address, udprelay::options::UdpSocketControlData},
+    relay::{Address, AddressRef, udprelay::options::UdpSocketControlData},
     security::replay::PacketWindow,
 };
 use std::{
@@ -20,8 +20,8 @@ use std::{
     task::{Context, Poll},
     time::Duration,
 };
-use tokio::io::ReadBuf;
-use tokio_util::time::{DelayQueue, delay_queue::Key};
+use tokio::{io::ReadBuf, time::Instant};
+use tokio_util::time::DelayQueue;
 use network_interface::{NetworkInterface, NetworkInterfaceConfig};
 use tracing::{debug, error};
 
@@ -45,7 +45,8 @@ pub(crate) struct InboundShadowsocksDatagram {
 
     socket: ProxySocket<SsUdpSocket>,
 
-    // for Sink
+    // Keep the encoded bytes unchanged across Pending, then reuse the allocation.
+    send_buf: BytesMut,
     pending_send: Option<PendingResponse>,
 
     // for Stream
@@ -54,19 +55,18 @@ pub(crate) struct InboundShadowsocksDatagram {
 }
 
 struct PendingResponse {
-    packet: Bytes,
     session: ClientSessionKey,
     server_session_id: u64,
 }
 
-/// A client's control block and its idle expiration timer.
+/// A client's control block and last authenticated activity.
 struct ClientControl {
     // Allocated once for this authenticated client session, shared by its packets.
     inbound_user: Option<Arc<str>>,
     ctrl: UdpSocketControlData,
     logical_addr: SocketAddr,
     client_addr: SocketAddr,
-    expiry: Key,
+    last_seen: Instant,
     window: PacketWindow,
 }
 
@@ -127,6 +127,7 @@ impl InboundShadowsocksDatagram {
             allowed_sources,
             consecutive_recv_errors: 0,
 
+            send_buf: BytesMut::new(),
             pending_send: None,
         })
     }
@@ -153,6 +154,97 @@ impl InboundShadowsocksDatagram {
             .map(|port| SocketAddr::new(client_addr.ip(), port))
             .find(|addr| !address_sessions.contains_key(addr))
     }
+
+    // Each session has one timer. Only reschedule when it fires, keeping
+    // time-wheel updates off the per-packet path.
+    fn poll_expirations(&mut self, cx: &mut Context<'_>) {
+        for _ in 0..128 {
+            let Poll::Ready(Some(expired)) = self.expirations.poll_expired(cx) else {
+                return;
+            };
+            let key = expired.into_inner();
+            let Entry::Occupied(entry) = self.client_controls.entry(key) else {
+                continue;
+            };
+            let deadline = entry.get().last_seen + CLIENT_CONTROL_TTL;
+            if deadline > Instant::now() {
+                self.expirations.insert_at(key, deadline);
+                continue;
+            }
+            let client = entry.remove();
+            self.address_sessions.remove(&client.logical_addr);
+            self.server_session_ids.remove(&client.ctrl.server_session_id);
+        }
+        // Bound cleanup work without leaving ready timers stranded on idle UDP.
+        cx.waker().wake_by_ref();
+    }
+
+    fn accept_packet(
+        &mut self,
+        src: SocketAddr,
+        ctrl: Option<UdpSocketControlData>,
+    ) -> Option<&ClientControl> {
+        let key = match &ctrl {
+            Some(control) => ClientSessionKey::Aead2022 {
+                client_session_id: control.client_session_id,
+                user_hash: control.user.as_ref().map(|user| {
+                    user.identity_hash().try_into().expect("16-byte user identity")
+                }),
+            },
+            None => ClientSessionKey::Legacy(src),
+        };
+        let at_capacity = self.client_controls.len() >= MAX_TRACKED_CLIENTS;
+        let client = match self.client_controls.entry(key) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                if at_capacity {
+                    error!("shadowsocks udp session limit reached; dropping new session");
+                    return None;
+                }
+                let Some(logical_addr) =
+                    Self::new_logical_addr(src, &self.address_sessions)
+                else {
+                    debug!("no free Shadowsocks UDP logical port");
+                    return None;
+                };
+                let mut response = UdpSocketControlData::default();
+                response.server_session_id =
+                    Self::new_server_session_id(&self.server_session_ids);
+                let mut window = PacketWindow::new();
+                // The session key fixes the user and client ID. Keep the first
+                // authenticated user and a separate server packet counter.
+                if let Some(control) = ctrl {
+                    window.check_and_set(control.packet_id);
+                    response.client_session_id = control.client_session_id;
+                    response.user = control.user;
+                }
+                let now = Instant::now();
+                self.expirations.insert_at(key, now + CLIENT_CONTROL_TTL);
+                self.address_sessions.insert(logical_addr, key);
+                self.server_session_ids.insert(response.server_session_id);
+                return Some(entry.insert(ClientControl {
+                    inbound_user: response.user.as_ref().map(|u| Arc::from(u.name())),
+                    ctrl: response,
+                    logical_addr,
+                    client_addr: src,
+                    last_seen: now,
+                    window,
+                }));
+            }
+        };
+        if let Some(control) = ctrl
+            && client.window.check_and_set(control.packet_id)
+        {
+            debug!(
+                "shadowsocks inbound udp replay detected: client_session_id={}, packet_id={}",
+                control.client_session_id, control.packet_id
+            );
+            return None;
+        }
+        client.client_addr = src;
+        client.last_seen = Instant::now();
+        Some(client)
+    }
 }
 
 impl futures::Stream for InboundShadowsocksDatagram {
@@ -162,149 +254,42 @@ impl futures::Stream for InboundShadowsocksDatagram {
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Self::Item>> {
-        let Self {
-            ref mut buf,
-            ref socket,
-            ref mut client_controls,
-            ref mut address_sessions,
-            ref mut server_session_ids,
-            ref mut consecutive_recv_errors,
-            ref mut expirations,
-            ref allowed_sources,
-            ..
-        } = *self.get_mut();
-
-        // Bound work per poll when many sessions expire together. Each removal
-        // touches only that session's indexes; no full-map scans or rebuilds.
-        let mut exhausted = true;
-        for _ in 0..128 {
-            match expirations.poll_expired(cx) {
-                Poll::Ready(Some(expired)) => {
-                    if let Some(client) = client_controls.remove(expired.get_ref()) {
-                        address_sessions.remove(&client.logical_addr);
-                        server_session_ids.remove(&client.ctrl.server_session_id);
-                    }
-                }
-                _ => {
-                    exhausted = false;
-                    break;
-                }
-            }
-        }
-        if exhausted {
-            // A remaining ready timer must be polled again even if UDP is idle.
-            cx.waker().wake_by_ref();
-        }
+        let this = self.get_mut();
+        this.poll_expirations(cx);
 
         loop {
-            buf.resize(buf.capacity(), 0);
-            let mut read_buf = ReadBuf::new(buf);
-
-            let rv = ready!(socket.poll_recv_from_range(cx, &mut read_buf));
+            this.buf.resize(this.buf.capacity(), 0);
+            let mut read_buf = ReadBuf::new(&mut this.buf);
+            let rv = ready!(this.socket.poll_recv_from_range(cx, &mut read_buf));
             debug!("recv udp packet from inbound: {:?}", rv);
 
             match rv {
                 Ok((src, (range, target, ctrl))) => {
-                    *consecutive_recv_errors = 0;
-                    // Canonicalize IPv4-mapped IPv6 source addresses (e.g.
-                    // ::ffff:x.x.x.x → x.x.x.x) so the key stored here
-                    // matches the canonical sess.source the dispatcher assigns
-                    // after commit 6783909.  Without this, the Sink's
-                    // client_controls lookup uses the canonical address
-                    // (from pkt.dst_addr = sess.source) but finds no entry
-                    // because it was stored under the raw IPv4-mapped form,
-                    // producing "no control entry" and dropping all IPv4 UDP
-                    // replies.
+                    this.consecutive_recv_errors = 0;
+                    // Match the dispatcher's canonical IPv4-mapped source keys.
                     let src = src.to_canonical();
-                    if allowed_sources.as_ref()
+                    if this.allowed_sources.as_ref()
                         .is_some_and(|ips| !ips.contains(&src.ip()))
                     {
                         debug!("dropping non-local shadowsocks UDP source {}", src);
                         continue;
                     }
-
-                    // Upsert the per-client control entry so responses to this
-                    // client are encrypted with the correct uPSK and echo the
-                    // correct client_session_id.  packet_id is kept per-client
-                    // for monotonic replay protection at each individual client.
-
-                    let session_key = match ctrl.as_ref() {
-                        Some(control) => ClientSessionKey::Aead2022 {
-                            client_session_id: control.client_session_id,
-                            user_hash: control.user.as_ref().map(|user| {
-                                user.identity_hash().try_into()
-                                    .expect("16-byte user identity")
-                            }),
-                        },
-                        None => ClientSessionKey::Legacy(src),
-                    };
-                    if !client_controls.contains_key(&session_key)
-                        && client_controls.len() >= MAX_TRACKED_CLIENTS
-                    {
-                        error!(
-                            "shadowsocks udp session limit reached; dropping new session"
-                        );
+                    let filled = read_buf.filled().len();
+                    let Some(client) = this.accept_packet(src, ctrl) else {
                         continue;
-                    }
-                    let entry = match client_controls.entry(session_key) {
-                        Entry::Occupied(entry) => entry.into_mut(),
-                        Entry::Vacant(entry) => {
-                            let Some(new_logical_addr) =
-                                Self::new_logical_addr(src, address_sessions)
-                            else {
-                                debug!("no free Shadowsocks UDP logical port");
-                                continue;
-                            };
-                            address_sessions
-                                .insert(new_logical_addr, *entry.key());
-                            let server_session_id =
-                                Self::new_server_session_id(server_session_ids);
-                            server_session_ids.insert(server_session_id);
-                            let mut d = UdpSocketControlData::default();
-                            d.server_session_id = server_session_id;
-                            entry.insert(ClientControl {
-                                inbound_user: ctrl
-                                    .as_ref()
-                                    .and_then(|c| c.user.as_ref())
-                                    .map(|u| Arc::from(u.name())),
-                                ctrl: d,
-                                logical_addr: new_logical_addr,
-                                client_addr: src,
-                                expiry: expirations.insert(
-                                    session_key, CLIENT_CONTROL_TTL,
-                                ),
-                                window: PacketWindow::new(),
-                            })
-                        }
                     };
-                    if let Some(ref c) = ctrl {
-                        if entry.window.check_and_set(c.packet_id) {
-                            debug!(
-                                "shadowsocks inbound udp replay detected: client_session_id={}, packet_id={}",
-                                c.client_session_id, c.packet_id
-                            );
-                            continue;
-                        }
-                        entry.ctrl.client_session_id = c.client_session_id;
-                        entry.ctrl.user = c.user.clone();
-                    }
-                    entry.client_addr = src;
-                    expirations.reset(&entry.expiry, CLIENT_CONTROL_TTL);
-                    let logical_addr = entry.logical_addr;
-
+                    let src_addr = client.logical_addr.into();
+                    let inbound_user = client.inbound_user.clone();
                     return Poll::Ready(Some(UdpPacket {
-                        data: Bytes::copy_from_slice(&read_buf.filled()[range]),
-                        src_addr: logical_addr.into(),
+                        data: Bytes::copy_from_slice(&this.buf[..filled][range]),
+                        src_addr,
                         dst_addr: match target {
-                            shadowsocks::relay::Address::SocketAddress(a) => {
-                                a.into()
+                            Address::SocketAddress(a) => a.into(),
+                            Address::DomainNameAddress(domain, port) => {
+                                SocksAddr::Domain(domain.into(), port)
                             }
-                            shadowsocks::relay::Address::DomainNameAddress(
-                                domain,
-                                port,
-                            ) => SocksAddr::Domain(domain.into(), port),
                         },
-                        inbound_user: entry.inbound_user.clone(),
+                        inbound_user,
                     }));
                 }
                 Err(e) => {
@@ -312,7 +297,7 @@ impl futures::Stream for InboundShadowsocksDatagram {
                         // Authentication, replay and malformed-packet errors
                         // consume exactly one datagram. They are untrusted
                         // network input, not evidence that the socket is bad.
-                        *consecutive_recv_errors = 0;
+                        this.consecutive_recv_errors = 0;
                         debug!("dropping invalid shadowsocks udp packet: {}", e);
                         continue;
                     }
@@ -323,12 +308,12 @@ impl futures::Stream for InboundShadowsocksDatagram {
                     //
                     // Bounded, though: an error that does not consume a
                     // datagram would otherwise spin this loop at 100% CPU.
-                    *consecutive_recv_errors += 1;
-                    if *consecutive_recv_errors >= MAX_CONSECUTIVE_RECV_ERRORS {
+                    this.consecutive_recv_errors += 1;
+                    if this.consecutive_recv_errors >= MAX_CONSECUTIVE_RECV_ERRORS {
                         error!(
                             "shadowsocks inbound udp recv failed {} times in a \
                              row, ending stream: {}",
-                            consecutive_recv_errors, e
+                            this.consecutive_recv_errors, e
                         );
                         return Poll::Ready(None);
                     }
@@ -354,7 +339,7 @@ impl futures::Sink<UdpPacket> for InboundShadowsocksDatagram {
 
     fn start_send(self: Pin<&mut Self>, item: UdpPacket) -> Result<(), Self::Error> {
         let this = self.get_mut();
-        let Some(logical_addr) = item.dst_addr.clone().try_into_socket_addr() else {
+        let SocksAddr::Ip(logical_addr) = item.dst_addr else {
             debug!("dropping Shadowsocks UDP response to non-IP destination {}", item.dst_addr);
             return Ok(());
         };
@@ -364,10 +349,15 @@ impl futures::Sink<UdpPacket> for InboundShadowsocksDatagram {
         };
         let client = this.client_controls.get_mut(&session)
             .expect("logical address indexes an active client");
-        let addr = Address::from(&item.src_addr);
-        let packet = this.socket.encode_next_packet(&addr, &mut client.ctrl, &item.data)?;
+        let (_, codec) = this.socket.split_mut();
+        this.send_buf.clear();
+        codec.encode_next_packet_into(
+            AddressRef::from(&item.src_addr),
+            &mut client.ctrl,
+            &item.data,
+            &mut this.send_buf,
+        )?;
         this.pending_send = Some(PendingResponse {
-            packet,
             session,
             server_session_id: client.ctrl.server_session_id,
         });
@@ -381,13 +371,13 @@ impl futures::Sink<UdpPacket> for InboundShadowsocksDatagram {
         let this = self.get_mut();
         let Some(pending) = &this.pending_send else { return Poll::Ready(Ok(())); };
         // A validated packet may move an active session while a response is pending.
-        let result = match this.client_controls.get(&pending.session) {
+        let result = match this.client_controls.get_mut(&pending.session) {
             Some(client) if client.ctrl.server_session_id == pending.server_session_id => {
                 let sent = ready!(this.socket.poll_send_encoded(
-                    client.client_addr, &pending.packet, cx,
+                    client.client_addr, &this.send_buf, cx,
                 ));
                 if sent.is_ok() {
-                    this.expirations.reset(&client.expiry, CLIENT_CONTROL_TTL);
+                    client.last_seen = Instant::now();
                 }
                 sent
             }

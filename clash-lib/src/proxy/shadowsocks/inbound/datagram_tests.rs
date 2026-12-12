@@ -51,7 +51,7 @@ async fn replay_from_another_address_preserves_destination_and_expiry()
     timeout(Duration::from_secs(1), inbound.next())
         .await.unwrap().unwrap();
     let key = ClientSessionKey::Aead2022 { client_session_id: 101, user_hash: None };
-    let expiry = inbound.expirations.deadline(&inbound.client_controls[&key].expiry);
+    let last_seen = inbound.client_controls[&key].last_seen;
     // The following accepted session is a barrier: receiving it proves the
     // earlier replay from the same physical socket has been processed.
     other.send_to(&encrypted, address).await?;
@@ -60,7 +60,7 @@ async fn replay_from_another_address_preserves_destination_and_expiry()
         .await.unwrap().unwrap();
     let client = &inbound.client_controls[&key];
     assert_eq!(client.client_addr, first.local_addr()?);
-    assert_eq!(inbound.expirations.deadline(&client.expiry), expiry);
+    assert_eq!(client.last_seen, last_seen);
     Ok(())
 }
 
@@ -93,10 +93,11 @@ async fn idle_expiration_is_bounded_and_removes_all_session_indexes()
         let address = SocketAddr::new("127.0.0.1".parse().unwrap(), 1000 + id as u16);
         let mut ctrl = UdpSocketControlData::default();
         ctrl.server_session_id = id;
-        let expiry = inbound.expirations.insert(key, Duration::ZERO);
+        inbound.expirations.insert(key, Duration::ZERO);
         inbound.client_controls.insert(key, ClientControl {
             inbound_user: None, ctrl, logical_addr: address, client_addr: address,
-            expiry, window: PacketWindow::new(),
+            last_seen: Instant::now() - CLIENT_CONTROL_TTL,
+            window: PacketWindow::new(),
         });
         inbound.address_sessions.insert(address, key);
         inbound.server_session_ids.insert(id);
@@ -147,22 +148,69 @@ fn logical_ports_handle_exhaustion_and_reuse() {
     assert_eq!(allocate(src, &sessions), Some(last));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn successful_response_renews_idle_timer() -> io::Result<()> {
-    let (mut inbound, address) = fixture(true, "127.0.0.1:0").await?;
+    use futures::task::noop_waker_ref;
+    use tokio::time::advance;
+
+    let (mut inbound, _) = fixture(true, "127.0.0.1:0").await?;
     let peer = UdpSocket::bind("127.0.0.1:0").await?;
-    peer.send_to(&packet(101, 0), address).await?;
-    let request = timeout(Duration::from_secs(1), inbound.next()).await.unwrap().unwrap();
-    let key = ClientSessionKey::Aead2022 { client_session_id: 101, user_hash: None };
-    let expiry = inbound.client_controls[&key].expiry;
-    inbound.expirations.reset(&expiry, Duration::from_secs(1));
-    let before = inbound.expirations.deadline(&expiry);
+    let src = peer.local_addr()?;
+    let key = ClientSessionKey::Legacy(src);
+    inbound.accept_packet(src, None).unwrap();
+    advance(Duration::from_secs(300)).await;
     inbound.send(UdpPacket {
-        src_addr: request.dst_addr,
-        dst_addr: request.src_addr,
+        src_addr: SocksAddr::Ip("127.0.0.1:53".parse().unwrap()),
+        dst_addr: src.into(),
         data: Bytes::from_static(b"reply"),
         ..Default::default()
     }).await?;
-    assert!(inbound.expirations.deadline(&expiry) > before);
+    // The original timer must only schedule the remaining idle interval.
+    advance(Duration::from_secs(301)).await;
+    let mut cx = Context::from_waker(noop_waker_ref());
+    inbound.poll_expirations(&mut cx);
+    assert!(inbound.client_controls.contains_key(&key));
+    assert_eq!(inbound.expirations.len(), 1);
+    advance(Duration::from_secs(298)).await;
+    inbound.poll_expirations(&mut cx);
+    assert!(inbound.client_controls.contains_key(&key));
+    advance(Duration::from_secs(2)).await;
+    inbound.poll_expirations(&mut cx);
+    assert!(inbound.client_controls.is_empty());
+    assert!(inbound.expirations.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn replies_reuse_storage_and_keep_independent_packet_ids() -> anyhow::Result<()> {
+    use shadowsocks::relay::udprelay::crypto_io::decrypt_server_payload;
+
+    let (mut inbound, address) = fixture(true, "127.0.0.1:0").await?;
+    let peer = UdpSocket::bind("127.0.0.1:0").await?;
+    let context = SsContext::new(ServerType::Local);
+    let mut storage = None;
+    for (id, data) in [b"longer reply".as_slice(), b"x"].into_iter().enumerate() {
+        peer.send_to(&packet(101, 77 + id as u64), address).await?;
+        let request = timeout(Duration::from_secs(1), inbound.next()).await?.unwrap();
+        inbound.send(UdpPacket {
+            src_addr: SocksAddr::Domain("example.test".into(), 53),
+            dst_addr: request.src_addr,
+            data: Bytes::from_static(data),
+            ..Default::default()
+        }).await?;
+        let ptr = inbound.send_buf.as_ptr();
+        assert_eq!(*storage.get_or_insert(ptr), ptr);
+        let mut buf = [0; 1024];
+        let n = timeout(Duration::from_secs(1), peer.recv(&mut buf)).await??;
+        let (len, addr, ctrl) = decrypt_server_payload(
+            &context, CipherKind::AEAD2022_BLAKE3_AES_128_GCM, &[0; 16], &mut buf[..n],
+        )?;
+        let ctrl = ctrl.unwrap();
+        assert_eq!(addr, Address::DomainNameAddress("example.test".into(), 53));
+        assert_eq!(ctrl.client_session_id, 101);
+        assert_eq!(ctrl.packet_id, id as u64);
+        assert_eq!(&buf[..len], data);
+    }
+    assert_eq!(inbound.expirations.len(), 1);
     Ok(())
 }
