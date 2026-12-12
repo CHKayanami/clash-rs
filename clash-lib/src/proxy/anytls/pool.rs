@@ -15,7 +15,7 @@ pub struct SessionPoolConfig {
     pub min_connections: usize,
     /// Maximum connections allowed in pool
     pub max_connections: usize,
-    /// Maximum streams per TLS connection before opening a new connection
+    /// Open another session at this load while the pool can still grow.
     pub max_streams_per_connection: usize,
     /// Idle session timeout
     pub idle_timeout: Duration,
@@ -85,7 +85,7 @@ impl SessionPoolInner {
             let mut i = 0;
             while i < sessions.len() {
                 let session = &sessions[i];
-                let is_closed = session.is_closed();
+                let unavailable = session.available_stream_count().is_none();
                 let should_prune_idle = if !keep_idle {
                     session.total_streams_count() == 0
                 } else {
@@ -95,7 +95,7 @@ impl SessionPoolInner {
                         })
                 };
 
-                if is_closed {
+                if unavailable {
                     sessions.swap_remove(i);
                 } else if should_prune_idle && session.try_claim_idle_close() {
                     to_close.push(sessions.swap_remove(i));
@@ -153,6 +153,9 @@ impl SessionPool {
     }
 
     fn ensure_cleanup_task(&self) {
+        if self.inner.config.idle_session_check_interval.is_zero() {
+            return;
+        }
         if self
             .inner
             .cleanup_running
@@ -205,50 +208,35 @@ impl SessionPool {
         self.inner.prune_sessions();
     }
 
-    /// Get an available active session with streams count < max_streams_per_connection.
-    /// Returns None if a new session needs to be dialed.
-    pub async fn get_available_session(&self) -> Option<Arc<AnyTlsClientSession>> {
-        let guard = self.inner.sessions.read();
-        let limit = self.inner.config.max_streams_per_connection;
-        let (mut live, mut best) = Self::least_loaded(&guard);
-        if let Some((session, count)) = best
-            && count < limit
-        {
-            if session.try_reserve_stream(limit) {
-                return Some(Arc::clone(session));
-            }
-
-            // Slot reservations can race under the pool read lock.
-            if let Some(session) = guard.iter().find(|session| session.try_reserve_stream(limit)) {
-                return Some(Arc::clone(session));
-            }
-            (live, best) = Self::least_loaded(&guard);
-        }
-
-        if live >= self.inner.config.max_connections
-            && let Some((session, _)) = best
-            && session.force_reserve_stream()
-        {
-            return Some(Arc::clone(session));
-        }
-
-        None
-    }
-
-    fn least_loaded(
-        sessions: &[Arc<AnyTlsClientSession>],
-    ) -> (usize, Option<(&Arc<AnyTlsClientSession>, usize)>) {
+    pub(super) fn reserve(&self) -> Option<Arc<AnyTlsClientSession>> {
+        let sessions = self.inner.sessions.read();
         let mut live = 0;
         let mut best = None;
-        for session in sessions {
-            if let Some(count) = session.available_stream_count() {
-                live += 1;
-                if best.is_none_or(|(_, minimum)| count < minimum) {
-                    best = Some((session, count));
-                }
+        let mut minimum = usize::MAX;
+        for session in sessions.iter() {
+            let Some(count) = session.available_stream_count() else { continue };
+            live += 1;
+            if count < minimum {
+                best = Some(session);
+                minimum = count;
             }
         }
-        (live, best)
+
+        // Once the pool is full, keep multiplexing on the least loaded session.
+        let limit = if live >= self.inner.config.max_connections {
+            usize::MAX
+        } else {
+            self.inner.config.max_streams_per_connection
+        };
+        if minimum >= limit {
+            return None;
+        }
+        let session = best?;
+        if session.try_reserve_stream(limit) {
+            return Some(session.clone());
+        }
+        // Concurrent reservations can fill the chosen session under the read lock.
+        sessions.iter().find(|s| s.try_reserve_stream(limit)).cloned()
     }
 
     /// Add a newly created session to the pool
@@ -256,7 +244,7 @@ impl SessionPool {
         self.inner.prune_sessions();
         {
             let mut guard = self.inner.sessions.write();
-            // Backstop for the cap. `get_available_session` enforces it on the read
+            // Backstop for the cap. `reserve` enforces it on the read
             // path, but nothing stopped concurrent creators from pushing past it.
             if guard.len() >= self.inner.config.max_connections {
                 tracing::debug!(
@@ -295,7 +283,7 @@ mod tests {
             pool.config().idle_session_check_interval,
             Duration::from_secs(30)
         );
-        assert!(pool.get_available_session().await.is_none());
+        assert!(pool.reserve().is_none());
     }
 
     #[tokio::test]
@@ -341,14 +329,14 @@ mod tests {
                 .unwrap();
         pool.add_session(Arc::clone(&sess1)).await;
 
-        let s = pool.get_available_session().await.unwrap();
+        let s = pool.reserve().unwrap();
         assert!(Arc::ptr_eq(&s, &sess1));
 
         let dst = SocksAddr::try_from(("1.1.1.1".to_owned(), 80)).unwrap();
         let _st1 = sess1.open_stream(&dst).await.unwrap();
         let _st2 = sess1.open_stream(&dst).await.unwrap();
 
-        assert!(pool.get_available_session().await.is_none());
+        assert!(pool.reserve().is_none());
 
         let (c2, s2) = duplex(4096);
         spawn_mock_server(s2);
@@ -357,7 +345,7 @@ mod tests {
             .unwrap();
         pool.add_session(Arc::clone(&sess2)).await;
 
-        let s_avail = pool.get_available_session().await.unwrap();
+        let s_avail = pool.reserve().unwrap();
         assert!(Arc::ptr_eq(&s_avail, &sess2));
     }
 
@@ -397,7 +385,7 @@ mod tests {
         let session = AnyTlsClientSession::new(AnyStream::new(client), "secret",
             PaddingFactory::default_factory()).await.unwrap();
         pool.add_session(Arc::clone(&session)).await;
-        let reserved = pool.get_available_session().await.unwrap();
+        let reserved = pool.reserve().unwrap();
         let dest = SocksAddr::try_from(("example.com".to_owned(), 80)).unwrap();
         let stream = reserved.open_stream(&dest).await.unwrap();
         advance(Duration::from_secs(120)).await;
@@ -436,10 +424,10 @@ mod tests {
             AnyStream::new(client), "secret", PaddingFactory::default_factory(),
         ).await.unwrap();
         pool.add_session(Arc::clone(&session)).await;
-        let reserved = pool.get_available_session().await.unwrap();
+        let reserved = pool.reserve().unwrap();
         let dest = SocksAddr::try_from(("example.com".to_owned(), 80)).unwrap();
         let stream = reserved.open_stream(&dest).await.unwrap();
-        let pending = pool.get_available_session().await.unwrap();
+        let pending = pool.reserve().unwrap();
         advance(Duration::from_secs(120)).await;
         drop(stream);
         assert_eq!(session.idle_duration(), None);
@@ -471,7 +459,7 @@ mod tests {
         )
         .await
         .unwrap();
-        session.force_reserve_stream();
+        session.try_reserve_stream(1);
         pool.add_session(Arc::clone(&session)).await;
 
         let dest = SocksAddr::try_from(("example.com".to_owned(), 80)).unwrap();
@@ -505,7 +493,6 @@ mod tests {
         assert!(session.is_closed());
         assert!(pool.inner.sessions.read().is_empty());
         assert!(!session.try_reserve_stream(8));
-        assert!(!session.force_reserve_stream());
     }
 
     #[tokio::test]
@@ -523,7 +510,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(session.force_reserve_stream());
+        assert!(session.try_reserve_stream(1));
         pool.add_session(Arc::clone(&session)).await;
 
         let dest = SocksAddr::try_from(("example.com".to_owned(), 80)).unwrap();
@@ -553,7 +540,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(session2.force_reserve_stream());
+        assert!(session2.try_reserve_stream(1));
         pool2.add_session(Arc::clone(&session2)).await;
 
         let _stream2 = session2.open_stream(&dest).await.unwrap();
@@ -604,7 +591,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(session.force_reserve_stream());
+        assert!(session.try_reserve_stream(1));
         pool.add_session(Arc::clone(&session)).await;
 
         let dest = SocksAddr::try_from(("example.com".to_owned(), 80)).unwrap();
@@ -667,7 +654,7 @@ mod tests {
         .await
         .unwrap();
         session.set_drain_timeout_for_test(Duration::from_millis(120));
-        assert!(session.force_reserve_stream());
+        assert!(session.try_reserve_stream(1));
         pool.add_session(Arc::clone(&session)).await;
 
         let dest = SocksAddr::try_from(("example.com".to_owned(), 80)).unwrap();
@@ -707,7 +694,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(session.force_reserve_stream());
+        assert!(session.try_reserve_stream(1));
         pool.add_session(Arc::clone(&session)).await;
 
         let dest = SocksAddr::try_from(("example.com".to_owned(), 80)).unwrap();
@@ -798,7 +785,7 @@ mod tests {
         .await
         .unwrap();
         session.set_drain_timeout_for_test(Duration::from_millis(120));
-        assert!(session.force_reserve_stream());
+        assert!(session.try_reserve_stream(1));
         let weak_session = Arc::downgrade(&session);
         pool.add_session(Arc::clone(&session)).await;
 
@@ -873,7 +860,7 @@ mod tests {
             .await
             .unwrap();
             session.set_drain_timeout_for_test(Duration::from_secs(60));
-            assert!(session.force_reserve_stream());
+            assert!(session.try_reserve_stream(1));
             let weak_session = Arc::downgrade(&session);
             pool.add_session(Arc::clone(&session)).await;
 

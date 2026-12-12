@@ -393,3 +393,59 @@ async fn inbound_ready_frames_coalesce_into_single_tls_record() {
     writer.await.unwrap().unwrap();
     assert_single_application_record(&server_writes);
 }
+
+#[tokio::test]
+async fn consecutive_payloads_and_fin_drain_before_cancellation() {
+    let (mut client, server) = duplex(4096);
+    let (tx, mut rx) = mpsc::channel(1);
+    let server = spawn(run_session(server, move |_, mut app, cancel| {
+        let tx = tx.clone();
+        async move {
+            let mut data = Vec::new();
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return,
+                result = app.read_to_end(&mut data) => { result.unwrap(); }
+            }
+            tx.send(data).await.unwrap();
+        }
+    }));
+    let [syn, first] = open_frames(1, b"first");
+    send(&mut client, &[
+        syn, first, Frame::data(1, Bytes::from_static(b"last")),
+        Frame::control(Command::Fin, 1),
+    ]).await;
+    let data = timeout(Duration::from_secs(1), rx.recv()).await.unwrap().unwrap();
+    assert_eq!(data, b"firstlast");
+    drop(client);
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn established_session_accepts_delayed_open_on_many_streams() {
+    use tokio::time::advance;
+
+    let (mut client, server) = duplex(65536);
+    let server = spawn(run_session(server, echo));
+    send(&mut client, &open_frames(1, b"ready")).await;
+    let mut reader = FrameReader::new(client);
+    assert_eq!(read_data(&mut reader).await.data, b"ready"[..]);
+
+    for id in 2..=129 {
+        send(&mut reader.reader, &[Frame::control(Command::Syn, id)]).await;
+    }
+    // Ensure all SYNs have been processed before advancing the clock.
+    send(&mut reader.reader, &[Frame::control(Command::HeartRequest, 0)]).await;
+    assert_eq!(reader.read().await.unwrap().unwrap().cmd, Command::HeartResponse);
+    advance(Duration::from_secs(11)).await;
+    for id in 2..=129 {
+        let [_, data] = open_frames(id, b"ok");
+        send(&mut reader.reader, &[data]).await;
+        let reply = timeout(Duration::from_secs(1), reader.read())
+            .await.unwrap().unwrap().unwrap();
+        assert_eq!((reply.cmd, reply.stream_id), (Command::Psh, id));
+        assert_eq!(reply.data, b"ok"[..]);
+    }
+    drop(reader);
+    server.await.unwrap().unwrap();
+}

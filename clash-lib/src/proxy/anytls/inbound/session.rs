@@ -6,7 +6,7 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, split},
     sync::mpsc,
     task::{Id, JoinSet, spawn},
-    time::{Duration, sleep},
+    time::{Duration, sleep, timeout},
 };
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 use tracing::debug;
@@ -17,11 +17,13 @@ use crate::{
         types::{Command, Frame, FrameCodec},
         writer::{WriteBatch, write_vectored_slices},
     },
+    proxy::transport::uot::UDP_OVER_TCP_V2_MAGIC_HOST,
     session::SocksAddr,
 };
 
 use super::stream::{InboundStream, writer_closed};
 
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const OUTGOING_BUFFER_SIZE: usize = STREAM_CHANNEL_BUFFER * 8;
 
 /// Keeps partial frames across cancelled reads in the session select loop.
@@ -59,9 +61,10 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
 
 enum StreamState {
     Pending,
+    Draining(Id),
     Active {
         incoming: mpsc::Sender<Bytes>,
-        cancel: CancellationToken,
+        fin: CancellationToken,
         task_id: Id,
     },
 }
@@ -119,18 +122,34 @@ where
         let app = InboundStream::new(
             stream_id, incoming_rx, self.outgoing.clone(), cancel.clone(),
         );
+        let udp = dest.host() == UDP_OVER_TCP_V2_MAGIC_HOST;
+        let fin = CancellationToken::new();
+        let peer_fin = fin.clone();
         let dispatch = (self.dispatch)(dest, app, cancel.clone());
         let cancel_on_drop = cancel.clone().drop_guard();
         let task = self.tasks.spawn(async move {
             let _cancel_on_drop = cancel_on_drop;
-            dispatch.await;
+            tokio::pin!(dispatch);
+            tokio::select! {
+                _ = &mut dispatch => {}
+                _ = peer_fin.cancelled() => {
+                    // TCP sees EOF after queued payloads. UoT owns a separate
+                    // dispatcher task that must be signalled immediately.
+                    if udp {
+                        cancel.cancel();
+                    }
+                    if timeout(DRAIN_TIMEOUT, dispatch).await.is_err() {
+                        debug!("AnyTLS stream {stream_id} drain timed out");
+                    }
+                }
+            }
             stream_id
         });
         if consumed < data.len() {
             let _ = incoming.send(data.slice(consumed..)).await;
         }
         self.streams.insert(stream_id, StreamState::Active {
-            incoming, cancel, task_id: task.id(),
+            incoming, fin, task_id: task.id(),
         });
         self.started = true;
         Ok(())
@@ -158,10 +177,16 @@ where
                 _ => {}
             },
             Command::Fin => {
-                if let Some(StreamState::Active { cancel, .. }) =
-                    self.streams.remove(&frame.stream_id)
-                {
-                    cancel.cancel();
+                match self.streams.remove(&frame.stream_id) {
+                    Some(StreamState::Active { fin, task_id, .. }) => {
+                        // Keep the ID reserved until the old writer exits.
+                        self.streams.insert(frame.stream_id, StreamState::Draining(task_id));
+                        fin.cancel();
+                    }
+                    Some(state @ StreamState::Draining(_)) => {
+                        self.streams.insert(frame.stream_id, state);
+                    }
+                    Some(StreamState::Pending) | None => {}
                 }
             }
             Command::HeartRequest => {
@@ -212,11 +237,15 @@ where
                 },
                 Some(result) = self.tasks.join_next_with_id(), if !self.tasks.is_empty() => {
                     let (id, stream_id) = result.map_err(io::Error::other)?;
-                    if matches!(self.streams.get(&stream_id),
-                        Some(StreamState::Active { task_id, .. }) if *task_id == id)
-                    {
-                        self.streams.remove(&stream_id);
-                        self.send(Frame::control(Command::Fin, stream_id)).await?;
+                    match self.streams.get(&stream_id) {
+                        Some(StreamState::Active { task_id, .. }) if *task_id == id => {
+                            self.streams.remove(&stream_id);
+                            self.send(Frame::control(Command::Fin, stream_id)).await?;
+                        }
+                        Some(StreamState::Draining(task_id)) if *task_id == id => {
+                            self.streams.remove(&stream_id);
+                        }
+                        _ => {}
                     }
                 }
             }

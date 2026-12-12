@@ -78,9 +78,6 @@ pub const DEFAULT_PADDING_SCHEME: &str = r#"stop=8
 pub struct PaddingFactory {
     /// Parsed scheme as key-value map
     scheme: HashMap<u32, Box<[Step]>>,
-    /// Raw scheme bytes (for transmission)
-    #[allow(dead_code)]
-    raw_scheme: Vec<u8>,
     /// Stop padding after this many packets
     stop: u32,
     /// MD5 hash of the scheme
@@ -124,7 +121,6 @@ impl PaddingFactory {
 
         Ok(Self {
             scheme,
-            raw_scheme: raw_scheme.to_vec(),
             stop,
             md5,
         })
@@ -149,12 +145,6 @@ impl PaddingFactory {
     /// Get the MD5 hash of the scheme
     pub fn md5(&self) -> &str {
         &self.md5
-    }
-
-    /// Get the raw scheme bytes
-    #[allow(dead_code)]
-    pub fn raw_scheme(&self) -> &[u8] {
-        &self.raw_scheme
     }
 
     /// Generate record payload sizes for a given packet number

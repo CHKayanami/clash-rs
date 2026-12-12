@@ -195,7 +195,7 @@ async fn remote_rejection_does_not_replace_healthy_session() {
             if command == Command::Psh as u8 {
                 let mut reply = BytesMut::new();
                 Frame::with_data(Command::SynAck, id,
-                    Bytes::from_static(b"target unreachable"),
+                    Bytes::from_static(b"connection closed by remote host"),
                 ).encode_into(&mut reply);
                 server.write_all(&reply).await.unwrap();
                 return server;
@@ -345,4 +345,40 @@ async fn vectored_writes_preserve_frame_limit_and_unwritten_suffix() {
         assert_eq!(&frames[0][65530..], &suffix[..5]);
         assert_eq!(frames[1], suffix[5..]);
     }).await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn peer_fin_and_ack_timeout_preserve_sibling_stream() {
+    let (client, mut server) = duplex(65536);
+    let session = AnyTlsClientSession::new(
+        AnyStream::new(client), "secret", PaddingFactory::default_factory(),
+    ).await.unwrap();
+    let dest = SocksAddr::domain_name("example.test", 80);
+    let mut first = session.open_stream(&dest).await.unwrap();
+    session.set_peer_version(2);
+    let peer = spawn(async move {
+        consume_auth(&mut server).await;
+        loop {
+            let (command, id, _) = read_frame_raw(&mut server).await;
+            if command != Command::Psh as u8 {
+                continue;
+            }
+            if id == 2 {
+                server.write_all(&Frame::control(Command::Fin, id).encode())
+                    .await.unwrap();
+            } else if id == 3 {
+                server.write_all(&Frame::data(1, Bytes::from_static(b"x")).encode())
+                    .await.unwrap();
+                return server;
+            }
+        }
+    });
+    let err = session.open_stream(&dest).await.unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
+    let err = session.open_stream(&dest).await.unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    let _server = peer.await.unwrap();
+    assert!(!session.is_closed());
+    assert_eq!(first.read_u8().await.unwrap(), b'x');
+    first.write_all(b"ok").await.unwrap();
 }

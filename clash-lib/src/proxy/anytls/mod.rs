@@ -1,6 +1,7 @@
 use erased_serde::Serialize as ErasedSerialize;
 use std::{collections::HashMap, io, sync::{Arc, OnceLock}};
 
+use tokio::sync::Mutex;
 use tracing::debug;
 
 use crate::{
@@ -50,10 +51,7 @@ pub struct Handler {
     opts: HandlerOptions,
     padding: SharedPaddingFactory,
     session_pool: SessionPool,
-    /// Serializes session creation. Without it, every concurrent connection
-    /// arriving at a cold pool dialled its own TLS session simultaneously.
-    session_create_lock: tokio::sync::Mutex<()>,
-
+    session_create_lock: Mutex<()>,
     connector: Option<Arc<RemoteConnector>>,
 }
 
@@ -86,7 +84,7 @@ impl Handler {
             opts,
             padding: PaddingFactory::default_shared(),
             session_pool: pool,
-            session_create_lock: tokio::sync::Mutex::new(()),
+            session_create_lock: Mutex::new(()),
             connector,
         }
     }
@@ -130,7 +128,11 @@ impl Handler {
         .await?;
         let session_arc = Arc::clone(&session);
         // 预先为即将创建的首个流预占 1 个槽位，防止并发调用从池中选走该会话导致超限
-        session.force_reserve_stream();
+        if !session.try_reserve_stream(1) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected, "AnyTLS closed during setup",
+            ));
+        }
         self.session_pool.add_session(session).await;
         Ok(session_arc)
     }
@@ -142,17 +144,15 @@ impl Handler {
         connector: &RemoteConnector,
         sess: &Session,
     ) -> io::Result<Arc<AnyTlsClientSession>> {
-        if let Some(session) = self.session_pool.get_available_session().await {
+        if let Some(session) = self.session_pool.reserve() {
             return Ok(session);
         }
 
-        // Only one dial at a time; whoever loses the race re-checks the pool
-        // and will usually find the session the winner just added.
+        // Another caller may have added a session while we waited to dial.
         let _creating = self.session_create_lock.lock().await;
-        if let Some(session) = self.session_pool.get_available_session().await {
+        if let Some(session) = self.session_pool.reserve() {
             return Ok(session);
         }
-
         self.create_fresh_session(resolver, connector, sess).await
     }
 
@@ -183,7 +183,8 @@ impl Handler {
 
         match session.open_stream_with_initial_data(dest, initial_data).await {
             Ok(stream) => Ok(stream),
-            Err(err) if session.is_closed() || is_session_broken_err(&err) => {
+            Err(err) if session.is_transport_closed()
+                && err.kind() != io::ErrorKind::ConnectionRefused => {
                 debug!(
                     "AnyTLS pooled session broken ({:?}), retrying with fresh connection",
                     err
@@ -215,16 +216,6 @@ impl Handler {
         let stream = session.open_stream(destination).await?;
         Ok(AnyStream::new(stream))
     }
-}
-
-fn is_session_broken_err(err: &io::Error) -> bool {
-    matches!(
-        err.kind(),
-        io::ErrorKind::BrokenPipe
-            | io::ErrorKind::NotConnected
-            | io::ErrorKind::ConnectionReset
-            | io::ErrorKind::ConnectionAborted
-    ) || err.to_string().contains("closed")
 }
 
 impl OutboundHandler for Handler {
@@ -306,6 +297,7 @@ impl PlainProxyAPIResponse for Handler {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    mod limits;
     pub(crate) mod retry;
 
     use bytes::{Bytes, BytesMut};
@@ -1262,60 +1254,30 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn test_pool_concurrent_reservation_respects_max_streams() {
-        use super::pool::{SessionPool, SessionPoolConfig};
-
-        let config = SessionPoolConfig {
-            min_connections: 1,
-            max_connections: 1,
-            max_streams_per_connection: 2,
-            idle_timeout: std::time::Duration::from_secs(60),
-            idle_session_check_interval: std::time::Duration::from_secs(30),
-        };
-        let pool = SessionPool::new(config);
-
-        let (c1, mut s1) = duplex(4096);
-        // 后台服务端自动响应握手
-        tokio::spawn(async move {
-            let mut buf = vec![0u8; 1024];
-            while let Ok(n) = s1.read(&mut buf).await {
-                if n == 0 {
-                    break;
-                }
-                let mut settings = types::StringMap::new();
-                settings.insert("v", "1");
-                let frame = types::Frame::with_data(
-                    types::Command::ServerSettings,
-                    0,
-                    Bytes::from(settings.to_bytes()),
-                );
-                let mut b = BytesMut::new();
-                frame.encode_into(&mut b);
-                let _ = s1.write_all(&b).await;
-            }
+    async fn full_pool_reuses_least_loaded_session_above_threshold() {
+        let pool = SessionPool::new(SessionPoolConfig {
+            max_connections: 2,
+            max_streams_per_connection: 1,
+            ..Default::default()
         });
+        let (client, _peer) = duplex(4096);
+        let first = AnyTlsClientSession::new(
+            AnyStream::new(client), "secret", PaddingFactory::default_factory(),
+        ).await.unwrap();
+        pool.add_session(first.clone()).await;
+        assert!(Arc::ptr_eq(&first, &pool.reserve().unwrap()));
+        assert!(pool.reserve().is_none());
 
-        let sess1 = session::AnyTlsClientSession::new(
-            AnyStream::new(c1),
-            "secret",
-            PaddingFactory::default_factory(),
-        )
-        .await
-        .unwrap();
-        pool.add_session(sess1).await;
-
-        // 并发进行 5 次 get_available_session 获取
-        // 由于 max_streams_per_connection = 2 且 max_connections = 1，
-        // 前 2 次通过 try_reserve_stream 成功，后续必须因超过上限而返回 None（或在达到 max_connections 时受限）
-        let s_a = pool.get_available_session().await;
-        assert!(s_a.is_some(), "First session slot reserved");
-        let s_b = pool.get_available_session().await;
-        assert!(s_b.is_some(), "Second session slot reserved");
-
-        // 已经预占了 2 个槽位，刚好达到 max_streams_per_connection = 2
-        let s_c = pool.get_available_session().await;
-        // 当 max_connections 限制且只有 1 个会话时，若所有连接已满则触发 fallback 分配
-        assert!(s_c.is_some());
+        let (client, _other_peer) = duplex(4096);
+        let second = AnyTlsClientSession::new(
+            AnyStream::new(client), "secret", PaddingFactory::default_factory(),
+        ).await.unwrap();
+        pool.add_session(second.clone()).await;
+        assert!(Arc::ptr_eq(&second, &pool.reserve().unwrap()));
+        assert!(pool.reserve().is_some());
+        assert!(pool.reserve().is_some());
+        assert_eq!(first.total_streams_count(), 2);
+        assert_eq!(second.total_streams_count(), 2);
     }
 
     #[tokio::test]

@@ -27,12 +27,6 @@ use super::types::{
     Command, FRAME_HEADER_SIZE, Frame, FrameCodec, MAX_FRAME_DATA_SIZE, StringMap,
 };
 
-/// Capacity of the shared outgoing message channel.
-///
-/// This bounds total in-flight messages across all streams on a session,
-/// providing backpressure when the TLS writer cannot keep up. Sized to
-/// match the old per-stream budget (STREAM_CHANNEL_BUFFER) times the
-/// default max streams per connection.
 const OUTGOING_CHANNEL_BUFFER: usize = STREAM_CHANNEL_BUFFER * 8;
 
 pub(super) const PEER_VERSION_UNKNOWN: u8 = 0;
@@ -92,6 +86,8 @@ pub struct AnyTlsClientSession {
     /// Packed into a single AtomicU64 to guarantee atomic updates and prevent race conditions.
     stream_counts: AtomicU64,
     stream_id_counter: AtomicU32,
+    read_epoch: AtomicU64,
+    retiring: AtomicBool,
 
     /// Channel for all outgoing messages (control and data).
     /// Bounded to provide backpressure when the writer cannot keep up.
@@ -165,6 +161,8 @@ impl AnyTlsClientSession {
             streams: RwLock::new(HashMap::new()),
             stream_counts: AtomicU64::new(0),
             stream_id_counter: AtomicU32::new(0),
+            read_epoch: AtomicU64::new(0),
+            retiring: AtomicBool::new(false),
             outgoing_tx,
             is_closed: AtomicBool::new(false),
             shared_padding,
@@ -257,7 +255,7 @@ impl AnyTlsClientSession {
         match self.pool_membership.get() {
             Some(PoolMembership::Pooled(weak)) => match weak.upgrade() {
                 Some(pool) => {
-                    let close = !pool.keep_idle();
+                    let close = !pool.keep_idle() || self.retiring.load(Ordering::SeqCst);
                     (Some(pool), close)
                 }
                 // Owning pool has been dropped (e.g. config reload); never
@@ -265,7 +263,7 @@ impl AnyTlsClientSession {
                 None => (None, true),
             },
             Some(PoolMembership::RetireWhenIdle) => (None, true),
-            None => (None, false),
+            None => (None, self.retiring.load(Ordering::SeqCst)),
         }
     }
 
@@ -376,11 +374,12 @@ impl AnyTlsClientSession {
                 if let Some(session) = self.self_weak.get().and_then(Weak::upgrade) {
                     let drain_timeout = session.drain_timeout();
                     self.runtime.spawn(async move {
-                        let _ = timeout(
-                            drain_timeout,
-                            session.outgoing_tx.send(msg),
-                        )
-                        .await;
+                        if timeout(drain_timeout, session.outgoing_tx.send(msg))
+                            .await.is_err()
+                        {
+                            warn!("AnyTLS FIN enqueue timed out, retiring session");
+                            session.retiring.store(true, Ordering::SeqCst);
+                        }
                         session.decrement_active_streams();
                     });
                 } else {
@@ -395,6 +394,9 @@ impl AnyTlsClientSession {
     /// Uses a single packed AtomicU64 to guarantee that closed/active/reserved
     /// transitions are atomic without race conditions.
     pub fn try_reserve_stream(&self, max_streams: usize) -> bool {
+        if self.retiring.load(Ordering::SeqCst) {
+            return false;
+        }
         self.stream_counts
             .try_update(Ordering::AcqRel, Ordering::Relaxed, |val| {
                 let (closed, active, reserved) = unpack_stream_counts(val);
@@ -402,22 +404,6 @@ impl AnyTlsClientSession {
                     Some(pack_stream_counts(false, active, reserved + 1))
                 } else {
                     None
-                }
-            })
-            .is_ok()
-    }
-
-    /// Explicitly reserve a stream slot without limit checking (used when pool
-    /// is at max capacity). Fails if the session has already transitioned to
-    /// closed.
-    pub fn force_reserve_stream(&self) -> bool {
-        self.stream_counts
-            .try_update(Ordering::AcqRel, Ordering::Relaxed, |val| {
-                let (closed, active, reserved) = unpack_stream_counts(val);
-                if closed {
-                    None
-                } else {
-                    Some(pack_stream_counts(false, active, reserved + 1))
                 }
             })
             .is_ok()
@@ -456,7 +442,7 @@ impl AnyTlsClientSession {
     pub(super) fn available_stream_count(&self) -> Option<usize> {
         let (closed, active, reserved) =
             unpack_stream_counts(self.stream_counts.load(Ordering::Relaxed));
-        (!closed).then_some(active + reserved)
+        (!closed && !self.retiring.load(Ordering::Acquire)).then_some(active + reserved)
     }
 
     #[cfg(test)]
@@ -619,9 +605,12 @@ impl AnyTlsClientSession {
         }
         let read = async {
             let mut buffer = BytesMut::with_capacity(8192);
+            let mut epoch = 0u64;
             loop {
                 if !buffer.is_empty() {
                     let Some(session) = session.upgrade() else { return Ok(()); };
+                    epoch = epoch.wrapping_add(1);
+                    session.read_epoch.store(epoch, Ordering::Relaxed);
                     while let Some(frame) = FrameCodec::decode(&mut buffer)? {
                         session.handle_frame(frame).await?;
                     }
@@ -687,8 +676,11 @@ impl AnyTlsClientSession {
                 let entry = self.streams.write().remove(&frame.stream_id);
                 if let Some(entry) = entry {
                     entry.peer_closed.store(true, Ordering::Release);
+                    if let Some(sender) = entry.ack_tx {
+                        let _ = sender.send(Err("peer closed stream before SynAck".into()));
+                    }
                     // Closing the channel delivers EOF after all queued payloads.
-                    drop(entry);
+                    drop(entry.data_tx);
                     self.decrement_active_streams();
                 }
             }
@@ -824,7 +816,15 @@ impl AnyTlsClientSession {
 
         let stream_id = self.stream_id_counter.fetch_add(1, Ordering::Relaxed) + 1;
         let (data_tx, data_rx) = mpsc::channel(STREAM_CHANNEL_BUFFER);
-        let (ack_tx, ack_rx) = oneshot::channel();
+        let received = self.read_epoch.load(Ordering::Relaxed);
+        let (ack_tx, ack_rx) = if initial_data.is_empty()
+            && self.peer_version.load(Ordering::Acquire) >= PEER_VERSION_V2
+        {
+            let (tx, rx) = oneshot::channel();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
         let (err_tx, err_rx) = oneshot::channel();
         let peer_closed = Arc::new(AtomicBool::new(false));
 
@@ -834,7 +834,7 @@ impl AnyTlsClientSession {
                 stream_id,
                 StreamEntry {
                     data_tx,
-                    ack_tx: Some(ack_tx),
+                    ack_tx,
                     err_tx: Some(err_tx),
                     peer_closed: Arc::clone(&peer_closed),
                 },
@@ -893,15 +893,12 @@ impl AnyTlsClientSession {
         }
         guard.syn_sent = true;
 
-        let mut ack_rx = ack_rx;
         // UoT routing can read the first datagram before acknowledging the stream.
         // Return after setup so the caller can send it; remote rejection still
         // reaches the stream through err_rx and is checked on reads and writes.
-        if initial_data.is_empty()
-            && self.peer_version.load(Ordering::Relaxed) >= PEER_VERSION_V2
-        {
+        if let Some(ack_rx) = ack_rx {
             // 确认是 v2 后，普通 TCP 流等待 SynAck
-            match timeout(Duration::from_secs(10), &mut ack_rx).await {
+            match timeout(Duration::from_secs(10), ack_rx).await {
                 Ok(Ok(Ok(()))) => {}
                 Ok(Ok(Err(err_msg))) => {
                     return Err(io::Error::new(
@@ -918,7 +915,15 @@ impl AnyTlsClientSession {
                 Err(_) => {
                     // A blackholed transport can stay writable after a network
                     // change. Retire it instead of reusing it for every request.
-                    self.mark_closed();
+                    if self.read_epoch.load(Ordering::Relaxed) == received
+                        && self.stream_counts.compare_exchange(
+                            pack_stream_counts(false, 1, 0),
+                            pack_stream_counts(true, 1, 0),
+                            Ordering::AcqRel, Ordering::Acquire,
+                        ).is_ok()
+                    {
+                        self.mark_closed();
+                    }
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
                         "Timeout waiting for AnyTLS stream SynAck",
