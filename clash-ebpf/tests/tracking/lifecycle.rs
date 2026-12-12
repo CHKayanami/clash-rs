@@ -13,7 +13,7 @@ fn load(capacity: u32) -> Ebpf {
     }
     Array::try_from(bpf.map_mut("DAE_PARAM").unwrap()).unwrap()
         .set(0, &DaeParam { dae0_ifindex: 1, tproxy_port: 12345,
-            ..DaeParam::default() }, 0).unwrap();
+            direct_offload_enabled: 1, ..DaeParam::default() }, 0).unwrap();
     bpf
 }
 

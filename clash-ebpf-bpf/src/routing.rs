@@ -29,11 +29,15 @@ pub fn direct(param: &DaeParam, link: usize, pkt: &ParsedPacket, wan: bool, proc
     if !wan {
         if param.has_proxy_src_macs != 0 && (link < EthHdr::LEN
             || unsafe { PROXY_SRC_MACS.get(&pkt.ethh.src_addr).is_none() }) { return true; }
-        let src_bypass = if ipv4 { is_src_ip4_bypassed(src4) }
-            else { is_src_ip6_bypassed(src) };
+        let src_bypass = if ipv4 {
+            param.skip_bypass & DaeParam::SRC_V4 == 0 && is_src_ip4_bypassed(src4)
+        } else {
+            param.skip_bypass & DaeParam::SRC_V6 == 0 && is_src_ip6_bypassed(src)
+        };
+        if src_bypass { return true; }
         let src_proxied = param.has_proxy_src_ips == 0 || if ipv4 { is_src_ip4_proxied(src4) }
             else { is_src_ip6_proxied(src) };
-        if src_bypass || !src_proxied || is_src_port_bypassed(src_port)
+        if !src_proxied || is_src_port_bypassed(src_port, param)
             || (param.has_proxy_src_ports != 0 && unsafe { PROXY_SRC_PORTS.get(&src_port).is_none() }) {
             return true;
         }
@@ -41,9 +45,15 @@ pub fn direct(param: &DaeParam, link: usize, pkt: &ParsedPacket, wan: bool, proc
     // Source selection keeps its precedence; destination rules cannot bypass DNS.
     if dst_port == 53 { return false; }
     if ipv4 && param.local_ip != 0 && dst4 == param.local_ip.to_ne_bytes() { return true; }
-    if is_dst_port_bypassed(dst_port, param.tproxy_port as u16) { return true; }
-    let bypass = if ipv4 { is_dst_ip4_bypassed(dst4) || is_dynamic_dst_ip4_bypassed(dst4) }
-        else { is_dst_ip6_bypassed(dst) || is_dynamic_dst_ip6_bypassed(dst) };
+    if is_dst_port_bypassed(dst_port, param) { return true; }
+    let dynamic = param.direct_offload_enabled != 0;
+    let bypass = if ipv4 {
+        (param.skip_bypass & DaeParam::DST_V4 == 0 && is_dst_ip4_bypassed(dst4))
+            || (dynamic && is_dynamic_dst_ip4_bypassed(dst4))
+    } else {
+        (param.skip_bypass & DaeParam::DST_V6 == 0 && is_dst_ip6_bypassed(dst))
+            || (dynamic && is_dynamic_dst_ip6_bypassed(dst))
+    };
     if bypass { return true; }
     let proxied = param.has_proxy_dst_ips == 0 || if ipv4 { is_dst_ip4_proxied(dst4) }
         else { is_dst_ip6_proxied(dst) };

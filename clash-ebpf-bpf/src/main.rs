@@ -149,26 +149,29 @@ fn update_map_elem_by_cookie(cookie: u64) -> i32 {
 }
 
 #[inline(always)]
-fn is_src_port_bypassed(port: u16) -> bool {
+fn is_src_port_bypassed(port: u16, param: &DaeParam) -> bool {
     if port == 22
         || port == 53
         || port == 67
         || port == 68
         || port == 123
+        || port == param.tproxy_port as u16
         || port == 5353
     {
         return true;
     }
-    unsafe { BYPASS_SRC_PORTS.get(&port).is_some() }
+    param.skip_bypass & DaeParam::SRC_PORTS == 0
+        && unsafe { BYPASS_SRC_PORTS.get(&port).is_some() }
 }
 
 #[inline(always)]
-fn is_dst_port_bypassed(port: u16, tproxy_port: u16) -> bool {
-    if port == 22 || port == 67 || port == 68 || port == 5353 || port == tproxy_port
+fn is_dst_port_bypassed(port: u16, param: &DaeParam) -> bool {
+    if port == 22 || port == 67 || port == 68 || port == 5353 || port == param.tproxy_port as u16
     {
         return true;
     }
-    unsafe { BYPASS_DST_PORTS.get(&port).is_some() }
+    param.skip_bypass & DaeParam::DST_PORTS == 0
+        && unsafe { BYPASS_DST_PORTS.get(&port).is_some() }
 }
 
 #[inline(always)]
@@ -321,7 +324,9 @@ fn handle_miss_flow(
         return TC_ACT_SHOT;
     };
     let scratch = unsafe { &mut *scratch };
-    let packet_now = if is_udp { unsafe { bpf_ktime_get_ns() } } else { 0 };
+    let packet_now = if !is_udp { 0 }
+        else if observed { scratch.packet_now }
+        else { unsafe { bpf_ktime_get_ns() } };
     if !observed
         && tracking::lookup_into(
             tuple,

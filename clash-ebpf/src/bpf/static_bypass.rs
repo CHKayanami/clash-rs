@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::net::IpAddr;
 use std::str::FromStr;
 
+use clash_ebpf_common::DaeParam;
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 
 #[derive(Default)]
@@ -26,6 +27,18 @@ impl StaticBypass {
             dest_ports: select_static_bypass_ports(dest_ports, tproxy_port),
             source_v4, source_v6, dest_v4, dest_v6,
         })
+    }
+
+    pub fn skip_mask(&self) -> u8 {
+        // Both port lists always contain the inline tproxy port.
+        let mut mask = 0;
+        if self.source_ports.len() == 1 { mask |= DaeParam::SRC_PORTS; }
+        if self.dest_ports.len() == 1 { mask |= DaeParam::DST_PORTS; }
+        if self.source_v4.is_empty() { mask |= DaeParam::SRC_V4; }
+        if self.source_v6.is_empty() { mask |= DaeParam::SRC_V6; }
+        if self.dest_v4.is_empty() { mask |= DaeParam::DST_V4; }
+        if self.dest_v6.is_empty() { mask |= DaeParam::DST_V6; }
+        mask
     }
 
     pub fn map_capacities(&self) -> Result<[(&'static str, u32); 6], String> {
@@ -95,6 +108,18 @@ fn select_static_bypass_ports(configured: &[u16], tproxy_port: u16) -> Vec<u16> 
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn static_bypass_mask_tracks_each_family_and_implicit_port() {
+        let bypass = StaticBypass::new(&[12345], &[443], &["192.0.2.1".into()],
+            &["2001:db8::1".into()], 12345).unwrap();
+        assert_eq!(bypass.skip_mask(),
+            DaeParam::SRC_PORTS | DaeParam::SRC_V6 | DaeParam::DST_V4);
+        let bypass = StaticBypass::new(&[80], &[], &["::1".into()],
+            &["192.0.2.1".into()], 12345).unwrap();
+        assert_eq!(bypass.skip_mask(),
+            DaeParam::DST_PORTS | DaeParam::SRC_V4 | DaeParam::DST_V6);
+    }
 
     #[test]
     fn static_bypass_exceeds_previous_limits_without_truncation() {

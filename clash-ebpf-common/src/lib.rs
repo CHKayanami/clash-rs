@@ -35,7 +35,17 @@ pub struct DaeParam {
     pub has_bypass_fwmarks: u8,
     pub has_proxy_src_macs: u8,
     pub log_events: u8,
-    pub _pad1: [u8; 1],
+    /// Bits set by the loader for redundant static map lookups.
+    pub skip_bypass: u8,
+}
+
+impl DaeParam {
+    pub const SRC_PORTS: u8 = 1 << 0;
+    pub const DST_PORTS: u8 = 1 << 1;
+    pub const SRC_V4: u8 = 1 << 2;
+    pub const SRC_V6: u8 = 1 << 3;
+    pub const DST_V4: u8 = 1 << 4;
+    pub const DST_V6: u8 = 1 << 5;
 }
 
 // Keep address copies aligned for BPF code generation. The key remains 40
@@ -182,6 +192,7 @@ const _: () = {
     // The diagnostic switch consumes former padding; the map ABI stays 44 bytes.
     assert!(core::mem::size_of::<DaeParam>() == 44);
     assert!(core::mem::offset_of!(DaeParam, log_events) == 42);
+    assert!(core::mem::offset_of!(DaeParam, skip_bypass) == 43);
     assert!(core::mem::size_of::<RedirectEntry>() == 20);
     assert!(core::mem::size_of::<FlowTrackEntry>() == 40);
     assert!(core::mem::align_of::<FlowTrackEntry>() >= 8);

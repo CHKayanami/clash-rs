@@ -23,7 +23,11 @@ impl Decision {
 }
 
 #[repr(C)]
-pub struct Scratch { pub observed: Decision, pub result: Decision }
+pub struct Scratch {
+    pub observed: Decision,
+    pub result: Decision,
+    pub packet_now: u64,
+}
 
 #[inline(always)]
 fn now() -> u32 { (unsafe { bpf_ktime_get_ns() } / 1_000_000_000) as u32 }

@@ -107,6 +107,7 @@ fn parse_ports<const IPV6: bool>(
 }
 
 pub enum ReplyKey {
+    Pass,
     Tcp(RedirectTuple),
     Udp(UdpReplyKey),
 }
@@ -120,7 +121,10 @@ pub fn parse_reply(ctx: &TcContext) -> Option<ReplyKey> {
     match u16::from_be_bytes([eth[12], eth[13]]) {
         ETH_P_IP => {
             let ip = bytes::<20>(ctx, LINK)?;
-            if ip[0] != 0x45 || ipv4_has_fragment(ip) { return None; }
+            if ipv4_has_fragment(ip) || !matches!(ip[9], IPPROTO_TCP | IPPROTO_UDP) {
+                return Some(ReplyKey::Pass);
+            }
+            if ip[0] != 0x45 { return None; }
             parse_reply_transport::<4, 4>(ctx, LINK + 20, ip[9],
                 ip[16..20].as_array().unwrap(), ip[12..16].as_array().unwrap())
         }
@@ -130,7 +134,7 @@ pub fn parse_reply(ctx: &TcContext) -> Option<ReplyKey> {
             parse_reply_transport::<6, 16>(ctx, LINK + 40, ip[6],
                 ip[24..40].as_array().unwrap(), ip[8..24].as_array().unwrap())
         }
-        _ => None,
+        _ => Some(ReplyKey::Pass),
     }
 }
 
@@ -156,7 +160,8 @@ fn parse_reply_transport<const VERSION: u8, const N: usize>(
                 ip_version: VERSION, _pad: [0; 5],
             }))
         }
-        _ => None,
+        _ if VERSION == 6 && is_extension_header(proto) => None,
+        _ => Some(ReplyKey::Pass),
     }
 }
 

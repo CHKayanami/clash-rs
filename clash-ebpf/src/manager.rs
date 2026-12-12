@@ -388,7 +388,7 @@ impl EbpfManager {
             has_proxy_src_macs,
             // Match the event consumer target; snapshot the filter at startup.
             log_events: enabled!(target: "clash-ebpf", Level::DEBUG) as u8,
-            _pad1: [0; 1],
+            skip_bypass: 0,
         };
 
         let mut bpf_manager = BpfProgramManager::new();

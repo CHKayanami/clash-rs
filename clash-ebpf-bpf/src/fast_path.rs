@@ -37,6 +37,7 @@ pub fn forward<const LINK: usize, const WAN: bool>(
     if ptr.is_null() || (direct && socket_proxied) {
         let Some(scratch) = FLOW_SCRATCH.get_ptr_mut(0) else { return TC_ACT_SHOT; };
         let scratch = unsafe { &mut *scratch };
+        if !tcp { scratch.packet_now = now; }
         if ptr.is_null() { scratch.observed = tracking::Decision::default(); }
         else { unsafe { tracking::read_into(ptr, &mut scratch.observed); } }
         if !prepare_miss(ctx, LINK, &packet) { return TC_ACT_SHOT; }
@@ -62,7 +63,7 @@ pub fn forward<const LINK: usize, const WAN: bool>(
         let protocol = if packet.tuple.ip_version == 4 { ETH_P_IP } else { ETH_P_IPV6 };
         unsafe { do_redirect(ctx.as_ptr().cast::<__sk_buff>(), param, LINK, protocol, WAN) }
     };
-    if WAN && tcp {
+    if WAN && tcp && !socket_proxied {
         if let Some(policy) = tcp_socket_policy_update(verdict) {
             unsafe { *tcp_policy = policy; }
         }
@@ -73,6 +74,7 @@ pub fn forward<const LINK: usize, const WAN: bool>(
 #[inline(never)]
 pub fn reply(ctx: &TcContext, out: &mut RedirectEntry) -> i32 {
     let tuple = match parse_reply(ctx) {
+        Some(ReplyKey::Pass) => return 0,
         Some(ReplyKey::Tcp(tuple)) => tuple,
         Some(ReplyKey::Udp(key)) => {
             return udp_reply::lookup_into(&key, unsafe { bpf_ktime_get_ns() }, out);

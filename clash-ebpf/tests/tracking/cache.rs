@@ -167,6 +167,14 @@ fn arp_icmp_and_special_destinations_do_not_allocate_tracking_state() {
             _ => unreachable!(),
         }
         assert_eq!(run(&mut bpf, &data), 0, "pass {kind}");
+        if matches!(kind, "arp" | "icmp" | "icmp6" | "igmp_with_router_alert"
+            | "first_fragment" | "later_fragment") {
+            let program: &mut SchedClassifier = bpf.program_mut("dae0_ingress_l2")
+                .unwrap().try_into().unwrap();
+            assert_eq!(program.test_run(TestRunOptions {
+                data_in: Some(&data), ..TestRunOptions::new()
+            }).unwrap().return_value, 0, "pass reply {kind}");
+        }
         if kind != "link_local_with_options" {
             let scratch = PerCpuArray::<_, [u64; 7]>::try_from(bpf.map("PARSED_PKT_MAP").unwrap())
                 .unwrap().get(&0, 0).unwrap();
@@ -237,17 +245,17 @@ fn stable_forward_and_tcp_reply_reads_leave_decision_scratch_untouched() {
         let keys = flows.keys().collect::<Result<Vec<_>, _>>().unwrap();
         for key in keys { flows.remove(&key).unwrap(); }
         assert_eq!(run(&mut bpf, &packet(10)), if direct { 0 } else { 7 });
-        let marker = [0xabcddcba12344321u64; 10];
+        let marker = [0xabcddcba12344321u64; 11];
         let values = PerCpuValues::try_from(vec![marker; nr_cpus().unwrap().get() as usize]).unwrap();
-        PerCpuArray::<_, [u64; 10]>::try_from(bpf.map_mut("FLOW_SCRATCH").unwrap()).unwrap().set(0, values, 0).unwrap();
+        PerCpuArray::<_, [u64; 11]>::try_from(bpf.map_mut("FLOW_SCRATCH").unwrap()).unwrap().set(0, values, 0).unwrap();
         assert_eq!(run(&mut bpf, &packet(10)), if direct { 0 } else { 7 });
-        let scratch = PerCpuArray::<_, [u64; 10]>::try_from(bpf.map("FLOW_SCRATCH").unwrap()).unwrap().get(&0, 0).unwrap();
+        let scratch = PerCpuArray::<_, [u64; 11]>::try_from(bpf.map("FLOW_SCRATCH").unwrap()).unwrap().get(&0, 0).unwrap();
         assert!(scratch.iter().all(|value| *value == marker), "stable reads never materialize a Decision");
     }
     assert_eq!(run(&mut bpf, &tcp_packet(2)), 7);
-    let marker = [0x13579bdf2468ace0u64; 10];
+    let marker = [0x13579bdf2468ace0u64; 11];
     let values = PerCpuValues::try_from(vec![marker; nr_cpus().unwrap().get() as usize]).unwrap();
-    PerCpuArray::<_, [u64; 10]>::try_from(bpf.map_mut("FLOW_SCRATCH").unwrap()).unwrap().set(0, values, 0).unwrap();
+    PerCpuArray::<_, [u64; 11]>::try_from(bpf.map_mut("FLOW_SCRATCH").unwrap()).unwrap().set(0, values, 0).unwrap();
     let mut reply = tcp_packet(16);
     reply[26..30].copy_from_slice(&[198, 51, 100, 9]); reply[30..34].copy_from_slice(&[192, 0, 2, 2]);
     reply[34..36].copy_from_slice(&8443u16.to_be_bytes()); reply[36..38].copy_from_slice(&40001u16.to_be_bytes());
@@ -259,7 +267,7 @@ fn stable_forward_and_tcp_reply_reads_leave_decision_scratch_untouched() {
     options[16..18].copy_from_slice(&44u16.to_be_bytes());
     assert_eq!(program.test_run(TestRunOptions { data_in: Some(&options), ..TestRunOptions::new() })
         .unwrap().return_value, 7, "TCP reply with options uses the same reverse key");
-    let scratch = PerCpuArray::<_, [u64; 10]>::try_from(bpf.map("FLOW_SCRATCH").unwrap()).unwrap().get(&0, 0).unwrap();
+    let scratch = PerCpuArray::<_, [u64; 11]>::try_from(bpf.map("FLOW_SCRATCH").unwrap()).unwrap().get(&0, 0).unwrap();
     assert!(scratch.iter().all(|value| *value == marker));
 }
 
@@ -315,5 +323,27 @@ fn normal_events_are_opt_in_but_overflow_events_are_unconditional() {
         assert_eq!(run(&mut bpf, &overflow), 2);
         let event = events.next().expect("overflow must remain observable without normal event logging");
         assert_eq!(u32::from_ne_bytes(event[8..12].try_into().unwrap()), DaeEventType::UdpConnOverflow as u32);
+    }
+}
+
+#[test]
+#[ignore = "requires freshly built BPF bytecode and root; attaches no hooks"]
+fn skipped_maps_preserve_inline_ports_and_ignore_disabled_offload() {
+    let mut bpf = load();
+    let ip = u32::from_ne_bytes([198, 51, 100, 9]);
+    HashMap::<_, u32, u8>::try_from(bpf.map_mut("DYNAMIC_BYPASS_DST_IPS").unwrap())
+        .unwrap().insert(&ip, &1, 0).unwrap();
+    HashMap::<_, u16, u8>::try_from(bpf.map_mut("BYPASS_DST_PORTS").unwrap())
+        .unwrap().insert(&3478, &1, 0).unwrap();
+    params(&mut bpf, DaeParam {
+        skip_bypass: DaeParam::SRC_PORTS | DaeParam::DST_PORTS
+            | DaeParam::SRC_V4 | DaeParam::DST_V4,
+        ..DaeParam::default()
+    });
+    assert_eq!(run(&mut bpf, &packet(10)), 7);
+    for offset in [34, 36] {
+        let mut data = packet(10);
+        data[offset..offset + 2].copy_from_slice(&12345u16.to_be_bytes());
+        assert_eq!(run(&mut bpf, &data), 0, "implicit tproxy port at {offset}");
     }
 }

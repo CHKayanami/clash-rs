@@ -358,6 +358,7 @@ impl BpfProgramManager {
             param.tproxy_port as u16,
         )?;
         let mut bpf = load_object(obj_bytes, param, &static_bypass)?;
+        let param = DaeParam { skip_bypass: static_bypass.skip_mask(), ..*param };
         let StaticBypass {
             source_ports: source_bypass_ports, dest_ports: dest_bypass_ports,
             source_v4: bypass_src_v4, source_v6: bypass_src_v6,
@@ -371,7 +372,7 @@ impl BpfProgramManager {
         let mut param_map = Array::<_, DaeParam>::try_from(map)
             .map_err(|e| format!("map 'DAE_PARAM' has incompatible type: {e}"))?;
         param_map
-            .set(0, param, 0)
+            .set(0, &param, 0)
             .map_err(|e| format!("failed to initialize DAE_PARAM: {e}"))?;
         debug!(
             "DAE_PARAM map initialized: tproxy_port={}, dae0_ifindex={}",
