@@ -7,6 +7,7 @@ use std::{
     fmt::{Debug, Display, Formatter},
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    num::NonZeroU32,
     str::{FromStr, from_utf8},
     sync::Arc,
 };
@@ -500,6 +501,8 @@ pub struct Session {
     pub country: Option<String>,
     /// ASN org name from ASN mmdb. Only for display.
     pub asn: Option<String>,
+    /// Destination ASN cached for IP-ASN rules.
+    pub asn_number: Option<NonZeroU32>,
     /// The local process that owns this connection, resolved lazily by
     /// `Router::match_route` and only when a PROCESS-NAME/PROCESS-PATH rule is
     /// actually reached. `None` means "not looked up yet or lookup failed".
@@ -652,6 +655,7 @@ impl Default for Session {
             iface: None,
             country: None,
             asn: None,
+            asn_number: None,
             process_name: None,
             inbound_user: None,
             sniffed_domain: None,
@@ -710,6 +714,7 @@ impl Clone for Session {
             iface: self.iface.clone(),
             country: self.country.clone(),
             asn: self.asn.clone(),
+            asn_number: self.asn_number,
             process_name: self.process_name.clone(),
             inbound_user: self.inbound_user.clone(),
             sniffed_domain: self.sniffed_domain.clone(),

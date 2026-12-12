@@ -40,7 +40,7 @@ impl std::fmt::Display for RuleSet {
 
 impl RuleMatcher for RuleSet {
     fn apply(&self, sess: &Session) -> bool {
-        self.rule_provider.search(sess)
+        self.rule_provider.search_routed(sess)
     }
 
     fn target(&self) -> &str {
@@ -112,8 +112,7 @@ mod tests {
             RuleSetFormat::Text,
             None,
             None,
-            None,
-            None,
+            Default::default(),
             Some(vec!["1.1.1.1/32".to_owned()]),
         )) as ThreadSafeRuleProvider;
         provider.initialize().await.unwrap();

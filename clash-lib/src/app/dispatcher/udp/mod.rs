@@ -275,6 +275,7 @@ fn make_udp_flow_session(
         iface,
         country: None,
         asn: None,
+        asn_number: None,
         process_name: if sess_base.source.port() != 0 {
             sess_base.process_name.clone()
         } else {

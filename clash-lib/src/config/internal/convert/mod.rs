@@ -227,6 +227,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ip_asn_requires_database_path() {
+        let rules = "rules:\n  - DOMAIN-WILDCARD,*.example,DIRECT\n  - IP-ASN,64512,DIRECT";
+        let error = convert(yaml_serde::from_str(rules).unwrap()).err().unwrap();
+        assert!(error.to_string().contains("asn-mmdb"));
+
+        let yaml = format!("asn-mmdb: test.mmdb\n{rules}");
+        let cfg = convert(yaml_serde::from_str(&yaml).unwrap()).unwrap();
+        assert_eq!(cfg.rules.len(), 2);
+    }
+
+    #[test]
+    fn ip_asn_checks_nested_and_embedded_rules() {
+        let nested = "AND,((NETWORK,TCP),(NOT,((ip-asn,64512,no-resolve))))";
+        let mut cases = vec![format!("rules:\n  - {nested},DIRECT")];
+        for source in ["type: inline", "type: file, path: test.yaml",
+            "type: http, url: https://example.test/rules"] {
+            cases.push(format!(
+                "rule-providers:\n  sample: {{{source}, behavior: classical, payload: ['{nested}']}}"
+            ));
+        }
+        for yaml in cases {
+            let err = convert(yaml_serde::from_str(&yaml).unwrap()).err().unwrap();
+            assert!(err.to_string().contains("asn-mmdb"), "{err}");
+            let configured = format!("asn-mmdb: test.mmdb\n{yaml}");
+            convert(yaml_serde::from_str(&configured).unwrap()).unwrap();
+        }
+        let literal = "rules:\n  - NOT,((DOMAIN-REGEX,^IP-ASN,64512$)),DIRECT";
+        convert(yaml_serde::from_str(literal).unwrap()).unwrap();
+    }
+
+    #[test]
     fn automatic_tun_mark_is_linux_only() {
         for dns in ["dns:\n  enable: true\n  nameserver: [192.0.2.53]\n",
             "dns2:\n  enable: true\n"] {

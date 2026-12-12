@@ -26,7 +26,7 @@ async fn nftables_address_sets_follow_provider_updates() {
     let provider: ThreadSafeRuleProvider = Arc::new(RuleProviderImpl::new(
         "networks".into(), RuleSetBehavior::Ipcidr, RuleSetFormat::Text,
         Some(Duration::ZERO), Some(Arc::new(Vehicle::new(path.to_str().unwrap()))),
-        None, None, None,
+        Default::default(), None,
     ));
     provider.initialize().await.unwrap();
     let cfg = TunConfig { auto_redirect: true,

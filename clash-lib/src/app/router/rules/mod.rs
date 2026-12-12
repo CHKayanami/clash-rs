@@ -9,9 +9,11 @@ pub mod domain;
 pub mod domain_keyword;
 pub mod domain_regex;
 pub mod domain_suffix;
+pub mod domain_wildcard;
 pub mod final_;
 pub mod geodata;
 pub mod geoip;
+pub mod ip_asn;
 pub mod ipcidr;
 pub mod network;
 pub mod port;
@@ -111,9 +113,11 @@ pub trait RuleMatcher: Send + Sync + Unpin + Display {
 #[enum_dispatch(RuleMatcher)]
 pub enum Rule {
     Domain(domain::Domain),
+    DomainWildcard(domain_wildcard::DomainWildcard),
     DomainRegex(domain_regex::DomainRegex),
     DomainSuffix(domain_suffix::DomainSuffix),
     DomainKeyword(domain_keyword::DomainKeyword),
+    IpAsn(ip_asn::IpAsn),
     IpCidr(ipcidr::IpCidr),
     GeoIP(geoip::GeoIP),
     GeoSite(geodata::GeoSiteMatcher),
@@ -125,13 +129,26 @@ pub enum Rule {
     Final(final_::Final),
 }
 
+impl Rule {
+    // Classical providers cannot nest RULE-SETs, so only inspect local leaves.
+    pub(crate) fn uses_asn(&self) -> bool {
+        match self {
+            Self::IpAsn(_) => true,
+            Self::Composite(rule) => rule.uses_asn(),
+            _ => false,
+        }
+    }
+}
+
 impl Display for Rule {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Domain(r) => write!(f, "{r}"),
+            Self::DomainWildcard(r) => write!(f, "{r}"),
             Self::DomainRegex(r) => write!(f, "{r}"),
             Self::DomainSuffix(r) => write!(f, "{r}"),
             Self::DomainKeyword(r) => write!(f, "{r}"),
+            Self::IpAsn(r) => write!(f, "{r}"),
             Self::IpCidr(r) => write!(f, "{r}"),
             Self::GeoIP(r) => write!(f, "{r}"),
             Self::GeoSite(r) => write!(f, "{r}"),

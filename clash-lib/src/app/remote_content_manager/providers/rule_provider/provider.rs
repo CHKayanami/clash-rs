@@ -16,13 +16,13 @@ use crate::{
             Provider, ProviderType, ProviderVehicleType, ThreadSafeProviderVehicle,
             fetcher::Fetcher,
         },
-        router::{Rule, RuleMatcher, RuleOffloadKind, map_rule_type},
+        router::{GeoDatabases, Rule, RuleMatcher, RuleOffloadKind, map_rule_type},
     },
     common::{
-        errors::map_io_error, geodata::GeoDataLookup, mmdb::MmdbLookup,
+        errors::map_io_error,
         domainset::{DomainSet, DomainSetBuilder},
     },
-    config::internal::rule::{RuleType, proto_supports_params},
+    config::internal::rule::RuleType,
     session::Session,
 };
 
@@ -75,7 +75,46 @@ pub enum RuleContent {
     // the left will converted into a right
     Domain(DomainSet),
     Ipcidr(Box<CidrTrie>),
-    Classical(Vec<Rule>),
+    Classical(ClassicalRules),
+}
+
+/// Published with the rule list so refreshes replace all derived flags atomically.
+#[derive(Default)]
+pub struct ClassicalRules {
+    rules: Vec<Rule>,
+    resolve_ip: bool,
+    resolve_process: bool,
+    context_sensitive: bool,
+    uses_asn: bool,
+}
+
+impl ClassicalRules {
+    fn push(&mut self, rule: Rule) {
+        self.resolve_ip |= rule.should_resolve_ip();
+        self.resolve_process |= rule.should_resolve_process();
+        self.context_sensitive |= rule.offload_kind() == RuleOffloadKind::ContextSensitive;
+        self.uses_asn |= rule.uses_asn();
+        self.rules.push(rule);
+    }
+
+    fn search(&self, sess: &Session, geo: Option<&GeoDatabases>) -> bool {
+        // Direct API/DNS probes have no router enrichment. Never resolve a domain
+        // here, and don't repeat a failed lookup for each IP-ASN leaf.
+        let mut probe;
+        let sess = if self.uses_asn && sess.asn_number.is_none()
+            && let Some(db) = geo.and_then(|d| d.asn.as_ref())
+            && let Some(ip) = sess.resolved_ip.or(sess.destination.ip())
+            && let Ok(record) = db.lookup_asn(ip)
+            && record.asn_number.is_some()
+        {
+            probe = sess.clone();
+            probe.asn_number = record.asn_number;
+            &probe
+        } else {
+            sess
+        };
+        self.rules.iter().any(|rule| rule.apply(sess))
+    }
 }
 
 /// Invoked after a [`RuleProvider`]'s contents are replaced. See
@@ -100,6 +139,10 @@ fn notify_subscribers(subscribers: &std::sync::RwLock<Vec<RuleSetChangeCallback>
 #[async_trait]
 pub trait RuleProvider: Provider {
     fn search(&self, sess: &Session) -> bool;
+    /// The router already attempted ASN lookup for any known destination IP.
+    fn search_routed(&self, sess: &Session) -> bool {
+        self.search(sess)
+    }
     fn behavior(&self) -> RuleSetBehavior;
     fn format(&self) -> RuleSetFormat;
     /// Whether matching against this provider needs the destination domain to
@@ -160,12 +203,10 @@ pub struct RuleProviderImpl {
     /// Notified on every content swap. See [`RuleProvider::on_change`].
     subscribers: Arc<std::sync::RwLock<Vec<RuleSetChangeCallback>>>,
 
-    mmdb: Option<MmdbLookup>,
-    geodata: Option<GeoDataLookup>,
+    geo: GeoDatabases,
 }
 
 impl RuleProviderImpl {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         name: String,
         behavior: RuleSetBehavior,
@@ -173,8 +214,7 @@ impl RuleProviderImpl {
         // InlineRuleProvider doesn't have an interval and vehicle
         interval: Option<Duration>,
         vehicle: Option<ThreadSafeProviderVehicle>,
-        mmdb: Option<MmdbLookup>,
-        geodata: Option<GeoDataLookup>,
+        geo: GeoDatabases,
         inline_rules: Option<Vec<String>>,
     ) -> Self {
         let content = Arc::new(ArcSwap::from_pointee(match behavior {
@@ -184,7 +224,7 @@ impl RuleProviderImpl {
             RuleSetBehavior::Ipcidr => {
                 RuleContent::Ipcidr(Box::new(CidrTrie::new()))
             }
-            RuleSetBehavior::Classical => RuleContent::Classical(vec![]),
+            RuleSetBehavior::Classical => RuleContent::Classical(ClassicalRules::default()),
         }));
 
         let content_clone = content.clone();
@@ -210,8 +250,7 @@ impl RuleProviderImpl {
         let current_behavior = behavior;
         let current_format = format;
         let inline_rules_clone = inline_rules.clone();
-        let mmdb_clone = mmdb.clone();
-        let geodata_clone = geodata.clone();
+        let parser_geo = geo.clone();
         let parser: RuleParser =
             Box::new(move |input: &[u8]| -> anyhow::Result<RuleContent> {
                 match current_format {
@@ -245,8 +284,7 @@ impl RuleProviderImpl {
                         make_rules(
                             current_behavior,
                             payload,
-                            mmdb_clone.clone(),
-                            geodata_clone.clone(),
+                            &parser_geo,
                         )
                         .map_err(anyhow::Error::new)
                     }
@@ -277,8 +315,7 @@ impl RuleProviderImpl {
                         make_rules(
                             current_behavior,
                             payload,
-                            mmdb_clone.clone(),
-                            geodata_clone.clone(),
+                            &parser_geo,
                         )
                         .map_err(anyhow::Error::new)
                     }
@@ -320,16 +357,11 @@ impl RuleProviderImpl {
             format,
             inline_rules,
             subscribers,
-
-            mmdb,
-            geodata,
+            geo,
         }
     }
-}
 
-#[async_trait]
-impl RuleProvider for RuleProviderImpl {
-    fn search(&self, sess: &Session) -> bool {
+    fn search_inner(&self, sess: &Session, geo: Option<&GeoDatabases>) -> bool {
         let content = self.content.load();
         match &**content {
             RuleContent::Domain(set) => match sess.destination.domain() {
@@ -343,15 +375,19 @@ impl RuleProvider for RuleProviderImpl {
                 .resolved_ip
                 .or(sess.destination.ip())
                 .is_some_and(|ip| trie.contains(ip)),
-            RuleContent::Classical(rules) => {
-                for rule in rules.iter() {
-                    if rule.apply(sess) {
-                        return true;
-                    }
-                }
-                false
-            }
+            RuleContent::Classical(rules) => rules.search(sess, geo),
         }
+    }
+}
+
+#[async_trait]
+impl RuleProvider for RuleProviderImpl {
+    fn search(&self, sess: &Session) -> bool {
+        self.search_inner(sess, Some(&self.geo))
+    }
+
+    fn search_routed(&self, sess: &Session) -> bool {
+        self.search_inner(sess, None)
     }
 
     fn behavior(&self) -> RuleSetBehavior {
@@ -366,49 +402,30 @@ impl RuleProvider for RuleProviderImpl {
         match self.behavior {
             RuleSetBehavior::Domain => false,
             RuleSetBehavior::Ipcidr => true,
-            RuleSetBehavior::Classical => {
-                let content = self.content.load();
-                match &**content {
-                    RuleContent::Classical(rules) => {
-                        rules.iter().any(|r| r.should_resolve_ip())
-                    }
-                    _ => false,
-                }
-            }
+            RuleSetBehavior::Classical => matches!(
+                &**self.content.load(), RuleContent::Classical(c) if c.resolve_ip
+            ),
         }
     }
 
     fn should_resolve_process(&self) -> bool {
-        let content = self.content.load();
-        match &**content {
-            RuleContent::Classical(rules) => {
-                rules.iter().any(|r| r.should_resolve_process())
-            }
-            _ => false,
-        }
+        self.behavior == RuleSetBehavior::Classical && matches!(
+            &**self.content.load(), RuleContent::Classical(c) if c.resolve_process
+        )
     }
 
     fn is_context_sensitive(&self) -> bool {
-        match self.behavior {
-            RuleSetBehavior::Domain | RuleSetBehavior::Ipcidr => false,
-            RuleSetBehavior::Classical => {
-                let content = self.content.load();
-                match &**content {
-                    RuleContent::Classical(rules) => rules.iter().any(|r| {
-                        matches!(r.offload_kind(), RuleOffloadKind::ContextSensitive)
-                    }),
-                    _ => false,
-                }
-            }
-        }
+        self.behavior == RuleSetBehavior::Classical && matches!(
+            &**self.content.load(), RuleContent::Classical(c) if c.context_sensitive
+        )
     }
 
     fn matched_classical_offload_kind(&self, sess: &Session) -> Option<RuleOffloadKind> {
         let content = self.content.load();
-        let RuleContent::Classical(rules) = &**content else {
+        let RuleContent::Classical(classical) = &**content else {
             return None;
         };
-        rules
+        classical.rules
             .iter()
             .find(|rule| rule.apply(sess))
             .map(|rule| rule.matched_offload_kind(sess))
@@ -419,7 +436,7 @@ impl RuleProvider for RuleProviderImpl {
         match &**content {
             RuleContent::Domain(set) => set.len(),
             RuleContent::Ipcidr(trie) => trie.len(),
-            RuleContent::Classical(rules) => rules.len(),
+            RuleContent::Classical(c) => c.rules.len(),
         }
     }
 
@@ -432,7 +449,7 @@ impl RuleProvider for RuleProviderImpl {
     async fn list_rules(&self, limit: usize) -> Vec<String> {
         let content = self.content.load();
         match &**content {
-            RuleContent::Classical(rules) => rules
+            RuleContent::Classical(c) => c.rules
                 .iter()
                 .take(limit)
                 .map(|r| format!("{},{}", r.type_name(), r.payload()))
@@ -482,8 +499,7 @@ impl Provider for RuleProviderImpl {
             let rules = make_rules(
                 self.behavior,
                 self.inline_rules.clone().unwrap_or_default(),
-                self.mmdb.clone(),
-                self.geodata.clone(),
+                &self.geo,
             );
 
             match rules {
@@ -545,8 +561,7 @@ impl Provider for RuleProviderImpl {
 fn make_rules(
     behavior: RuleSetBehavior,
     rules: Vec<String>, // Input is Vec<String> for Yaml/Text
-    mmdb: Option<MmdbLookup>,
-    geodata: Option<GeoDataLookup>,
+    geo: &GeoDatabases,
 ) -> Result<RuleContent, Error> {
     match behavior {
         RuleSetBehavior::Domain => {
@@ -556,7 +571,7 @@ fn make_rules(
             Ok(RuleContent::Ipcidr(Box::new(make_ip_cidr_rules(rules)?)))
         }
         RuleSetBehavior::Classical => Ok(RuleContent::Classical(
-            make_classical_rules(rules, mmdb, geodata)?,
+            make_classical_rules(rules, geo)?,
         )),
     }
 }
@@ -576,57 +591,28 @@ fn make_ip_cidr_rules(rules: Vec<String>) -> Result<CidrTrie, Error> {
 
 fn make_classical_rules(
     rules: Vec<String>,
-    mmdb: Option<MmdbLookup>,
-    geodata: Option<GeoDataLookup>,
-) -> Result<Vec<Rule>, Error> {
-    let mut rv = vec![];
+    geo: &GeoDatabases,
+) -> Result<ClassicalRules, Error> {
+    let mut classical = ClassicalRules {
+        rules: Vec::with_capacity(rules.len()),
+        ..Default::default()
+    };
     for rule in rules {
-        // the rule inside RULE-SET is slightly different from the rule in
-        // config: the target is always empty as it's held in the
-        // RULE-SET container.
-        // We parse proto from the left, trailing params (e.g. no-resolve) from the right,
-        // preserving any commas inside payload (e.g. DOMAIN-REGEX).
-        let first_comma = rule.find(',').ok_or_else(|| {
-            Error::InvalidConfig(format!("invalid rule line (no comma): {rule}"))
-        })?;
-
-        let proto = rule[..first_comma].trim();
-        let mut rest = rule[first_comma + 1..].trim();
-        let mut params = Vec::new();
-
-        if proto_supports_params(proto) {
-            while let Some(comma) = rest.rfind(',') {
-                let candidate = rest[comma + 1..].trim();
-                if candidate.eq_ignore_ascii_case("no-resolve") {
-                    params.push(candidate);
-                    rest = rest[..comma].trim_end();
-                } else {
-                    break;
-                }
-            }
-            params.reverse();
-        }
-
-        let payload = rest;
-        let params_opt = if params.is_empty() { None } else { Some(params) };
-        let rule_type = RuleType::new(proto, payload, "", params_opt)?;
-
+        let rule_type = RuleType::parse_child(&rule)?;
         if matches!(rule_type, RuleType::RuleSet { .. }) {
             return Err(Error::InvalidConfig(format!(
                 "nested RULE-SET is not supported in rule provider: {rule}"
             )));
         }
 
-        let rule_matcher =
-            map_rule_type(rule_type, mmdb.clone(), geodata.clone(), None)?;
-        rv.push(rule_matcher);
+        classical.push(map_rule_type(rule_type, geo, None)?);
     }
-    Ok(rv)
+    Ok(classical)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{RuleContent, make_ip_cidr_rules};
+    use super::{GeoDatabases, RuleContent, make_ip_cidr_rules};
     use crate::{
         app::remote_content_manager::providers::{
             MockProviderVehicle, Provider, ProviderVehicleType,
@@ -655,7 +641,7 @@ mod tests {
             "snapshot".to_owned(),
             RuleSetBehavior::Classical,
             RuleSetFormat::Text,
-            None, None, None, None,
+            None, None, Default::default(),
             Some(vec!["DOMAIN,example.test".to_owned()]),
         ));
         let old = provider.content.load();
@@ -677,9 +663,36 @@ mod tests {
         assert_ok!(provider.initialize().await);
         assert!(notified.load(Ordering::Relaxed));
         match &**old {
-            RuleContent::Classical(rules) => assert!(rules.is_empty()),
+            RuleContent::Classical(c) => assert!(c.rules.is_empty()),
             _ => panic!("expected the original classical rules snapshot"),
         }
+    }
+
+    #[tokio::test]
+    async fn classical_flags_follow_the_published_snapshot() {
+        let mut provider = RuleProviderImpl::new(
+            "flags".into(), RuleSetBehavior::Classical, RuleSetFormat::Text,
+            None, None, Default::default(),
+            Some(vec!["AND,((PROCESS-NAME,test),(IP-CIDR,192.0.2.0/24))".into()]),
+        );
+        provider.initialize().await.unwrap();
+        assert!(provider.should_resolve_ip());
+        assert!(provider.should_resolve_process());
+        assert!(provider.is_context_sensitive());
+
+        provider.inline_rules = Some(vec!["IP-CIDR,192.0.2.0/24,no-resolve".into()]);
+        provider.initialize().await.unwrap();
+        assert!(!provider.should_resolve_ip());
+        assert!(!provider.should_resolve_process());
+        assert!(!provider.is_context_sensitive());
+
+        provider.inline_rules = Some(vec!["IP-ASN,64512".into()]);
+        assert!(provider.initialize().await.is_err());
+        assert!(!provider.should_resolve_ip());
+        assert!(provider.search(&Session {
+            destination: "192.0.2.1:443".parse().unwrap(),
+            ..Default::default()
+        }));
     }
 
     #[tokio::test]
@@ -693,8 +706,11 @@ mod tests {
             RuleSetFormat::Text,
             None,
             None,
-            Some(Arc::new(mock_mmdb)),
-            Some(Arc::new(mock_geodata)),
+            GeoDatabases {
+                country: Some(Arc::new(mock_mmdb)),
+                geosite: Some(Arc::new(mock_geodata)),
+                ..Default::default()
+            },
             Some(vec!["DOMAIN-SUFFIX, google.com".to_owned()]),
         );
 
@@ -739,8 +755,11 @@ mod tests {
             RuleSetFormat::Text,
             Some(Duration::from_secs(5)),
             Some(Arc::new(mock_vehicle)),
-            Some(Arc::new(mock_mmdb)),
-            Some(Arc::new(mock_geodata)),
+            GeoDatabases {
+                country: Some(Arc::new(mock_mmdb)),
+                geosite: Some(Arc::new(mock_geodata)),
+                ..Default::default()
+            },
             Some(vec!["+.google.com".to_owned()]),
         );
 
@@ -780,8 +799,11 @@ payload:
             RuleSetFormat::Yaml,
             Some(Duration::from_secs(5)),
             Some(Arc::new(mock_vehicle)),
-            Some(Arc::new(mock_mmdb)),
-            Some(Arc::new(mock_geodata)),
+            GeoDatabases {
+                country: Some(Arc::new(mock_mmdb)),
+                geosite: Some(Arc::new(mock_geodata)),
+                ..Default::default()
+            },
             None,
         );
 
@@ -797,7 +819,7 @@ payload:
         use super::make_classical_rules;
 
         let rules = vec!["RULE-SET,nested-provider".to_string()];
-        let result = make_classical_rules(rules, None, None);
+        let result = make_classical_rules(rules, &Default::default());
         let err_msg = match result {
             Err(e) => e.to_string(),
             Ok(_) => panic!("expected make_classical_rules to fail on nested RULE-SET"),
@@ -819,9 +841,9 @@ payload:
             "DOMAIN-REGEX,^foo,bar$".to_string(),
             "IP-CIDR,10.0.0.0/8,no-resolve".to_string(),
         ];
-        let result = make_classical_rules(rules, None, None);
+        let result = make_classical_rules(rules, &Default::default());
         assert!(result.is_ok());
-        let matchers = result.unwrap();
+        let matchers = result.unwrap().rules;
         assert_eq!(matchers.len(), 2);
 
         let sess1 = Session {

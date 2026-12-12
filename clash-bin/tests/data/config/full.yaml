@@ -77,7 +77,7 @@ external-ui: public
 mmdb: Country.mmdb      # Path to MaxMind GeoLite2 Country DB (relative to CWD)
 # mmdb-download-url: "https://github.com/Loyalsoldier/geoip/releases/download/.../Country.mmdb"
 
-asn-mmdb: Country-asn.mmdb   # ASN database (optional)
+asn-mmdb: Country-asn.mmdb   # ASN database (required for IP-ASN)
 # asn-mmdb-download-url: "https://github.com/Loyalsoldier/geoip/releases/download/.../Country-asn.mmdb"
 
 geosite: geosite.dat    # GeoSite database for GEOSITE rules (optional)
@@ -1362,12 +1362,14 @@ rules:
   - DOMAIN,example.com,Manual                    # exact domain match
   - DOMAIN-SUFFIX,example.com,Manual             # domain + all subdomains
   - DOMAIN-KEYWORD,google,Auto                   # substring match in any domain label
+  - DOMAIN-WILDCARD,cdn?.*.example.net,Auto      # ? matches one byte, * can span labels
   - DOMAIN-REGEX,^www\.google\.com$,Auto         # full regex match
 
   # ── IP-based rules ──────────────────────────────────────────────────────────
   - IP-CIDR,1.1.1.1/32,DIRECT                    # IPv4 CIDR
   - IP-CIDR6,2606:4700:4700::1111/128,DIRECT    # IPv6 CIDR (alias for IP-CIDR, same behavior)
   - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve     # skip DNS for private ranges
+  - IP-ASN,13335,DIRECT,no-resolve               # destination ASN from asn-mmdb
   - SRC-IP-CIDR,192.168.1.0/24,DIRECT            # match on source IP
 
   # ── GeoIP / GeoSite rules ───────────────────────────────────────────────────

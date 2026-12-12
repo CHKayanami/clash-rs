@@ -153,7 +153,7 @@ mod tests {
     async fn auto_redirect_address_sets_resolve_and_notify() {
         let provider: ThreadSafeRuleProvider = Arc::new(RuleProviderImpl::new(
             "networks".into(), RuleSetBehavior::Ipcidr, RuleSetFormat::Text,
-            None, None, None, None, Some(vec!["10.0.0.0/8".into(), "fd00::/8".into()]),
+            None, None, Default::default(), Some(vec!["10.0.0.0/8".into(), "fd00::/8".into()]),
         ));
         let registry = HashMap::from([("networks".into(), provider.clone())]);
         let cfg = TunConfig { route_address_set: vec!["networks".into()],

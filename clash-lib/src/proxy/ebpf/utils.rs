@@ -128,8 +128,7 @@ mod tests {
             RuleSetFormat::Text,
             None,
             None,
-            None,
-            None,
+            Default::default(),
             Some(vec![
                 "192.168.1.0/24".to_string(),
                 "192.168.1.100/32".to_string(),

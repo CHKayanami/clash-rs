@@ -7,7 +7,7 @@ use crate::{
     },
 };
 use maxminddb::geoip2;
-use std::{fs, net::IpAddr, path::Path, sync::Arc};
+use std::{fs, net::IpAddr, num::NonZeroU32, path::Path, sync::Arc};
 use tracing::{debug, info, warn};
 
 pub static DEFAULT_COUNTRY_MMDB_DOWNLOAD_URL: &str =
@@ -29,6 +29,7 @@ pub struct MmdbLookupCountry {
 
 #[derive(Debug)]
 pub struct MmdbLookupAsn {
+    pub asn_number: Option<NonZeroU32>,
     pub asn_name: String,
 }
 
@@ -70,6 +71,7 @@ impl MmdbLookupTrait for Mmdb {
         {
             Err(err) => Err(new_io_error(err)),
             Ok(Some(asn)) => Ok(MmdbLookupAsn {
+                asn_number: asn.autonomous_system_number.and_then(NonZeroU32::new),
                 asn_name: asn
                     .autonomous_system_organization
                     .unwrap_or_default()

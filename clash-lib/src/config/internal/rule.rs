@@ -1,5 +1,8 @@
 use crate::{Error, common::domain::has_valid_domain_labels};
-use std::{fmt::Display, str::FromStr};
+use std::{fmt::Display, num::NonZeroU32, str::FromStr};
+
+mod child;
+pub(crate) use child::parse_children;
 
 pub(crate) fn validate_domain_rule(proto: &str, payload: &str) -> Result<(), Error> {
     match proto {
@@ -10,7 +13,7 @@ pub(crate) fn validate_domain_rule(proto: &str, payload: &str) -> Result<(), Err
                 )));
             }
         }
-        "DOMAIN-KEYWORD" | "DOMAIN-REGEX" if payload.trim().is_empty() => {
+        "DOMAIN-KEYWORD" | "DOMAIN-REGEX" | "DOMAIN-WILDCARD" if payload.trim().is_empty() => {
             return Err(Error::InvalidConfig(format!(
                 "{proto} payload must not be empty"
             )));
@@ -29,6 +32,15 @@ pub enum RuleType {
     DomainSuffix {
         domain_suffix: String,
         target: String,
+    },
+    DomainWildcard {
+        pattern: String,
+        target: String,
+    },
+    IpAsn {
+        asn: NonZeroU32,
+        target: String,
+        no_resolve: bool,
     },
     DomainRegex {
         regex: regex::Regex,
@@ -93,10 +105,18 @@ pub enum RuleType {
 }
 
 impl RuleType {
+    pub(crate) fn validate_asn_database(&self, available: bool) -> Result<(), Error> {
+        if !available && matches!(self, Self::IpAsn { .. }) {
+            return Err(Error::InvalidConfig("IP-ASN requires asn-mmdb".to_owned()));
+        }
+        Ok(())
+    }
+
     pub fn target(&self) -> &str {
         match self {
             RuleType::Domain { target, .. } => target,
             RuleType::DomainSuffix { target, .. } => target,
+            RuleType::DomainWildcard { target, .. } | RuleType::IpAsn { target, .. } => target,
             RuleType::DomainRegex { target, .. } => target,
             RuleType::DomainKeyword { target, .. } => target,
             RuleType::GeoIP { target, .. } => target,
@@ -124,6 +144,10 @@ impl Display for RuleType {
             RuleType::DomainRegex { regex, target } => {
                 write!(f, "DOMAIN-REGEX,{regex},{target}")
             }
+            RuleType::DomainWildcard { pattern, target } => {
+                write!(f, "DOMAIN-WILDCARD,{pattern},{target}")
+            }
+            RuleType::IpAsn { .. } => write!(f, "IP-ASN"),
             RuleType::DomainSuffix { .. } => write!(f, "DOMAIN-SUFFIX"),
             RuleType::DomainKeyword { .. } => write!(f, "DOMAIN-KEYWORD"),
             RuleType::GeoIP { .. } => write!(f, "GEOIP"),
@@ -161,6 +185,18 @@ impl RuleType {
                 domain: payload.to_string(),
                 target: target.to_string(),
             }),
+            "DOMAIN-WILDCARD" => Ok(RuleType::DomainWildcard {
+                pattern: payload.to_string(),
+                target: target.to_string(),
+            }),
+            "IP-ASN" => {
+                let asn = payload.parse::<NonZeroU32>().ok()
+                    .filter(|_| !payload.starts_with('+'))
+                    .ok_or_else(|| Error::InvalidConfig(format!(
+                        "invalid IP-ASN '{payload}': expected a positive decimal u32"
+                    )))?;
+                Ok(RuleType::IpAsn { asn, target: target.to_string(), no_resolve })
+            }
             "DOMAIN-REGEX" => Ok(RuleType::DomainRegex {
                 regex: regex::Regex::new(payload)
                     .map_err(|e| Error::InvalidConfig(format!("invalid DOMAIN-REGEX '{payload}': {e}")))?,
@@ -263,7 +299,7 @@ pub const RULE_PARAMS: &[&str] = &["no-resolve"];
 pub fn proto_supports_params(proto: &str) -> bool {
     matches!(
         proto.to_ascii_uppercase().as_str(),
-        "GEOIP" | "IP-CIDR" | "IP-CIDR6" | "SRC-IP-CIDR" | "RULE-SET"
+        "GEOIP" | "IP-ASN" | "IP-CIDR" | "IP-CIDR6" | "SRC-IP-CIDR" | "RULE-SET"
     )
 }
 
@@ -366,8 +402,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_ip_asn_payload() {
+        for value in ["", "0", "AS123", "-1", "+1", "4294967296"] {
+            assert!(format!("IP-ASN,{value},DIRECT").parse::<RuleType>().is_err());
+        }
+        let rule = "ip-asn,4200000000,DIRECT,NO-RESOLVE".parse::<RuleType>().unwrap();
+        assert_eq!(rule.target(), "DIRECT");
+        assert!(matches!(rule, RuleType::IpAsn {
+            asn, no_resolve: true, ..
+        } if asn.get() == 4_200_000_000));
+    }
+
+    #[test]
     fn test_domain_payload_validation() {
-        for proto in ["DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "DOMAIN-REGEX"] {
+        for proto in ["DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "DOMAIN-REGEX", "DOMAIN-WILDCARD"] {
             for payload in ["", " "] {
                 assert!(RuleType::new(proto, payload, "DIRECT", None).is_err());
                 assert!(format!("{proto},{payload},DIRECT").parse::<RuleType>().is_err());

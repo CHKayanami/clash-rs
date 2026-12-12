@@ -9,7 +9,8 @@ use crate::{
     Error,
     app::router::rules::{
         domain::Domain, domain_keyword::DomainKeyword, domain_suffix::DomainSuffix,
-        final_::Final, ipcidr::IpCidr, ruleset::RuleSet,
+        domain_wildcard::DomainWildcard, final_::Final, ip_asn::IpAsn,
+        ipcidr::IpCidr, ruleset::RuleSet,
     },
     config::internal::{
         config::RuleProviderDef,
@@ -33,19 +34,27 @@ use rules::domain_regex::DomainRegex;
 use tracing::{error, info, trace};
 
 mod rules;
+#[cfg(test)]
+mod destination_tests;
 
 use crate::common::{geodata::GeoDataLookup, mmdb::MmdbLookup};
 pub use rules::{Rule, RuleMatcher, RuleOffloadKind};
 pub use rules::geodata::GeoSiteMatcher;
 pub use super::remote_content_manager::providers::rule_provider::ThreadSafeRuleProvider;
 
+/// Shared database handles for routing and standalone rule provider probes.
+#[derive(Clone, Default)]
+pub struct GeoDatabases {
+    pub country: Option<MmdbLookup>,
+    pub asn: Option<MmdbLookup>,
+    pub geosite: Option<GeoDataLookup>,
+}
+
 pub struct Router {
     rules: Vec<Rule>,
     dns_resolver: ThreadSafeDNSResolver,
 
-    country_mmdb: Option<MmdbLookup>,
-    asn_mmdb: Option<MmdbLookup>,
-    geodata: Option<GeoDataLookup>,
+    geo: GeoDatabases,
     rule_providers: HashMap<String, ThreadSafeRuleProvider>,
     #[cfg(any(test, all(target_os = "linux", feature = "ebpf")))]
     has_domain_rules: OnceLock<bool>,
@@ -101,6 +110,11 @@ impl Router {
         cwd: String,
         provider_init_timeout: Duration,
     ) -> Result<Self, Error> {
+        let geo = GeoDatabases {
+            country: country_mmdb,
+            asn: asn_mmdb,
+            geosite: geodata,
+        };
         let mut rule_provider_registry = HashMap::new();
 
         Self::load_rule_providers(
@@ -109,8 +123,7 @@ impl Router {
             dns_resolver.clone(),
             system_resolver,
             outbound_registry,
-            country_mmdb.clone(),
-            geodata.clone(),
+            &geo,
             cwd,
             provider_init_timeout,
         )
@@ -118,23 +131,13 @@ impl Router {
 
         let parsed_rules = rules
             .into_iter()
-            .map(|r| {
-                map_rule_type(
-                    r,
-                    country_mmdb.clone(),
-                    geodata.clone(),
-                    Some(&rule_provider_registry),
-                )
-            })
+            .map(|r| map_rule_type(r, &geo, Some(&rule_provider_registry)))
             .collect::<Result<Vec<_>, _>>()?;
 
         Ok(Self {
             rules: parsed_rules,
             dns_resolver,
-
-            country_mmdb,
-            asn_mmdb,
-            geodata,
+            geo,
             rule_providers: rule_provider_registry,
             #[cfg(any(test, all(target_os = "linux", feature = "ebpf")))]
             has_domain_rules: OnceLock::new(),
@@ -153,7 +156,7 @@ impl Router {
     }
 
     pub fn geodata(&self) -> Option<&GeoDataLookup> {
-        self.geodata.as_ref()
+        self.geo.geosite.as_ref()
     }
 
     /// Quick check if a domain routes to DIRECT.
@@ -230,7 +233,7 @@ impl Router {
         // Pre-loop GeoIP/ASN resolution: if the session already has an IP address,
         // populate its geo metadata once to avoid repeated MaxMind lookups inside the rule loop.
         if let Some(ip) = sess.resolved_ip.or(sess.destination.ip()) {
-            Self::populate_geo_for_ip(ip, &self.country_mmdb, &self.asn_mmdb, sess);
+            self.populate_geo_for_ip(ip, sess);
         }
 
         for r in self.rules.iter() {
@@ -249,12 +252,7 @@ impl Router {
                 {
                     sess.resolved_ip = Some(ip);
                     // Populate geo metadata exactly once for the newly resolved IP
-                    Self::populate_geo_for_ip(
-                        ip,
-                        &self.country_mmdb,
-                        &self.asn_mmdb,
-                        sess,
-                    );
+                    self.populate_geo_for_ip(ip, sess);
                 }
             }
 
@@ -290,24 +288,9 @@ impl Router {
     }
 
     /// Look up country code and ASN for an IP address.
-    /// Uses `country_mmdb` for the ISO 3166-1 alpha-2 country code.
-    /// For ASN, preserves the original strategy: try
-    /// `asn_mmdb.lookup_country()` first (simplified/fast path, e.g.
-    /// Country.mmdb), fall back to `asn_mmdb.lookup_asn()` for the org
-    /// name.
-    fn populate_geo_for_ip(
-        ip: std::net::IpAddr,
-        country_mmdb: &Option<MmdbLookup>,
-        asn_mmdb: &Option<MmdbLookup>,
-        sess: &mut Session,
-    ) {
-        // Preserve existing geo metadata — avoids overriding prior enrichment
-        if sess.country.is_some() && sess.asn.is_some() {
-            return;
-        }
-
+    fn populate_geo_for_ip(&self, ip: IpAddr, sess: &mut Session) {
         if sess.country.is_none()
-            && let Some(country_mmdb) = country_mmdb
+            && let Some(country_mmdb) = &self.geo.country
         {
             match country_mmdb.lookup_country(ip) {
                 Ok(country) => {
@@ -320,20 +303,16 @@ impl Router {
             }
         }
 
-        if sess.asn.is_none()
-            && let Some(asn_mmdb) = asn_mmdb
+        if sess.asn_number.is_none()
+            && let Some(asn_mmdb) = &self.geo.asn
         {
-            // try simplified mmdb first (e.g. Country.mmdb doubles as a fast
-            // country-code lookup on the asn_mmdb slot)
-            if let Ok(country) = asn_mmdb.lookup_country(ip) {
-                sess.asn = Some(country.country_code);
-                return;
-            }
-            // fall back to full ASN lookup
             match asn_mmdb.lookup_asn(ip) {
                 Ok(asn) => {
                     trace!("asn for {} is {:?}", ip, asn);
-                    sess.asn = Some(asn.asn_name);
+                    sess.asn_number = asn.asn_number;
+                    if sess.asn.is_none() && !asn.asn_name.is_empty() {
+                        sess.asn = Some(asn.asn_name);
+                    }
                 }
                 Err(e) => {
                     trace!("failed to lookup ASN for {}: {}", ip, e);
@@ -348,8 +327,7 @@ impl Router {
         resolver: ThreadSafeDNSResolver,
         system_resolver: Option<ThreadSafeDNSResolver>,
         outbound_registry: Option<OutboundNodeRegistry>,
-        mmdb: Option<MmdbLookup>,
-        geodata: Option<GeoDataLookup>,
+        geo: &GeoDatabases,
         cwd: String,
         provider_init_timeout: Duration,
     ) -> Result<(), Error> {
@@ -382,8 +360,7 @@ impl Router {
                         format,
                         Some(Duration::from_secs(http.interval)),
                         Some(Arc::new(vehicle)),
-                        mmdb.clone(),
-                        geodata.clone(),
+                        geo.clone(),
                         http.inline_rules,
                     );
 
@@ -405,8 +382,7 @@ impl Router {
                         format,
                         Some(Duration::from_secs(file.interval.unwrap_or_default())),
                         Some(Arc::new(vehicle)),
-                        mmdb.clone(),
-                        geodata.clone(),
+                        geo.clone(),
                         file.inline_rules,
                     );
 
@@ -420,8 +396,7 @@ impl Router {
                                              * inline rules */
                         None,
                         None,
-                        mmdb.clone(),
-                        geodata.clone(),
+                        geo.clone(),
                         Some(inline.inline_rules),
                     );
 
@@ -490,14 +465,21 @@ impl Router {
 
 pub fn map_rule_type(
     rule_type: RuleType,
-    mmdb: Option<MmdbLookup>,
-    geodata: Option<GeoDataLookup>,
+    geo: &GeoDatabases,
     rule_provider_registry: Option<&HashMap<String, ThreadSafeRuleProvider>>,
 ) -> Result<Rule, Error> {
+    rule_type.validate_asn_database(geo.asn.is_some())?;
     match rule_type {
         RuleType::Domain { domain, target } => {
             validate_domain_rule("DOMAIN", &domain)?;
             Ok(Rule::Domain(Domain { domain, target }))
+        }
+        RuleType::DomainWildcard { pattern, target } => {
+            validate_domain_rule("DOMAIN-WILDCARD", &pattern)?;
+            Ok(Rule::DomainWildcard(DomainWildcard { pattern, target }))
+        }
+        RuleType::IpAsn { asn, target, no_resolve } => {
+            Ok(Rule::IpAsn(IpAsn { asn, target, no_resolve }))
         }
         RuleType::DomainRegex { regex, target } => {
             validate_domain_rule("DOMAIN-REGEX", regex.as_str())?;
@@ -552,7 +534,7 @@ pub fn map_rule_type(
             target,
             country_code,
             no_resolve,
-            mmdb: mmdb.clone(),
+            mmdb: geo.country.clone(),
         })),
         RuleType::GeoSite {
             target,
@@ -561,7 +543,7 @@ pub fn map_rule_type(
             let res = rules::geodata::GeoSiteMatcher::new(
                 country_code,
                 target,
-                geodata.as_ref(),
+                geo.geosite.as_ref(),
             )?;
             Ok(Rule::GeoSite(res))
         }
@@ -623,8 +605,7 @@ pub fn map_rule_type(
                 &operator,
                 &expression,
                 &target,
-                mmdb,
-                geodata,
+                geo,
                 rule_provider_registry,
             )?;
             Ok(Rule::Composite(rule))

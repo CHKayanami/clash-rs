@@ -6,10 +6,9 @@ use std::{
 use crate::{
     app::{
         remote_content_manager::providers::rule_provider::ThreadSafeRuleProvider,
-        router::{Rule, RuleMatcher, rules::RuleOffloadKind, map_rule_type},
+        router::{GeoDatabases, Rule, RuleMatcher, rules::RuleOffloadKind, map_rule_type},
     },
-    common::{geodata::GeoDataLookup, mmdb::MmdbLookup},
-    config::internal::rule::{RULE_PARAMS, RuleType, proto_supports_params},
+    config::internal::rule::{RuleType, parse_children},
     session,
 };
 
@@ -39,27 +38,11 @@ impl RuleExpression {
         }
     }
 
-    /// True if any leaf in the tree needs the destination resolved to an IP.
-    /// Without this a composite wrapping GEOIP/IP-CIDR never matches a domain
-    /// destination, because the router only resolves for rules that ask.
-    fn should_resolve_ip(&self) -> bool {
+    fn any(&self, predicate: fn(&Rule) -> bool) -> bool {
         match self {
-            RuleExpression::Rule(matcher) => matcher.should_resolve_ip(),
-            RuleExpression::And(exprs) | RuleExpression::Or(exprs) => {
-                exprs.iter().any(|e| e.should_resolve_ip())
-            }
-            RuleExpression::Not(expr) => expr.should_resolve_ip(),
-        }
-    }
-
-    /// True if any leaf in the tree needs the owning process resolved.
-    fn should_resolve_process(&self) -> bool {
-        match self {
-            RuleExpression::Rule(matcher) => matcher.should_resolve_process(),
-            RuleExpression::And(exprs) | RuleExpression::Or(exprs) => {
-                exprs.iter().any(|e| e.should_resolve_process())
-            }
-            RuleExpression::Not(expr) => expr.should_resolve_process(),
+            Self::Rule(rule) => predicate(rule),
+            Self::And(exprs) | Self::Or(exprs) => exprs.iter().any(|e| e.any(predicate)),
+            Self::Not(expr) => expr.any(predicate),
         }
     }
 
@@ -73,28 +56,6 @@ impl RuleExpression {
             RuleExpression::Not(expr) => expr.leaf_count(),
         }
     }
-
-    fn is_context_sensitive(&self) -> bool {
-        match self {
-            RuleExpression::Rule(matcher) => {
-                matches!(matcher.offload_kind(), RuleOffloadKind::ContextSensitive)
-            }
-            RuleExpression::And(exprs) | RuleExpression::Or(exprs) => {
-                exprs.iter().any(|e| e.is_context_sensitive())
-            }
-            RuleExpression::Not(expr) => expr.is_context_sensitive(),
-        }
-    }
-
-    fn has_domain_condition(&self) -> bool {
-        match self {
-            RuleExpression::Rule(matcher) => matcher.has_domain_condition(),
-            RuleExpression::And(exprs) | RuleExpression::Or(exprs) => {
-                exprs.iter().any(|e| e.has_domain_condition())
-            }
-            RuleExpression::Not(expr) => expr.has_domain_condition(),
-        }
-    }
 }
 
 pub struct CompositeRule {
@@ -105,6 +66,10 @@ pub struct CompositeRule {
 }
 
 impl CompositeRule {
+    pub(super) fn uses_asn(&self) -> bool {
+        self.expression.any(Rule::uses_asn)
+    }
+
     /// Create a new CompositeRule
     ///
     /// # Arguments
@@ -115,15 +80,13 @@ impl CompositeRule {
         operator: &str,
         expression: &str,
         target: &str,
-        mmdb: Option<MmdbLookup>,
-        geodata: Option<GeoDataLookup>,
+        geo: &GeoDatabases,
         rule_provider_registry: Option<&HashMap<String, ThreadSafeRuleProvider>>,
     ) -> Result<Self, crate::Error> {
         let parsed_expr = Self::parse_expression(
             operator,
             expression,
-            mmdb,
-            geodata,
+            geo,
             rule_provider_registry,
         )?;
 
@@ -140,26 +103,18 @@ impl CompositeRule {
     fn parse_expression(
         operator: &str,
         expression: &str,
-        mmdb: Option<MmdbLookup>,
-        geodata: Option<GeoDataLookup>,
+        geo: &GeoDatabases,
         rule_provider_registry: Option<&HashMap<String, ThreadSafeRuleProvider>>,
     ) -> Result<RuleExpression, crate::Error> {
-        let expr = expression.trim();
-        if !expr.starts_with('(') || !expr.ends_with(')') {
-            return Err(crate::Error::InvalidConfig(format!(
-                "composite expression must be wrapped in parentheses: {}",
-                expression
-            )));
-        }
-        // Remove outer parentheses
-        let inner = &expr[1..expr.len() - 1];
-
-        let sub_exprs = Self::parse_sub_expressions(
-            inner,
-            mmdb,
-            geodata,
-            rule_provider_registry,
-        )?;
+        let sub_exprs = parse_children(expression, |child| {
+            if let RuleType::Composite { operator, expression, .. } = child {
+                return Self::parse_expression(
+                    &operator, &expression, geo, rule_provider_registry,
+                );
+            }
+            let matcher = map_rule_type(child, geo, rule_provider_registry)?;
+            Ok(RuleExpression::Rule(Box::new(matcher)))
+        })?;
 
         match operator.to_ascii_uppercase().as_str() {
             "AND" => Ok(RuleExpression::And(sub_exprs)),
@@ -180,228 +135,6 @@ impl CompositeRule {
                 operator
             ))),
         }
-    }
-
-    /// Parse comma-separated sub-expressions wrapped in parentheses
-    /// Scans for balanced parentheses and recursively parses each expression
-    fn parse_sub_expressions(
-        input: &str,
-        mmdb: Option<MmdbLookup>,
-        geodata: Option<GeoDataLookup>,
-        rule_provider_registry: Option<&HashMap<String, ThreadSafeRuleProvider>>,
-    ) -> Result<Vec<RuleExpression>, crate::Error> {
-        let mut expressions = Vec::new();
-        let chars: Vec<char> = input.chars().collect();
-        let mut i = 0;
-
-        while i < chars.len() {
-            // Skip whitespace and commas
-            if chars[i].is_whitespace() || chars[i] == ',' {
-                i += 1;
-                continue;
-            }
-
-            // Must start with '('
-            if chars[i] != '(' {
-                return Err(crate::Error::InvalidConfig(format!(
-                    "expected '(' at position {} in: {}",
-                    i, input
-                )));
-            }
-
-            let start = i;
-            i = expression_end(&chars, start).ok_or_else(|| {
-                crate::Error::InvalidConfig(format!(
-                    "unbalanced parentheses in: {}",
-                    input
-                ))
-            })?;
-
-            // Extract the expression
-            let expr_str: String = chars[start..i].iter().collect();
-            expressions.push(Self::parse_one_expression(
-                &expr_str,
-                mmdb.clone(),
-                geodata.clone(),
-                rule_provider_registry,
-            )?);
-        }
-
-        if expressions.is_empty() {
-            return Err(crate::Error::InvalidConfig(
-                "no sub-expressions found".to_string(),
-            ));
-        }
-
-        Ok(expressions)
-    }
-
-    /// Parse a single expression: either (RULE-TYPE,payload...) or
-    /// (OPERATOR,((sub-exprs)))
-    fn parse_one_expression(
-        expr_str: &str,
-        mmdb: Option<MmdbLookup>,
-        geodata: Option<GeoDataLookup>,
-        rule_provider_registry: Option<&HashMap<String, ThreadSafeRuleProvider>>,
-    ) -> Result<RuleExpression, crate::Error> {
-        let expr_str = expr_str.trim();
-        if !expr_str.starts_with('(') || !expr_str.ends_with(')') {
-            return Err(crate::Error::InvalidConfig(format!(
-                "expression must be wrapped in parentheses: {}",
-                expr_str
-            )));
-        }
-
-        let inner = &expr_str[1..expr_str.len() - 1];
-
-        // Find first comma to get the rule type/operator
-        let mut depth = 0;
-        let mut first_comma_pos = None;
-        for (i, ch) in inner.chars().enumerate() {
-            match ch {
-                '(' => depth += 1,
-                ')' => depth -= 1,
-                ',' if depth == 0 => {
-                    first_comma_pos = Some(i);
-                    break;
-                }
-                _ => {}
-            }
-        }
-
-        let first_comma_pos = first_comma_pos.ok_or_else(|| {
-            crate::Error::InvalidConfig(format!(
-                "no comma found in expression: {}",
-                expr_str
-            ))
-        })?;
-
-        let rule_type = inner[..first_comma_pos].trim();
-        let rest = &inner[first_comma_pos + 1..];
-
-        let rule_type_upper = rule_type.to_ascii_uppercase();
-        // Check if this is a composite operator
-        if matches!(rule_type_upper.as_str(), "AND" | "OR" | "NOT") {
-            // Recursively parse as composite rule
-            // rest should be like: ((expr1),(expr2),...)
-            return Self::parse_expression(
-                &rule_type_upper,
-                rest,
-                mmdb,
-                geodata,
-                rule_provider_registry,
-            );
-        }
-
-        // It's a leaf rule - parse as RuleType.
-        //
-        // `rest` may carry trailing parameters, e.g. (IP-CIDR,10.0.0.0/8,no-resolve).
-        // Only split those off, so payloads that legitimately contain commas
-        // (DOMAIN-REGEX, most obviously) survive intact.
-        let (payload, params) = if proto_supports_params(rule_type) {
-            split_trailing_params(rest)
-        } else {
-            (rest.trim(), None)
-        };
-        let rule = RuleType::new(rule_type, payload, "", params)?;
-        let matcher = map_rule_type(rule, mmdb, geodata, rule_provider_registry)?;
-        Ok(RuleExpression::Rule(Box::new(matcher)))
-    }
-}
-
-/// Find the end of a structural expression, respecting regex escapes, groups
-/// and character classes within DOMAIN-REGEX leaves.
-fn expression_end(chars: &[char], start: usize) -> Option<usize> {
-    let mut i = start;
-    let mut depth = 0;
-    let mut regex_depth = None;
-    let mut escaped = false;
-    // Per-class prefix: 0 = empty, 1 = leading '^', 2 = an item consumed.
-    let mut classes = Vec::new();
-    while i < chars.len() {
-        if regex_depth.is_some() {
-            if escaped {
-                escaped = false;
-                if let Some(state) = classes.last_mut() {
-                    *state = 2;
-                }
-                i += 1;
-                continue;
-            }
-            if chars[i] == '\\' {
-                escaped = true;
-                i += 1;
-                continue;
-            }
-            // Rust regex classes can nest and can begin with a literal
-            // ']' (also after '^'). Parentheses inside them are literal.
-            if chars[i] == '[' {
-                if let Some(state) = classes.last_mut() {
-                    *state = 2;
-                }
-                classes.push(0);
-                i += 1;
-                continue;
-            }
-            if let Some(state) = classes.last_mut() {
-                if chars[i] == ']' && *state == 2 {
-                    classes.pop();
-                } else if chars[i] == '^' && *state == 0 {
-                    *state = 1;
-                } else {
-                    *state = 2;
-                }
-                i += 1;
-                continue;
-            }
-        }
-        if chars[i] == '(' {
-            depth += 1;
-            if regex_depth.is_none() {
-                let is_regex = chars[i + 1..]
-                    .iter()
-                    .take_while(|&&ch| ch != ',' && ch != '(' && ch != ')')
-                    .filter(|ch| !ch.is_whitespace())
-                    .map(|ch| ch.to_ascii_uppercase())
-                    .eq("DOMAIN-REGEX".chars());
-                if is_regex {
-                    regex_depth = Some(depth);
-                }
-            }
-        } else if chars[i] == ')' {
-            if regex_depth == Some(depth) {
-                regex_depth = None;
-            }
-            depth -= 1;
-            if depth == 0 {
-                return Some(i + 1);
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
-/// Peel recognised trailing `,param` tokens off the end of a rule body,
-/// returning the payload and the params (in source order).
-fn split_trailing_params(rest: &str) -> (&str, Option<Vec<&str>>) {
-    let mut payload = rest.trim();
-    let mut params = Vec::new();
-
-    while let Some(comma) = payload.rfind(',') {
-        let candidate = payload[comma + 1..].trim();
-        if !RULE_PARAMS.iter().any(|&p| p.eq_ignore_ascii_case(candidate)) {
-            break;
-        }
-        params.push(candidate);
-        payload = payload[..comma].trim_end();
-    }
-
-    params.reverse();
-    if params.is_empty() {
-        (payload, None)
-    } else {
-        (payload, Some(params))
     }
 }
 
@@ -437,11 +170,11 @@ impl RuleMatcher for CompositeRule {
     }
 
     fn should_resolve_ip(&self) -> bool {
-        self.expression.should_resolve_ip()
+        self.expression.any(Rule::should_resolve_ip)
     }
 
     fn should_resolve_process(&self) -> bool {
-        self.expression.should_resolve_process()
+        self.expression.any(Rule::should_resolve_process)
     }
 
     fn size(&self) -> u16 {
@@ -457,7 +190,7 @@ impl RuleMatcher for CompositeRule {
     }
 
     fn offload_kind(&self) -> RuleOffloadKind {
-        if self.expression.is_context_sensitive() {
+        if self.expression.any(|r| r.offload_kind() == RuleOffloadKind::ContextSensitive) {
             RuleOffloadKind::ContextSensitive
         } else {
             RuleOffloadKind::Destination
@@ -465,7 +198,7 @@ impl RuleMatcher for CompositeRule {
     }
 
     fn has_domain_condition(&self) -> bool {
-        self.expression.has_domain_condition()
+        self.expression.any(Rule::has_domain_condition)
     }
 }
 
@@ -499,7 +232,7 @@ mod tests {
                 "((OR,((DOMAIN-REGEX,{pattern}),(DOMAIN,other.example))),(NETWORK,TCP))"
             );
             let rule = CompositeRule::new(
-                "AND", &expression, "PROXY", None, None, None,
+                "AND", &expression, "PROXY", &Default::default(), None,
             ).unwrap();
             assert!(rule.apply(&create_test_session(matching, 443, Network::Tcp)), "{pattern}");
             assert!(!rule.apply(&create_test_session(nonmatching, 443, Network::Tcp)), "{pattern}");
@@ -518,7 +251,7 @@ mod tests {
             };
             let expression = format!("(({proto},{payload}),(NETWORK,TCP))");
             let rule = CompositeRule::new(
-                "AND", &expression, "PROXY", None, None, None,
+                "AND", &expression, "PROXY", &Default::default(), None,
             ).unwrap();
             assert!(rule.apply(&create_test_session("foo,no-resolve", 443, Network::Tcp)));
             assert!(!rule.apply(&create_test_session("foo", 443, Network::Tcp)));
@@ -530,7 +263,7 @@ mod tests {
         for proto in ["IP-CIDR", "ip-cidr"] {
             let expression = format!("(({proto},10.0.0.0/8,No-Resolve),(NETWORK,TCP))");
             let rule = CompositeRule::new(
-                "AND", &expression, "DIRECT", None, None, None,
+                "AND", &expression, "DIRECT", &Default::default(), None,
             ).unwrap();
             assert!(!rule.should_resolve_ip());
             let mut sess = create_test_session("example.com", 443, Network::Tcp);
@@ -546,8 +279,7 @@ mod tests {
             "AND",
             "((DOMAIN,baidu.com),(NETWORK,UDP))",
             "DIRECT",
-            None,
-            None,
+            &Default::default(),
             None,
         )
         .unwrap();
@@ -564,8 +296,7 @@ mod tests {
             "AND",
             "((DOMAIN,baidu.com),(NETWORK,UDP))",
             "DIRECT",
-            None,
-            None,
+            &Default::default(),
             None,
         )
         .unwrap();
@@ -585,8 +316,7 @@ mod tests {
             "OR",
             "((DOMAIN,baidu.com),(NETWORK,UDP))",
             "DIRECT",
-            None,
-            None,
+            &Default::default(),
             None,
         )
         .unwrap();
@@ -610,8 +340,7 @@ mod tests {
             "OR",
             "((DOMAIN,baidu.com),(NETWORK,UDP))",
             "DIRECT",
-            None,
-            None,
+            &Default::default(),
             None,
         )
         .unwrap();
@@ -626,8 +355,7 @@ mod tests {
             "NOT",
             "((DOMAIN,baidu.com))",
             "PROXY",
-            None,
-            None,
+            &Default::default(),
             None,
         )
         .unwrap();
@@ -646,8 +374,7 @@ mod tests {
             "NOT",
             "((DOMAIN,baidu.com),(NETWORK,UDP))",
             "PROXY",
-            None,
-            None,
+            &Default::default(),
             None,
         );
 
@@ -667,8 +394,7 @@ mod tests {
             "AND",
             "((DOMAIN,example.com),(OR,((NETWORK,UDP),(NETWORK,TCP))))",
             "DIRECT",
-            None,
-            None,
+            &Default::default(),
             None,
         )
         .unwrap();
@@ -695,8 +421,7 @@ mod tests {
             "((AND,((DOMAIN,a.com),(NETWORK,UDP))),(AND,((DOMAIN,b.com),(NETWORK,\
              TCP))))",
             "PROXY",
-            None,
-            None,
+            &Default::default(),
             None,
         )
         .unwrap();
@@ -724,8 +449,7 @@ mod tests {
             "AND",
             "((DOMAIN,example.com),(NOT,((NETWORK,TCP))))",
             "DIRECT",
-            None,
-            None,
+            &Default::default(),
             None,
         )
         .unwrap();
@@ -745,8 +469,7 @@ mod tests {
             "OR",
             "((DOMAIN,a.com),(DOMAIN,b.com),(DOMAIN,c.com))",
             "PROXY",
-            None,
-            None,
+            &Default::default(),
             None,
         )
         .unwrap();
@@ -763,8 +486,7 @@ mod tests {
             "AND",
             "((DOMAIN-SUFFIX,example.com),(NETWORK,TCP))",
             "DIRECT",
-            None,
-            None,
+            &Default::default(),
             None,
         )
         .unwrap();
@@ -793,8 +515,7 @@ mod tests {
             "OR",
             "((DOMAIN-KEYWORD,google),(DOMAIN-KEYWORD,youtube))",
             "PROXY",
-            None,
-            None,
+            &Default::default(),
             None,
         )
         .unwrap();
@@ -823,8 +544,7 @@ mod tests {
             "AND",
             "((DST-PORT,443),(NETWORK,TCP))",
             "HTTPS-PROXY",
-            None,
-            None,
+            &Default::default(),
             None,
         )
         .unwrap();
@@ -840,8 +560,7 @@ mod tests {
             "AND",
             "(DOMAIN,baidu.com),(NETWORK,UDP)",
             "DIRECT",
-            None,
-            None,
+            &Default::default(),
             None,
         );
 
@@ -857,8 +576,7 @@ mod tests {
             "AND",
             "((DOMAIN,baidu.com)),(NETWORK,UDP)))",
             "DIRECT",
-            None,
-            None,
+            &Default::default(),
             None,
         );
 
@@ -874,8 +592,7 @@ mod tests {
             "AND",
             "((DOMAIN,baidu.com),(NETWORK,UDP)",
             "DIRECT",
-            None,
-            None,
+            &Default::default(),
             None,
         );
 
@@ -894,8 +611,7 @@ mod tests {
             "XOR",
             "((DOMAIN,baidu.com),(NETWORK,UDP))",
             "DIRECT",
-            None,
-            None,
+            &Default::default(),
             None,
         );
 
@@ -910,7 +626,7 @@ mod tests {
 
     #[test]
     fn test_error_empty_expression() {
-        let result = CompositeRule::new("AND", "()", "DIRECT", None, None, None);
+        let result = CompositeRule::new("AND", "()", "DIRECT", &Default::default(), None);
 
         assert!(result.is_err());
     }
@@ -918,7 +634,7 @@ mod tests {
     #[test]
     fn test_payload_and_display() {
         let expression = "((DOMAIN,baidu.com),(NETWORK,UDP))";
-        let rule = CompositeRule::new("AND", expression, "DIRECT", None, None, None)
+        let rule = CompositeRule::new("AND", expression, "DIRECT", &Default::default(), None)
             .unwrap();
 
         assert_eq!(rule.payload(), expression);
@@ -934,8 +650,7 @@ mod tests {
             "((AND,((DOMAIN,a.com),(NETWORK,TCP))),(AND,((DOMAIN,b.com),(NETWORK,\
              UDP))))",
             "COMPLEX",
-            None,
-            None,
+            &Default::default(),
             None,
         )
         .unwrap();
@@ -962,8 +677,7 @@ mod tests {
             "or",
             "((and,((DOMAIN,a.com),(NETWORK,TCP))),(not,((DOMAIN,b.com))))",
             "TEST",
-            None,
-            None,
+            &Default::default(),
             None,
         )
         .unwrap();

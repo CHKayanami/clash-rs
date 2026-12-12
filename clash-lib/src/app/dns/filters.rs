@@ -292,8 +292,7 @@ mod tests {
             RuleSetFormat::Text,
             None,
             None,
-            None,
-            None,
+            Default::default(),
             Some(vec!["ad.com".to_owned()]),
         )) as ThreadSafeRuleProvider;
         rule_provider.initialize().await.unwrap();
@@ -342,8 +341,7 @@ mod tests {
             RuleSetFormat::Text,
             None,
             None,
-            None,
-            None,
+            Default::default(),
             Some(vec!["10.0.0.0/8".to_owned()]),
         )) as ThreadSafeRuleProvider;
         rule_provider.initialize().await.unwrap();

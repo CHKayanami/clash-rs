@@ -5,7 +5,7 @@ use tracing::warn;
 use crate::app::dns::ClashResolver;
 use futures::{Sink, Stream};
 use tokio_util::task::AbortOnDropHandle;
-use std::{collections::HashMap, io, task::{Context, Poll}};
+use std::{collections::HashMap, io, num::NonZeroU32, task::{Context, Poll}};
 use crate::config::def::RunMode;
 use super::*;
 use crate::app::dispatcher::udp::association::tests::inert_flow as test_flow;
@@ -1266,6 +1266,7 @@ fn make_udp_flow_session_clears_per_flow_metadata_and_gates_process_name() {
         resolved_ip: Some("203.0.113.10".parse().unwrap()),
         country: Some("US".to_owned()),
         asn: Some("AS12345".to_owned()),
+        asn_number: NonZeroU32::new(12345),
         process_name: Some("curl".to_owned()),
         sniffed_domain: Some("stale.example".to_owned()),
         ..Default::default()
@@ -1282,6 +1283,7 @@ fn make_udp_flow_session_clears_per_flow_metadata_and_gates_process_name() {
     assert_eq!(shared.resolved_ip, None);
     assert_eq!(shared.country, None);
     assert_eq!(shared.asn, None);
+    assert_eq!(shared.asn_number, None);
     assert_eq!(shared.sniffed_domain, None);
     assert_eq!(shared.process_name, None);
 

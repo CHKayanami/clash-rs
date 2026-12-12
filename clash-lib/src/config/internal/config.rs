@@ -64,7 +64,25 @@ impl Config {
                 }
             }
         }
+        let has_asn = self.general.asn_mmdb.is_some();
+        for (name, provider) in &self.rule_providers {
+            let (behavior, lines) = match provider {
+                RuleProviderDef::Inline(p) => (p.behavior, Some(p.inline_rules.as_slice())),
+                RuleProviderDef::File(p) => (p.behavior, p.inline_rules.as_deref()),
+                RuleProviderDef::Http(p) => (p.behavior, p.inline_rules.as_deref()),
+            };
+            if let (RuleSetBehavior::Classical, Some(lines)) = (behavior, lines) {
+                for (index, line) in lines.iter().enumerate() {
+                    RuleType::parse_child(line)
+                        .and_then(|rule| rule.validate_static(has_asn))
+                        .map_err(|e| Error::InvalidConfig(format!(
+                            "invalid rule provider {name} entry [{index}]: {e}"
+                        )))?;
+                }
+            }
+        }
         for r in self.rules.iter() {
+            r.validate_static(has_asn)?;
             if !self.proxies.contains_key(r.target())
                 && !self.proxy_groups.contains_key(r.target())
             {

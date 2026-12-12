@@ -8,7 +8,7 @@ use crate::{
 fn rule(proto: &str, payload: &str) -> Rule {
     map_rule_type(
         RuleType::new(proto, payload, "DIRECT", None).unwrap(),
-        None, None, None,
+        &Default::default(), None,
     ).unwrap()
 }
 
@@ -49,6 +49,7 @@ fn test_domain_rules_reject_invalid_destinations() {
         rule("DOMAIN-SUFFIX", "example.com"),
         rule("DOMAIN-KEYWORD", "example"),
         rule("DOMAIN-REGEX", ".*"),
+        rule("DOMAIN-WILDCARD", "*"),
     ] {
         for domain in ["", ".example.com", "a..example.com", "example.com."] {
             assert!(!matches(&rule, domain), "{}: {domain:?}", rule.type_name());
@@ -84,6 +85,22 @@ fn test_domain_typed_rules_validate_payloads() {
             domain_keyword: String::new(), target: "DIRECT".to_owned(),
         },
     ] {
-        assert!(map_rule_type(rule, None, None, None).is_err());
+        assert!(map_rule_type(rule, &Default::default(), None).is_err());
     }
+}
+
+#[test]
+fn test_domain_wildcard() {
+    let wildcard = rule("DOMAIN-WILDCARD", "*.Example.com");
+    assert!(matches(&wildcard, "a.B.example.COM"));
+    assert!(!matches(&wildcard, "example.com"));
+    assert!(!matches(&wildcard, "a.example.com.net"));
+    assert!(wildcard.has_domain_condition());
+    assert!(!wildcard.should_resolve_ip());
+    assert_eq!(wildcard.payload(), "*.Example.com");
+
+    let cdn = rule("DOMAIN-WILDCARD", "cdn?.example.*");
+    assert!(matches(&cdn, "CDN1.example.com"));
+    assert!(!matches(&cdn, "cdn10.example.com"));
+    assert!(!matches(&cdn, "cdn.example.com"));
 }
