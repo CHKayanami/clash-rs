@@ -37,7 +37,6 @@ enum ReadPhase {
     Header,
     Body {
         header: [u8; FRAME_HEADER_LEN],
-        ciphertext_len: usize,
     },
 }
 
@@ -98,10 +97,11 @@ pub struct EncryptionStream {
     prewrite: Option<Vec<u8>>,
     pending_write: Option<PendingWrite>,
     read_phase: ReadPhase,
-    read_wire: Vec<u8>,
+    // Decrypt in place. Drain authenticated plaintext before reading the
+    // next header, keeping the initialized length for subsequent frames.
+    read_buf: Vec<u8>,
     read_target: usize,
     read_offset: usize,
-    read_plaintext: Vec<u8>,
     read_plaintext_len: usize,
     read_plaintext_offset: usize,
     read_eof: bool,
@@ -160,10 +160,9 @@ impl EncryptionStream {
             prewrite,
             pending_write: None,
             read_phase,
-            read_wire: vec![0; read_length],
+            read_buf: vec![0; read_length],
             read_target: read_length,
             read_offset: 0,
-            read_plaintext: Vec::new(),
             read_plaintext_len: 0,
             read_plaintext_offset: 0,
             read_eof: false,
@@ -196,10 +195,9 @@ impl EncryptionStream {
             self.invalidate_ticket();
             self.pending_write = None;
             self.write_wire.clear();
-            self.read_wire.clear();
+            self.read_buf.clear();
             self.read_target = 0;
             self.read_offset = 0;
-            self.read_plaintext.clear();
             self.read_plaintext_len = 0;
             self.read_plaintext_offset = 0;
             self.handshake_deadline = None;
@@ -234,12 +232,10 @@ impl EncryptionStream {
             .remaining()
             .min(self.read_plaintext_len - self.read_plaintext_offset);
         output.put_slice(
-            &self.read_plaintext[self.read_plaintext_offset..self.read_plaintext_offset + count],
+            &self.read_buf[self.read_plaintext_offset..self.read_plaintext_offset + count],
         );
         self.read_plaintext_offset += count;
         if self.read_plaintext_offset == self.read_plaintext_len {
-            // Retain initialized Vec length so swapping with `read_wire` keeps
-            // the high-water mark and avoids zero-filling on future frames.
             self.read_plaintext_len = 0;
             self.read_plaintext_offset = 0;
         }
@@ -249,9 +245,8 @@ impl EncryptionStream {
     pub(super) fn release_read_codec(&mut self) {
         self.direct_read = true;
         self.recv = None;
-        self.read_wire = Vec::new();
+        self.read_buf = Vec::new();
         self.read_target = 0;
-        self.read_plaintext = Vec::new();
         self.read_plaintext_len = 0;
         self.read_plaintext_offset = 0;
     }

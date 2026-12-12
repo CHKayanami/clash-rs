@@ -57,7 +57,7 @@ impl XudpFrame {
         payload: &[u8],
     ) -> io::Result<Bytes> {
         let payload_len = Self::payload_len(payload)?;
-        let mut buf = BytesMut::with_capacity(Self::data_len(is_first, dst_addr, payload_len));
+        let mut buf = BytesMut::new();
         Self::write_data(&mut buf, session_id, is_first, dst_addr, payload_len, payload);
         Ok(buf.freeze())
     }
@@ -75,20 +75,14 @@ impl XudpFrame {
         })
     }
 
-    fn metadata_len(is_first: bool, dst_addr: Option<&SocksAddr>) -> usize {
-        4 + usize::from(is_first || dst_addr.is_some()) + dst_addr.map_or(0, SocksAddr::size)
-    }
-
-    pub(super) fn data_len(is_first: bool, dst_addr: Option<&SocksAddr>, payload_len: u16) -> usize {
-        2 + Self::metadata_len(is_first, dst_addr) + 2 + usize::from(payload_len)
-    }
-
     pub(super) fn write_data(
         buf: &mut BytesMut, session_id: u16, is_first: bool, dst_addr: Option<&SocksAddr>,
         payload_len: u16, payload: &[u8],
     ) {
         let has_network = is_first || dst_addr.is_some();
-        buf.put_u16(Self::metadata_len(is_first, dst_addr) as u16);
+        let metadata_len = 4 + usize::from(has_network) + dst_addr.map_or(0, SocksAddr::size);
+        buf.reserve(2 + metadata_len + 2 + usize::from(payload_len));
+        buf.put_u16(metadata_len as u16);
         buf.put_u16(session_id);
         buf.put_u8(if is_first {
             SessionStatus::New as u8
@@ -109,6 +103,7 @@ impl XudpFrame {
     }
 
     pub(super) fn write_end(buf: &mut BytesMut, session_id: u16) {
+        buf.reserve(6);
         buf.put_u16(4); // metadata length = 4
         buf.put_u16(session_id);
         buf.put_u8(SessionStatus::End as u8);
@@ -229,14 +224,7 @@ pub fn decode_xudp_frame_from_buf(
         if buf.len() < header_total + 2 {
             return Ok(None);
         }
-        let plen = u16::from_be_bytes([buf[header_total], buf[header_total + 1]]) as usize;
-        if plen > MAX_XUDP_PAYLOAD_LEN {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("XUDP payload length exceeds maximum: {}", plen),
-            ));
-        }
-        plen
+        u16::from_be_bytes([buf[header_total], buf[header_total + 1]]) as usize
     } else {
         0
     };

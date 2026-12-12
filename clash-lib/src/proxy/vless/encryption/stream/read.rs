@@ -1,16 +1,10 @@
 //! Authenticated frame decoding and receive state transitions.
 
-use std::{io, mem::{replace, swap, take}, pin::Pin, task::{Context, Poll}};
+use std::{io, mem::replace, pin::Pin, task::{Context, Poll}};
 use tokio::io::{AsyncRead, ReadBuf};
 use super::{EncryptionStream, ReadPhase};
 use super::super::{FRAME_HEADER_LEN, MAX_FRAME_CIPHERTEXT, MAX_NONCE, TAG_LEN};
 use super::super::crypto::{AesCtr, StreamAead};
-
-fn prepare_wire(wire: &mut Vec<u8>, target: usize) {
-    if wire.len() < target {
-        wire.resize(target, 0);
-    }
-}
 
 impl EncryptionStream {
     pub(super) fn poll_read_inner(
@@ -32,7 +26,7 @@ impl EncryptionStream {
                 let start = self.read_offset;
                 let (poll, read) = {
                     let this = &mut *self;
-                    let mut wire_buf = ReadBuf::new(&mut this.read_wire[start..this.read_target]);
+                    let mut wire_buf = ReadBuf::new(&mut this.read_buf[start..this.read_target]);
                     let poll = Pin::new(&mut this.inner).poll_read(cx, &mut wire_buf);
                     (poll, wire_buf.filled().len())
                 };
@@ -58,12 +52,11 @@ impl EncryptionStream {
                 }
             }
 
-            let mut wire = take(&mut self.read_wire);
             let target = self.read_target;
             self.read_offset = 0;
             match replace(&mut self.read_phase, ReadPhase::Header) {
                 ReadPhase::ServerRandom => {
-                    let server_random = &wire[..target];
+                    let server_random = &self.read_buf[..target];
                     let recv = StreamAead::new(server_random, &self.united_key, self.use_aes)
                         .map_err(io::Error::other)?;
                     if self.xor_headers {
@@ -73,13 +66,10 @@ impl EncryptionStream {
                         ));
                     }
                     self.recv = Some(recv);
-                    self.read_phase = ReadPhase::Header;
-                    prepare_wire(&mut wire, FRAME_HEADER_LEN);
                     self.read_target = FRAME_HEADER_LEN;
-                    self.read_wire = wire;
                 }
                 ReadPhase::Header => {
-                    let mut header: [u8; FRAME_HEADER_LEN] = wire[..FRAME_HEADER_LEN]
+                    let mut header: [u8; FRAME_HEADER_LEN] = self.read_buf[..FRAME_HEADER_LEN]
                         .try_into()
                         .expect("VLESS Encryption frame header length");
                     if let Some(xor) = self.recv_xor.as_mut() {
@@ -95,19 +85,14 @@ impl EncryptionStream {
                             "invalid VLESS Encryption frame header",
                         )));
                     }
-                    self.read_phase = ReadPhase::Body {
-                        header,
-                        ciphertext_len,
-                    };
-                    prepare_wire(&mut wire, ciphertext_len);
+                    self.read_phase = ReadPhase::Body { header };
+                    if self.read_buf.len() < ciphertext_len {
+                        self.read_buf.resize(ciphertext_len, 0);
+                    }
                     self.read_target = ciphertext_len;
-                    self.read_wire = wire;
                 }
-                ReadPhase::Body {
-                    header,
-                    ciphertext_len,
-                } => {
-                    let frame = &mut wire[..ciphertext_len];
+                ReadPhase::Body { header } => {
+                    let frame = &mut self.read_buf[..target];
                     let rekey =
                         self.recv.as_ref().expect("receive AEAD initialized").nonce == MAX_NONCE;
                     let rekey_context = rekey.then(|| {
@@ -128,7 +113,7 @@ impl EncryptionStream {
                             "VLESS Encryption frame authentication failed",
                         )));
                     };
-                    debug_assert_eq!(plaintext_len + TAG_LEN, ciphertext_len);
+                    debug_assert_eq!(plaintext_len + TAG_LEN, target);
                     if let Some(context) = rekey_context {
                         self.recv = Some(
                             StreamAead::new(&context, &self.united_key, self.use_aes)
@@ -138,13 +123,9 @@ impl EncryptionStream {
                     self.ticket_use = None;
                     self.handshake_deadline = None;
                     self.handshake_timeout = None;
-                    swap(&mut self.read_plaintext, &mut wire);
                     self.read_plaintext_len = plaintext_len;
                     self.read_plaintext_offset = 0;
-                    self.read_phase = ReadPhase::Header;
-                    prepare_wire(&mut wire, FRAME_HEADER_LEN);
                     self.read_target = FRAME_HEADER_LEN;
-                    self.read_wire = wire;
                     if self.copy_plaintext(output) {
                         return Poll::Ready(Ok(()));
                     }

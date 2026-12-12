@@ -183,8 +183,8 @@ async fn direct_drains_authenticated_plaintext_and_keeps_encrypted_writes() {
             None, None,
         ),
     );
-    stream.read_plaintext = b"authenticated-".to_vec();
-    stream.read_plaintext_len = stream.read_plaintext.len();
+    stream.read_buf = b"authenticated-".to_vec();
+    stream.read_plaintext_len = stream.read_buf.len();
     server_io.write_all(b"outer").await.unwrap();
     server_io.shutdown().await.unwrap();
 
@@ -640,7 +640,7 @@ async fn frame_buffers_reuse_capacity_and_enum_dispatch_round_trips() {
     let mut send = StreamAead::new(b"server", &[23; 96], true).unwrap();
     let mut write_storage = None;
     let mut read_storage = None;
-    for round in 0..4 {
+    for _ in 0..4 {
         stream.write_all(&payload).await.unwrap();
         let mut header = [0; FRAME_HEADER_LEN];
         server_io.read_exact(&mut header).await.unwrap();
@@ -660,15 +660,11 @@ async fn frame_buffers_reuse_capacity_and_enum_dispatch_round_trips() {
             assert_eq!(write_pointer, previous);
         }
         write_storage = Some(write_pointer);
-        if round >= 1 {
-            let mut buffers = [codec.read_wire.as_ptr() as usize,
-                codec.read_plaintext.as_ptr() as usize];
-            buffers.sort();
-            if let Some(previous) = read_storage {
-                assert_eq!(buffers, previous);
-            }
-            read_storage = Some(buffers);
+        let read_pointer = codec.read_buf.as_ptr();
+        if let Some(previous) = read_storage {
+            assert_eq!(read_pointer, previous);
         }
+        read_storage = Some(read_pointer);
     }
 }
 
@@ -709,7 +705,7 @@ async fn rekey_uses_original_frame_context_with_reused_storage() {
 }
 
 #[tokio::test]
-async fn read_reuses_initialized_buffers_without_clearing_across_varying_frame_sizes() {
+async fn read_reuses_initialized_buffer_without_clearing_across_varying_frame_sizes() {
     let key = vec![23; 96];
     let (client_io, mut server_io) = tokio::io::duplex(65536);
     let mut stream = ready_stream(client_io, None);
@@ -732,13 +728,10 @@ async fn read_reuses_initialized_buffers_without_clearing_across_varying_frame_s
         assert_eq!(&out, payload);
 
         if idx == 0 {
-            high_water = Some((stream.read_wire.len(), stream.read_plaintext.len()));
-            assert!(stream.read_wire.len() >= MAX_FRAME_PLAINTEXT + TAG_LEN
-                || stream.read_plaintext.len() >= MAX_FRAME_PLAINTEXT + TAG_LEN);
+            assert!(stream.read_buf.len() >= MAX_FRAME_PLAINTEXT + TAG_LEN);
+            high_water = Some((stream.read_buf.as_ptr(), stream.read_buf.len()));
         } else {
-            let (prev_wire, prev_plain) = high_water.unwrap();
-            assert!(stream.read_wire.len().min(stream.read_plaintext.len()) >= prev_wire.min(prev_plain));
-            assert!(stream.read_wire.len().max(stream.read_plaintext.len()) >= prev_wire.max(prev_plain));
+            assert_eq!(Some((stream.read_buf.as_ptr(), stream.read_buf.len())), high_water);
         }
     }
 }
@@ -759,9 +752,8 @@ async fn direct_transition_releases_codec_buffers_and_ciphers() {
     server_io.read_exact(&mut framed_body).await.unwrap();
     assert!(stream.write_wire.capacity() > 0);
 
-    stream.read_plaintext = b"partial-plain".to_vec();
-    stream.read_plaintext_len = stream.read_plaintext.len();
-    stream.read_wire = vec![0u8; 64];
+    stream.read_buf = b"partial-plain".to_vec();
+    stream.read_plaintext_len = stream.read_buf.len();
 
     flags.enable_read_direct();
     flags.enable_write_direct();
@@ -779,8 +771,7 @@ async fn direct_transition_releases_codec_buffers_and_ciphers() {
     assert_eq!(&tail, b"-plain");
     assert!(stream.direct_read);
     assert!(stream.recv.is_none());
-    assert_eq!(stream.read_wire.capacity(), 0);
-    assert_eq!(stream.read_plaintext.capacity(), 0);
+    assert_eq!(stream.read_buf.capacity(), 0);
 
     // Direct write releases write AEAD and write_wire in Native mode.
     stream.write_all(b"direct").await.unwrap();
@@ -815,8 +806,7 @@ async fn direct_transition_releases_codec_buffers_and_ciphers() {
     assert!(random_stream.direct_read);
     assert!(random_stream.recv.is_none());
     assert!(random_stream.recv_xor.is_some());
-    assert_eq!(random_stream.read_wire.capacity(), 0);
-    assert_eq!(random_stream.read_plaintext.capacity(), 0);
+    assert_eq!(random_stream.read_buf.capacity(), 0);
 
     assert!(matches!(Pin::new(&mut random_stream).poll_write(&mut cx, b"ok"), Poll::Ready(Ok(2))));
     assert!(random_stream.direct_write);

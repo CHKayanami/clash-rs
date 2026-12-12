@@ -23,7 +23,6 @@ const VISION_ADDON: &[u8] = b"\x0a\x10xtls-rprx-vision";
 /// anyway: a maximum-size TLS record (16384) plus its 5-byte header.
 const MAX_BUFFERED_CLIENT_HELLO: usize = 5 + 16384;
 pub(crate) const VLESS_COMMAND_TCP: u8 = 1;
-pub(crate) const VLESS_COMMAND_UDP: u8 = 2;
 pub(crate) const VLESS_COMMAND_MUX: u8 = 3;
 
 enum ResponseState {
@@ -77,7 +76,7 @@ impl VlessStream {
             inner: stream,
             handshake_sent: false,
             uuid,
-            destination: Some(destination.clone()),
+            destination: (command != VLESS_COMMAND_MUX).then(|| destination.clone()),
             command,
             vision,
             response_state: ResponseState::Header([0; 2]),
@@ -95,8 +94,7 @@ impl VlessStream {
     }
 
     fn build_handshake_header(&self, payload_len: usize) -> BytesMut {
-        let destination = (self.command != VLESS_COMMAND_MUX)
-            .then(|| self.destination.as_ref().expect("VLESS destination retained until handshake sent"));
+        let destination = self.destination.as_ref();
         let destination_len = destination.map_or(0, SocksAddr::size);
         let addon = if self.vision { VISION_ADDON } else { &[] };
         let estimated_len = 1 + 16 + 1 + addon.len() + 1 + destination_len + payload_len;
@@ -477,6 +475,16 @@ mod tests {
         let hdr = s.build_handshake_header(0);
         // byte 17 (0-indexed) is the addon-length byte
         assert_eq!(hdr[17], 0); // no addon
+    }
+
+    #[test]
+    fn mux_header_omits_destination() {
+        let stream = VlessStream::new(
+            dummy_stream(), TEST_UUID, &tcp_dest(), VLESS_COMMAND_MUX, false,
+        );
+        assert!(stream.destination.is_none());
+        let header = stream.build_handshake_header(0);
+        assert_eq!(&header[18..], &[VLESS_COMMAND_MUX]);
     }
 
     #[test]

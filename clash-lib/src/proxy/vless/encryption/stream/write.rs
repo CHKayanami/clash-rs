@@ -5,6 +5,7 @@ use std::{
     pin::Pin,
     task::{Context, Poll},
 };
+use futures::ready;
 use tokio::io::AsyncWrite;
 use super::{EncryptionStream, PendingWrite};
 use super::super::{FRAME_HEADER_LEN, MAX_FRAME_PLAINTEXT, MAX_NONCE, TAG_LEN};
@@ -22,6 +23,7 @@ impl EncryptionStream {
             self.write_wire = prewrite;
         }
         let frame_start = self.write_wire.len();
+        self.write_wire.reserve(FRAME_HEADER_LEN + plaintext_len + TAG_LEN);
         self.write_wire.extend_from_slice(&header);
         send.seal(
             &plaintext[..plaintext_len], &header, &mut self.write_wire,
@@ -61,9 +63,13 @@ impl EncryptionStream {
         Poll::Ready(Ok(done.plaintext_len))
     }
 
-}
+    fn poll_drain_pending(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.pending_write.is_some() {
+            ready!(self.poll_pending_write(cx))?;
+        }
+        Poll::Ready(Ok(()))
+    }
 
-impl EncryptionStream {
     pub(super) fn poll_write_inner(
         &mut self,
         cx: &mut Context<'_>,
@@ -101,13 +107,7 @@ impl EncryptionStream {
     }
 
     pub(super) fn poll_flush_inner(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.pending_write.is_some() {
-            match self.poll_pending_write(cx) {
-                Poll::Ready(Ok(_)) => {}
-                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                Poll::Pending => return Poll::Pending,
-            }
-        }
+        ready!(self.poll_drain_pending(cx))?;
         let poll = Pin::new(&mut self.inner).poll_flush(cx);
         if matches!(poll, Poll::Ready(Ok(()))) {
             self.try_release_direct_write_codec();
@@ -116,13 +116,7 @@ impl EncryptionStream {
     }
 
     pub(super) fn poll_shutdown_inner(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.pending_write.is_some() {
-            match self.poll_pending_write(cx) {
-                Poll::Ready(Ok(_)) => {}
-                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                Poll::Pending => return Poll::Pending,
-            }
-        }
+        ready!(self.poll_drain_pending(cx))?;
         let poll = Pin::new(&mut self.inner).poll_shutdown(cx);
         if matches!(poll, Poll::Ready(Ok(()))) {
             self.try_release_direct_write_codec();

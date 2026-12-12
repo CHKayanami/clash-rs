@@ -32,18 +32,7 @@ pub(super) enum OutgoingFrame {
 }
 
 impl OutgoingFrame {
-    fn len(&self) -> usize {
-        match self {
-            Self::Data { first, destination, payload_len, .. } =>
-                XudpFrame::data_len(*first, Some(destination), *payload_len),
-            Self::End(_) => 6,
-            #[cfg(test)]
-            Self::Raw(bytes) => bytes.len(),
-        }
-    }
-
     fn encode(self, buffer: &mut BytesMut) {
-        buffer.reserve(self.len());
         match self {
             Self::Data { session_id, first, destination, payload_len, payload } =>
                 XudpFrame::write_data(buffer, session_id, first, Some(&destination), payload_len, &payload),

@@ -4,7 +4,7 @@ use crate::proxy::OutboundNode;
 pub(crate) use stream::VlessStream;
 pub(crate) use vision::VisionStream;
 use self::encryption::{EncryptionClient, EncryptionOptions};
-use self::stream::{VLESS_COMMAND_MUX, VLESS_COMMAND_TCP, VLESS_COMMAND_UDP};
+use self::stream::{VLESS_COMMAND_MUX, VLESS_COMMAND_TCP};
 use super::{
     AnyOutboundDatagram, AnyStream, DialWithConnector,
     HandlerCommonOptions, OutboundHandler, OutboundType, PlainProxyAPIResponse,
@@ -160,9 +160,8 @@ impl Handler {
         sess: &Session,
         command: u8,
     ) -> io::Result<AnyStream> {
-        let is_udp = command == VLESS_COMMAND_UDP || command == VLESS_COMMAND_MUX;
-
-        let (s, vision_opts) = if !is_udp && self.encryption.is_none()
+        let (s, vision_opts) = if command == VLESS_COMMAND_TCP
+            && self.encryption.is_none()
             && self.vision
             && self.opts.transport.is_none()
         {

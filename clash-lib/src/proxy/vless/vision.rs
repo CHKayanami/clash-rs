@@ -158,7 +158,6 @@ pub fn parse_server_hello(record: &[u8]) -> Result<ParsedServerHello, io::Error>
 pub struct VisionFilter {
     record_filter_count: usize,
     is_tls: bool,
-    is_tls12_or_above: bool,
     supports_xtls: bool,
 }
 
@@ -167,7 +166,6 @@ impl VisionFilter {
         Self {
             record_filter_count: 8,
             is_tls: false,
-            is_tls12_or_above: false,
             supports_xtls: false,
         }
     }
@@ -191,21 +189,12 @@ impl VisionFilter {
             let record_len =
                 u16::from_be_bytes([data[offset + 3], data[offset + 4]]) as usize;
 
-            if record_type == TLS_CONTENT_TYPE_HANDSHAKE && version_major == 3 {
-                if offset + 5 + record_len <= data.len() {
-                    let record_slice = &data[offset..offset + 5 + record_len];
-                    if record_slice.len() >= 6
-                        && record_slice[5] == TLS_HANDSHAKE_TYPE_CLIENT_HELLO
-                    {
-                        self.is_tls = true;
-                        break;
-                    }
-                } else if data.len() >= offset + 6
-                    && data[offset + 5] == TLS_HANDSHAKE_TYPE_CLIENT_HELLO
-                {
-                    self.is_tls = true;
-                    break;
-                }
+            if record_type == TLS_CONTENT_TYPE_HANDSHAKE && version_major == 3
+                && record_len != 0
+                && data.get(offset + 5) == Some(&TLS_HANDSHAKE_TYPE_CLIENT_HELLO)
+            {
+                self.is_tls = true;
+                break;
             }
 
             if record_len == 0 || offset + 5 + record_len > data.len() {
@@ -230,40 +219,16 @@ impl VisionFilter {
 
             if record_type == TLS_CONTENT_TYPE_HANDSHAKE && version_major == 3 {
                 self.is_tls = true;
-                if offset + 5 + record_len <= data.len() {
-                    let record_slice = &data[offset..offset + 5 + record_len];
-                    if record_slice.len() >= 6
-                        && record_slice[5] == TLS_HANDSHAKE_TYPE_SERVER_HELLO
-                    {
-                        self.is_tls12_or_above = true;
-                        if let Ok(parsed) = parse_server_hello(record_slice) {
-                            if parsed.is_tls13 {
-                                if parsed.cipher_suite
-                                    != TLS13_CIPHER_AES_128_CCM_8_SHA256
-                                {
-                                    self.supports_xtls = true;
-                                }
-                                self.record_filter_count = 0;
-                                break;
-                            }
-                        }
-                    }
-                } else if data.len() >= offset + 6
+                let end = offset + 5 + record_len;
+                if end <= data.len() && record_len != 0
                     && data[offset + 5] == TLS_HANDSHAKE_TYPE_SERVER_HELLO
+                    && let Ok(parsed) = parse_server_hello(&data[offset..end])
+                    && parsed.is_tls13
                 {
-                    self.is_tls12_or_above = true;
-                    // must start at this record, not at the start of the buffer
-                    if let Ok(parsed) = parse_server_hello(&data[offset..]) {
-                        if parsed.is_tls13 {
-                            if parsed.cipher_suite
-                                != TLS13_CIPHER_AES_128_CCM_8_SHA256
-                            {
-                                self.supports_xtls = true;
-                            }
-                            self.record_filter_count = 0;
-                            break;
-                        }
-                    }
+                    self.supports_xtls =
+                        parsed.cipher_suite != TLS13_CIPHER_AES_128_CCM_8_SHA256;
+                    self.record_filter_count = 0;
+                    break;
                 }
             }
 
@@ -449,6 +414,19 @@ impl<S> VisionStream<S> {
         self.pending_command = Some(command);
     }
 
+    fn drain_read_frame(&mut self, buf: &mut ReadBuf<'_>) -> bool {
+        let Some(frame) = &mut self.read_frame else { return false; };
+        let count = frame.content_len.min(buf.remaining());
+        buf.put_slice(&self.raw[..count]);
+        self.raw.advance(count);
+        frame.content_len -= count;
+        if frame.content_len == 0 {
+            self.raw.advance(frame.padding_len);
+            self.read_frame = None;
+        }
+        count != 0
+    }
+
     fn prepare_read_frame(&mut self) -> bool {
         let prefix_len = if self.server_uuid_consumed { 0 } else { 16 };
         let header_len = prefix_len + 5;
@@ -535,54 +513,26 @@ impl<S: AsyncRead + Unpin> AsyncRead for VisionStream<S> {
                     return Pin::new(&mut this.inner).poll_read(cx, buf);
                 }
                 ReadState::Draining => {
-                    if let Some(frame) = &mut this.read_frame {
-                        let count = frame.content_len.min(buf.remaining());
+                    let mut copied = this.drain_read_frame(buf);
+                    // Bytes read past the last frame still precede the inner stream.
+                    if !copied && !this.raw.is_empty() {
+                        let count = this.raw.len().min(buf.remaining());
                         buf.put_slice(&this.raw[..count]);
                         this.raw.advance(count);
-                        frame.content_len -= count;
-                        if frame.content_len == 0 {
-                            this.raw.advance(frame.padding_len);
-                            this.read_frame = None;
-                            if this.raw.is_empty() {
-                                this.raw = BytesMut::new();
-                                this.read_state = ReadState::Passthrough;
-                            }
-                        }
-                        if count != 0 {
-                            return Poll::Ready(Ok(()));
-                        }
+                        copied = true;
                     }
-
-                    if this.raw.is_empty() {
-                        this.raw = BytesMut::new();
-                        this.read_state = ReadState::Passthrough;
-                        return Pin::new(&mut this.inner).poll_read(cx, buf);
-                    }
-                    // Bytes read past the last frame still precede the inner stream.
-                    let count = this.raw.len().min(buf.remaining());
-                    buf.put_slice(&this.raw[..count]);
-                    this.raw.advance(count);
                     if this.raw.is_empty() {
                         this.raw = BytesMut::new();
                         this.read_state = ReadState::Passthrough;
                     }
-                    return Poll::Ready(Ok(()));
+                    if copied {
+                        return Poll::Ready(Ok(()));
+                    }
                 }
                 ReadState::Framed => {
-                    if let Some(frame) = &mut this.read_frame {
-                        let count = frame.content_len.min(buf.remaining());
-                        buf.put_slice(&this.raw[..count]);
-                        this.raw.advance(count);
-                        frame.content_len -= count;
-                        if frame.content_len == 0 {
-                            this.raw.advance(frame.padding_len);
-                            this.read_frame = None;
-                        }
-                        if count != 0 {
-                            return Poll::Ready(Ok(()));
-                        }
+                    if this.drain_read_frame(buf) {
+                        return Poll::Ready(Ok(()));
                     }
-
                     if !this.prepare_read_frame() {
                         this.raw.reserve(8192);
                         if ready!(poll_read_buf(Pin::new(&mut this.inner), cx, &mut this.raw))?
@@ -888,6 +838,19 @@ mod tests {
         vec![
             0x16, 0x03, 0x01, 0x00, 0x06, 0x01, 0x00, 0x00, 0x02, 0x03, 0x03,
         ]
+    }
+
+    #[test]
+    fn partial_hello_detects_tls_but_requires_complete_server_hello_for_direct() {
+        let mut filter = VisionFilter::new();
+        filter.filter_client_data(&make_client_hello_record()[..6]);
+        assert!(filter.is_tls());
+
+        let server = make_tls13_server_hello_record();
+        filter.filter_server_record(&server[..server.len() - 1]);
+        assert!(!filter.supports_xtls());
+        filter.filter_server_record(&server);
+        assert!(filter.supports_xtls());
     }
 
     #[tokio::test]
