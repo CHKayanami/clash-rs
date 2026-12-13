@@ -57,6 +57,7 @@ impl<'a> Socket<'a> {
     }
 
     /// Enqueue up to two contiguous slices across the ring wraparound boundary.
+    #[cfg(unix)]
     pub(crate) fn send_two<'b, F, R>(&'b mut self, f: F) -> Result<R, SendError>
     where
         F: FnOnce(&'b mut [u8], &'b mut [u8]) -> (usize, R),
