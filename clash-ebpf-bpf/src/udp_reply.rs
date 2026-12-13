@@ -1,9 +1,10 @@
 //! Client return routing uses the same bucket protocol as its collector.
 use core::ptr::{addr_of, addr_of_mut, read_volatile};
 use aya_ebpf_bindings::{bindings::BPF_NOEXIST, helpers::bpf_ktime_get_ns};
-use clash_ebpf_bpf::policy::{udp_reply_expired, udp_reply_refresh_due};
+use clash_ebpf_bpf::policy::udp_reply_refresh_due;
 use clash_ebpf_common::{DaeEventType, RedirectEntry, RedirectTuple, TrackingGcRequest,
-    UdpReplyEntry, UdpReplyKey, tracking::gate::{load_u64, store_u64, try_lock}};
+    UdpReplyEntry, UdpReplyKey, tracking::{udp_reply_expired,
+        gate::{load_u64, store_u64, try_lock}}};
 use crate::{gate, maps::UDP_REPLY_TRACK, send_dae_event, tracking::route_words_match};
 
 #[inline(always)]
@@ -115,8 +116,9 @@ pub fn collect(request: &TrackingGcRequest) -> i32 {
     let Some(epoch) = gate::word(gate::reply_bucket(&key)) else { return 0; };
     let Some(_guard) = try_lock(epoch) else { return 0; };
     let Some(ptr) = UDP_REPLY_TRACK.get_ptr_mut(&key) else { return 0; };
-    let state = unsafe { read_volatile(ptr) };
-    if state.generation != request.generation || state.last_seen_ns != request.activity
-        || !udp_reply_expired(state.last_seen_ns, request.now_ns) { return 0; }
+    let generation = unsafe { read_volatile(addr_of!((*ptr).generation)) };
+    let activity = unsafe { load_u64(addr_of!((*ptr).last_seen_ns)) };
+    if generation != request.generation || activity != request.activity
+        || !udp_reply_expired(activity, unsafe { bpf_ktime_get_ns() }) { return 0; }
     UDP_REPLY_TRACK.remove(&key).is_ok() as i32
 }

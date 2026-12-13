@@ -19,10 +19,11 @@ mod gate;
 #[unsafe(link_section = "classifier")]
 pub fn tracking_gc(_ctx: *mut __sk_buff) -> i32 {
     let Some(batch) = TRACKING_GC_REQUEST.get(0) else { return 0; };
-    if batch.count as usize > GC_BATCH_SIZE { return -1; }
+    let count = batch.count as usize;
+    if count > GC_BATCH_SIZE { return -1; }
     let mut deleted = 0u32;
     for index in 0..GC_BATCH_SIZE {
-        if index >= batch.count as usize { break; }
+        if index >= count { break; }
         // Borrow map storage, never copy the batch onto the BPF stack. Each
         // call releases its own gate before the next candidate is processed.
         let request = &batch.requests[index];

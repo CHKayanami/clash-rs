@@ -1,3 +1,4 @@
+use crate::tcp_owners::TcpOwners;
 use crate::netns::DaeNs;
 use crate::session::{EbpfSession, TransportProtocol};
 use arc_swap::ArcSwap;
@@ -17,6 +18,7 @@ pub enum ListenerError {
 }
 
 pub struct EbpfListener {
+    pub(crate) owners: TcpOwners,
     tcp_listener_v4: TcpListener,
     tcp_listener_v6: Option<TcpListener>,
     udp_socket_v4: Arc<UdpSocket>,
@@ -168,6 +170,7 @@ impl EbpfListener {
             };
 
             Ok(Self {
+                owners: TcpOwners::default(),
                 tcp_listener_v4,
                 tcp_listener_v6,
                 udp_socket_v4: Arc::new(udp_socket_v4),
@@ -367,6 +370,7 @@ impl EbpfListener {
         let dst_addr = stream.local_addr()?;
 
         let session = EbpfSession {
+            _lease: self.owners.acquire(src_addr, dst_addr),
             source: src_addr,
             destination: dst_addr,
             protocol: TransportProtocol::Tcp,

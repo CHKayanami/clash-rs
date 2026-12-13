@@ -71,7 +71,7 @@ impl DaeParam {
 // Keep address copies aligned for BPF code generation. The key remains 40
 // bytes with the same field offsets; only its alignment changes.
 #[repr(C, align(8))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct RedirectTuple {
     pub src_ip: [u8; 16],
     pub dst_ip: [u8; 16],
@@ -169,7 +169,6 @@ pub struct TrackingGcRequest {
     pub tuple: RedirectTuple,
     pub generation: u64,
     pub activity: u64,
-    pub now_ns: u64,
     pub kind: u32,
     pub _pad: u32,
 }
@@ -222,9 +221,9 @@ const _: () = {
     assert!(core::mem::size_of::<UdpReplyEntry>() == 40);
     assert!(core::mem::offset_of!(FlowTrackEntry, route) == 8);
     assert!(core::mem::offset_of!(FlowTrackEntry, generation) == 32);
-    assert!(core::mem::size_of::<TrackingGcRequest>() == 72);
+    assert!(core::mem::size_of::<TrackingGcRequest>() == 64);
     assert!(GC_BATCH_SIZE < 32);
     assert!(core::mem::offset_of!(TrackingGcBatch, requests) == 8);
-    assert!(core::mem::size_of::<TrackingGcBatch>() == 1160);
+    assert!(core::mem::size_of::<TrackingGcBatch>() == 1032);
     assert!(core::mem::offset_of!(UdpReplyEntry, route) == 8);
 };

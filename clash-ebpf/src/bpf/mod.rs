@@ -1,5 +1,6 @@
 //! eBPF program management and TC/cgroup attachment using Aya.
 
+use crate::EbpfListener;
 pub use clash_ebpf_common as common;
 pub use clash_ebpf_common::{DAE_BYPASS_MARK, DAE_TPROXY_MARK, DaeParam};
 
@@ -38,6 +39,13 @@ use std::time::Instant;
 fn load_object(
     obj_bytes: &[u8], param: &DaeParam, static_bypass: &StaticBypass,
 ) -> Result<Ebpf, String> {
+    if obj_bytes.is_empty() {
+        return Err(
+            "eBPF ELF bytecode is empty; build clash-ebpf-bpf before enabling eBPF"
+                .to_string(),
+        );
+    }
+
     let mut loader = EbpfLoader::new();
     for (name, capacity) in static_bypass.map_capacities()? {
         loader.map_max_entries(name, capacity);
@@ -340,15 +348,8 @@ impl BpfProgramManager {
         bypass_dscps: &[u8],
         bypass_fwmarks: &[u32],
         netns: Option<&crate::netns::DaeNs>,
-        listener_fds: (i32, Option<i32>, i32, Option<i32>),
+        listener: &EbpfListener,
     ) -> Result<(), String> {
-        if obj_bytes.is_empty() {
-            return Err(
-                "eBPF ELF bytecode is empty; build clash-ebpf-bpf before enabling eBPF"
-                    .to_string(),
-            );
-        }
-
         info!(
             "Loading embedded eBPF programs ({} bytes)...",
             obj_bytes.len()
@@ -673,6 +674,9 @@ impl BpfProgramManager {
             }
         }
 
+        // Probe GC and acquire both scanner FDs before spawning tasks or attaching hooks.
+        let collector = tracking_gc::Collector::new(&mut bpf)?;
+
         // 14. Spawn RingBuf consumer for kernel events
         if let Some(map) = bpf.take_map("EVENT_RINGBUF") {
             if let Ok(ring_buf) = RingBuf::try_from(map) {
@@ -705,10 +709,10 @@ impl BpfProgramManager {
         // Populate sockets and prepare the complete receive/reply path before
         // enabling any LAN/WAN hook that can redirect live traffic.
         self.publish_listener_sockets(
-            listener_fds.0,
-            listener_fds.1,
-            listener_fds.2,
-            listener_fds.3,
+            listener.tcp_v4_raw_fd(),
+            listener.tcp_v6_raw_fd(),
+            listener.udp_v4_raw_fd(),
+            listener.udp_v6_raw_fd(),
         )?;
 
         // 16. Attach TC Ingress on dae0 for reply short-circuit and MAC restoration (in host netns)
@@ -777,7 +781,7 @@ impl BpfProgramManager {
             info!("Attached TC egress ({}) on {}", prog_name, wan);
         }
 
-        self.tracking_abort = Some(tracking_gc::start(self.bpf.as_mut().unwrap())?);
+        self.tracking_abort = Some(tracking_gc::start(collector, listener.owners.clone()));
         info!("eBPF programs and TC/cgroup hooks successfully attached");
         Ok(())
     }
@@ -1473,7 +1477,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires root, freshly built eBPF bytecode, and IPv6"]
     async fn tcp_sk_lookup_preserves_destination_and_nodelay() {
-        use crate::{EbpfListener, netlink::NlSock, netns::DaeNs};
+        use crate::{netlink::NlSock, netns::DaeNs};
         use std::{net::SocketAddr, time::Duration};
         use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::TcpSocket, time::timeout};
 
@@ -1603,36 +1607,8 @@ mod tests {
 
     #[test]
     fn empty_object_is_a_startup_error() {
-        let mut manager = BpfProgramManager::new();
-        let empty_strings = Vec::<String>::new();
-        let empty_ports = Vec::<u16>::new();
-        let empty_u8 = Vec::<u8>::new();
-        let empty_u32 = Vec::<u32>::new();
-
-        let error = manager
-            .load_and_attach(
-                &[],
-                &DaeParam::default(),
-                &empty_strings,
-                None,
-                &empty_ports,
-                &empty_ports,
-                &empty_strings,
-                &empty_strings,
-                &empty_ports,
-                &empty_ports,
-                &empty_strings,
-                &empty_strings,
-                &empty_strings,
-                &empty_strings,
-                &empty_strings,
-                &empty_u8,
-                &empty_u32,
-                None,
-                (-1, None, -1, None),
-            )
-            .expect_err("an empty object must not produce a successful datapath");
-
+        let error = load_object(&[], &DaeParam::default(), &StaticBypass::default())
+            .err().expect("an empty object must not load");
         assert!(error.contains("bytecode is empty"));
     }
 }

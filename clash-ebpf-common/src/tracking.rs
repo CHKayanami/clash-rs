@@ -6,7 +6,7 @@ pub const DIRECT: u32 = 1 << 31;
 pub const PENDING: u32 = 1 << 30;
 pub const FIN_FWD: u32 = 1 << 29;
 pub const FIN_REV: u32 = 1 << 28;
-// Established TCP has no phase bits. ACTIVE records traffic since the
+// Established TCP has no phase bits. Only direct TCP records traffic since the
 // collector last folded the mark into the timestamp.
 pub const ACTIVE: u32 = 1 << 27;
 pub const CLOSING: u32 = FIN_FWD | FIN_REV;
@@ -15,12 +15,23 @@ pub const TCP_PHASE: u32 = PENDING | CLOSING;
 // bits of FlowTrackEntry.generation under the bucket gate.
 pub const MAX_GENERATION: u64 = ACTIVE as u64 - 1;
 pub const TCP_ACTIVITY_INTERVAL: u32 = 30;
-pub const TCP_PROXY_IDLE: u32 = 240;
+// Give an established socket time to reach accept(). Only unowned proxy
+// entries are eligible for GC, regardless of how long a relay stays idle.
+pub const TCP_ACCEPT_TIMEOUT: u32 = 60;
 pub const TCP_DIRECT_IDLE: u32 = 240;
 pub const TCP_PENDING_TIMEOUT: u32 = 60;
 pub const TCP_HALF_CLOSE_TIMEOUT: u32 = 180;
-pub const UDP_TIMEOUT: u32 = 121;
+const UDP_IDLE_SECONDS: u32 = 120;
+const UDP_REFRESH_SECONDS: u32 = 1;
+pub const UDP_TIMEOUT: u32 = UDP_IDLE_SECONDS + UDP_REFRESH_SECONDS;
+pub const UDP_REFRESH_NS: u64 = UDP_REFRESH_SECONDS as u64 * 1_000_000_000;
+pub const UDP_TIMEOUT_NS: u64 = UDP_TIMEOUT as u64 * 1_000_000_000;
 pub const TCP_CLOSING_TIMEOUT: u32 = 10;
+
+#[inline(always)]
+pub fn udp_reply_expired(last_seen_ns: u64, now: u64) -> bool {
+    now.saturating_sub(last_seen_ns) > UDP_TIMEOUT_NS
+}
 
 #[inline(always)]
 pub fn word(token: u32, seconds: u32) -> u64 { ((token as u64) << 32) | seconds as u64 }
@@ -44,7 +55,8 @@ pub fn expired(value: u64, stamp: u32, udp: bool) -> bool {
             0 => false,
             PENDING => age > TCP_PENDING_TIMEOUT as i32,
             CLOSING => age > TCP_CLOSING_TIMEOUT as i32,
-            _ => age > TCP_HALF_CLOSE_TIMEOUT as i32,
+            // Only the collector knows whether a proxy relay is still alive.
+            _ => token(value) & DIRECT != 0 && age > TCP_HALF_CLOSE_TIMEOUT as i32,
         }
     }
 }
@@ -73,23 +85,33 @@ pub unsafe fn store_activity(ptr: *mut FlowTrackEntry, activity: u64) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Transition { Keep, Retire, Activity(u64) }
 
+/// A single FIN still permits traffic in the opposite direction.
+#[inline(always)]
+pub fn needs_owner_check(id: u32) -> bool {
+    id & (DIRECT | PENDING) == 0 && id & CLOSING != CLOSING
+}
+
 /// Both the userspace scan and the gated BPF recheck use the same policy.
 /// An observed mark always takes priority, even after a delayed sweep.
 #[inline(always)]
 pub fn gc_transition(activity: u64, stamp: u32, udp: bool) -> Transition {
     let id = token(activity);
+    let age = stamp.wrapping_sub(seconds(activity)) as i32;
+    if !udp && needs_owner_check(id) {
+        let timeout = if id & CLOSING == 0 { TCP_ACCEPT_TIMEOUT }
+            else { TCP_HALF_CLOSE_TIMEOUT };
+        return if age > timeout as i32 { Transition::Retire } else { Transition::Keep };
+    }
     if udp || id & TCP_PHASE != 0 {
         return if expired(activity, stamp, udp) { Transition::Retire }
             else { Transition::Keep };
     }
-    let age = stamp.wrapping_sub(seconds(activity)) as i32;
     if id & ACTIVE != 0 {
         return if age >= TCP_ACTIVITY_INTERVAL as i32 {
             Transition::Activity(word(id & !ACTIVE, stamp))
         } else { Transition::Keep };
     }
-    let timeout = if id & DIRECT != 0 { TCP_DIRECT_IDLE } else { TCP_PROXY_IDLE };
-    if age > timeout as i32 { Transition::Retire } else { Transition::Keep }
+    if age > TCP_DIRECT_IDLE as i32 { Transition::Retire } else { Transition::Keep }
 }
 
 #[repr(u32)]
@@ -131,6 +153,16 @@ impl Event {
         }
     }
 
+    /// Only a route refresh within the same decision preserves TCP progress.
+    #[inline(always)]
+    pub fn publication_phase(self, previous: u32, direct: bool) -> u32 {
+        if previous == 0 || self == Self::Syn || (previous & DIRECT != 0) != direct {
+            self.initial_phase()
+        } else {
+            previous & (TCP_PHASE | ACTIVE)
+        }
+    }
+
     #[inline(always)]
     pub fn changes_state(self, id: u32) -> bool {
         match self {
@@ -153,7 +185,7 @@ pub fn transition(activity: u64, generation: u64, observed: u64,
     if generation != observed { return Transition::Keep; }
     if event == Event::Mark {
         // A concurrent FIN may have changed phase without replacing the entry.
-        return if token(activity) & (TCP_PHASE | ACTIVE) == 0 {
+        return if token(activity) & (DIRECT | TCP_PHASE | ACTIVE) == DIRECT {
             Transition::Activity(word(token(activity) | ACTIVE, seconds(activity)))
         } else { Transition::Keep };
     }
@@ -163,7 +195,7 @@ pub fn transition(activity: u64, generation: u64, observed: u64,
     let mut id = token(activity);
     if event.changes_state(id) {
         id = (id & !(PENDING | ACTIVE)) | event.initial_phase();
-        if event == Event::Ack { id |= ACTIVE; }
+        if event == Event::Ack && id & DIRECT != 0 { id |= ACTIVE; }
     } else if event != Event::Udp && id & CLOSING == 0 {
         // Neither SYN+ACK nor unrelated packets extend the handshake window.
         return Transition::Keep;
@@ -213,26 +245,53 @@ mod tests {
 
     #[test]
     fn established_activity_is_folded_before_idle_expiry() {
-        let idle = 240;
-        for policy in [DIRECT, 0] {
-            let id = 1 | policy;
-            let start = u32::MAX - 10;
-            let refresh = start.wrapping_add(30);
-            let marked = word(id | ACTIVE, start);
-            assert_eq!(gc_transition(marked, start - 1, false), Transition::Keep);
-            assert_eq!(gc_transition(marked, refresh - 1, false), Transition::Keep);
-            let clean = word(id, refresh);
-            assert_eq!(gc_transition(marked, refresh, false), Transition::Activity(clean));
-            let boundary = refresh + idle;
-            assert_eq!(gc_transition(clean, boundary, false), Transition::Keep);
-            assert_eq!(gc_transition(clean, boundary + 1, false), Transition::Retire);
-            assert_eq!(transition(clean, 2, 2, 0, Event::Mark),
-                Transition::Activity(word(id | ACTIVE, refresh)));
-            assert_eq!(gc_transition(marked, boundary + 1, false),
-                Transition::Activity(word(id, boundary + 1)));
-            assert_eq!(transition(word(id | FIN_REV, refresh), 2, 2, 0, Event::Mark),
-                Transition::Keep);
+        let idle = TCP_DIRECT_IDLE;
+        let id = 1 | DIRECT;
+        let start = u32::MAX - 10;
+        let refresh = start.wrapping_add(30);
+        let marked = word(id | ACTIVE, start);
+        assert_eq!(gc_transition(marked, start - 1, false), Transition::Keep);
+        assert_eq!(gc_transition(marked, refresh - 1, false), Transition::Keep);
+        let clean = word(id, refresh);
+        assert_eq!(gc_transition(marked, refresh, false), Transition::Activity(clean));
+        let boundary = refresh + idle;
+        assert_eq!(gc_transition(clean, boundary, false), Transition::Keep);
+        assert_eq!(gc_transition(clean, boundary + 1, false), Transition::Retire);
+        assert_eq!(transition(clean, 2, 2, 0, Event::Mark),
+            Transition::Activity(word(id | ACTIVE, refresh)));
+        assert_eq!(gc_transition(marked, boundary + 1, false),
+            Transition::Activity(word(id, boundary + 1)));
+        assert_eq!(transition(word(id | FIN_REV, refresh), 2, 2, 0, Event::Mark),
+            Transition::Keep);
+    }
+
+    #[test]
+    fn proxy_activity_is_owned_by_the_relay_even_after_one_fin() {
+        let established = word(1, 10);
+        assert_eq!(transition(word(1 | PENDING, 1), 2, 2, 10, Event::Ack),
+            Transition::Activity(established));
+        for phase in [0, FIN_FWD, FIN_REV] {
+            let activity = word(1 | phase, 10);
+            assert!(needs_owner_check(token(activity)));
+            assert!(!expired(activity, 100000, false));
+            assert_eq!(transition(activity, 2, 2, 0, Event::Mark), Transition::Keep);
+            assert_eq!(gc_transition(activity, 100000, false), Transition::Retire);
         }
+        assert_eq!(gc_transition(established, 10 + TCP_ACCEPT_TIMEOUT, false), Transition::Keep);
+        for phase in [DIRECT, PENDING, CLOSING] {
+            assert!(!needs_owner_check(1 | phase));
+        }
+    }
+
+    #[test]
+    fn publication_keeps_phase_only_for_route_refreshes() {
+        let old = 1 | DIRECT | ACTIVE;
+        assert_eq!(Event::Syn.publication_phase(old, false), PENDING);
+        assert_eq!(Event::Syn.publication_phase(1 | CLOSING, false), PENDING);
+        assert_eq!(Event::Ack.publication_phase(old, false), 0);
+        assert_eq!(Event::Ack.publication_phase(1 | FIN_REV, false), FIN_REV);
+        assert_eq!(Event::Ack.publication_phase(old, true), ACTIVE);
+        assert_eq!(Event::Udp.publication_phase(0, false), 0);
     }
 
     #[test]

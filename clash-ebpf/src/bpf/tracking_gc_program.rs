@@ -6,6 +6,8 @@ use clash_ebpf_common::{TrackingGcBatch, TrackingGcRequest, GC_BATCH_SIZE};
 pub(super) struct GcProgram {
     request: Array<MapData, TrackingGcBatch>,
     program: ProgramFd,
+    #[cfg(test)]
+    pub(super) runs: usize,
 }
 
 const BPF_PROG_TEST_RUN: libc::c_long = 10;
@@ -38,7 +40,11 @@ impl GcProgram {
         let fd = map.fd().as_fd().try_clone_to_owned().map_err(|e| e.to_string())?;
         let request = Array::try_from(Map::Array(MapData::from_fd(fd).map_err(|e| e.to_string())?))
             .map_err(|e| e.to_string())?;
-        let mut collector = Self { request, program };
+        let mut collector = Self {
+            request, program,
+            #[cfg(test)]
+            runs: 0,
+        };
         // Probe the required execution capability at startup, not on the
         // first expiry. An empty batch performs no record mutations.
         collector.run(&[])?;
@@ -56,6 +62,8 @@ impl GcProgram {
         let mut attr = TestRunAttr { prog_fd: self.program.as_fd().as_raw_fd() as u32,
             data_size_in: data.len() as u32, data_in: data.as_ptr() as u64,
             repeat: 1, ..TestRunAttr::default() };
+        #[cfg(test)]
+        { self.runs += 1; }
         let result = unsafe { libc::syscall(libc::SYS_bpf, BPF_PROG_TEST_RUN,
             &mut attr as *mut TestRunAttr, size_of::<TestRunAttr>()) };
         if result < 0 { return Err(format!("tracking_gc test run: {}", io::Error::last_os_error())); }

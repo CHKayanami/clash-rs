@@ -215,7 +215,7 @@ fn run_reply(bpf: &mut Ebpf, name: &str, data: &[u8]) -> u32 {
 
 #[test]
 #[ignore = "requires freshly built BPF bytecode and root; attaches no hooks"]
-fn busy_proxy_closes_keep_forwarding_and_marks_wait_for_the_gate() {
+fn busy_proxy_closes_keep_forwarding_without_activity_marks() {
     let mut bpf = load(1);
     let proxy = "dae0_ingress_l2";
     let program: &mut SchedClassifier = bpf.program_mut(proxy).unwrap().try_into().unwrap();
@@ -241,7 +241,7 @@ fn busy_proxy_closes_keep_forwarding_and_marks_wait_for_the_gate() {
     assert_eq!(gates.get(&index, 0).unwrap(), version + 1);
     gates.set(index, &(version + 2), 0).unwrap();
     assert_eq!(run_reply(&mut bpf, proxy, &reverse_tcp(16)), 7);
-    assert_ne!(token(state(&bpf).1) & ACTIVE, 0);
+    assert_eq!(state(&bpf).1, entry.activity());
     assert_eq!(run_reply(&mut bpf, proxy, &reverse_tcp(4)), 7);
     assert_eq!(token(state(&bpf).1) & TCP_PHASE, CLOSING);
 }
@@ -353,7 +353,7 @@ fn late_tcp_packets_do_not_recreate_a_retired_flow() {
 
 #[test]
 #[ignore = "requires freshly built BPF bytecode and root; attaches no hooks"]
-fn established_tcp_sets_activity_without_rewriting_the_clock() {
+fn only_direct_tcp_sets_activity_without_rewriting_the_clock() {
     for direct in [false, true] {
         let mut bpf = load(1);
         if direct {
@@ -375,7 +375,33 @@ fn established_tcp_sets_activity_without_rewriting_the_clock() {
             let map = HashMap::<_, RedirectTuple, FlowTrackEntry>::try_from(
                 bpf.map("FLOW_TRACK").unwrap()).unwrap();
             assert_eq!(map.get(&key, 0).unwrap(),
-                FlowTrackEntry { state: entry.state | ACTIVE, ..entry });
+                FlowTrackEntry { state: entry.state | if direct { ACTIVE } else { 0 }, ..entry });
         }
     }
+}
+
+#[test]
+#[ignore = "requires freshly built BPF bytecode and root; attaches no hooks"]
+fn contested_direct_mark_cannot_return_an_unmarked_candidate() {
+    let mut bpf = load(1);
+    HashMap::<_, u16, u8>::try_from(bpf.map_mut("BYPASS_DST_PORTS").unwrap())
+        .unwrap().insert(&8443, &1, 0).unwrap();
+    assert_eq!(run(&mut bpf, &tcp_packet(2)), 0);
+    assert_eq!(run(&mut bpf, &tcp_packet(16)), 0);
+    let (key, _) = state(&bpf);
+    let mut map = HashMap::<_, RedirectTuple, FlowTrackEntry>::try_from(
+        bpf.map_mut("FLOW_TRACK").unwrap()).unwrap();
+    let mut entry = map.get(&key, 0).unwrap();
+    entry.state &= !ACTIVE;
+    map.insert(&key, &entry, 0).unwrap();
+    let index = bucket(&key);
+    let mut gates = Array::<_, u64>::try_from(bpf.map_mut("TRACKING_GATES").unwrap()).unwrap();
+    let version = gates.get(&index, 0).unwrap();
+    gates.set(index, &(version + 1), 0).unwrap();
+    assert_eq!(run(&mut bpf, &tcp_packet(16)), 2);
+    assert_eq!(state(&bpf).1, entry.activity());
+    let mut gates = Array::<_, u64>::try_from(bpf.map_mut("TRACKING_GATES").unwrap()).unwrap();
+    gates.set(index, &(version + 2), 0).unwrap();
+    assert_eq!(run(&mut bpf, &tcp_packet(16)), 0);
+    assert_ne!(token(state(&bpf).1) & ACTIVE, 0);
 }

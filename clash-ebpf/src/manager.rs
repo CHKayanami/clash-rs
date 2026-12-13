@@ -411,12 +411,7 @@ impl EbpfManager {
             &config.bypass_dscps,
             &config.bypass_fwmarks,
             Some(&ns),
-            (
-                listener.tcp_v4_raw_fd(),
-                listener.tcp_v6_raw_fd(),
-                listener.udp_v4_raw_fd(),
-                listener.udp_v6_raw_fd(),
-            ),
+            &listener,
         ) {
             bpf_manager.unload(Some(&ns));
             return Err(EbpfError::Bpf(e));

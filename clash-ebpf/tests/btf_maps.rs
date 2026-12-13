@@ -324,9 +324,15 @@ fn cgroup_socket_identity_and_active_open_are_preserved() {
     std::thread::spawn(move || check_wan_tcp_policy(&mut bpf)).join().unwrap();
 }
 
+fn monotonic_seconds() -> u32 {
+    let mut clock = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    assert_eq!(unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut clock) }, 0);
+    clock.tv_sec as u32
+}
+
 fn check_wan_tcp_policy(bpf: &mut aya::Ebpf) {
     use aya::{maps::{Array, HashMap, SkStorage}, programs::{SchedClassifier, TcAttachType, tc}};
-    use clash_ebpf_common::tracking::ACTIVE;
+    use clash_ebpf_common::tracking::{ACTIVE, DIRECT, PENDING, TCP_PHASE};
     use socket2::{Domain, SockRef, Socket, Type};
     use std::{io::{self, Write}, net::{IpAddr, TcpListener, TcpStream}, process::{Command, id}, time::Duration};
 
@@ -400,7 +406,7 @@ fn check_wan_tcp_policy(bpf: &mut aya::Ebpf) {
     assert_eq!(flows.keys().count(), 0);
 
     // The cookie map now matches the control PID, but the earlier connection
-    // cached a non-control identity. Its proxy hit must still mark the flow.
+    // cached a non-control identity. Its proxy hit must still finish the handshake.
     let cookie = SockRef::from(&client).cookie().unwrap();
     let identities = HashMap::<_, u64, PIDName>::try_from(
         bpf.map("COOKIE_PID_MAP").unwrap()).unwrap();
@@ -412,10 +418,13 @@ fn check_wan_tcp_policy(bpf: &mut aya::Ebpf) {
     let key = RedirectTuple { src_ip: ip, dst_ip: ip,
         src_port: client.local_addr().unwrap().port(), dst_port: addr.port(),
         proto: 6, ip_version: 4, ..RedirectTuple::default() };
-    flows.insert(&key, &FlowTrackEntry { state: 1, generation: 2,
+    flows.insert(&key, &FlowTrackEntry { state: 1 | PENDING, generation: 2,
+        last_seen_seconds: monotonic_seconds(),
         ..FlowTrackEntry::default() }, 0).unwrap();
     client.write_all(b"proxy").unwrap();
-    assert_ne!(flows.get(&key, 0).unwrap().state & ACTIVE, 0);
+    let established = flows.get(&key, 0).unwrap();
+    assert_eq!(established.state & (DIRECT | TCP_PHASE | ACTIVE), 0);
+    assert_eq!(established.route.from_wan, 1);
     assert_eq!(policy.get(&client, 0).unwrap(), proxy);
 }
 

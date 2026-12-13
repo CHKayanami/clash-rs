@@ -1,5 +1,5 @@
 use aya_ebpf::bindings::{TC_ACT_OK, TC_ACT_REDIRECT, TC_ACT_SHOT};
-use clash_ebpf_common::TcpSocketPolicy;
+use clash_ebpf_common::{TcpSocketPolicy, tracking::UDP_REFRESH_NS};
 use network_types::ip::Ipv4Hdr;
 
 #[inline(always)]
@@ -19,30 +19,22 @@ pub fn untracked_tcp_verdict(socket_proxied: bool) -> i32 {
     if socket_proxied { TC_ACT_SHOT } else { TC_ACT_OK }
 }
 
-pub const UDP_CONN_TIMEOUT_NS: u64 = 120_000_000_000;
-
 /// network-types exposes host-order flags and offset separately.
 #[inline(always)]
 pub fn ipv4_is_fragment(iph: &Ipv4Hdr) -> bool {
     iph.frag_flags() & 1 != 0 || iph.frag_offset() != 0
 }
 
-pub const REDIRECT_REFRESH_NS: u64 = 1_000_000_000;
-
-#[inline(always)]
-pub fn udp_reply_expired(last_seen_ns: u64, now: u64) -> bool {
-    now.saturating_sub(last_seen_ns) > UDP_CONN_TIMEOUT_NS + REDIRECT_REFRESH_NS
-}
-
 #[inline(always)]
 pub fn udp_reply_refresh_due(last_seen_ns: u64, now: u64) -> bool {
-    now.saturating_sub(last_seen_ns) >= REDIRECT_REFRESH_NS
+    now.saturating_sub(last_seen_ns) >= UDP_REFRESH_NS
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clash_ebpf_common::{RedirectTuple, UdpReplyEntry, UdpReplyKey};
+    use clash_ebpf_common::{RedirectTuple, UdpReplyEntry, UdpReplyKey,
+        tracking::{UDP_TIMEOUT_NS, udp_reply_expired}};
 
     #[test]
     fn untracked_tcp_respects_existing_socket_policy() {
@@ -80,7 +72,7 @@ mod tests {
     #[test]
     fn udp_reply_refresh_is_due_at_the_refresh_interval() {
         let last_seen = 10;
-        let boundary = last_seen + REDIRECT_REFRESH_NS;
+        let boundary = last_seen + UDP_REFRESH_NS;
         assert!(!udp_reply_refresh_due(last_seen, boundary - 1));
         assert!(udp_reply_refresh_due(last_seen, boundary));
     }
@@ -88,16 +80,16 @@ mod tests {
     #[test]
     fn udp_reply_route_expires_after_the_timeout_and_refresh_interval() {
         let last_seen = 10;
-        let boundary = last_seen + UDP_CONN_TIMEOUT_NS + REDIRECT_REFRESH_NS;
+        let boundary = last_seen + UDP_TIMEOUT_NS;
         assert!(!udp_reply_expired(last_seen, boundary));
         assert!(udp_reply_expired(last_seen, boundary + 1));
     }
 
     #[test]
     fn stale_packet_timestamps_cannot_expire_or_rewind_a_newer_route() {
-        let last_seen = 2 * REDIRECT_REFRESH_NS;
-        assert!(!udp_reply_expired(last_seen, REDIRECT_REFRESH_NS));
-        assert!(!udp_reply_refresh_due(last_seen, REDIRECT_REFRESH_NS));
+        let last_seen = 2 * UDP_REFRESH_NS;
+        assert!(!udp_reply_expired(last_seen, UDP_REFRESH_NS));
+        assert!(!udp_reply_refresh_due(last_seen, UDP_REFRESH_NS));
     }
 
     #[test]

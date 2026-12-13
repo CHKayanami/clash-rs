@@ -1,8 +1,8 @@
-//! Sweep cadence; batch pacing is independent of table occupancy.
+//! Independent sweep cadence for each tracking map.
 use std::time::Duration;
 
 const NORMAL: Duration = Duration::from_secs(5);
-const PRESSURE: Duration = Duration::from_secs(1);
+pub(super) const PRESSURE: Duration = Duration::from_secs(1);
 const IDLE_MAX: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
@@ -31,7 +31,7 @@ impl Schedule {
 
     pub(super) fn pause(&self) -> Duration { self.pause }
 
-    /// Called once after both complete sweeps, never with a partial batch.
+    /// Called once after a complete sweep, never with a partial batch.
     pub(super) fn update(&mut self, usage_percent: u64, empty: bool) {
         if usage_percent >= 70 {
             self.pressure = true;

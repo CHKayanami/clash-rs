@@ -282,7 +282,7 @@ impl ParseTransportExt for ParseTransportCtx {
             if r != 0 {
                 return Err(ERR_MALFORMED);
             }
-            if self.iph.ihl() < 20 {
+            if self.iph.version() != 4 || self.iph.ihl() < 20 {
                 return Err(ERR_MALFORMED);
             }
             self.ihl = self.iph.ihl();
@@ -338,7 +338,7 @@ impl ParseTransportExt for ParseTransportCtx {
                     mem::size_of::<Ipv6Hdr>() as u32,
                 )
             };
-            if r != 0 {
+            if r != 0 || self.ipv6h.version() != 6 {
                 return Err(ERR_MALFORMED);
             }
 
@@ -499,7 +499,7 @@ impl ParsedPacket {
                 return Err(ERR_FALLBACK);
             }
             let iph = unsafe { &*iph_ptr };
-            if iph.ihl() < 20 {
+            if iph.version() != 4 || iph.ihl() < 20 {
                 return Err(ERR_MALFORMED);
             }
 
@@ -555,6 +555,9 @@ impl ParsedPacket {
                 return Err(ERR_FALLBACK);
             }
             let ipv6h = unsafe { &*ipv6h_ptr };
+            if ipv6h.version() != 6 {
+                return Err(ERR_MALFORMED);
+            }
 
             self.tuple.src_ip = ipv6h.src_addr().octets();
             self.tuple.dst_ip = ipv6h.dst_addr().octets();
@@ -577,7 +580,8 @@ impl ParsedPacket {
                     {
                         return Err(ERR_FALLBACK);
                     }
-                    let fragh = unsafe { &*fragh_ptr };
+                    // The full header is in bounds, but L2 need not align it to u32.
+                    let fragh = unsafe { ptr::read_unaligned(fragh_ptr) };
                     nexthdr = fragh.nexthdr;
                     offset += mem::size_of::<FragHdr>() as u32;
                     if (u16::from_be(fragh.frag_off) & 0xFFF9) != 0 {

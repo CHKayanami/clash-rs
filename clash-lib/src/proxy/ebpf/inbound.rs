@@ -183,6 +183,7 @@ impl EbpfInbound {
                     if dst.port() == 53 {
                         let resolver = self.dns_resolver.clone();
                         connections.spawn(async move {
+                            let _owner = session_info;
                             handle_tcp_dns(stream, resolver).await;
                         });
                         continue;
@@ -200,6 +201,7 @@ impl EbpfInbound {
 
                     let dispatcher = self.dispatcher.clone();
                     connections.spawn(async move {
+                        let _owner = session_info;
                         dispatcher
                             .dispatch_stream(session, AnyStream::Tcp(stream))
                             .await;

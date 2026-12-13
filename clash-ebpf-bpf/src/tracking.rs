@@ -113,7 +113,7 @@ pub fn lookup_ref(tuple: &RedirectTuple, event: Event, path: Path, packet_now: u
     }
     let udp = event == Event::Udp;
     if id & TCP_PHASE == 0 && matches!(event, Event::Ack | Event::Other) {
-        if id & ACTIVE == 0 {
+        if id & (DIRECT | ACTIVE) == DIRECT {
             return lookup_slow(tuple, ptr, Event::Mark, 0, status);
         }
         *status = FOUND | (id & DIRECT);
@@ -165,6 +165,9 @@ fn lookup_slow(tuple: &RedirectTuple, observed: *const FlowTrackEntry, event: Ev
         // Only the first unmarked packet retries, never spin on a busy bucket.
         guard = try_lock(epoch);
         if guard.is_none() { guard = try_lock(epoch); }
+        // Never use the original RCU pointer after a failed mark. A collector
+        // may already own the gate and be retiring this direct flow.
+        if guard.is_none() { return null(); }
     }
     let Some(_guard) = guard else {
         // Optional activity refresh may defer; identity changes fail closed.
@@ -225,8 +228,7 @@ pub fn publish_into(tuple: &RedirectTuple, observed: &Decision, route: Option<&R
     let generation = guard.generation();
     let id = ((generation as u32) & MAX_GENERATION as u32).max(1)
         | if route.is_none() { DIRECT } else { 0 }
-        | if current.is_some() { token(out.activity) & (TCP_PHASE | ACTIVE) }
-            else { event.initial_phase() };
+        | event.publication_phase(token(out.activity), route.is_none());
     let initial = FlowTrackEntry { last_seen_seconds: stamp, state: id,
         route: route.copied().unwrap_or_default(), _pad: [0; 4], generation };
     let flags = if current.is_none() { BPF_NOEXIST as u64 } else { 0 };
@@ -253,8 +255,7 @@ pub fn collect(request: &TrackingGcRequest) -> i32 {
     if generation != request.generation || activity != request.activity {
         return 0;
     }
-    let stamp = (request.now_ns / 1_000_000_000) as u32;
-    match gc_transition(activity, stamp, request.tuple.proto == 17) {
+    match gc_transition(activity, now(), request.tuple.proto == 17) {
         Transition::Keep => 0,
         Transition::Activity(next) => {
             // Same gate and aligned 64-bit store as packet writers. Only

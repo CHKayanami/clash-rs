@@ -184,13 +184,7 @@ fn arp_icmp_and_special_destinations_do_not_allocate_tracking_state() {
     assert_eq!(HashMap::<_, RedirectTuple, FlowTrackEntry>::try_from(bpf.map("FLOW_TRACK").unwrap()).unwrap().keys().count(), 0);
 }
 
-#[test]
-#[ignore = "requires freshly built BPF bytecode and root; attaches no hooks"]
-fn ipv6_extension_fallback_preserves_cached_rules_and_udp_reply_routes() {
-    use aya::maps::RingBuf;
-    use clash_ebpf_common::{DaeEvent, DaeEventType};
-
-    let mut bpf = load();
+fn ipv6_udp() -> Vec<u8> {
     let mut data = vec![0u8; 62];
     data[..12].copy_from_slice(&packet(10)[..12]);
     data[12..14].copy_from_slice(&0x86ddu16.to_be_bytes());
@@ -199,6 +193,42 @@ fn ipv6_extension_fallback_preserves_cached_rules_and_udp_reply_routes() {
     data[22..26].copy_from_slice(&[0x20, 1, 0x0d, 0xb8]); data[37] = 2;
     data[38..42].copy_from_slice(&[0x20, 1, 0x0d, 0xb8]); data[53] = 9;
     data[54..62].copy_from_slice(&packet(10)[34..42]);
+    data
+}
+
+#[test]
+#[ignore = "requires freshly built BPF bytecode and root; attaches no hooks"]
+fn full_parser_checks_ip_versions_and_ipv6_fragment_offsets() {
+    let mut bpf = load();
+    let mut v4 = packet(10);
+    v4[14] = 0x65;
+    assert_eq!(run(&mut bpf, &v4), 0);
+    let mut v6 = ipv6_udp();
+    v6[14] = 0x40;
+    assert_eq!(run(&mut bpf, &v6), 0);
+
+    v6[14] = 0x60;
+    v6[18..20].copy_from_slice(&16u16.to_be_bytes());
+    v6[20] = 44;
+    v6.splice(54..54, [17, 0, 0, 1, 0, 0, 0, 1]);
+    assert_eq!(run(&mut bpf, &v6), 0, "more fragments");
+    v6[57] = 8;
+    assert_eq!(run(&mut bpf, &v6), 0, "nonzero fragment offset");
+    let flows = HashMap::<_, RedirectTuple, FlowTrackEntry>::try_from(
+        bpf.map("FLOW_TRACK").unwrap()).unwrap();
+    assert_eq!(flows.keys().count(), 0);
+    v6[57] = 0;
+    assert_eq!(run(&mut bpf, &v6), 7, "atomic fragment");
+}
+
+#[test]
+#[ignore = "requires freshly built BPF bytecode and root; attaches no hooks"]
+fn ipv6_extension_fallback_preserves_cached_rules_and_udp_reply_routes() {
+    use aya::maps::RingBuf;
+    use clash_ebpf_common::{DaeEvent, DaeEventType};
+
+    let mut bpf = load();
+    let mut data = ipv6_udp();
     HashMap::<_, u16, u8>::try_from(bpf.map_mut("BYPASS_DST_PORTS").unwrap()).unwrap().insert(&3478, &1, 0).unwrap();
     assert_eq!(run(&mut bpf, &data), 0);
     let (tuple, first) = state(&bpf);
