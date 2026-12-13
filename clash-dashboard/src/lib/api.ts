@@ -49,12 +49,16 @@ export interface ClashConfig {
 export type PatchableConfig = Omit<ClashConfig, 'listeners' | 'lan-ips' | 'dns-listen'>;
 
 export interface Proxy {
+  id: string;
+  'provider-name': string;
   name: string;
   type: string;
   udp: boolean;
   history: Array<{ time: string; delay: number }>;
   all?: string[];
+  allIds?: string[];
   now?: string;
+  nowId?: string;
   alive?: boolean;
   extra?: Record<string, unknown>;
 }

@@ -191,7 +191,7 @@ impl ProxyGroup {
     pub fn retry_delay(&self, attempt: u32) -> Duration { dispatch!(self, h, GroupHandler::retry_delay(h.as_ref(), attempt)) }
 
     pub fn select(
-        &self, sess: &Session, excluded: &HashSet<String>,
+        &self, sess: &Session, excluded: &HashSet<usize>,
     ) -> io::Result<Option<OutboundNode>> {
         dispatch!(self, h, GroupHandler::select(h.as_ref(), sess, excluded))
     }

@@ -31,7 +31,7 @@ pub trait GroupHandler: Send + Sync + Unpin + Debug {
     fn select(
         &self,
         sess: &Session,
-        excluded: &HashSet<String>,
+        excluded: &HashSet<usize>,
     ) -> io::Result<Option<OutboundNode>>;
 
     fn route_changes(&self, sources: &mut Vec<RouteChange>) { let _ = sources; }
@@ -64,11 +64,14 @@ pub trait GroupProxyAPIResponse: Send + Sync {
             let all = self.get_proxies().await;
             let mut m = HashMap::new();
             if let Some(active) = self.get_active_proxy().await {
+                m.insert("nowId".to_owned(), Box::new(active.api_id()) as _);
                 m.insert("now".to_owned(), Box::new(active.name().to_owned()) as _);
             }
             m.insert("icon".to_owned(), Box::new(self.icon().unwrap_or_default()) as _);
             m.insert("hidden".to_owned(), Box::new(false) as _);
             m.insert("testUrl".to_owned(), Box::new(self.get_latency_test_url().unwrap_or_default()) as _);
+            let ids = all.iter().map(OutboundNode::api_id).collect::<Vec<_>>();
+            m.insert("allIds".to_owned(), Box::new(ids) as _);
             m.insert("all".to_owned(), Box::new(all.iter().map(|p| p.name().to_owned()).collect::<Vec<_>>()) as _);
             m
         }

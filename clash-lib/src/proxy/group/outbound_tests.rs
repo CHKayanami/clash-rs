@@ -55,9 +55,9 @@ impl GroupHandler for RetryGroup {
     fn udp_policy(&self) -> UdpPolicy { UdpPolicy::Enabled }
 
 
-    fn select(&self, _sess: &Session, excluded: &HashSet<String>) -> io::Result<Option<OutboundNode>> {
+    fn select(&self, _sess: &Session, excluded: &HashSet<usize>) -> io::Result<Option<OutboundNode>> {
         self.selections.fetch_add(1, Ordering::Relaxed);
-        Ok(self.members.iter().find(|h| !excluded.contains(h.name())).cloned())
+        Ok(self.members.iter().find(|h| !excluded.contains(&h.identity())).cloned())
     }
     fn attempts(&self, _sess: &Session) -> u32 { 2 }
     fn record_result(

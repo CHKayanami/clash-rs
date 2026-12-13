@@ -484,7 +484,7 @@ impl GroupHandler for Handler {
     fn select(
         &self,
         sess: &Session,
-        excluded: &HashSet<String>,
+        excluded: &HashSet<usize>,
     ) -> io::Result<Option<OutboundNode>> {
         let _ = (sess, excluded);
         Ok(self.fastest(true, true))
@@ -558,10 +558,10 @@ mod tests {
 
         let proxy_manager = ProxyManager::new(Arc::new(NoopResolver), None);
         proxy_manager
-            .report_delay("a", true, Duration::from_millis(100))
+            .report_delay(&proxies[0], true, Duration::from_millis(100))
             .await;
         proxy_manager
-            .report_delay("b", true, Duration::from_millis(50))
+            .report_delay(&proxies[1], true, Duration::from_millis(50))
             .await;
         let handler = super::Handler::new(
             super::HandlerOptions {
@@ -576,22 +576,22 @@ mod tests {
         assert_eq!(handler.fastest(false, true).unwrap().name(), "b");
 
         proxy_manager
-            .report_delay("a", true, Duration::from_millis(40))
+            .report_delay(&proxies[0], true, Duration::from_millis(40))
             .await;
         assert_eq!(handler.fastest(false, true).unwrap().name(), "b");
 
         proxy_manager
-            .report_delay("a", true, Duration::from_millis(20))
+            .report_delay(&proxies[0], true, Duration::from_millis(20))
             .await;
         assert_eq!(handler.fastest(false, true).unwrap().name(), "a");
 
         proxy_manager
-            .report_delay("a", false, Duration::from_millis(20))
+            .report_delay(&proxies[0], false, Duration::from_millis(20))
             .await;
         assert_eq!(handler.fastest(false, true).unwrap().name(), "b");
 
         proxy_manager
-            .report_delay("b", false, Duration::from_millis(50))
+            .report_delay(&proxies[1], false, Duration::from_millis(50))
             .await;
         assert_eq!(handler.fastest(false, true).unwrap().name(), "a");
     }
@@ -810,9 +810,9 @@ mod tests {
 
         let pm = ProxyManager::new(Arc::new(NoopResolver), None);
         // Equal delay on a and b: member order must keep earlier member `a`.
-        pm.report_delay("a", true, Duration::from_millis(50)).await;
-        pm.report_delay("b", true, Duration::from_millis(50)).await;
-        pm.report_delay("c", true, Duration::from_millis(120)).await;
+        pm.report_delay(&a, true, Duration::from_millis(50)).await;
+        pm.report_delay(&b, true, Duration::from_millis(50)).await;
+        pm.report_delay(&c, true, Duration::from_millis(120)).await;
 
         let handler = super::Handler::new(
             super::HandlerOptions {
@@ -840,7 +840,7 @@ mod tests {
 
         // Making `b` 40ms (within 20ms tolerance of 50ms) still switches to `b`
         // because read-only queries never committed `a`.
-        pm.report_delay("b", true, Duration::from_millis(40)).await;
+        pm.report_delay(&b, true, Duration::from_millis(40)).await;
         assert_eq!(handler.get_active_proxy().await.unwrap().name(), "b");
         assert_eq!(handler.scan_count.load(Ordering::Relaxed), 2);
         assert!(handler.sticky.read().name.is_none());
@@ -858,14 +858,14 @@ mod tests {
         assert_eq!(handler.scan_count.load(Ordering::Relaxed), 2);
 
         // `a` improves to 25ms (within 20ms tolerance of b's 40ms): sticky stays on `b`.
-        pm.report_delay("a", true, Duration::from_millis(25)).await;
+        pm.report_delay(&a, true, Duration::from_millis(25)).await;
         assert_eq!(handler.select_cached().unwrap().name(), "b");
         assert_eq!(handler.scan_count.load(Ordering::Relaxed), 3);
         assert_eq!(handler.select_cached().unwrap().name(), "b");
         assert_eq!(handler.scan_count.load(Ordering::Relaxed), 3);
 
         // `a` improves to 10ms (outside tolerance): switches to `a` and caches it.
-        pm.report_delay("a", true, Duration::from_millis(10)).await;
+        pm.report_delay(&a, true, Duration::from_millis(10)).await;
         assert_eq!(handler.select_cached().unwrap().name(), "a");
         assert_eq!(handler.scan_count.load(Ordering::Relaxed), 4);
         assert_eq!(handler.select_cached().unwrap().name(), "a");
@@ -959,11 +959,11 @@ mod tests {
         assert_eq!(group_a.select_cached().unwrap().name(), "a");
         assert_eq!(group_a.scan_count.load(Ordering::Relaxed), 1);
 
-        // Unrelated name-based delay report, unrelated node probe on another URL,
+        // Unrelated instance delay report, unrelated node probe on another URL,
         // and even probing `a` on a different ad-hoc URL must NOT invalidate group_a.
-        pm.report_delay("unrelated", true, Duration::from_millis(10))
+        pm.report_delay(&other, true, Duration::from_millis(10))
             .await;
-        pm.check(&vec![other], url_b, Some(Duration::from_secs(2)))
+        pm.check(&vec![other.clone()], url_b, Some(Duration::from_secs(2)))
             .await;
         pm.check(&vec![a.clone()], url_adhoc, Some(Duration::from_secs(2)))
             .await;
@@ -1010,15 +1010,15 @@ mod tests {
         );
         assert_eq!(group_no_url.select_cached().unwrap().name(), "fail-check");
         assert_eq!(group_no_url.scan_count.load(Ordering::Relaxed), 1);
-        pm.report_delay("unrelated-2", true, Duration::from_millis(15))
+        pm.report_delay(&other, true, Duration::from_millis(15))
             .await;
         assert_eq!(group_no_url.select_cached().unwrap().name(), "fail-check");
         assert_eq!(
             group_no_url.scan_count.load(Ordering::Relaxed),
             1,
-            "unrelated name-based report must not invalidate no-URL url-test group"
+            "unrelated instance report must not invalidate no-URL url-test group"
         );
-        pm.report_delay("fail-check", true, Duration::from_millis(25))
+        pm.report_delay(&fail_node, true, Duration::from_millis(25))
             .await;
         assert_eq!(group_no_url.select_cached().unwrap().name(), "fail-check");
         assert_eq!(group_no_url.scan_count.load(Ordering::Relaxed), 2);
@@ -1102,7 +1102,7 @@ mod tests {
         assert_eq!(handler.snapshot_builds.load(Ordering::Relaxed), 1);
 
         // Subsequent health updates + tracker peek_selected_from must NOT rebuild handles.
-        pm.report_delay("HK-2", true, Duration::from_millis(15)).await;
+        pm.report_delay(&tracker_members[0], true, Duration::from_millis(15)).await;
         let _ = handler.peek_selected_from(&tracker_members, &tracker_urls);
         let _ = handler.select_cached();
         assert_eq!(

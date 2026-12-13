@@ -266,12 +266,10 @@ impl IdleTrackerCache {
         waits: &mut SourceWaitSet,
         current_route: impl FnOnce() -> (&'a [String], RunMode),
     ) {
-        outbound_manager.prune_health_states(|| {
-            let snapshots = self.rebuild_topology(outbound_manager, mode_changes, waits);
-            let (roots, mode) = current_route();
-            self.apply_reachability(roots, mode);
-            snapshots
-        });
+        self.rebuild_topology(outbound_manager, mode_changes, waits);
+        let (roots, mode) = current_route();
+        self.apply_reachability(roots, mode);
+        outbound_manager.prune_health_states();
     }
 
     /// Rebuilds the cached fixed-snapshot topology and updates `waits` before
@@ -283,7 +281,7 @@ impl IdleTrackerCache {
         outbound_manager: &OutboundManager,
         mode_changes: &RouteChange,
         waits: &mut SourceWaitSet,
-    ) -> OutboundSnapshots {
+    ) {
         outbound_manager.invalidate_stale_provider_caches();
 
         // Register provider and mode watchers before capturing snapshots so
@@ -435,7 +433,6 @@ impl IdleTrackerCache {
         self.groups = groups;
         self.source_to_groups = source_to_groups;
         self.provider_ids = provider_ids;
-        snapshots
     }
 
     fn apply_reachability(&mut self, root_targets: &[String], mode: RunMode) {
@@ -675,9 +672,7 @@ pub(crate) async fn run_reference_tracker(
             let (roots, mode) = current_route();
             cache.handle_incremental_changes(&fired_sources, roots, mode);
             if maintenance_tick {
-                outbound_manager.prune_health_states(|| {
-                    outbound_manager.capture_outbound_snapshots()
-                });
+                outbound_manager.prune_health_states();
             }
         }
     }
@@ -718,19 +713,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn topology_rebuild_and_health_prune_share_the_provider_snapshot() {
+    async fn topology_rebuild_reads_the_provider_snapshot_once() {
         use crate::app::remote_content_manager::providers::proxy_provider::ArcProxyProvider;
 
         let live = make_tracked_leaf("live", Arc::new(AtomicBool::new(false)));
-        let nodes = Arc::new(vec![live]);
+        let nodes = Arc::new(vec![live.clone()]);
         let mut provider = MockDummyProxyProvider::new();
         provider.expect_proxies().once().returning(move || nodes.clone());
         provider.expect_route_changes().returning(|| None);
         let provider: ArcProxyProvider = Arc::new(provider);
 
         let proxy_manager = ProxyManager::new(Arc::new(NoopResolver), None);
-        proxy_manager.report_alive("live", false, None).await;
-        proxy_manager.report_alive("retired", false, None).await;
+        proxy_manager.report_alive(&live, false, None).await;
         let manager = OutboundManager::new_for_test_with_providers(
             HashMap::new(),
             HashMap::from([("provider".to_owned(), provider)]),
@@ -745,8 +739,7 @@ mod tests {
             || (&[], RunMode::Rule),
         );
 
-        assert!(!proxy_manager.alive("live"));
-        assert!(proxy_manager.alive("retired"));
+        assert!(!proxy_manager.alive(&live));
     }
 
     #[tokio::test]
@@ -810,7 +803,7 @@ mod tests {
 
         let pm = ProxyManager::new(Arc::new(NoopResolver), None);
         // Only node-a has a sample so far during startup; tolerance is 50ms.
-        pm.report_delay("node-a", true, Duration::from_millis(100))
+        pm.report_delay(&node_a, true, Duration::from_millis(100))
             .await;
 
         let group = Arc::new(urltest::Handler::new(
@@ -825,7 +818,7 @@ mod tests {
 
         let mut handlers = HashMap::new();
         handlers.insert("node-a".to_owned(), node_a);
-        handlers.insert("node-b".to_owned(), node_b);
+        handlers.insert("node-b".to_owned(), node_b.clone());
         handlers.insert("AUTO".to_owned(), OutboundNode::group(group.clone()));
 
         let manager = OutboundManager::new_for_test(handlers);
@@ -841,7 +834,7 @@ mod tests {
         // Now node-b's latency arrives: 70ms is faster than 100ms, yet within
         // the 50ms tolerance of 100ms. Because the tracker did NOT commit
         // sticky state, the first real request must pick node-b!
-        pm.report_delay("node-b", true, Duration::from_millis(70))
+        pm.report_delay(&node_b, true, Duration::from_millis(70))
             .await;
         let selected = group
             .select(&Session::default(), &HashSet::new())
@@ -1065,9 +1058,9 @@ mod tests {
         provider.expect_route_changes().returning(|| None);
 
         let pm = ProxyManager::new(Arc::new(NoopResolver), None);
-        pm.report_delay("node-a", true, Duration::from_millis(20))
+        pm.report_delay(&node_a, true, Duration::from_millis(20))
             .await;
-        pm.report_delay("node-b", true, Duration::from_millis(100))
+        pm.report_delay(&node_b, true, Duration::from_millis(100))
             .await;
 
         let group = Arc::new(urltest::Handler::new(
@@ -1101,7 +1094,7 @@ mod tests {
 
         // Update delay on slower node-b without changing the winner: must not
         // re-read provider snapshots and must skip graph traversal.
-        pm.report_delay("node-b", true, Duration::from_millis(80))
+        pm.report_delay(&node_b, true, Duration::from_millis(80))
             .await;
         let mut fired = HashSet::new();
         waits.drain_ready(&mut fired).await;
@@ -1122,7 +1115,7 @@ mod tests {
         // Now node-b becomes faster than node-a: incremental recomputation
         // detects the winner change without re-reading providers and updates
         // keep_idle in a single traversal.
-        pm.report_delay("node-b", true, Duration::from_millis(5))
+        pm.report_delay(&node_b, true, Duration::from_millis(5))
             .await;
         fired.clear();
         waits.drain_ready(&mut fired).await;

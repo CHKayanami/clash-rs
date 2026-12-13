@@ -36,6 +36,9 @@ macro_rules! handler_enum {
             }
         }
         impl $weak {
+            pub fn is_alive(&self) -> bool {
+                match self { $( $(#[$meta])* Self::$variant(h) => h.strong_count() > 0, )+ }
+            }
             pub fn identity(&self) -> usize {
                 match self { $( $(#[$meta])* Self::$variant(h) => Weak::as_ptr(h) as usize, )+ }
             }
@@ -51,7 +54,7 @@ macro_rules! handler_enum {
         }
         macro_rules! dispatch {
             ($d value:expr, $d handler:ident, $d body:expr) => {
-                match $d value { $( $(#[$meta])* Self::$variant($d handler) => $d body, )+ }
+                match $d value { $( $(#[$meta])* $name::$variant($d handler) => $d body, )+ }
             };
         }
     };

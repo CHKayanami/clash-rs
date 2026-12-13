@@ -115,7 +115,7 @@ impl GroupHandler for Handler {
     fn select(
         &self,
         sess: &Session,
-        excluded: &HashSet<String>,
+        excluded: &HashSet<usize>,
     ) -> io::Result<Option<OutboundNode>> {
         let _ = (sess, excluded);
         self.pick(sess).map(Some)

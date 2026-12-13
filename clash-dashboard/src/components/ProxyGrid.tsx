@@ -130,7 +130,7 @@ export const ProxyGrid = memo(function ProxyGrid({
       >
         {visible.map((proxy) => (
           <ProxyCard
-            key={proxy.name}
+            key={proxy.id}
             proxy={proxy}
             testing={testing || pending.has(proxy.name)}
             disabled={updating}

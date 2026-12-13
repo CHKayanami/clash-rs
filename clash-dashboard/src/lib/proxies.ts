@@ -28,7 +28,7 @@ export function getLatencyColor(delay: number | undefined): string {
   return '#ff3b30';
 }
 
-export function getLastDelay(history: Proxy['history']): number | undefined {
+export function getLastDelay(history: Proxy['history'] | undefined): number | undefined {
   if (!history || history.length === 0) return undefined;
   return history[history.length - 1]?.delay;
 }

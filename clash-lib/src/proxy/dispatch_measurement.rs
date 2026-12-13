@@ -11,7 +11,7 @@ use crate::{
     app::{net::OutboundInterface, dns::{SystemResolver, ThreadSafeDNSResolver}, remote_content_manager::{ProxyManager, healthcheck::HealthCheck, providers::proxy_provider::PlainProvider}},
     config::internal::proxy::LoadBalanceStrategy,
     proxy::{
-        AnyStream, OutboundHandler, OutboundNode, direct::{self, datagram::OutboundDatagramImpl, native::NativeDatagram}, socks, selector, loadbalance, reject,
+        AnyStream, OutboundHandler, OutboundNode, ProtocolOutbound, direct::{self, datagram::OutboundDatagramImpl, native::NativeDatagram}, socks, selector, loadbalance, reject,
         group::{GroupHandler, smart}, utils::DialerProxyConnector,
     },
     session::{Session, SocksAddr},
@@ -43,6 +43,24 @@ impl<S: Fn(), F: Fn(&str, usize, Option<usize>) -> usize> Measurement<S, F> {
 /// installs no allocator and performs no network I/O in this fixture.
 pub async fn measure_dispatch_futures(start: impl Fn(), finish: impl Fn(&str, usize, Option<usize>) -> usize) {
     let measurement = Measurement { start, finish };
+    let handler = Arc::new(direct::Handler::new("shared"));
+    let mut members = [OutboundNode::protocol(handler.clone())];
+    OutboundNode::attach_provider(&mut members, "source");
+    let [member] = members;
+    let weak = member.downgrade();
+    (measurement.start)();
+    let cloned = member.clone();
+    (measurement.finish)("provider node clone", size_of_val(&cloned), Some(0));
+    // The outer protocol/group discriminant takes another word on 64-bit.
+    assert!(size_of::<ProtocolOutbound>() <= 2 * size_of::<usize>());
+    assert!(size_of_val(&cloned) <= 3 * size_of::<usize>());
+    assert_eq!(Arc::strong_count(&handler), 2);
+    assert_eq!(cloned.identity(), weak.identity());
+    drop(member);
+    assert!(weak.is_alive());
+    drop(cloned);
+    assert!(!weak.is_alive());
+    assert_eq!(Arc::strong_count(&handler), 1);
     for (name, bytes) in [("native UDP I/O state", size_of::<NativeDatagram>()),
         ("domain UDP I/O state", size_of::<OutboundDatagramImpl>())] {
         (measurement.start)();
@@ -116,7 +134,7 @@ pub async fn measure_dispatch_futures(start: impl Fn(), finish: impl Fn(&str, us
     for (node, delay) in [(&slow, 100), (&fast, 10)] {
         let delay = Duration::from_millis(delay);
         manager.report_probe_delay(node, probe_url, delay).await;
-        smart.record_result(&smart_session, node.name(), delay, true);
+        smart.record_result(&smart_session, node.stats_key(), delay, true);
     }
     assert!(smart.select(&smart_session, &excluded).unwrap().unwrap().ptr_eq(&fast));
     (measurement.start)();

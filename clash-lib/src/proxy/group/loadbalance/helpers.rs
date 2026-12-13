@@ -309,9 +309,9 @@ mod tests {
         let manager = ProxyManager::new(resolver, None);
         // if the proxy alive state isn't set, will return true by default
         // so we need to clear the alive states first
-        manager.report_alive("a", false, None).await;
-        manager.report_alive("b", false, None).await;
-        manager.report_alive("c", false, None).await;
+        for node in proxies.iter() {
+            manager.report_alive(node, false, None).await;
+        }
 
         let strategy_fn = strategy_sticky_session(manager.clone());
         let no_urls = MemberUrls::Uniform(None);
@@ -321,9 +321,9 @@ mod tests {
         assert!(res.is_err());
         assert_cache_state!(CACHE_MISS);
 
-        manager.report_alive("a", true, None).await;
-        manager.report_alive("b", true, None).await;
-        manager.report_alive("c", true, None).await;
+        for node in proxies.iter() {
+            manager.report_alive(node, true, None).await;
+        }
 
         let mut session1 = Session::default();
         let src1 = Ipv4Addr::new(127, 0, 0, 1);
@@ -404,12 +404,13 @@ mod tests {
             "a"
         );
 
-        manager.report_alive("a", false, None).await;
+        manager.report_alive(&a, false, None).await;
         let mut members = vec![a];
         for i in 0..6 {
             let name = format!("dead-{i}");
-            manager.report_alive(&name, false, None).await;
-            members.push(make_proxy(&name));
+            let node = make_proxy(&name);
+            manager.report_alive(&node, false, None).await;
+            members.push(node);
         }
         members.push(b);
         assert_eq!(
@@ -502,7 +503,7 @@ mod tests {
 
         // When "dup" becomes unhealthy on snap1, failover starts at index 0 and
         // picks index 1 ("b"), preserving the exact existing lookup order.
-        manager.report_alive("dup", false, None).await;
+        manager.report_alive(&snap1[0], false, None).await;
         let picked = strategy.pick(snap1.clone(), &no_urls, None, &sess).unwrap();
         assert_eq!(picked.name(), "b");
         assert_cache_state!(CACHE_UPDATE);

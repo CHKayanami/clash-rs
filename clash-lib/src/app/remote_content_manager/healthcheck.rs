@@ -981,7 +981,8 @@ mod tests {
         let first_task = tokio::spawn(async move { hc_first.check().await });
         old_started.notified().await;
 
-        hc.update(vec![OutboundNode::protocol(Arc::new(new_mock))]).await;
+        let replacement = OutboundNode::protocol(Arc::new(new_mock));
+        hc.update(vec![replacement.clone()]).await;
         let hc_second = hc.clone();
         let second_task = tokio::spawn(async move { hc_second.check().await });
         tokio::time::timeout(Duration::from_secs(2), async {
@@ -1006,8 +1007,8 @@ mod tests {
             .await
             .expect("queued check waiter must finish after replacement pass completes")
             .unwrap();
-        assert!(pm.alive("shared-node"));
-        assert!(pm.last_delay("shared-node").is_some());
+        assert!(pm.alive(&replacement));
+        assert!(pm.last_delay(&replacement).is_some());
     }
 
     #[tokio::test]

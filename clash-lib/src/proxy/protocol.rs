@@ -41,7 +41,7 @@ use crate::proxy::utils::dialer_proxy_tests::SpawnedDialer as SpawnedHandler;
 
 use crate::proxy::common::handler_enum;
 
-handler_enum!(ProtocolOutbound, WeakProtocolOutbound, $;
+handler_enum!(ProtocolHandler, WeakProtocolHandler, $;
     Direct(DirectHandler),
     Reject(RejectHandler),
     Socks5(Socks5Handler),
@@ -75,50 +75,164 @@ handler_enum!(ProtocolOutbound, WeakProtocolOutbound, $;
     Spawned(SpawnedHandler),
 );
 
+/// Subscription metadata shares the same lifetime and identity as its dialer.
+/// Static protocols keep their original Arc without an additional allocation.
+#[derive(Debug, Clone)]
+pub enum ProtocolOutbound {
+    Static(ProtocolHandler),
+    Provider(Arc<ProviderMember>),
+}
+
+#[derive(Debug)]
+pub struct ProviderMember {
+    handler: ProtocolHandler,
+    provider: Arc<str>,
+    stats_key: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum WeakProtocolOutbound {
+    Static(WeakProtocolHandler),
+    Provider(Weak<ProviderMember>),
+}
+
+impl<T> From<Arc<T>> for ProtocolOutbound where ProtocolHandler: From<Arc<T>> {
+    fn from(handler: Arc<T>) -> Self { Self::Static(handler.into()) }
+}
+
 impl ProtocolOutbound {
-    pub fn name(&self) -> &str { dispatch!(self, h, OutboundHandler::name(h.as_ref())) }
-    pub fn proto(&self) -> OutboundType { dispatch!(self, h, OutboundHandler::proto(h.as_ref())) }
-    pub fn server_name(&self) -> Option<&str> { dispatch!(self, h, OutboundHandler::server_name(h.as_ref())) }
-    pub fn support_udp(&self) -> bool { dispatch!(self, h, OutboundHandler::support_udp(h.as_ref())) }
-    pub fn support_dialer(&self) -> Option<&str> { dispatch!(self, h, DialWithConnector::support_dialer(h.as_ref())) }
-    pub fn dialer_dependency(&self) -> Option<OutboundNode> { dispatch!(self, h, DialWithConnector::dialer_dependency(h.as_ref())) }
-    pub fn set_keep_idle(&self, keep: bool) { dispatch!(self, h, OutboundHandler::set_keep_idle(h.as_ref(), keep)) }
-    pub fn close_idle_connections(&self) { dispatch!(self, h, OutboundHandler::close_idle_connections(h.as_ref())) }
+    pub(super) fn attach_provider(&mut self, provider: &Arc<str>) {
+        let Self::Static(handler) = self else { return };
+        // Length-prefix the source so delimiters in either name are unambiguous.
+        let stats_key = format!("provider:{}:{}{}", provider.len(), provider, handler.name());
+        *self = Self::Provider(Arc::new(ProviderMember {
+            handler: handler.clone(), provider: provider.clone(), stats_key,
+        }));
+    }
+
+    pub(super) fn provider_name(&self) -> &str {
+        match self { Self::Static(_) => "", Self::Provider(member) => &member.provider }
+    }
+
+    pub(super) fn stats_key(&self) -> &str {
+        match self {
+            Self::Static(handler) => handler.name(),
+            Self::Provider(member) => &member.stats_key,
+        }
+    }
+
+    pub fn identity(&self) -> usize {
+        match self {
+            Self::Static(handler) => handler.identity(),
+            Self::Provider(member) => Arc::as_ptr(member) as usize,
+        }
+    }
+
+    pub fn downgrade(&self) -> WeakProtocolOutbound {
+        match self {
+            Self::Static(handler) => WeakProtocolOutbound::Static(handler.downgrade()),
+            Self::Provider(member) => WeakProtocolOutbound::Provider(Arc::downgrade(member)),
+        }
+    }
+
+    pub(crate) fn direct(&self) -> Option<&DirectHandler> {
+        match self.handler() {
+            ProtocolHandler::Direct(handler) => Some(handler),
+            _ => None,
+        }
+    }
+
+    pub(super) fn is_reject(&self) -> bool {
+        matches!(self.handler(), ProtocolHandler::Reject(_))
+    }
+
+    fn handler(&self) -> &ProtocolHandler {
+        match self {
+            Self::Static(handler) => handler,
+            Self::Provider(member) => &member.handler,
+        }
+    }
+}
+
+impl WeakProtocolOutbound {
+    pub fn is_alive(&self) -> bool {
+        match self {
+            Self::Static(handler) => handler.is_alive(),
+            Self::Provider(member) => member.strong_count() > 0,
+        }
+    }
+
+    pub fn identity(&self) -> usize {
+        match self {
+            Self::Static(handler) => handler.identity(),
+            Self::Provider(member) => member.as_ptr() as usize,
+        }
+    }
+
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Static(a), Self::Static(b)) => a.ptr_eq(b),
+            (Self::Provider(a), Self::Provider(b)) => Weak::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+
+    pub fn upgrade(&self) -> Option<ProtocolOutbound> {
+        match self {
+            Self::Static(handler) => handler.upgrade().map(ProtocolOutbound::Static),
+            Self::Provider(member) => member.upgrade().map(ProtocolOutbound::Provider),
+        }
+    }
+}
+
+impl ProtocolHandler {
+    fn name(&self) -> &str { dispatch!(self, h, OutboundHandler::name(h.as_ref())) }
+}
+
+impl ProtocolOutbound {
+    pub fn name(&self) -> &str { self.handler().name() }
+    pub fn proto(&self) -> OutboundType { dispatch!(self.handler(), h, OutboundHandler::proto(h.as_ref())) }
+    pub fn server_name(&self) -> Option<&str> { dispatch!(self.handler(), h, OutboundHandler::server_name(h.as_ref())) }
+    pub fn support_udp(&self) -> bool { dispatch!(self.handler(), h, OutboundHandler::support_udp(h.as_ref())) }
+    pub fn support_dialer(&self) -> Option<&str> { dispatch!(self.handler(), h, DialWithConnector::support_dialer(h.as_ref())) }
+    pub fn dialer_dependency(&self) -> Option<OutboundNode> { dispatch!(self.handler(), h, DialWithConnector::dialer_dependency(h.as_ref())) }
+    pub fn set_keep_idle(&self, keep: bool) { dispatch!(self.handler(), h, OutboundHandler::set_keep_idle(h.as_ref(), keep)) }
+    pub fn close_idle_connections(&self) { dispatch!(self.handler(), h, OutboundHandler::close_idle_connections(h.as_ref())) }
 
     // Box each concrete protocol future, rather than an async match that would
     // reserve the largest protocol state in every connection and its callers.
     pub fn connect_stream<'a>(&'a self, sess: &'a Session, resolver: ThreadSafeDNSResolver) -> BoxFuture<'a, io::Result<AnyStream>> {
-        dispatch!(self, h, Box::pin(OutboundHandler::connect_stream(h.as_ref(), sess, resolver)))
+        dispatch!(self.handler(), h, Box::pin(OutboundHandler::connect_stream(h.as_ref(), sess, resolver)))
     }
     pub fn connect_datagram<'a>(&'a self, sess: &'a Session, resolver: ThreadSafeDNSResolver) -> BoxFuture<'a, io::Result<AnyOutboundDatagram>> {
-        dispatch!(self, h, Box::pin(OutboundHandler::connect_datagram(h.as_ref(), sess, resolver)))
+        dispatch!(self.handler(), h, Box::pin(OutboundHandler::connect_datagram(h.as_ref(), sess, resolver)))
     }
 
     pub async fn as_map(&self) -> HashMap<String, Box<dyn Serialize + Send>> {
-        match self {
-            Self::Direct(h) => PlainProxyAPIResponse::as_map(h.as_ref()).await,
-            Self::Reject(h) => PlainProxyAPIResponse::as_map(h.as_ref()).await,
-            Self::Socks5(h) => PlainProxyAPIResponse::as_map(h.as_ref()).await,
-            Self::Http(h) => PlainProxyAPIResponse::as_map(h.as_ref()).await,
-            Self::AnyTls(h) => PlainProxyAPIResponse::as_map(h.as_ref()).await,
-            Self::Vmess(h) => PlainProxyAPIResponse::as_map(h.as_ref()).await,
-            Self::Vless(h) => PlainProxyAPIResponse::as_map(h.as_ref()).await,
-            Self::Trojan(h) => PlainProxyAPIResponse::as_map(h.as_ref()).await,
-            Self::Hysteria2(h) => PlainProxyAPIResponse::as_map(h.as_ref()).await,
+        match self.handler() {
+            ProtocolHandler::Direct(h) => PlainProxyAPIResponse::as_map(h.as_ref()).await,
+            ProtocolHandler::Reject(h) => PlainProxyAPIResponse::as_map(h.as_ref()).await,
+            ProtocolHandler::Socks5(h) => PlainProxyAPIResponse::as_map(h.as_ref()).await,
+            ProtocolHandler::Http(h) => PlainProxyAPIResponse::as_map(h.as_ref()).await,
+            ProtocolHandler::AnyTls(h) => PlainProxyAPIResponse::as_map(h.as_ref()).await,
+            ProtocolHandler::Vmess(h) => PlainProxyAPIResponse::as_map(h.as_ref()).await,
+            ProtocolHandler::Vless(h) => PlainProxyAPIResponse::as_map(h.as_ref()).await,
+            ProtocolHandler::Trojan(h) => PlainProxyAPIResponse::as_map(h.as_ref()).await,
+            ProtocolHandler::Hysteria2(h) => PlainProxyAPIResponse::as_map(h.as_ref()).await,
             #[cfg(feature = "shadowsocks")]
-            Self::Shadowsocks(h) => PlainProxyAPIResponse::as_map(h.as_ref()).await,
+            ProtocolHandler::Shadowsocks(h) => PlainProxyAPIResponse::as_map(h.as_ref()).await,
             #[cfg(feature = "ssh")]
-            Self::Ssh(h) => PlainProxyAPIResponse::as_map(h.as_ref()).await,
+            ProtocolHandler::Ssh(h) => PlainProxyAPIResponse::as_map(h.as_ref()).await,
             #[cfg(feature = "tuic")]
-            Self::Tuic(h) => PlainProxyAPIResponse::as_map(h.as_ref()).await,
+            ProtocolHandler::Tuic(h) => PlainProxyAPIResponse::as_map(h.as_ref()).await,
             #[cfg(feature = "wireguard")]
-            Self::Wireguard(h) => PlainProxyAPIResponse::as_map(h.as_ref()).await,
+            ProtocolHandler::Wireguard(h) => PlainProxyAPIResponse::as_map(h.as_ref()).await,
             #[cfg(feature = "shadowquic")]
-            Self::ShadowQuic(h) => PlainProxyAPIResponse::as_map(h.as_ref()).await,
+            ProtocolHandler::ShadowQuic(h) => PlainProxyAPIResponse::as_map(h.as_ref()).await,
             #[cfg(feature = "tailscale")]
-            Self::Tailscale(h) => PlainProxyAPIResponse::as_map(h.as_ref()).await,
+            ProtocolHandler::Tailscale(h) => PlainProxyAPIResponse::as_map(h.as_ref()).await,
             #[cfg(feature = "onion")]
-            Self::Tor(h) => PlainProxyAPIResponse::as_map(h.as_ref()).await,
+            ProtocolHandler::Tor(h) => PlainProxyAPIResponse::as_map(h.as_ref()).await,
             #[cfg(test)]
             _ => HashMap::new(),
         }

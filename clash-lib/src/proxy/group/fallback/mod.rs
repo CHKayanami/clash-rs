@@ -133,7 +133,7 @@ impl GroupHandler for Handler {
     fn select(
         &self,
         sess: &Session,
-        excluded: &HashSet<String>,
+        excluded: &HashSet<usize>,
     ) -> io::Result<Option<OutboundNode>> {
         let _ = (sess, excluded);
         Ok(self.find_alive_proxy(true))

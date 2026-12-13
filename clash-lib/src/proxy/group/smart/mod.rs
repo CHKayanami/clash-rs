@@ -184,7 +184,7 @@ impl Handler {
     fn pick_smart(
         &self,
         sess: &Session,
-        excluded: Option<&HashSet<String>>,
+        excluded: Option<&HashSet<usize>>,
     ) -> Option<OutboundNode> {
         let (proxies, urls) = self.providers.get_members(false);
         if proxies.is_empty() {
@@ -216,19 +216,19 @@ impl Handler {
             let mut state = self.smart_state.lock();
             let now = current_timestamp_secs();
             for (index, proxy) in proxies.iter().enumerate() {
-                let name = proxy.name();
-                if excluded.is_some_and(|names| names.contains(name)) {
+                if excluded.is_some_and(|ids| ids.contains(&proxy.identity())) {
                     continue;
                 }
-                let site_stats = state.get_site_stats(name, &site, now).map(SiteStats::summary);
+                let key = proxy.stats_key();
+                let site_stats = state.get_site_stats(key, &site, now).map(SiteStats::summary);
                 let ip_stats = ip_key.as_deref().and_then(|ip| {
                     if ip == site.as_ref() {
                         site_stats
                     } else {
-                        state.get_site_stats(name, ip, now).map(SiteStats::summary)
+                        state.get_site_stats(key, ip, now).map(SiteStats::summary)
                     }
                 });
-                let penalty = state.penalty_score(name, now);
+                let penalty = state.penalty_score(key, now);
                 histories.push((index, site_stats, ip_stats, penalty));
             }
         }
@@ -424,7 +424,7 @@ impl GroupHandler for Handler {
     fn select(
         &self,
         sess: &Session,
-        excluded: &HashSet<String>,
+        excluded: &HashSet<usize>,
     ) -> io::Result<Option<OutboundNode>> {
         Ok(self.pick_smart(sess, Some(excluded)))
     }
@@ -481,7 +481,7 @@ impl GroupProxyAPIResponse for Handler {
 
 #[cfg(test)]
 mod unit_tests {
-    use crate::proxy::AnyStream;
+    use crate::proxy::{AnyStream, direct};
     use super::*;
     use crate::proxy::{
         mocks::{MockDummyOutboundHandler, MockDummyProxyProvider},
@@ -496,11 +496,11 @@ mod unit_tests {
             OutboundNode::protocol(Arc::new(proxy))
         }).to_vec());
         let mut provider = MockDummyProxyProvider::new();
-        provider.expect_proxies().returning(move || proxies.clone());
         let manager = ProxyManager::new(Arc::new(NoopResolver), None);
-        for (name, delay) in [("slow", 100), ("first-fast", 10), ("second-fast", 10)] {
-            manager.report_delay(name, true, Duration::from_millis(delay)).await;
+        for (node, delay) in proxies.iter().zip([100, 10, 10]) {
+            manager.report_delay(node, true, Duration::from_millis(delay)).await;
         }
+        provider.expect_proxies().returning(move || proxies.clone());
         let mut handler = Handler {
             opts: HandlerOptions::default(),
             providers: Providers::new(vec![Arc::new(provider)]),
@@ -509,12 +509,16 @@ mod unit_tests {
         };
         let sess = Session::default();
         let mut excluded = HashSet::new();
-        assert_eq!(handler.select(&sess, &excluded).unwrap().unwrap().name(), "first-fast");
-        excluded.insert("first-fast".to_owned());
-        assert_eq!(handler.select(&sess, &excluded).unwrap().unwrap().name(), "second-fast");
-        excluded.insert("second-fast".to_owned());
-        assert_eq!(handler.select(&sess, &excluded).unwrap().unwrap().name(), "slow");
-        excluded.insert("slow".to_owned());
+        // A replaced member with the same name must not exclude this instance.
+        let old = OutboundNode::protocol(Arc::new(
+            direct::Handler::new("first-fast"),
+        ));
+        excluded.insert(old.identity());
+        for expected in ["first-fast", "second-fast", "slow"] {
+            let selected = handler.select(&sess, &excluded).unwrap().unwrap();
+            assert_eq!(selected.name(), expected);
+            excluded.insert(selected.identity());
+        }
         assert!(handler.select(&sess, &excluded).unwrap().is_none());
         excluded.clear();
         // Equal infinite scores also preserve provider order.
@@ -546,6 +550,27 @@ mod unit_tests {
         assert!(state.penalty_score("broken", now) > 0.0);
     }
 
+    #[test]
+    fn same_named_provider_members_learn_independent_penalties() {
+        let make = |provider: &str| {
+            let mut nodes = [OutboundNode::protocol(Arc::new(
+                direct::Handler::new("shared"),
+            ))];
+            OutboundNode::attach_provider(&mut nodes, provider);
+            let [node] = nodes;
+            node
+        };
+        let first = make("A");
+        let second = make("B");
+        let mut state = SmartState::new();
+        state.record_connection_result(first.stats_key(), "example.com", None, 5.0, false);
+        let now = current_timestamp_secs();
+        assert!(state.penalty_score(first.stats_key(), now) > 0.0);
+        assert_eq!(state.penalty_score(second.stats_key(), now), 0.0);
+        assert!(state.get_site_stats(second.stats_key(), "example.com", now).is_none());
+        assert!(state.get_site_stats(make("A").stats_key(), "example.com", now).is_some());
+    }
+
     #[tokio::test]
     async fn retry_tries_another_member_after_a_connection_failure() {
         let mut failing = MockDummyOutboundHandler::new();
@@ -566,17 +591,17 @@ mod unit_tests {
             OutboundNode::protocol(Arc::new(working)),
         ]);
         let mut provider = MockDummyProxyProvider::new();
-        provider.expect_proxies().returning(move || proxies.clone());
 
         let resolver = Arc::new(NoopResolver);
         let manager = ProxyManager::new(resolver.clone(), None);
         manager
-            .report_delay("fast-but-broken", true, std::time::Duration::from_millis(1))
+            .report_delay(&proxies[0], true, std::time::Duration::from_millis(1))
             .await;
         manager
-            .report_delay("slower-but-working", true, std::time::Duration::from_secs(60))
+            .report_delay(&proxies[1], true, std::time::Duration::from_secs(60))
             .await;
 
+        provider.expect_proxies().returning(move || proxies.clone());
         let handler = Handler {
             opts: HandlerOptions {
                 name: "smart".to_owned(),

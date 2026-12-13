@@ -72,9 +72,7 @@ impl OutboundHandler for Handler {
     /// The configured name, not the literal `DIRECT`.
     ///
     /// Returning the constant meant every `type: direct` proxy in a config
-    /// reported the same name, and callers key off this: `ProxyManager`
-    /// liveness records, the dispatcher's UDP NAT entries, and the connection
-    /// chain all collapsed distinct direct proxies onto one identity.
+    /// reported the same name in the connection chain and UDP NAT entries.
     fn name(&self) -> &str {
         &self.name
     }

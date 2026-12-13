@@ -1,10 +1,15 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { getProxies, getProxyProviders, selectProxy, getGroupDelay } from '../lib/api';
 import { RefreshCw, ChevronDown, ChevronUp, Check } from 'lucide-react';
 import type { Proxy } from '../lib/api';
 import { useI18n } from '../hooks/useI18n';
 import { TEST_URL, TEST_TIMEOUT, getLastDelay, getLatencyColor, proxiesInConfigOrder } from '../lib/proxies';
+
+function memberTitle(name: string, proxy?: Proxy) {
+  const source = proxy?.['provider-name'];
+  return source ? `${name} · ${source}` : name;
+}
 
 function getGroupAccentColor(type: string): string {
   if (type === 'Selector') return '#0071e3';
@@ -47,16 +52,17 @@ export function ProxyGroups({ mode }: ProxyGroupsProps) {
   });
 
   const selectMutation = useMutation({
-    mutationFn: ({ group, proxy }: { group: string; proxy: string }) =>
+    mutationFn: ({ group, proxy }: { group: string; proxy: string; id: string }) =>
       selectProxy(group, proxy),
-    onMutate: async ({ group, proxy }) => {
+    onMutate: async ({ group, proxy, id }) => {
       await queryClient.cancelQueries({ queryKey: ['proxies'] });
       const previous = queryClient.getQueryData<{ proxies: Record<string, Proxy> }>(['proxies']);
       queryClient.setQueryData<{ proxies: Record<string, Proxy> }>(['proxies'], (old) => {
-        if (!old) return old;
+        const current = old?.proxies[group];
+        if (!old || !current) return old;
         return {
           ...old,
-          proxies: { ...old.proxies, [group]: { ...old.proxies[group], now: proxy } },
+          proxies: { ...old.proxies, [group]: { ...current, now: proxy, nowId: id } },
         };
       });
       return { previous };
@@ -68,13 +74,26 @@ export function ProxyGroups({ mode }: ProxyGroupsProps) {
   });
 
   const allGroups = useMemo(() => proxiesInConfigOrder(data?.proxies ?? {}, 'groups'), [data]);
-  const mergedProxies = useMemo(() => {
-    const merged: Record<string, Proxy> = {};
-    for (const p of Object.values(providersData?.providers ?? {})) {
-      for (const px of p.proxies ?? []) merged[px.name] = px;
+  const byId = useMemo(() => {
+    const members = new Map<string, Proxy>();
+    for (const provider of Object.values(providersData?.providers ?? {})) {
+      if (provider.vehicleType === 'Compatible') continue;
+      for (const proxy of provider.proxies ?? []) members.set(proxy.id, proxy);
     }
-    return Object.assign(merged, data?.proxies);
+    for (const proxy of Object.values(data?.proxies ?? {})) members.set(proxy.id, proxy);
+    return members;
   }, [data, providersData]);
+
+  // The two endpoints can straddle a provider refresh. Retry once per mismatch.
+  const missingMembers = !!providersData && allGroups.some(group =>
+    (group.nowId && !byId.has(group.nowId)) || group.allIds?.some(id => !byId.has(id))
+  );
+  useEffect(() => {
+    if (!missingMembers) return;
+    for (const key of ['proxies', 'providers']) {
+      void queryClient.refetchQueries({ queryKey: [key] }, { cancelRefetch: false });
+    }
+  }, [missingMembers, queryClient]);
 
   const groups = mode === 'global'
     ? allGroups.filter((g) => g.name.toUpperCase() === 'GLOBAL')
@@ -126,14 +145,15 @@ export function ProxyGroups({ mode }: ProxyGroupsProps) {
   return (
     <div className="space-y-2">
       {groups.map((group) => {
+        const { all, allIds } = group;
+        if (!all || !allIds) return null;
         const isTesting = testingGroups.has(group.name);
         const isExpanded = expanded.has(group.name);
         const isSelector = group.type === 'Selector';
         const accentColor = getGroupAccentColor(group.type);
         const typeBadge = getTypeBadgeStyle(group.type);
-        const headerLatency = getLastDelay(
-          group.now ? mergedProxies[group.now]?.history : group.history
-        );
+        const current = group.nowId ? byId.get(group.nowId) : undefined;
+        const headerLatency = getLastDelay(group.nowId ? current?.history : group.history);
         const headerLatencyColor = getLatencyColor(headerLatency);
 
         return (
@@ -161,7 +181,11 @@ export function ProxyGroups({ mode }: ProxyGroupsProps) {
                       {group.type}
                     </span>
                     {group.now && (
-                      <span className="text-[13px] truncate" style={{ color: 'var(--color-text-secondary)' }}>
+                      <span
+                        title={memberTitle(group.now, current)}
+                        className="text-[13px] truncate"
+                        style={{ color: 'var(--color-text-secondary)' }}
+                      >
                         {group.now}
                       </span>
                     )}
@@ -196,17 +220,18 @@ export function ProxyGroups({ mode }: ProxyGroupsProps) {
                       </p>
                     )}
                     <div className="grid grid-cols-3 sm:grid-cols-4 gap-1.5">
-                      {group.all?.map((proxyName) => {
-                        const proxy = mergedProxies[proxyName];
-                        const history = proxy?.history ?? [];
-                        const latency = getLastDelay(history);
-                        const isSelected = group.now === proxyName;
+                      {all.map((proxyName, index) => {
+                        const id = allIds[index];
+                        const proxy = byId.get(id);
+                        const latency = getLastDelay(proxy?.history);
+                        const isSelected = group.nowId === id;
                         const latencyColor = getLatencyColor(latency);
                         const inner = (
                           <>
                             <div className="flex items-center gap-1 mb-0.5">
                               {isSelected && <Check size={11} className="text-white flex-shrink-0" />}
                               <div
+                                title={memberTitle(proxyName, proxy)}
                                 className="text-[12px] font-medium truncate"
                                 style={{ color: isSelected ? 'white' : 'var(--color-text-primary)' }}
                               >
@@ -236,8 +261,8 @@ export function ProxyGroups({ mode }: ProxyGroupsProps) {
 
                         return isSelector ? (
                           <button
-                            key={proxyName}
-                            onClick={() => selectMutation.mutate({ group: group.name, proxy: proxyName })}
+                            key={id}
+                            onClick={() => selectMutation.mutate({ group: group.name, proxy: proxyName, id })}
                             className="px-3 py-2 rounded-lg text-left border transition-all"
                             style={{ ...chipStyle, cursor: 'pointer' }}
                           >
@@ -245,7 +270,7 @@ export function ProxyGroups({ mode }: ProxyGroupsProps) {
                           </button>
                         ) : (
                           <div
-                            key={proxyName}
+                            key={id}
                             className="px-3 py-2 rounded-lg text-left border"
                             style={chipStyle}
                           >

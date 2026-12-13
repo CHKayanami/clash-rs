@@ -142,7 +142,10 @@ impl ProxySetProvider {
                             proxies, &global, Some(&parser_registry),
                         );
                         match proxies {
-                            Ok(proxies) => Ok(proxies),
+                            Ok(mut proxies) => {
+                                OutboundNode::attach_provider(&mut proxies, &n);
+                                Ok(proxies)
+                            }
                             Err(e) => {
                                 warn!(
                                     provider = n.as_str(),
@@ -310,18 +313,18 @@ mod tests {
         provider.initialize().await.unwrap();
         sleep(Duration::from_secs(2)).await;
         let initial = usize::from(enable);
-        assert_eq!(manager.delay_history("first").await.len(), initial);
+        assert_eq!(manager.delay_history(&provider.proxies()[0]).len(), initial);
         sleep(Duration::from_secs(9)).await;
         assert_eq!(
-            manager.delay_history("first").await.len(),
+            manager.delay_history(&provider.proxies()[0]).len(),
             initial + usize::from(periodic),
         );
         provider.update().await.unwrap();
         sleep(Duration::from_secs(2)).await;
-        assert_eq!(manager.delay_history("second").await.len(), initial);
+        assert_eq!(manager.delay_history(&provider.proxies()[0]).len(), initial);
 
         provider.healthcheck().await;
-        assert_eq!(manager.delay_history("second").await.len(), initial + 1);
+        assert_eq!(manager.delay_history(&provider.proxies()[0]).len(), initial + 1);
     }
 
     #[tokio::test]
@@ -356,6 +359,8 @@ mod tests {
         let original = provider.proxies();
         let entry = original[0].clone();
         let exit = original[1].clone();
+        assert_eq!(entry.provider_name(), "snapshot");
+        assert_eq!(entry.downgrade().upgrade().unwrap().api_id(), entry.api_id());
         assert!(exit.dialer_dependency().unwrap().ptr_eq(&entry));
 
         provider.update().await.unwrap();
@@ -377,7 +382,10 @@ mod tests {
         changes.borrow_and_update();
         let committed = provider.proxies();
         assert!(!Arc::ptr_eq(&original, &committed));
-        assert!(!committed[0].ptr_eq(&entry));
+        assert_eq!(committed[0].stats_key(), entry.stats_key());
+        assert_eq!(committed[1].stats_key(), exit.stats_key());
+        assert_ne!(committed[0].api_id(), entry.api_id());
+        assert_ne!(committed[1].api_id(), exit.api_id());
         assert!(committed[1].dialer_dependency().unwrap().ptr_eq(&committed[0]));
         assert!(exit.dialer_dependency().unwrap().ptr_eq(&committed[0]));
     }

@@ -65,7 +65,6 @@ use hyper::Uri;
 use fancy_regex::Regex;
 use std::{collections::{HashMap, HashSet}, path::PathBuf, sync::Arc, time::Duration};
 use tracing::{debug, error, info, warn};
-use uuid::Uuid;
 
 static RESERVED_PROVIDER_NAME: &str = "default";
 
@@ -225,12 +224,10 @@ impl OutboundManager {
         proxy: &OutboundNode,
         name: &str,
     ) {
-        let alive = self.proxy_manager.alive(name);
-        let history = self.proxy_manager.delay_history(name).await;
+        let (alive, history) = self.proxy_manager.health_snapshot(proxy);
         let support_udp = proxy.support_udp().await;
 
-        let id = Uuid::new_v5(&Uuid::NAMESPACE_OID, name.as_bytes());
-        m.insert("id".to_string(), Box::new(id.to_string()));
+        m.insert("id".to_string(), Box::new(proxy.api_id()));
         m.insert("history".to_string(), Box::new(history));
         m.insert("alive".to_string(), Box::new(alive));
         m.insert("name".to_string(), Box::new(name.to_owned()));
@@ -244,7 +241,7 @@ impl OutboundManager {
         m.insert("interface".to_string(), Box::new(""));
         m.insert("dialer-proxy".to_string(), Box::new(""));
         m.insert("routing-mark".to_string(), Box::new(0));
-        m.insert("provider-name".to_string(), Box::new(""));
+        m.insert("provider-name".to_string(), Box::new(proxy.provider_name().to_owned()));
         m.insert(
             "extra".to_string(),
             Box::new(HashMap::<String, String>::new()),
@@ -286,8 +283,8 @@ impl OutboundManager {
         }
     }
 
-    pub(crate) fn prune_health_states(&self, capture: impl FnOnce() -> OutboundSnapshots) {
-        self.proxy_manager.prune_health_states(capture);
+    pub(crate) fn prune_health_states(&self) {
+        self.proxy_manager.prune_health_states();
     }
 
     pub fn collect_provider_route_changes(&self) -> Vec<RouteChange> {
@@ -760,26 +757,17 @@ impl OutboundManager {
             None
         };
 
-        let fallback_handler = if let Some(fb) = group.empty_fallback() {
-            handlers
-                .get(fb)
-                .cloned()
-                .or_else(|| {
-                    if fb == PROXY_DIRECT || fb.eq_ignore_ascii_case("direct") {
-                        Some(OutboundNode::protocol(Arc::new(direct::Handler::new(fb))))
-                    } else if fb == PROXY_REJECT || fb.eq_ignore_ascii_case("reject") {
-                        Some(OutboundNode::protocol(Arc::new(reject::Handler::new(fb))))
-                    } else {
-                        warn!(
-                            "empty-fallback proxy `{}` not found for group `{}`, ignoring",
-                            fb, name
-                        );
-                        None
-                    }
-                })
-        } else {
-            None
-        };
+        let fallback_handler = group.empty_fallback().and_then(|fb| {
+            let handler = handlers.get(fb).or_else(|| {
+                [PROXY_DIRECT, PROXY_REJECT].into_iter()
+                    .find(|builtin| fb.eq_ignore_ascii_case(builtin))
+                    .and_then(|builtin| handlers.get(builtin))
+            });
+            if handler.is_none() {
+                warn!("empty-fallback proxy `{}` not found for group `{}`, ignoring", fb, name);
+            }
+            handler.cloned()
+        });
 
         let mut group_proxies = group.proxies().cloned().unwrap_or_default();
         if include_all {
@@ -1255,35 +1243,45 @@ mod tests {
     use crate::proxy::utils::test_utils::noop::NoopResolver;
 
     #[tokio::test]
-    async fn prune_health_states_uses_current_registry_and_provider_snapshots() {
-        use crate::proxy::mocks::MockDummyProxyProvider;
+    async fn same_named_nodes_have_distinct_api_identity_and_health() {
+        use serde_json::to_value;
 
-        let proxy_manager = ProxyManager::new(Arc::new(NoopResolver), None);
-        let old = OutboundNode::protocol(Arc::new(direct::Handler::new("old")));
-        let new = OutboundNode::protocol(Arc::new(direct::Handler::new("new")));
-        let static_node = OutboundNode::protocol(Arc::new(direct::Handler::new("static")));
-        let snapshots = Arc::new(ArcSwap::from_pointee(vec![old.clone()]));
-        let mut provider = MockDummyProxyProvider::new();
-        provider.expect_proxies().returning({
-            let snapshots = snapshots.clone();
-            move || snapshots.load_full()
-        });
-        let provider: ArcProxyProvider = Arc::new(provider);
-        let manager = OutboundManager::new_for_test_with_providers(
-            HashMap::from([(static_node.name().to_owned(), static_node)]),
-            HashMap::from([("provider".to_owned(), provider)]),
-            proxy_manager.clone(),
+        let make = || OutboundNode::protocol(Arc::new(direct::Handler::new("shared")));
+        let local = make();
+        let mut a = [make()];
+        let mut b = [make()];
+        let mut replacement = [make()];
+        OutboundNode::attach_provider(&mut a, "A");
+        OutboundNode::attach_provider(&mut b, "B");
+        OutboundNode::attach_provider(&mut replacement, "A");
+
+        let pm = ProxyManager::new(Arc::new(NoopResolver), None);
+        let manager = OutboundManager::new_for_test_with_proxy_manager(
+            HashMap::new(), pm.clone(),
         );
-
-        for name in ["old", "new", "static"] {
-            proxy_manager.report_alive(name, false, None).await;
-        }
-        snapshots.store(Arc::new(vec![new]));
-        manager.prune_health_states(|| manager.capture_outbound_snapshots());
-
-        assert!(proxy_manager.alive(old.name()));
-        assert!(!proxy_manager.alive("new"));
-        assert!(!proxy_manager.alive("static"));
+        pm.report_delay(&a[0], false, Duration::ZERO).await;
+        pm.report_delay(&b[0], true, Duration::from_millis(42)).await;
+        let local_id = local.api_id();
+        assert_eq!(local_id.len(), 16);
+        assert!(local_id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        assert_ne!(local_id, local.identity().to_string());
+        let local = to_value(manager.get_proxy(&local).await).unwrap();
+        let first = to_value(manager.get_proxy(&a[0]).await).unwrap();
+        let second = to_value(manager.get_proxy(&b[0]).await).unwrap();
+        let fresh = to_value(manager.get_proxy(&replacement[0]).await).unwrap();
+        assert_eq!(local["id"], local_id);
+        assert_eq!(local["provider-name"], "");
+        assert_eq!(first["provider-name"], "A");
+        assert_eq!(second["provider-name"], "B");
+        assert_ne!(first["id"], second["id"]);
+        assert_ne!(local["id"], first["id"]);
+        assert_ne!(first["id"], fresh["id"]);
+        assert_eq!(first["alive"], false);
+        assert_eq!(second["alive"], true);
+        assert_eq!(second["history"][0]["delay"], 42);
+        assert_eq!(fresh["alive"], true);
+        assert_eq!(fresh["history"].as_array().unwrap().len(), 0);
+        assert_eq!(local["history"].as_array().unwrap().len(), 0);
     }
 
     #[test]
@@ -1508,7 +1506,7 @@ include-all: true
 name: "SG-Group"
 type: select
 filter: "SG.*"
-empty-fallback: "REJECT"
+empty-fallback: "reject"
 include-all: true
 "#;
         let group: OutboundGroupProtocol = yaml_serde::from_str(yaml).unwrap();
@@ -1538,7 +1536,7 @@ include-all: true
         assert_eq!(providers.len(), 1);
         let proxies = providers[0].proxies();
         assert_eq!(proxies.len(), 1);
-        assert_eq!(proxies[0].name(), PROXY_REJECT);
+        assert!(proxies[0].ptr_eq(&handlers[PROXY_REJECT]));
     }
 
     #[test]

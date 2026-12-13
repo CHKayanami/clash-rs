@@ -243,7 +243,7 @@ impl GroupHandler for Handler {
     fn select(
         &self,
         sess: &Session,
-        excluded: &HashSet<String>,
+        excluded: &HashSet<usize>,
     ) -> io::Result<Option<OutboundNode>> {
         let _ = (sess, excluded);
         Ok(self.selected_proxy(true))
@@ -276,6 +276,37 @@ mod tests {
         OutboundNode, group::selector::ThreadSafeSelectorControl,
         mocks::{MockDummyOutboundHandler, MockDummyProxyProvider},
     };
+
+    #[tokio::test]
+    async fn duplicate_names_expose_the_first_provider_member_id() {
+        use super::{Handler, HandlerOptions, SelectorControl};
+        use crate::proxy::{direct, group::GroupProxyAPIResponse};
+        use serde_json::{json, to_value};
+
+        let make = |source: &str| {
+            let mut nodes = vec![OutboundNode::protocol(Arc::new(
+                direct::Handler::new("shared"),
+            ))];
+            OutboundNode::attach_provider(&mut nodes, source);
+            let id = nodes[0].api_id();
+            let members = Arc::new(nodes);
+            let mut provider = MockDummyProxyProvider::new();
+            provider.expect_proxies().returning(move || members.clone());
+            (Arc::new(provider), id)
+        };
+        let (a, first) = make("A");
+        let (b, second) = make("B");
+        assert_ne!(first, second);
+        let selector = Handler::new(
+            HandlerOptions::default(), vec![a, b], Some("shared".to_owned()),
+        ).await;
+        selector.select("shared").unwrap();
+        let map = to_value(selector.as_map().await).unwrap();
+        assert_eq!(map["all"], json!(["shared"]));
+        assert_eq!(map["allIds"], json!([first]));
+        assert_eq!(map["now"], "shared");
+        assert_eq!(map["nowId"], first);
+    }
 
     #[tokio::test]
     async fn test_selector_control() {

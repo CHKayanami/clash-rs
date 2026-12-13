@@ -17,8 +17,9 @@ use tokio::time::sleep;
 use std::{
     collections::{HashMap, HashSet},
     future::Future,
+    hash::{BuildHasher, RandomState},
     io,
-    sync::Arc,
+    sync::{Arc, LazyLock},
     time::{Duration, Instant},
 };
 
@@ -74,7 +75,7 @@ impl DatagramConnector for PhysicalDatagramConnector {
 }
 
 /// Registry node: selection policies and protocol dialers have separate contracts.
-/// Cloning a node only clones its existing Arc; no additional allocation is needed.
+/// Cloning a node shares the handler and its optional provider metadata.
 #[derive(Debug, Clone)]
 pub enum OutboundNode {
     Protocol(ProtocolOutbound),
@@ -103,6 +104,13 @@ impl WeakOutboundNode {
         }
     }
 
+    pub fn is_alive(&self) -> bool {
+        match self {
+            Self::Protocol(handler) => handler.is_alive(),
+            Self::Group(group) => group.is_alive(),
+        }
+    }
+
     pub fn upgrade(&self) -> Option<OutboundNode> {
         match self {
             Self::Protocol(handler) => handler.upgrade().map(OutboundNode::Protocol),
@@ -114,6 +122,35 @@ impl WeakOutboundNode {
 impl OutboundNode {
     pub fn protocol<T>(handler: Arc<T>) -> Self where ProtocolOutbound: From<Arc<T>> { Self::Protocol(handler.into()) }
     pub fn group<T>(group: Arc<T>) -> Self where ProxyGroup: From<Arc<T>> { Self::Group(group.into()) }
+
+    pub(crate) fn attach_provider(nodes: &mut [Self], name: &str) {
+        let provider: Arc<str> = Arc::from(name);
+        for node in nodes {
+            if let Self::Protocol(handler) = node {
+                handler.attach_provider(&provider);
+            }
+        }
+    }
+
+    pub(crate) fn provider_name(&self) -> &str {
+        match self {
+            Self::Protocol(handler) => handler.provider_name(),
+            Self::Group(_) => "",
+        }
+    }
+
+    pub(crate) fn api_id(&self) -> String {
+        // Share one seed across API endpoints without exposing the Arc address.
+        static HASHER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+        format!("{:016x}", HASHER.hash_one(self.identity()))
+    }
+
+    pub(crate) fn stats_key(&self) -> &str {
+        match self {
+            Self::Protocol(handler) => handler.stats_key(),
+            Self::Group(group) => group.name(),
+        }
+    }
 
     pub fn identity(&self) -> usize {
         match self {
@@ -308,7 +345,7 @@ impl Policy<'_> {
 
 struct Frame<'a> {
     policy: Policy<'a>,
-    excluded: HashSet<String>,
+    excluded: HashSet<usize>,
     attempts: u32,
     limit: u32,
     selected: Option<OutboundNode>,
@@ -423,7 +460,7 @@ impl<'a> PreparedOutbound<'a> {
     pub(crate) async fn connect_datagram_using<C: DatagramConnector>(
         mut self, resolver: ThreadSafeDNSResolver, connector: &C,
     ) -> io::Result<Option<C::Datagram>> {
-        if matches!(self.first_outbound(), ProtocolOutbound::Reject(_)) {
+        if self.first_outbound().is_reject() {
             if let PreparedRoute::Group(execution, _) = &mut self.route {
                 execution.complete_single(self.sess, false);
             }
@@ -493,7 +530,7 @@ impl<'a> GroupExecution<'a> {
                 route.remember(group.identity(), &node);
             }
             if frame.limit > 1 {
-                frame.excluded.insert(node.name().to_owned());
+                frame.excluded.insert(node.identity());
             }
             frame.started = (!self.single_attempt).then(Instant::now);
             let Some(nested_group) = node.as_group() else {
@@ -539,7 +576,7 @@ impl<'a> GroupExecution<'a> {
                 (frame.selected.take(), frame.started.take())
             {
                 group.record_result(
-                    sess, selected.name(), started.elapsed(), success,
+                    sess, selected.stats_key(), started.elapsed(), success,
                 );
             }
 

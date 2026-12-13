@@ -215,7 +215,7 @@ impl UdpAssociationPool {
         let chain_len = sess.proxy_chain.len();
         let original = sess.orig_destination.as_ref().unwrap_or(&sess.destination);
         let fake = original.ip().is_some_and(|ip| resolver.is_fake_ip(ip));
-        let direct = matches!(outbound, ProtocolOutbound::Direct(_));
+        let direct = outbound.direct().is_some();
         let mut resolved = sess.resolved_ip;
         if direct && let SocksAddr::Domain(host, _) = &sess.destination {
             resolved = Some(resolver.resolve(host, false).await.map_err(io::Error::other)?
@@ -256,11 +256,11 @@ impl UdpAssociationPool {
             current.take();
             let permit = self.config.capacity.clone().try_acquire_owned()
                 .map_err(|_| io::Error::new(ErrorKind::OutOfMemory, "UDP association limit reached"))?;
-            let datagram = match outbound {
-                ProtocolOutbound::Direct(handler) => {
+            let datagram = match outbound.direct() {
+                Some(handler) => {
                     handler.connect_datagram_unpooled(sess, direct_target_ipv6.unwrap_or(true))?
                 }
-                _ => outbound.connect_datagram(sess, resolver.clone()).await?,
+                None => outbound.connect_datagram(sess, resolver.clone()).await?,
             };
             if !datagram.supports_multi_target() && slot.key.isolated.is_none() {
                 let mut private_key = slot.key.clone();
@@ -345,7 +345,7 @@ impl UdpAssociationPool {
         let force_source = (unresolved_fake || !datagram.reports_peer_source()).then(||
             sess.orig_destination.clone().unwrap_or_else(|| sess.destination.clone()));
         #[cfg(feature = "tun")]
-        let direct = (sess.typ == Type::Tun && matches!(&slot._outbound, ProtocolOutbound::Direct(_))
+        let direct = (sess.typ == Type::Tun && slot._outbound.direct().is_some()
             && datagram.physical_socket().is_some() && self.config.direct.is_some())
             .then_some(slot.key.network_generation);
         let native = datagram.physical_socket().is_some()

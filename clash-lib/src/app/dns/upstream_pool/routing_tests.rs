@@ -216,10 +216,10 @@ async fn health_changes_publish_routes_without_another_query() {
         for use_urltest in [false, true] {
             let (a, _) = leaf("a", 1, None);
             let (b, _) = leaf("b", 2, None);
-            let snapshot = Arc::new(ProviderState::new(vec![a, b]));
+            let snapshot = Arc::new(ProviderState::new(vec![a.clone(), b.clone()]));
             let manager = ProxyManager::new(Arc::new(NoopResolver), None);
-            manager.report_delay("a", true, Duration::from_millis(10)).await;
-            manager.report_delay("b", true, Duration::from_millis(100)).await;
+            manager.report_delay(&a, true, Duration::from_millis(10)).await;
+            manager.report_delay(&b, true, Duration::from_millis(100)).await;
             let group = if use_urltest {
                 OutboundNode::group(Arc::new(urltest::Handler::new(urltest::HandlerOptions {
                     name: "dns-group".to_owned(), udp: true, ..Default::default()
@@ -232,10 +232,10 @@ async fn health_changes_publish_routes_without_another_query() {
             let pool = pool(net, group);
             assert_eq!(query(&pool).await, 1);
             if use_urltest {
-                manager.report_delay("a", true, Duration::from_millis(200)).await;
-                manager.report_delay("b", true, Duration::from_millis(20)).await;
+                manager.report_delay(&a, true, Duration::from_millis(200)).await;
+                manager.report_delay(&b, true, Duration::from_millis(20)).await;
             } else {
-                manager.report_alive("a", false, None).await;
+                manager.report_alive(&a, false, None).await;
             }
             selected(&pool, "b", None).await;
             assert_eq!(query(&pool).await, 2);

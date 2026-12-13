@@ -2,7 +2,7 @@ use crate::proxy::RouteChange;
 use std::pin::pin;
 use super::dns::ThreadSafeDNSResolver;
 use crate::{
-    app::{net::get_default_outbound_interface, outbound::OutboundSnapshots},
+    app::net::get_default_outbound_interface,
     common::{
         errors::{IntoIoResultExt as _, new_io_error},
         timed_future::TimedFuture,
@@ -27,7 +27,7 @@ use serde::Serialize;
 use std::{
     array::from_fn,
     borrow::Borrow,
-    collections::{HashMap, HashSet, VecDeque, hash_map::Entry},
+    collections::{HashMap, VecDeque, hash_map::Entry},
     hash::{DefaultHasher, Hash, Hasher},
     io,
     sync::{
@@ -194,23 +194,32 @@ impl ProxyState {
     }
 }
 
-struct NamedProxyState {
-    state: Arc<ProxyState>,
-    touched_epoch: AtomicU64,
-}
-
-impl NamedProxyState {
-    fn touch(&self, epoch: u64) -> Arc<ProxyState> {
-        if self.touched_epoch.load(Ordering::Relaxed) < epoch {
-            self.touched_epoch.fetch_max(epoch, Ordering::Relaxed);
-        }
-        self.state.clone()
-    }
-}
-
-struct TargetProxyState {
+// Keeping the weak owner alive also reserves its Arc allocation, so another
+// handler cannot reuse this identity until the entry has been removed.
+struct NodeState {
     owner: WeakOutboundNode,
     state: Arc<ProxyState>,
+}
+
+impl NodeState {
+    fn new(node: &OutboundNode) -> Self {
+        Self {
+            owner: node.downgrade(),
+            state: Arc::new(ProxyState::new()),
+        }
+    }
+
+    fn prune<K: Eq + Hash>(states: &DashMap<K, Self>) {
+        let mut removed = false;
+        states.retain(|_, entry| {
+            let live = entry.owner.is_alive();
+            removed |= !live;
+            live
+        });
+        if removed && states.capacity() > states.len().max(32).saturating_mul(2) {
+            states.shrink_to_fit();
+        }
+    }
 }
 
 /// Direct handle to a proxy's health state, allowing routing groups to read
@@ -349,17 +358,15 @@ impl Drop for AbortTaskOnDrop {
 /// ProxyManager is the latency registry.
 #[derive(Clone)]
 pub struct ProxyManager {
-    /// Aggregated state keyed by proxy display name, retained for API
-    /// reporting and name-based manual overrides/tests.
-    proxy_state: Arc<DashMap<Arc<str>, NamedProxyState>>,
-    name_prune_epoch: Arc<AtomicU64>,
+    /// All probes for one live handler, including ad-hoc delay tests.
+    proxy_state: Arc<DashMap<usize, NodeState>>,
     /// Probe URLs referenced by configured healthchecks or routing groups.
     /// Probes may create target entries only for configured URLs.
     configured_urls: Arc<DashSet<String>>,
     /// Per-instance and per-probe-URL state used by routing groups so distinct
     /// providers with same-named nodes or groups probing different URLs never
     /// cross-contaminate selection decisions.
-    target_state: Arc<DashMap<ProbeTargetKey, Arc<TargetProxyState>>>,
+    target_state: Arc<DashMap<ProbeTargetKey, NodeState>>,
     /// Serializes probe generation checks and state updates for the same key.
     probe_commit_locks: Arc<[SyncMutex<()>; PROBE_COMMIT_LOCK_STRIPES]>,
     dns_resolver: ThreadSafeDNSResolver,
@@ -395,7 +402,6 @@ impl ProxyManager {
         Self {
             dns_resolver,
             proxy_state: Arc::new(DashMap::new()),
-            name_prune_epoch: Arc::new(AtomicU64::new(0)),
             configured_urls: Arc::new(DashSet::new()),
             target_state: Arc::new(DashMap::new()),
             probe_commit_locks: Arc::new(from_fn(|_| SyncMutex::new(()))),
@@ -539,72 +545,22 @@ impl ProxyManager {
         }
     }
 
-    /// Capture membership without holding any state-map locks. A probe or
-    /// subscription that acquires a name state since capture began can be
-    /// using a newer provider snapshot, so defer removal to the next sweep.
-    pub(crate) fn prune_health_states(&self, capture: impl FnOnce() -> OutboundSnapshots) {
-        let epoch = self.name_prune_epoch.fetch_add(1, Ordering::SeqCst) + 1;
-        let retired_names: Vec<_> = {
-            let OutboundSnapshots { registry, providers } = capture();
-            let live_names: HashSet<&str> = registry.keys().map(String::as_str)
-                .chain(providers.values().flat_map(|nodes| {
-                    nodes.iter().map(OutboundNode::name)
-                }))
-                .collect();
-
-            self.proxy_state.iter()
-                .filter(|state| {
-                    state.touched_epoch.load(Ordering::Relaxed) < epoch
-                        && !live_names.contains(state.key().as_ref())
-                })
-                .map(|state| state.key().clone())
-                .collect()
-        };
-        let mut removed_name = false;
-        for name in retired_names {
-            removed_name |= self.proxy_state
-                .remove_if(name.as_ref(), |_, state| {
-                    state.touched_epoch.load(Ordering::Relaxed) < epoch
-                })
-                .is_some();
-        }
-        if removed_name
-            && self.proxy_state.capacity()
-                > self.proxy_state.len().max(32).saturating_mul(2)
-        {
-            self.proxy_state.shrink_to_fit();
-        }
-
-        let mut removed_target = false;
-        self.target_state.retain(|_, entry| {
-            let alive = entry.owner.upgrade().is_some();
-            removed_target |= !alive;
-            alive
-        });
-        if removed_target
-            && self.target_state.capacity()
-                > self.target_state.len().max(32).saturating_mul(2)
-        {
-            self.target_state.shrink_to_fit();
-        }
+    pub(crate) fn prune_health_states(&self) {
+        NodeState::prune(&self.proxy_state);
+        NodeState::prune(&self.target_state);
     }
 
-    fn name_state(&self, name: &str) -> Option<Arc<ProxyState>> {
-        self.proxy_state.get(name).map(|entry| entry.state.clone())
+    fn node_state(&self, node: &OutboundNode) -> Option<Arc<ProxyState>> {
+        self.proxy_state.get(&node.identity()).map(|entry| entry.state.clone())
     }
 
-    fn get_or_create_name_state(&self, name: &str) -> Arc<ProxyState> {
-        // Stamp the entry while holding its shard guard so it cannot be
-        // removed between this acquisition and the epoch update.
-        if let Some(entry) = self.proxy_state.get(name) {
-            return entry.touch(self.name_prune_epoch.load(Ordering::SeqCst));
+    fn get_or_create_node_state(&self, node: &OutboundNode) -> Arc<ProxyState> {
+        if let Some(state) = self.node_state(node) {
+            return state;
         }
-        let entry = self.proxy_state.entry(Arc::from(name))
-            .or_insert_with(|| NamedProxyState {
-                state: Arc::new(ProxyState::new()),
-                touched_epoch: AtomicU64::new(0),
-            });
-        entry.touch(self.name_prune_epoch.load(Ordering::SeqCst))
+        self.proxy_state.entry(node.identity())
+            .or_insert_with(|| NodeState::new(node))
+            .state.clone()
     }
 
     fn lock_probe_commit(
@@ -623,35 +579,29 @@ impl ProxyManager {
         &self,
         node: &OutboundNode,
         url: &str,
-    ) -> Option<Arc<TargetProxyState>> {
+    ) -> Option<Arc<ProxyState>> {
         let key = (node.identity(), url);
         self.target_state
             .get(&key as &dyn ProbeTarget)
-            .map(|entry| entry.value().clone())
+            .map(|entry| entry.state.clone())
     }
 
     fn get_or_insert_target_state(
         &self,
         node: &OutboundNode,
         key: ProbeTargetKey,
-    ) -> Arc<TargetProxyState> {
+    ) -> Arc<ProxyState> {
         self.target_state
             .entry(key)
-            .or_insert_with(|| {
-                Arc::new(TargetProxyState {
-                    owner: node.downgrade(),
-                    state: Arc::new(ProxyState::new()),
-                })
-            })
-            .value()
-            .clone()
+            .or_insert_with(|| NodeState::new(node))
+            .state.clone()
     }
 
     fn target_state_for_probe(
         &self,
         node: &OutboundNode,
         url: &str,
-    ) -> Option<Arc<TargetProxyState>> {
+    ) -> Option<Arc<ProxyState>> {
         if let Some(entry) = self.get_target_state(node, url) {
             return Some(entry);
         }
@@ -667,11 +617,10 @@ impl ProxyManager {
         url: Option<&str>,
     ) -> ProxyHealthHandle {
         let state = match url {
-            Some(url) => self
-                .get_or_insert_target_state(node, (node.identity(), url.to_owned()))
-                .state
-                .clone(),
-            None => self.get_or_create_name_state(node.name()),
+            Some(url) => self.get_target_state(node, url).unwrap_or_else(|| {
+                self.get_or_insert_target_state(node, (node.identity(), url.to_owned()))
+            }),
+            None => self.get_or_create_node_state(node),
         };
         ProxyHealthHandle { state }
     }
@@ -733,58 +682,44 @@ impl ProxyManager {
         Some((failed as f64 / history.len() as f64, rtt))
     }
 
-    pub(crate) fn route_changes(&self, name: &str, delay: bool) -> RouteChange {
-        let state = self.get_or_create_name_state(name);
-        if delay { state.delay_changes.clone() } else { state.alive_changes.clone() }
-    }
-
     pub(crate) fn route_changes_for(
         &self,
         node: &OutboundNode,
         url: Option<&str>,
         delay: bool,
     ) -> RouteChange {
-        let Some(url) = url else {
-            return self.route_changes(node.name(), delay);
-        };
-        let entry = self.get_or_insert_target_state(node, (node.identity(), url.to_owned()));
-        if delay {
-            entry.state.delay_changes.clone()
-        } else {
-            entry.state.alive_changes.clone()
-        }
+        self.health_handle_for(node, url).route_changes(delay)
     }
 
-    pub fn alive(&self, name: &str) -> bool {
-        self.name_state(name)
-            .map(|x| x.alive.load(Ordering::Relaxed))
-            .unwrap_or(true) // if not found, assume it's alive
+    pub fn alive(&self, node: &OutboundNode) -> bool {
+        self.node_state(node)
+            .is_none_or(|state| state.alive.load(Ordering::Relaxed))
     }
 
     pub(crate) fn alive_for(&self, node: &OutboundNode, url: Option<&str>) -> bool {
         let Some(url) = url else {
-            return self.alive(node.name());
+            return self.alive(node);
         };
         self.get_target_state(node, url)
-            .map(|x| x.state.alive.load(Ordering::Relaxed))
+            .map(|x| x.alive.load(Ordering::Relaxed))
             .unwrap_or(true)
     }
 
     pub(crate) fn alive_and_last_delay(
         &self,
-        name: &str,
+        node: &OutboundNode,
     ) -> (bool, Option<Duration>) {
-        self.name_state(name)
+        self.node_state(node)
             .map_or((true, None), |state| Self::read_alive_and_last_delay(&state))
     }
 
     pub async fn report_alive(
         &self,
-        name: &str,
+        node: &OutboundNode,
         alive: bool,
         history: Option<DelayHistory>,
     ) {
-        let state = self.get_or_create_name_state(name);
+        let state = self.get_or_create_node_state(node);
         let changes = Self::update_proxy_state_locked(&state, alive, history);
         Self::notify_state_update(&state, changes);
     }
@@ -797,40 +732,40 @@ impl ProxyManager {
         alive: bool,
         history: Option<DelayHistory>,
     ) {
-        let (target_update, name_state, name_changes) = {
+        let (target_update, node_state, node_changes) = {
             let _commit_guard = self.lock_probe_commit(node.identity(), url);
             if let Some(guard) = flight.as_mut()
                 && !guard.finish_and_check_current()
             {
                 return;
             }
-            let name_state = self.get_or_create_name_state(node.name());
+            let node_state = self.get_or_create_node_state(node);
             let target_update = self.target_state_for_probe(node, url).map(|entry| {
                 let changes = Self::update_proxy_state_locked(
-                    &entry.state, alive, history.clone(),
+                    &entry, alive, history.clone(),
                 );
                 (entry, changes)
             });
-            let name_changes =
-                Self::update_proxy_state_locked(&name_state, alive, history);
-            (target_update, name_state, name_changes)
+            let node_changes =
+                Self::update_proxy_state_locked(&node_state, alive, history);
+            (target_update, node_state, node_changes)
         };
 
         if let Some((entry, changes)) = target_update {
-            Self::notify_state_update(&entry.state, changes);
+            Self::notify_state_update(&entry, changes);
         }
-        Self::notify_state_update(&name_state, name_changes);
+        Self::notify_state_update(&node_state, node_changes);
     }
 
     #[cfg(test)]
     pub(crate) async fn report_delay(
         &self,
-        name: &str,
+        node: &OutboundNode,
         alive: bool,
         delay: Duration,
     ) {
         self.report_alive(
-            name,
+            node,
             alive,
             Some(DelayHistory {
                 time: Utc::now(),
@@ -849,20 +784,26 @@ impl ProxyManager {
         ).await;
     }
 
-    pub async fn delay_history(&self, name: &str) -> Vec<DelayHistory> {
-        self.name_state(name)
-            .map(|x| x.delay_history.read().clone().into())
-            .unwrap_or_default()
+    pub(crate) fn health_snapshot(&self, node: &OutboundNode) -> (bool, Vec<DelayHistory>) {
+        let Some(state) = self.node_state(node) else {
+            return (true, Vec::new());
+        };
+        let history = state.delay_history.read();
+        (state.alive.load(Ordering::Relaxed), history.iter().cloned().collect())
     }
 
-    pub fn last_delay(&self, name: &str) -> Option<Duration> {
-        let (alive, delay) = self.alive_and_last_delay(name);
+    pub fn delay_history(&self, node: &OutboundNode) -> Vec<DelayHistory> {
+        self.health_snapshot(node).1
+    }
+
+    pub fn last_delay(&self, node: &OutboundNode) -> Option<Duration> {
+        let (alive, delay) = self.alive_and_last_delay(node);
         if alive { delay } else { None }
     }
 
     /// Packet loss fraction and average RTT in milliseconds from one snapshot.
-    pub fn delay_metrics(&self, name: &str) -> Option<(f64, f64)> {
-        let state = self.name_state(name)?;
+    pub fn delay_metrics(&self, node: &OutboundNode) -> Option<(f64, f64)> {
+        let state = self.node_state(node)?;
         let history = state.delay_history.read();
         Self::delay_metrics_from(&history)
     }
@@ -884,8 +825,8 @@ impl ProxyManager {
         };
         match url {
             Some(url) => self.get_target_state(node, url)
-                .map(|entry| read_metrics(&entry.state)),
-            None => self.name_state(node.name()).as_deref().map(read_metrics),
+                .map(|entry| read_metrics(&entry)),
+            None => self.node_state(node).as_deref().map(read_metrics),
         }.unwrap_or((true, None, None))
     }
 
@@ -1695,7 +1636,7 @@ impl ProxyManager {
 
 #[cfg(test)]
 mod tests {
-    use super::{DelayHistory, OutboundSnapshots, ProxyManager};
+    use super::{DelayHistory, ProxyManager};
     use crate::proxy::{OutboundNode, AnyStream, utils::test_utils::noop::NoopResolver};
     use crate::{
         app::{dns::MockClashResolver, remote_content_manager},
@@ -1707,7 +1648,7 @@ mod tests {
     use dashmap::DashMap;
     use futures::TryFutureExt;
     use httpmock::{Method::GET, MockServer};
-    use std::{collections::HashMap, net::Ipv4Addr, sync::Arc, time::Duration};
+    use std::{net::Ipv4Addr, sync::Arc, time::Duration};
 
     #[tokio::test]
     async fn test_proxy_manager_alive() {
@@ -1729,38 +1670,38 @@ mod tests {
         let manager =
             remote_content_manager::ProxyManager::new(Arc::new(mock_resolver), None);
 
-        let mock_handler = Arc::new(direct::Handler::new(PROXY_DIRECT));
+        let node = OutboundNode::protocol(Arc::new(direct::Handler::new(PROXY_DIRECT)));
 
         manager
-            .url_test(OutboundNode::protocol(mock_handler.clone()), &url, None)
+            .url_test(node.clone(), &url, None)
             .await
             .expect("test failed");
 
-        assert!(manager.alive(PROXY_DIRECT));
+        assert!(manager.alive(&node));
         assert!(
             manager
-                .last_delay(PROXY_DIRECT)
+                .last_delay(&node)
                 .is_some_and(|x| x.as_nanos() > 0)
         );
-        assert!(!manager.delay_history(PROXY_DIRECT).await.is_empty());
+        assert!(!manager.delay_history(&node).is_empty());
 
-        manager.report_alive(PROXY_DIRECT, false, None).await;
-        assert!(!manager.alive(PROXY_DIRECT));
+        manager.report_alive(&node, false, None).await;
+        assert!(!manager.alive(&node));
 
         for _ in 0..10 {
             manager
-                .url_test(OutboundNode::protocol(mock_handler.clone()), &url, None)
+                .url_test(node.clone(), &url, None)
                 .await
                 .expect("test failed");
         }
 
-        assert!(manager.alive(PROXY_DIRECT));
+        assert!(manager.alive(&node));
         assert!(
             manager
-                .last_delay(PROXY_DIRECT)
+                .last_delay(&node)
                 .is_some_and(|x| x.as_nanos() > 0)
         );
-        assert_eq!(manager.delay_history(PROXY_DIRECT).await.len(), 10);
+        assert_eq!(manager.delay_history(&node).len(), 10);
     }
 
     impl ProxyStream for tokio_test::io::Mock {}
@@ -1788,11 +1729,11 @@ mod tests {
             ))
         });
 
-        let mock_handler = Arc::new(mock_handler);
+        let node = OutboundNode::protocol(Arc::new(mock_handler));
 
         let result = manager
             .url_test(
-                OutboundNode::protocol(mock_handler.clone()),
+                node.clone(),
                 "http://www.gstatic.com/generate_204",
                 Some(Duration::from_secs(3)),
             )
@@ -1800,9 +1741,9 @@ mod tests {
             .await;
 
         assert!(result.is_err());
-        assert!(!manager.alive(PROXY_DIRECT));
-        assert_eq!(manager.last_delay(PROXY_DIRECT), None);
-        assert_eq!(manager.delay_history(PROXY_DIRECT).await.len(), 1);
+        assert!(!manager.alive(&node));
+        assert_eq!(manager.last_delay(&node), None);
+        assert_eq!(manager.delay_history(&node).len(), 1);
     }
 
     #[tokio::test]
@@ -1812,16 +1753,17 @@ mod tests {
         let manager = remote_content_manager::ProxyManager::new(
             Arc::new(NoopResolver), None,
         );
-        assert_eq!(manager.delay_metrics("test"), None);
-        manager.report_alive("test", true, None).await;
-        assert_eq!(manager.delay_metrics("test"), None);
-        manager.report_delay("test", true, Duration::from_millis(100)).await;
-        manager.report_delay("test", false, Duration::ZERO).await;
-        assert_eq!(manager.delay_metrics("test"), Some((0.5, 50.0)));
+        let node = OutboundNode::protocol(Arc::new(direct::Handler::new("test")));
+        assert_eq!(manager.delay_metrics(&node), None);
+        manager.report_alive(&node, true, None).await;
+        assert_eq!(manager.delay_metrics(&node), None);
+        manager.report_delay(&node, true, Duration::from_millis(100)).await;
+        manager.report_delay(&node, false, Duration::ZERO).await;
+        assert_eq!(manager.delay_metrics(&node), Some((0.5, 50.0)));
         for _ in 0..10 {
-            manager.report_delay("test", true, Duration::from_millis(200)).await;
+            manager.report_delay(&node, true, Duration::from_millis(200)).await;
         }
-        assert_eq!(manager.delay_metrics("test"), Some((0.0, 200.0)));
+        assert_eq!(manager.delay_metrics(&node), Some((0.0, 200.0)));
     }
 
     #[tokio::test]
@@ -1829,24 +1771,26 @@ mod tests {
         use crate::proxy::utils::test_utils::noop::NoopResolver;
 
         let manager = remote_content_manager::ProxyManager::new(Arc::new(NoopResolver), None);
-        let mut alive = manager.route_changes("a", false).subscribe();
-        let mut delay = manager.route_changes("a", true).subscribe();
-        manager.report_alive("other", false, None).await;
-        manager.report_alive("a", true, None).await;
+        let node = OutboundNode::protocol(Arc::new(direct::Handler::new("a")));
+        let other = OutboundNode::protocol(Arc::new(direct::Handler::new("other")));
+        let mut alive = manager.route_changes_for(&node, None, false).subscribe();
+        let mut delay = manager.route_changes_for(&node, None, true).subscribe();
+        manager.report_alive(&other, false, None).await;
+        manager.report_alive(&node, true, None).await;
         assert!(!alive.has_changed().unwrap());
         assert!(!delay.has_changed().unwrap());
-        manager.report_delay("a", true, Duration::from_millis(20)).await;
+        manager.report_delay(&node, true, Duration::from_millis(20)).await;
         assert!(!alive.has_changed().unwrap());
         assert!(delay.has_changed().unwrap());
         delay.borrow_and_update();
-        manager.report_delay("a", true, Duration::from_millis(20)).await;
+        manager.report_delay(&node, true, Duration::from_millis(20)).await;
         assert!(!delay.has_changed().unwrap());
-        manager.report_alive("a", false, None).await;
+        manager.report_alive(&node, false, None).await;
         assert!(alive.has_changed().unwrap());
         assert!(delay.has_changed().unwrap());
         alive.borrow_and_update();
         delay.borrow_and_update();
-        manager.report_alive("a", false, None).await;
+        manager.report_alive(&node, false, None).await;
         assert!(!alive.has_changed().unwrap());
         assert!(!delay.has_changed().unwrap());
     }
@@ -1992,14 +1936,14 @@ mod tests {
         // Newer probe for the same node instance and URL succeeds first.
         let new_res = manager
             .url_test(
-                node,
+                node.clone(),
                 "http://example.com/generate_204",
                 Some(Duration::from_secs(2)),
             )
             .await;
         assert!(new_res.is_ok());
-        assert!(manager.alive("same-name"));
-        let newer_delay = manager.last_delay("same-name");
+        assert!(manager.alive(&node));
+        let newer_delay = manager.last_delay(&node);
         assert!(newer_delay.is_some());
 
         // Now let the older probe finish with failure; it must NOT overwrite
@@ -2007,9 +1951,9 @@ mod tests {
         release_old.notify_one();
         let old_res = old_task.await.unwrap();
         assert!(old_res.is_err());
-        assert!(manager.alive("same-name"));
-        assert_eq!(manager.last_delay("same-name"), newer_delay);
-        assert_eq!(manager.delay_history("same-name").await.len(), 1);
+        assert!(manager.alive(&node));
+        assert_eq!(manager.last_delay(&node), newer_delay);
+        assert_eq!(manager.delay_history(&node).len(), 1);
     }
 
     #[tokio::test]
@@ -2074,10 +2018,11 @@ mod tests {
 
         // Start probe for (node_a, url-1) and pause it mid-flight.
         let mgr_a = manager.clone();
+        let first = node_a.clone();
         let task_a = tokio::spawn(async move {
             mgr_a
                 .url_test(
-                    node_a,
+                    first,
                     "http://one.example/generate_204",
                     Some(Duration::from_secs(2)),
                 )
@@ -2088,19 +2033,20 @@ mod tests {
         // Distinct instance with the same name probes another URL and finishes first.
         manager
             .url_test(
-                node_b,
+                node_b.clone(),
                 "http://two.example/generate_204",
                 Some(Duration::from_secs(2)),
             )
             .await
             .unwrap();
-        assert_eq!(manager.delay_history("shared-name").await.len(), 1);
+        assert_eq!(manager.delay_history(&node_b).len(), 1);
 
         // Release the first probe: because its (instance, url) key differs,
         // its result must NOT be suppressed.
         release_first.notify_one();
         task_a.await.unwrap().unwrap();
-        assert_eq!(manager.delay_history("shared-name").await.len(), 2);
+        assert_eq!(manager.delay_history(&node_a).len(), 1);
+        assert_eq!(manager.delay_history(&node_b).len(), 1);
     }
 
     #[tokio::test]
@@ -2260,11 +2206,11 @@ mod tests {
             delay.is_some(),
             "cancelling a queued probe must not discard the active probe's result"
         );
-        assert_eq!(manager.delay_history("queued-cancel").await.len(), 1);
+        assert_eq!(manager.delay_history(&node).len(), 1);
     }
 
     #[tokio::test]
-    async fn adhoc_probes_only_update_the_name_state() {
+    async fn adhoc_probes_only_update_the_node_state() {
         let manager = ProxyManager::new(Arc::new(NoopResolver), None);
         let mut mock = MockDummyOutboundHandler::new();
         mock.expect_name().return_const("adhoc-node".to_owned());
@@ -2282,8 +2228,8 @@ mod tests {
             assert!(manager.get_target_state(&node, &url).is_none());
         }
 
-        assert!(!manager.alive(node.name()));
-        assert_eq!(manager.delay_history(node.name()).await.len(), 10);
+        assert!(!manager.alive(&node));
+        assert_eq!(manager.delay_history(&node).len(), 10);
         assert_eq!(manager.target_state.len(), 1);
         assert!(manager.alive_for(&node, Some(configured_url)));
     }
@@ -2324,30 +2270,23 @@ mod tests {
         assert!(!manager.configured_urls.contains(url));
     }
 
-    fn health_state_snapshots(nodes: Vec<OutboundNode>) -> OutboundSnapshots {
-        OutboundSnapshots {
-            registry: Arc::new(HashMap::new()),
-            providers: HashMap::from([(0, Arc::new(nodes))]),
-        }
-    }
-
     #[test]
     fn health_state_pruning_keeps_capacity_when_nothing_is_removed() {
         let mut manager = ProxyManager::new(Arc::new(NoopResolver), None);
         manager.proxy_state = Arc::new(DashMap::with_capacity(256));
         manager.target_state = Arc::new(DashMap::with_capacity(256));
-        let name_capacity = manager.proxy_state.capacity();
+        let node_capacity = manager.proxy_state.capacity();
         let target_capacity = manager.target_state.capacity();
-        assert!(name_capacity > 64 && target_capacity > 64);
+        assert!(node_capacity > 64 && target_capacity > 64);
 
-        manager.prune_health_states(|| health_state_snapshots(Vec::new()));
+        manager.prune_health_states();
 
-        assert_eq!(manager.proxy_state.capacity(), name_capacity);
+        assert_eq!(manager.proxy_state.capacity(), node_capacity);
         assert_eq!(manager.target_state.capacity(), target_capacity);
     }
 
     #[tokio::test]
-    async fn health_state_pruning_preserves_live_names_and_removes_retired_nodes() {
+    async fn health_state_pruning_removes_retired_instances_with_reused_names() {
         let manager = ProxyManager::new(Arc::new(NoopResolver), None);
         let make_node = |name: String| {
             let mut mock = MockDummyOutboundHandler::new();
@@ -2367,52 +2306,51 @@ mod tests {
             manager.report_probe_result(&retired, url, None, true, None).await;
         }
         assert!(manager.target_state.capacity() > 64);
-        manager.prune_health_states(|| health_state_snapshots(vec![current.clone()]));
+        manager.prune_health_states();
         assert!(manager.target_state.is_empty());
         assert!(manager.target_state.capacity() <= 64);
-        assert_eq!(manager.proxy_state.len(), 1);
+        assert!(manager.proxy_state.is_empty());
         assert!(manager.proxy_state.capacity() <= 64);
-        assert!(!manager.alive(current.name()));
-        assert_eq!(
+        assert!(manager.alive(&current));
+        assert_ne!(
             manager.route_changes_for(&current, None, false).identity(),
             changes.identity(),
         );
 
         let late_probe = current.clone();
         drop(current);
-        manager.prune_health_states(|| health_state_snapshots(Vec::new()));
+        manager.prune_health_states();
         manager.report_probe_result(&late_probe, url, None, false, None).await;
         drop(late_probe);
-        manager.prune_health_states(|| health_state_snapshots(Vec::new()));
+        manager.prune_health_states();
         assert!(manager.proxy_state.is_empty());
         assert!(manager.target_state.is_empty());
     }
 
-    #[test]
-    fn prune_health_states_preserves_a_subscription_acquired_during_snapshot_capture() {
+    #[tokio::test]
+    async fn same_name_health_and_notifications_follow_only_the_instance() {
         let manager = ProxyManager::new(Arc::new(NoopResolver), None);
-        let mut mock = MockDummyOutboundHandler::new();
-        mock.expect_name().return_const("returning-node".to_owned());
-        let node = OutboundNode::protocol(Arc::new(mock));
-        let changes = manager.route_changes_for(&node, None, false);
-
-        manager.prune_health_states(|| {
-            // The provider snapshot may omit a node just acquired by a group.
-            assert!(manager.alive(node.name()));
-            assert_eq!(
-                manager.route_changes_for(&node, None, false).identity(),
-                changes.identity(),
-            );
-            health_state_snapshots(Vec::new())
-        });
-        assert_eq!(manager.proxy_state.len(), 1);
-        assert_eq!(
-            manager.route_changes_for(&node, None, false).identity(),
-            changes.identity(),
-        );
-
-        manager.prune_health_states(|| health_state_snapshots(Vec::new()));
-        assert!(manager.proxy_state.is_empty());
+        let make = || OutboundNode::protocol(Arc::new(direct::Handler::new("shared")));
+        let a = make();
+        let b = make();
+        let alias = a.clone();
+        let mut a_events = manager.route_changes_for(&a, None, false).subscribe();
+        let b_events = manager.route_changes_for(&b, None, false).subscribe();
+        let url = "http://probe.example/";
+        manager.register_probe_url(url);
+        manager.report_probe_result(&a, url, None, false, None).await;
+        manager.prune_health_states();
+        assert!(a_events.has_changed().unwrap());
+        a_events.borrow_and_update();
+        assert!(!b_events.has_changed().unwrap());
+        for target in [None, Some(url)] {
+            assert!(!manager.alive_for(&alias, target));
+            assert!(manager.alive_for(&b, target));
+        }
+        manager.report_delay(&b, true, Duration::from_millis(42)).await;
+        assert_eq!(manager.last_delay(&b), Some(Duration::from_millis(42)));
+        assert!(manager.delay_history(&a).is_empty());
+        assert!(!a_events.has_changed().unwrap());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2476,12 +2414,11 @@ mod tests {
             t1.await.unwrap();
             t2.await.unwrap();
 
-            // Regardless of thread scheduling, target state and dashboard
-            // name-aggregated state must both reflect the newer probe result.
+            // Both the target and node instance must reflect the newer probe.
             let (alive, delay, _) = manager.health_metrics_for(&node, Some(url));
             assert_eq!((alive, delay), (true, Some(Duration::from_millis(12))));
             assert_eq!(
-                manager.alive_and_last_delay(node.name()),
+                manager.alive_and_last_delay(&node),
                 (true, Some(Duration::from_millis(12)))
             );
         }
@@ -2550,7 +2487,7 @@ mod tests {
             t2.await.unwrap();
 
             assert_eq!(
-                manager.alive_and_last_delay(node.name()),
+                manager.alive_and_last_delay(&node),
                 (true, Some(Duration::from_millis(15))),
                 "an older ad-hoc probe must not overwrite the newer dashboard state"
             );
