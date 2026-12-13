@@ -530,7 +530,9 @@ impl EnhancedResolver {
                 CacheLookup::Stale(template) => {
                     debug!(domain = %host, ?qtype, "DNS exchange cache stale, initiating background refresh");
                     let raw_key = query.canonical_wire_arc();
-                    if let FlightRole::Leader(mut leader) = self.singleflight.acquire(FlightKey::Refresh(Arc::clone(&raw_key))) {
+                    if let Some(mut leader) =
+                        self.singleflight.try_acquire_refresh(Arc::clone(&raw_key))
+                    {
                         let query_clone = query.clone();
                         let this = self.clone();
 

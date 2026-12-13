@@ -452,6 +452,16 @@ fn test_response_routing_empty_ips_and_invert() {
     let res2 = router.route_response("local-dns", "example.com", QType::TXT, 0, &[]);
     assert_eq!(*res2, ResponseAction::Accept);
 
+    cfg.response_rules[0].query_type.insert(QType::A);
+    cfg.response_rules[0].domain.push("example.com".into());
+    let router = DnsRouter::new(&cfg);
+    for (domain, qt) in [("example.com", QType::TXT), ("other.test", QType::A)] {
+        assert_eq!(
+            router.route_response("local-dns", domain, qt, 0, &[]),
+            &ResponseAction::Accept,
+        );
+    }
+
     cfg.response_rules[0].rcode.insert(0);
     let router = DnsRouter::new(&cfg);
     for rcode in [0, 3] {

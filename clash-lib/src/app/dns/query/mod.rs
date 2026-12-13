@@ -236,6 +236,7 @@ pub struct QueryContext {
     // canonical key. Ordinary queries need only the single QueryData allocation.
     packet_override: Option<Arc<QueryPacket>>,
     ingress: IngressProfile,
+    addresses_only: bool,
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -326,6 +327,7 @@ impl QueryContext {
                 packet: QueryPacket { wire, canonical_wire: OnceLock::new() },
             }),
             packet_override: None,
+            addresses_only: false,
             ingress,
         })
     }
@@ -349,8 +351,18 @@ impl QueryContext {
                 },
             }),
             packet_override: None,
+            addresses_only: false,
             ingress: IngressProfile::Internal,
         }
+    }
+
+    /// Only for address lookups. Internal packet exchanges still need wire data.
+    pub(crate) fn for_lookup(name: DnsName, qtype: QType) -> Self {
+        Self { addresses_only: true, ..Self::new(name, qtype) }
+    }
+
+    pub(crate) fn addresses_only(&self) -> bool {
+        self.addresses_only
     }
 
     /// ECS rewrites only Additional records and ARCOUNT; all question offsets,
@@ -417,9 +429,9 @@ impl QueryContext {
 
     pub(crate) fn canonical_wire_arc(&self) -> Arc<[u8]> {
         Arc::clone(self.packet().canonical_wire.get_or_init(|| {
-            let mut wire = self.wire().to_vec();
-            wire[..2].fill(0);
-            wire.into()
+            let mut wire = Arc::<[u8]>::from(self.wire());
+            Arc::get_mut(&mut wire).unwrap()[..2].fill(0);
+            wire
         }))
     }
 

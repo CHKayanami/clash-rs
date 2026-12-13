@@ -1,3 +1,6 @@
+mod remote;
+pub use remote::RemoteEndpoint;
+
 use arc_swap::ArcSwapOption;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -146,7 +149,21 @@ impl ExchangeResult {
         Self { wire, rcode: 0, answer_ips, ttl, is_fresh: false, refresh_ticket: None }
     }
 
+    fn addresses(template: &ResponseTemplate, ttl: u32, ticket: Option<RefreshTicket>) -> Self {
+        Self {
+            wire: Vec::new(),
+            rcode: template.rcode(),
+            is_fresh: false,
+            refresh_ticket: ticket,
+            answer_ips: template.answer_ips(),
+            ttl,
+        }
+    }
+
     fn coalesced(template: &ResponseTemplate, query: &QueryContext) -> anyhow::Result<Self> {
+        if query.addresses_only() {
+            return Ok(Self::addresses(template, template.cache_ttl().unwrap_or(0), None));
+        }
         let rendered = template.render_with_ips(query)?;
         // UDP truncation makes the rendered packet uncacheable even when the
         // complete published template has a cache TTL.
@@ -156,6 +173,9 @@ impl ExchangeResult {
     }
 
     fn cached_with_ttl(template: &ResponseTemplate, query: &QueryContext, ttl: u32, refresh_ticket: Option<RefreshTicket>) -> anyhow::Result<Self> {
+        if query.addresses_only() {
+            return Ok(Self::addresses(template, ttl, refresh_ticket));
+        }
         let rendered = template.render_cached(query, ttl)?;
         Ok(Self { wire: rendered.wire, rcode: template.rcode(), is_fresh: false, refresh_ticket,
             answer_ips: rendered.answer_ips, ttl })
@@ -165,80 +185,6 @@ impl ExchangeResult {
 impl From<ExchangeResult> for RenderedResponse {
     fn from(result: ExchangeResult) -> Self {
         Self { wire: result.wire, answer_ips: result.answer_ips }
-    }
-}
-
-#[derive(Clone)]
-pub struct RemoteEndpoint {
-    tag: String,
-    upstream_keys: Vec<String>,
-    pool: Arc<UpstreamPool>,
-}
-
-impl RemoteEndpoint {
-    pub fn new(
-        tag: String,
-        upstream_keys: Vec<String>,
-        pool: Arc<UpstreamPool>,
-    ) -> Self {
-        Self {
-            tag,
-            upstream_keys,
-            pool,
-        }
-    }
-
-    pub async fn fetch(
-        &self,
-        query: &QueryContext,
-    ) -> anyhow::Result<Vec<u8>> {
-        let domain = query.qdomain().unwrap_or_default();
-        let qtype = query.qtype().unwrap_or(QType::A);
-        if self.upstream_keys.is_empty() {
-            anyhow::bail!("upstream '{}' has no servers configured", self.tag);
-        }
-
-        let budget = self.pool.dns_query_timeout + self.pool.dns_dial_timeout;
-        let deadline = tokio::time::Instant::now() + budget;
-        tokio::time::timeout_at(deadline, async {
-            let mut last_err = None;
-            for (index, key) in self.upstream_keys.iter().enumerate() {
-                let remaining =
-                    deadline.saturating_duration_since(tokio::time::Instant::now());
-                let servers_left = (self.upstream_keys.len() - index) as u32;
-                let attempt = tokio::time::timeout(
-                    remaining / servers_left,
-                    self.pool.query(key, query, None),
-                )
-                .await
-                .unwrap_or_else(|_| {
-                    Err(anyhow::anyhow!(
-                        "DNS server '{key}' failover attempt timed out"
-                    ))
-                });
-                match attempt {
-                    Ok(resp) => return Ok(resp),
-                    Err(err) => {
-                        debug!(
-                            upstream = %self.tag,
-                            server = %key,
-                            domain,
-                            qtype = %qtype,
-                            "upstream query failed: {err}"
-                        );
-                        last_err = Some(err);
-                    }
-                }
-            }
-
-            Err(last_err.unwrap_or_else(|| {
-                anyhow::anyhow!("all servers in '{}' failed", self.tag)
-            }))
-        })
-        .await
-        .map_err(|_| {
-            anyhow::anyhow!("DNS upstream '{}' failover budget exhausted", self.tag)
-        })?
     }
 }
 
@@ -466,17 +412,13 @@ impl CachedTransport {
                     ?qtype,
                     "stale cache hit, serving stale"
                 );
-                let mut refresh_ticket = None;
-                let flight_key = FlightKey::Refresh(query.canonical_wire_arc());
-                if let FlightRole::Leader(leader) =
-                    self.singleflight.acquire(flight_key)
-                {
-                    refresh_ticket = Some(RefreshTicket {
+                let refresh_ticket = self.singleflight
+                    .try_acquire_refresh(query.canonical_wire_arc())
+                    .map(|leader| RefreshTicket {
                         transport: self.clone(),
                         leader,
                         query: query.clone(),
                     });
-                }
 
                 return ExchangeResult::cached_with_ttl(&template, query, STALE_RESPONSE_TTL, refresh_ticket);
             }
@@ -556,8 +498,12 @@ impl FakeIpTransport {
             _ => None,
         };
         if let Some(ip) = ip {
-            let wire = build_dns_ip_response(query, &[ip], self.ttl)
-                .ok_or_else(|| anyhow::anyhow!("failed to construct fakeip response"))?;
+            let wire = if query.addresses_only() {
+                Vec::new()
+            } else {
+                build_dns_ip_response(query, &[ip], self.ttl)
+                    .ok_or_else(|| anyhow::anyhow!("failed to construct fakeip response"))?
+            };
             Ok(ExchangeResult::synthetic(wire, Arc::from([ip]), self.ttl))
         } else {
             Ok(ExchangeResult::synthetic(build_dns_nodata(raw_query), Arc::from([]), 0))

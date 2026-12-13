@@ -553,6 +553,10 @@ async fn internal_queries_reuse_cached_addresses_for_both_families() {
         let cached = resolver.exchange_query(&QueryContext::parse(Bytes::copy_from_slice(&wire), IngressProfile::Internal).unwrap(), None, true).await.unwrap();
         assert!(Arc::ptr_eq(&fresh.answer_ips, &cached.answer_ips));
         assert_eq!(cached.answer_ips.as_ref(), extract_ips_from_dns_response(&cached.wire));
+        let lookup = QueryContext::for_lookup(DnsName::from_domain("example.test").unwrap(), qtype);
+        let ips = resolver.exchange_query(&lookup, None, true).await.unwrap();
+        assert!(ips.wire.is_empty());
+        assert!(Arc::ptr_eq(&cached.answer_ips, &ips.answer_ips));
     }
     assert_eq!(resolver.resolve_v4("example.test", true).await.unwrap(),
         Some("192.0.2.1".parse().unwrap()));

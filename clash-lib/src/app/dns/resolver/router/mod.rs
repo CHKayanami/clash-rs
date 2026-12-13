@@ -335,7 +335,7 @@ impl RouterResolver {
             let notifier = self.notifier.clone();
             tokio::spawn(async move {
                 let tag = ticket.tag().to_string();
-                let qname = ticket.query().qdomain().unwrap_or_default().to_string();
+                let qname = ticket.query().qdomain_arc().unwrap_or_default();
                 let qtype = ticket.query().qtype().unwrap_or(QType::A);
                 if let Ok(result) = ticket.run().await {
                     if router.route_response(&tag, &qname, qtype, result.rcode, &result.answer_ips)
@@ -397,7 +397,7 @@ impl RouterResolver {
                 if let Some(ticket) = res.refresh_ticket.take() {
                     let notifier = self.notifier.clone();
                     tokio::spawn(async move {
-                        let qname = ticket.query().qdomain().unwrap_or_default().to_string();
+                        let qname = ticket.query().qdomain_arc().unwrap_or_default();
                         if let Ok(result) = ticket.run().await {
                             notifier.on_fresh_response(&qname, &result.answer_ips, result.ttl);
                         }
@@ -424,23 +424,22 @@ impl RouterResolver {
                 };
                 return Ok(RenderedResponse::empty(resp));
             }
-            RequestAction::Route(tag) => tag.clone(),
+            RequestAction::Route(tag) => tag,
         };
 
-        let transport = self.select_transport(&initial_tag, enhanced)?;
-        let initial_tag = transport.tag().to_string();
+        let transport = self.select_transport(initial_tag, enhanced)?;
+        let current_tag = transport.tag();
 
         debug!(
             domain = qname,
             ?qtype,
-            upstream = %initial_tag,
+            upstream = %current_tag,
             upstream_type = ?transport.upstream_type(),
             "dispatching query to upstream"
         );
 
         // 4. 执行初次上游查询（若为 CachedTransport，其内部自治命中 Cache / Singleflight 并发收敛）
         let mut exchange_res = transport.exchange(query).await?;
-        let current_tag = initial_tag;
 
         // Fake-IP 上游自动跳过后续缓存刷新与 Response 防污染检查，直接返回
         if transport.is_fake_ip() {
@@ -455,7 +454,7 @@ impl RouterResolver {
         // 5. 执行 Response 路由检查 (精准 match-response，防污染重查，限制最多重查 1 次)
         let resp_decision =
             self.router
-                .route_response(&current_tag, qname, qtype, exchange_res.rcode, answer_ips);
+                .route_response(current_tag, qname, qtype, exchange_res.rcode, answer_ips);
 
         match resp_decision {
             ResponseAction::Accept => {}
@@ -464,7 +463,7 @@ impl RouterResolver {
                 return Ok(RenderedResponse::empty(build_dns_nodata(message)));
             }
             ResponseAction::Requery(next_tag) => {
-                if next_tag != &current_tag {
+                if next_tag != current_tag {
                     if let Ok(next_transport) = self.select_transport(next_tag, enhanced) {
                         if next_transport.tag() != current_tag {
                             debug!(
@@ -562,7 +561,7 @@ impl ClashResolver for RouterResolver {
 
         let name = DnsName::from_domain(host)
             .ok_or_else(|| anyhow!("invalid domain name: {host}"))?;
-        let query = QueryContext::new(name, QType::A);
+        let query = QueryContext::for_lookup(name, QType::A);
         let resp = self.exchange_query(&query, None, enhanced).await?;
         for ip in resp.answer_ips.iter().copied() {
             if let net::IpAddr::V4(v4) = ip {
@@ -593,7 +592,7 @@ impl ClashResolver for RouterResolver {
 
         let name = DnsName::from_domain(host)
             .ok_or_else(|| anyhow!("invalid domain name: {host}"))?;
-        let query = QueryContext::new(name, QType::AAAA);
+        let query = QueryContext::for_lookup(name, QType::AAAA);
         let resp = self.exchange_query(&query, None, enhanced).await?;
         for ip in resp.answer_ips.iter().copied() {
             if let net::IpAddr::V6(v6) = ip {
@@ -612,6 +611,7 @@ impl ClashResolver for RouterResolver {
         query: &QueryContext,
         source_ip: Option<net::IpAddr>,
     ) -> anyhow::Result<Vec<u8>> {
+        debug_assert!(!query.addresses_only(), "DNS exchange requires a wire response");
         self.exchange_query(query, source_ip, true).await.map(|response| response.wire)
     }
 

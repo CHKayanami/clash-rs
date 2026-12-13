@@ -159,6 +159,27 @@ impl Singleflight {
             });
         }
 
+        self.start(key, shard_idx, &mut entries)
+            .map_or(FlightRole::Rejected, FlightRole::Leader)
+    }
+
+    // Stale callers already have an answer and never wait for the refresh.
+    pub fn try_acquire_refresh(&self, wire: Arc<[u8]>) -> Option<FlightLeader> {
+        let key = FlightKey::Refresh(wire);
+        let shard_idx = self.inner.shard_idx(&key);
+        let mut entries = lock(&self.inner.shards[shard_idx].entries);
+        if entries.contains_key(&key) {
+            return None;
+        }
+        self.start(key, shard_idx, &mut entries)
+    }
+
+    fn start(
+        &self,
+        key: FlightKey,
+        shard_idx: usize,
+        entries: &mut HashMap<FlightKey, FlightEntry>,
+    ) -> Option<FlightLeader> {
         if self.inner.active_count.try_update(Ordering::Relaxed, Ordering::Relaxed, |active| {
             (active < MAX_ACTIVE_FLIGHTS).then_some(active + 1)
         }).is_err() {
@@ -171,7 +192,7 @@ impl Singleflight {
                 action = "reject",
                 "DNS singleflight saturated"
             );
-            return FlightRole::Rejected;
+            return None;
         }
 
         let is_refresh = key.is_refresh();
@@ -189,7 +210,7 @@ impl Singleflight {
             self.inner.counters.leaders.fetch_add(1, Ordering::Relaxed);
         }
 
-        FlightRole::Leader(FlightLeader {
+        Some(FlightLeader {
             key: Some(key),
             inner: Arc::clone(&self.inner),
             shard_idx,
@@ -461,14 +482,13 @@ mod tests {
     #[tokio::test]
     async fn test_singleflight_refresh_counter() {
         let sf = Singleflight::new();
-        let key = FlightKey::Refresh(Arc::from(b"refresh.com" as &[u8]));
-
-        let leader_role = sf.acquire(key);
-        let leader = match leader_role {
-            FlightRole::Leader(leader) => leader,
-            _ => panic!("expected leader"),
-        };
-
+        let wire: Arc<[u8]> = Arc::from(&b"refresh.com"[..]);
+        let leader = sf.try_acquire_refresh(wire.clone()).unwrap();
+        for _ in 0..=MAX_WAITERS_PER_FLIGHT {
+            assert!(sf.try_acquire_refresh(wire.clone()).is_none());
+        }
+        assert_eq!(sf.counters().waiters, 0);
+        assert_eq!(sf.counters().rejections, 0);
         assert_eq!(sf.counters().refreshes, 1);
         assert_eq!(sf.counters().leaders, 0);
         drop(leader);

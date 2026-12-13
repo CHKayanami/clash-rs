@@ -1,3 +1,4 @@
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, OnceLock};
@@ -39,26 +40,24 @@ impl RuleSetMatcher {
         let _ = self.providers.set(list);
     }
 
-    pub fn matches_domain(&self, domain: &str) -> bool {
-        if self.names.is_empty() {
-            return false;
-        }
-        if let Some(providers) = self.providers.get() {
-            let session = Session {
+    pub fn matches_domain(&self, domain: &str, session: &OnceCell<Session>) -> bool {
+        if let Some(providers) = self.providers.get()
+            && !providers.is_empty()
+        {
+            let session = session.get_or_init(|| Session {
                 destination: SocksAddr::Domain(domain.to_string().into(), 443),
                 ..Default::default()
-            };
+            });
             return providers.iter().any(|p| p.upgrade()
-                .is_some_and(|p| p.search(&session)));
+                .is_some_and(|p| p.search(session)));
         }
         false
     }
 
     pub fn matches_ip(&self, ip: &IpAddr) -> bool {
-        if self.names.is_empty() {
-            return false;
-        }
-        if let Some(providers) = self.providers.get() {
+        if let Some(providers) = self.providers.get()
+            && !providers.is_empty()
+        {
             let session = Session {
                 destination: SocksAddr::Ip(SocketAddr::new(*ip, 443)),
                 ..Default::default()

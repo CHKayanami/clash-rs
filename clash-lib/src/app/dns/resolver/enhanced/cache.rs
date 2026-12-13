@@ -72,6 +72,16 @@ impl Expiry<DnsCacheKey, CachedEntry> for DnsExpiry {
     ) -> Option<Duration> {
         Some(value.stale_until.saturating_duration_since(created_at))
     }
+
+    fn expire_after_update(
+        &self,
+        key: &DnsCacheKey,
+        value: &CachedEntry,
+        updated_at: Instant,
+        _duration_until_expiry: Option<Duration>,
+    ) -> Option<Duration> {
+        self.expire_after_create(key, value, updated_at)
+    }
 }
 
 #[derive(Clone)]
@@ -304,6 +314,29 @@ mod tests {
     use super::*;
     use crate::app::dns::query::{build_dns_query_wire_with_id, DnsName, QType};
     use crate::app::dns::response::build_dns_ip_response;
+
+    #[test]
+    fn refresh_replaces_previous_expiry() {
+        let query = QueryContext::new(DnsName::from_domain("refresh.test").unwrap(), QType::A);
+        let wire = build_dns_ip_response(&query, &["192.0.2.1".parse().unwrap()], 60).unwrap();
+        let now = Instant::now();
+        let entry = CachedEntry {
+            template: Arc::new(ResponseTemplate::validate(&query, &wire).unwrap()),
+            expires_at: now + Duration::from_secs(60),
+            stale_until: now + Duration::from_secs(120),
+        };
+        let key = DnsCacheKey {
+            scope: DEFAULT_SCOPE.clone(),
+            domain: query.qdomain_arc().unwrap(),
+            qtype: QType::A,
+        };
+        for old in [5, 300] {
+            assert_eq!(
+                DnsExpiry.expire_after_update(&key, &entry, now, Some(Duration::from_secs(old))),
+                Some(Duration::from_secs(120)),
+            );
+        }
+    }
 
     #[test]
     fn test_dns_cache_lookup_fresh_and_stale() {

@@ -99,7 +99,11 @@ impl HostsSnapshot {
             return None;
         }
 
-        let wire = build_dns_ip_response(query, &matching_ips, HOSTS_TTL)?;
+        let wire = if query.addresses_only() {
+            Vec::new()
+        } else {
+            build_dns_ip_response(query, &matching_ips, HOSTS_TTL)?
+        };
         Some(RenderedResponse { wire, answer_ips: matching_ips.into() })
     }
 }

@@ -1,3 +1,4 @@
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 
@@ -8,6 +9,7 @@ use crate::app::dns::{
     query::QType,
 };
 use crate::common::domainset::DomainSetQuery;
+use crate::session::Session;
 use crate::app::remote_content_manager::providers::rule_provider::ThreadSafeRuleProvider;
 
 use super::config::{
@@ -47,12 +49,6 @@ impl CompiledRequestRule {
         }
     }
 
-    fn matches_domain(&self, domain: &str, query: Option<&DomainSetQuery<'_>>) -> bool {
-        (self.has_domain
-            && query.is_some_and(|query| self.domain.matches_query(query)))
-            || (self.has_rule_set && self.rule_set.matches_domain(domain))
-    }
-
     fn matches_source_ip(&self, source_ip: Option<IpAddr>) -> bool {
         match source_ip {
             Some(ip) => self.source_ip.matches(&ip),
@@ -64,6 +60,7 @@ impl CompiledRequestRule {
         &self,
         domain: &str,
         query: Option<&DomainSetQuery<'_>>,
+        session: &OnceCell<Session>,
         qtype: QType,
         source_ip: Option<IpAddr>,
     ) -> bool {
@@ -80,7 +77,10 @@ impl CompiledRequestRule {
         if self.has_source_ip && !self.matches_source_ip(source_ip) {
             return self.invert;
         }
-        if (self.has_domain || self.has_rule_set) && !self.matches_domain(domain, query) {
+        if (self.has_domain || self.has_rule_set)
+            && !(self.has_domain && query.is_some_and(|q| self.domain.matches_query(q)))
+            && !(self.has_rule_set && self.rule_set.matches_domain(domain, session))
+        {
             return self.invert;
         }
 
@@ -157,6 +157,12 @@ impl CompiledResponseRule {
             }
         }
 
+        // 无答案 IP 时跳过 IP 规则，避免类型、域名或状态码不匹配触发反选。
+        let checks_answer_ips = self.has_ip_cidr || self.has_rule_set;
+        if checks_answer_ips && answer_ips.is_empty() {
+            return false;
+        }
+
         if self.has_query_type && !self.query_type.matches(qtype) {
             return self.invert;
         }
@@ -166,11 +172,6 @@ impl CompiledResponseRule {
             return self.invert;
         }
 
-        // 无 IP 可供判定时，状态码不匹配也不能触发 IP 规则反选。
-        let checks_answer_ips = self.has_ip_cidr || self.has_rule_set;
-        if checks_answer_ips && answer_ips.is_empty() {
-            return false;
-        }
         if !self.rcode.is_empty() && !self.rcode.contains(&rcode) {
             return self.invert;
         }
@@ -232,8 +233,9 @@ impl DnsRouter {
     ) -> &RequestAction {
         let domain = normalize_domain(domain);
         let query = self.has_request_domains.then(|| DomainSetQuery::new(&domain));
+        let session = OnceCell::new();
         for rule in &self.request_rules {
-            if rule.matches(&domain, query.as_ref(), qtype, source_ip) {
+            if rule.matches(&domain, query.as_ref(), &session, qtype, source_ip) {
                 debug!(domain = %domain, ?qtype, action = ?rule.action(), "matched request rule");
                 return rule.action();
             }
