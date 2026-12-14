@@ -76,20 +76,31 @@ impl Fixture {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn borrowed_output_keeps_four_busy_flows_inline_in_one_pass() {
+async fn borrowed_output_rotates_four_busy_flows_after_one_batch_each() {
     let mut fixture = Fixture::new();
     fixture.ready_flows::<4>(20).await;
     let mut sent = [0; 4];
     let waker = noop_waker();
     let mut cx = Context::from_waker(&waker);
-    assert!(fixture.engine.poll_with_output(&mut cx, Instant::now(), &mut |replies| {
-        for reply in replies {
-            sent[usize::from(reply.payload[0])] += 1;
-        }
-        Ok(replies.len())
-    }));
-    assert_eq!(sent, [20; 4]);
-    assert!(!fixture.engine.has_reply());
+    assert!(!fixture.engine.received_in_pass());
+    // The initial receive budget is eight. All four sockets must run before
+    // any one of them consumes its second batch, without a new external wake.
+    for expected in [8, 20] {
+        let mut visited = [false; 4];
+        assert!(fixture.engine.poll_with_output(&mut cx, Instant::now(), &mut |replies| {
+            let flow = usize::from(replies[0].payload[0]);
+            assert!(!visited[flow]);
+            visited[flow] = true;
+            sent[flow] += replies.len();
+            Ok(replies.len())
+        }));
+        assert_eq!(sent, [expected; 4]);
+        assert!(fixture.engine.received_in_pass());
+        assert!(!fixture.engine.has_reply());
+    }
+    fixture.engine.poll(&mut cx, Instant::now());
+    assert!(!fixture.engine.received_in_pass());
+    assert!(!fixture.engine.needs_poll());
 }
 
 #[cfg(target_os = "linux")]

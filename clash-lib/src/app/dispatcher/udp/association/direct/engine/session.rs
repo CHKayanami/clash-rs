@@ -20,10 +20,6 @@ use super::super::super::{Outgoing, DirectLifetime, state::AssociationState, tas
 use super::super::DirectReply;
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-const DIRECT_DRAIN_BATCHES: usize = 4;
-#[cfg(any(target_os = "linux", target_os = "android"))]
-const DIRECT_DRAIN_BYTES: usize = 256 * 1024;
-#[cfg(any(target_os = "linux", target_os = "android"))]
 const SMALL_REPLY_BYTES: usize = 2048;
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -79,10 +75,11 @@ pub(in crate::app::dispatcher::udp::association) struct Session {
     _lifetime: DirectLifetime,
 }
 #[derive(Default)]
-pub(super) struct Work { pub frames: usize, pub bytes: usize, pub progress: bool, pub close: bool, pub again: bool }
+pub(super) struct Work { pub frames: usize, pub bytes: usize, pub progress: bool, pub received: bool, pub close: bool, pub again: bool }
 impl Work {
     fn merge(&mut self, next: Self) {
         self.frames += next.frames; self.bytes += next.bytes;
+        self.received |= next.received;
         self.progress |= next.progress; self.close |= next.close; self.again |= next.again;
     }
 }
@@ -148,78 +145,58 @@ impl Session {
             if let Some(native) = self.datagram.native_udp() {
                 let (frame_budget, byte_budget, slots) = receive_budget;
                 let frame_budget = frame_budget.saturating_sub(work.frames);
-                let byte_budget = byte_budget.saturating_sub(work.bytes).min(DIRECT_DRAIN_BYTES);
-                let mut frames = 0usize;
-                let mut batches = 0usize;
-                let mut drained_bytes = 0usize;
-                let mut stop = false;
-                let mut pending = false;
-                while batches < DIRECT_DRAIN_BATCHES && frames < frame_budget
-                    && drained_bytes < byte_budget
-                {
-                    let mut batch_progress = false;
-                    match native.poll_recv_borrowed_in(cx, slots, frame_budget - frames, |packets, freeze| {
-                        let mut mapped = [const { MaybeUninit::<BorrowedUdpReply<'_>>::uninit() }; MAX_GRO_PACKETS];
-                        let mut orig_indices = [0usize; MAX_GRO_PACKETS];
-                        let (mapped_count, batch_bytes) = self.state.map_received_batch(
-                            packets,
-                            now,
-                            &mut mapped,
-                            &mut orig_indices,
-                        );
-                        work.frames += packets.len();
-                        frames += packets.len();
-                        work.bytes += batch_bytes;
-                        drained_bytes += batch_bytes;
-                        batch_progress = true;
-                        if mapped_count == 0 {
-                            return;
-                        }
-                        // SAFETY: `map_received_batch` initialized `mapped[..mapped_count]`.
-                        let mapped = unsafe {
-                            std::slice::from_raw_parts(
-                                mapped.as_ptr().cast::<BorrowedUdpReply<'_>>(),
-                                mapped_count,
-                            )
-                        };
-                        let sent = match transmit(mapped) {
-                            Ok(sent) => sent,
-                            Err(error) => {
-                                debug!("direct UDP borrowed write failed, queuing batch: {error}");
-                                0
-                            }
-                        };
-                        if sent < mapped_count {
-                            stop = true;
-                            retain_replies(&mut self.replies, &mapped[sent..],
-                                &orig_indices[sent..mapped_count], self.state.user(), freeze);
-                        }
-                    }) {
-                        Poll::Ready(Some(_)) => {
-                            batches += 1;
-                            work.progress |= batch_progress;
-                            if stop || !self.replies.is_empty() {
-                                if self.replies.is_empty() { work.again = true; }
-                                break;
-                            }
-                        }
-                        Poll::Ready(None) => {
-                            work.close = true;
-                            break;
-                        }
-                        Poll::Pending => {
-                            pending = true;
-                            break;
-                        }
-                    }
-                }
-                if !work.close && !pending && !stop && self.replies.is_empty() {
+                if frame_budget == 0 || work.bytes >= byte_budget {
                     work.again = true;
+                    return work;
+                }
+                // Rotate after one receive batch. A successful read keeps the
+                // socket runnable until Pending registers the next readiness wake.
+                match native.poll_recv_borrowed_in(cx, slots, frame_budget, |packets, freeze| {
+                    let mut mapped = [const { MaybeUninit::<BorrowedUdpReply<'_>>::uninit() }; MAX_GRO_PACKETS];
+                    let mut orig_indices = [0usize; MAX_GRO_PACKETS];
+                    let (mapped_count, batch_bytes) = self.state.map_received_batch(
+                        packets,
+                        now,
+                        &mut mapped,
+                        &mut orig_indices,
+                    );
+                    work.frames += packets.len();
+                    work.bytes += batch_bytes;
+                    if mapped_count == 0 {
+                        return;
+                    }
+                    // SAFETY: `map_received_batch` initialized `mapped[..mapped_count]`.
+                    let mapped = unsafe {
+                        std::slice::from_raw_parts(
+                            mapped.as_ptr().cast::<BorrowedUdpReply<'_>>(),
+                            mapped_count,
+                        )
+                    };
+                    let sent = match transmit(mapped) {
+                        Ok(sent) => sent,
+                        Err(error) => {
+                            debug!("direct UDP borrowed write failed, queuing batch: {error}");
+                            0
+                        }
+                    };
+                    if sent < mapped_count {
+                        retain_replies(&mut self.replies, &mapped[sent..],
+                            &orig_indices[sent..mapped_count], self.state.user(), freeze);
+                    }
+                }) {
+                    Poll::Ready(Some(_)) => {
+                        work.progress = true;
+                        work.received = true;
+                        work.again |= self.replies.is_empty();
+                    }
+                    Poll::Ready(None) => work.close = true,
+                    Poll::Pending => {}
                 }
                 return work;
             }
             match self.datagram.poll_recv_segments(cx, &mut self.received) {
                 Poll::Ready(Some(())) => {
+                    work.received = !self.received.is_empty();
                     for mut group in self.received.drain(..) {
                         work.frames += 1; work.bytes += group.packet.data.len();
                         if self.state.map_received(&mut group.packet, now) {

@@ -4,7 +4,7 @@ use std::{collections::VecDeque, future::Future, io, pin::pin, task::{Context, P
 use bytes::{Bytes, BytesMut};
 use futures::future::poll_fn;
 use smoltcp::wire::IpProtocol;
-use tokio::{sync::OwnedSemaphorePermit, task::consume_budget, time::Instant};
+use tokio::{sync::OwnedSemaphorePermit, task::{consume_budget, yield_now}, time::Instant};
 use tracing::warn;
 use clash_netstack::{Packet, PacketHeaders, TcpDriver, UdpDevice, UdpFrame, UdpPacket,
     UdpPayloadSegments};
@@ -67,6 +67,13 @@ impl<I: PacketIo, F: Fn(&[u8]) -> bool> DeviceLoop<I, F> {
     pub async fn run(mut self) -> Result<(), Error> {
         loop {
             poll_fn(|cx| self.poll(cx)).await?;
+            // A hot UDP socket can keep the owner ready while other sockets
+            // wait for the current-thread runtime to deliver I/O notifications.
+            if self.direct.received_in_pass() {
+                self.prepare_wait();
+                yield_now().await;
+                continue;
+            }
             let mut budget = pin!(consume_budget());
             poll_fn(|cx| {
                 let result = budget.as_mut().poll(cx);
@@ -191,8 +198,7 @@ impl<I: PacketIo, F: Fn(&[u8]) -> bool> DeviceLoop<I, F> {
             }
         }
         // Every pass visits input, timers and output even with a blocked writer.
-        // Continue useful work within Tokio's budget rather than yielding once
-        // per packet batch; park only after every event source has been armed.
+        // Park only after every event source has been armed.
         progress |= self.direct.needs_poll();
         if progress { Poll::Ready(Ok(())) } else { self.prepare_wait(); Poll::Pending }
     }

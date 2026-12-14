@@ -42,6 +42,7 @@ pub(crate) struct Engine {
     compact: VecDeque<u64>,
     blocked: BTreeMap<u64, Arc<Ready>>,
     pending_uploads: HashSet<u64>,
+    received: bool,
     output_blocked: bool,
     pending_bytes: usize,
     pending_frames: usize,
@@ -53,7 +54,7 @@ pub(in crate::app::dispatcher::udp::association) struct Sender { channel: mpsc::
 pub(super) fn channel(mtu: Option<usize>) -> (Sender, Engine) {
     let (sender, incoming) = mpsc::unbounded_channel();
     (Sender { channel: sender, offload: mtu.is_some() }, Engine { #[cfg(any(target_os = "linux", target_os = "android"))] receive_slots: Default::default(), incoming, entries: Entries::default(), ingress: Uploads::new(), ready: Arc::default(),
-        external: VecDeque::new(), outputs: VecDeque::new(), local: VecDeque::new(), compact: VecDeque::new(), blocked: BTreeMap::new(), pending_uploads: HashSet::new(), output_blocked: false, pending_bytes: 0, pending_frames: 0, mtu })
+        external: VecDeque::new(), outputs: VecDeque::new(), local: VecDeque::new(), compact: VecDeque::new(), blocked: BTreeMap::new(), pending_uploads: HashSet::new(), received: false, output_blocked: false, pending_bytes: 0, pending_frames: 0, mtu })
 }
 impl Sender {
     // Each queued registration owns an association-capacity permit.
@@ -64,6 +65,7 @@ impl Sender {
 }
 impl Engine {
     pub(crate) fn set_output_blocked(&mut self, blocked: bool) { self.output_blocked = blocked; }
+    pub(crate) fn received_in_pass(&self) -> bool { self.received }
     pub(crate) fn has_reply(&self) -> bool { self.pending_frames > 0 }
     fn track_upload(&mut self, id: u64) {
         if self.entries.get(&id).is_some_and(|entry| entry.session.has_buffered_upload()) {
@@ -111,6 +113,7 @@ impl Engine {
         now: Instant,
         transmit: &mut Option<&mut dyn FnMut(&[BorrowedUdpReply<'_>]) -> io::Result<usize>>,
     ) -> bool {
+        self.received = false;
         let inline = transmit.is_some();
         self.ready.waker.register(cx.waker());
         let mut progress = false;
@@ -141,14 +144,18 @@ impl Engine {
             }
         }
         self.ready.drain_into(&mut self.external);
-        let visits = (self.local.len() + self.external.len()).min(ASSOCIATIONS);
+        // Requeued sessions belong to the next pass, even when this pass
+        // started with only external readiness events.
+        let mut local_left = self.local.len();
+        let visits = (local_left + self.external.len()).min(ASSOCIATIONS);
         let (mut frames, mut bytes) = (0, 0);
         let mut receive_paused = false;
         #[cfg(any(target_os = "linux", target_os = "android"))]
         let mut queue_reply = |_: &[BorrowedUdpReply<'_>]| Ok(0);
         for index in 0..visits {
             if frames >= FRAMES || bytes >= BYTES { break; }
-            let (id, local) = if !self.local.is_empty() && (index % 2 == 0 || self.external.is_empty()) {
+            let (id, local) = if local_left > 0 && (index % 2 == 0 || self.external.is_empty()) {
+                local_left -= 1;
                 (self.local.pop_front().expect("local UDP work"), true)
             } else if let Some(ready) = self.external.pop_front() {
                 ready.mark_dequeued();
@@ -187,6 +194,7 @@ impl Engine {
                 receive_paused = true;
             }
             entry.control_generation = Some(generation);
+            self.received |= work.received;
             frames += work.frames; bytes += work.bytes; progress |= work.progress;
             if work.close { self.remove(id); continue; }
             for reply in entry.session.replies.iter().skip(before) {
