@@ -114,7 +114,7 @@ export function Layout() {
       </header>
 
       {/* Page content — centred, max-width capped */}
-      <main className="flex-1 overflow-auto">
+      <main className="flex-1 overflow-auto has-[:modal]:overflow-hidden">
         <div className="max-w-7xl mx-auto">
           <Outlet />
         </div>

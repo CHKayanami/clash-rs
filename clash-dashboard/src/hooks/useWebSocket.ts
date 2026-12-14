@@ -50,10 +50,8 @@ export function useWebSocket<T>(url: string | null, onMessage: (message: T) => v
 
         const delay = Math.min(1000 * 2 ** retryCount, 30000);
         retryCount += 1;
-        retryTimeout = setTimeout(() => {
-          setConnection({ url: address, readyState: 'CONNECTING' });
-          connect(address);
-        }, delay);
+        // Keep the disconnected state through retries until a socket opens.
+        retryTimeout = setTimeout(() => connect(address), delay);
       };
 
       ws.onerror = () => ws.close();

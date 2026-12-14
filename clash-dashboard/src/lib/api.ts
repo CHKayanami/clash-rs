@@ -77,8 +77,8 @@ export interface Connection {
     type: string;
     host: string;
     sourceIP: string;
-    sourcePort: string;
-    destinationPort: string;
+    sourcePort?: number | string;
+    destinationPort?: number | string;
     destinationIP?: string;
     inboundIP?: string;
     inboundPort?: string;
@@ -88,11 +88,15 @@ export interface Connection {
     processPath?: string;
     remoteDestination?: string;
     sniffHost?: string;
+    sniffedDomain?: string;
+    mappedDomain?: string;
+    country?: string;
     asn?: string;
   };
   upload: number;
   download: number;
   start: string;
+  closedAt?: string;
   chains: string[];
   rule: string;
   rulePayload: string;
@@ -288,6 +292,13 @@ export const getRules = () => request<{ rules: Rule[] }>('/rules');
 
 // Connections
 export const getConnections = () => request<ConnectionsData>('/connections');
+export const getClosedConnections = (options?: { minutes?: number; signal?: AbortSignal }) => {
+  const query = options?.minutes != null ? `?minutes=${encodeURIComponent(options.minutes)}` : '';
+  return request<Connection[]>(`/connections/closed${query}`, {
+    signal: options?.signal,
+    cache: 'no-store',
+  });
+};
 export const closeAllConnections = () => request<void>('/connections', { method: 'DELETE' });
 export const closeConnection = (id: string) =>
   request<void>(`/connections/${encodeURIComponent(id)}`, { method: 'DELETE' });

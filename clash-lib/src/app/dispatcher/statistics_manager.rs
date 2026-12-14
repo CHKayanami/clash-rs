@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     net::IpAddr,
     num::NonZeroUsize,
     sync::{Arc, Weak, atomic::Ordering},
@@ -263,8 +263,22 @@ type ConnectionMap = DashMap<u64, (Arc<TrackerInfo>, Option<oneshot::Sender<()>>
 
 const STATS_COMMAND_CAPACITY: usize = 4096;
 
+const MAX_CLOSED_CONNECTIONS: usize = 500;
+
+#[derive(Clone, Serialize)]
+pub(crate) struct ClosedConnection {
+    #[serde(flatten)]
+    info: Arc<TrackerInfo>,
+    #[serde(rename = "closedAt")]
+    closed_at: DateTime<Utc>,
+}
+
 enum StatsCommand {
-    ConnectionClosed(Arc<TrackerInfo>),
+    ConnectionClosed(ClosedConnection),
+    GetClosedConnections {
+        since: Option<DateTime<Utc>>,
+        reply: oneshot::Sender<Vec<ClosedConnection>>,
+    },
     GetClosedFlows(oneshot::Sender<HashMap<FlowKey, ClosedFlowEntry>>),
 }
 
@@ -312,10 +326,26 @@ impl Manager {
         let mut closed_flows: LruCache<FlowKey, ClosedFlowEntry> =
             LruCache::new(NonZeroUsize::new(MAX_CLOSED_FLOWS).unwrap());
 
+        let mut history = VecDeque::new();
         while let Some(cmd) = rx.recv().await {
             match cmd {
-                StatsCommand::ConnectionClosed(info) => {
-                    Self::record_closed_flow(&mut closed_flows, &info);
+                StatsCommand::ConnectionClosed(connection) => {
+                    Self::record_closed_flow(&mut closed_flows, &connection.info);
+                    if history.len() == MAX_CLOSED_CONNECTIONS {
+                        history.pop_back();
+                    }
+                    history.push_front(connection);
+                }
+                StatsCommand::GetClosedConnections { since, reply } => {
+                    let snapshot = match since {
+                        Some(cutoff) => history
+                            .iter()
+                            .filter(|conn| conn.closed_at >= cutoff)
+                            .cloned()
+                            .collect(),
+                        None => history.iter().cloned().collect(),
+                    };
+                    let _ = reply.send(snapshot);
                 }
                 StatsCommand::GetClosedFlows(reply) => {
                     let mut snapshot = HashMap::with_capacity(closed_flows.len());
@@ -420,7 +450,10 @@ impl Manager {
         };
 
         if let Some((info, _)) = removed {
-            let _ = self.tx.try_send(StatsCommand::ConnectionClosed(info));
+            let _ = self.tx.try_send(StatsCommand::ConnectionClosed(ClosedConnection {
+                info,
+                closed_at: Utc::now(),
+            }));
         }
     }
 
@@ -432,6 +465,20 @@ impl Manager {
             .iter()
             .map(|r| r.value().0.clone())
             .collect()
+    }
+
+    /// Individual connections in reverse removal order, before flow aggregation.
+    /// When `since` is set, only connections closed at or after `since` are returned.
+    pub(crate) async fn closed_connections(
+        &self,
+        since: Option<DateTime<Utc>>,
+    ) -> Option<Vec<ClosedConnection>> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(StatsCommand::GetClosedConnections { since, reply })
+            .await
+            .ok()?;
+        rx.await.ok()
     }
 
     /// Return a snapshot of pre-aggregated recently closed flows.
@@ -766,6 +813,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn closed_history_is_bounded_and_newest_first() {
+        let mgr = Manager::new();
+        track_connection(&mgr, 0);
+        for id in 1..=MAX_CLOSED_CONNECTIONS as u64 + 1 {
+            track_connection(&mgr, id);
+            mgr.untrack(id);
+            mgr.untrack(id);
+        }
+        let history = mgr.closed_connections(None).await.unwrap();
+        assert_eq!(history.len(), MAX_CLOSED_CONNECTIONS);
+        for (i, item) in history.iter().enumerate() {
+            assert_eq!(item.info.id, (MAX_CLOSED_CONNECTIONS + 1 - i) as u64);
+        }
+    }
+
+    #[tokio::test]
+    async fn closed_history_filters_by_since() {
+        use chrono::TimeDelta;
+
+        let mgr = Manager::new();
+        let now = Utc::now();
+        let old = ClosedConnection {
+            info: Arc::new(TrackerInfo { id: 1, ..Default::default() }),
+            closed_at: now - TimeDelta::minutes(12),
+        };
+        let boundary = ClosedConnection {
+            info: Arc::new(TrackerInfo { id: 2, ..Default::default() }),
+            closed_at: now - TimeDelta::minutes(5),
+        };
+        let recent = ClosedConnection {
+            info: Arc::new(TrackerInfo { id: 3, ..Default::default() }),
+            closed_at: now - TimeDelta::minutes(2),
+        };
+        mgr.tx.send(StatsCommand::ConnectionClosed(old)).await.unwrap();
+        mgr.tx.send(StatsCommand::ConnectionClosed(boundary)).await.unwrap();
+        mgr.tx.send(StatsCommand::ConnectionClosed(recent)).await.unwrap();
+
+        let within_5m = mgr
+            .closed_connections(Some(now - TimeDelta::minutes(5)))
+            .await
+            .unwrap();
+        let ids: Vec<u64> = within_5m.iter().map(|c| c.info.id).collect();
+        assert_eq!(ids, vec![3, 2]);
+
+        let within_10m = mgr
+            .closed_connections(Some(now - TimeDelta::minutes(10)))
+            .await
+            .unwrap();
+        let ids: Vec<u64> = within_10m.iter().map(|c| c.info.id).collect();
+        assert_eq!(ids, vec![3, 2]);
+
+        let all = mgr.closed_connections(None).await.unwrap();
+        let ids: Vec<u64> = all.iter().map(|c| c.info.id).collect();
+        assert_eq!(ids, vec![3, 2, 1]);
+    }
+
+    #[tokio::test]
     async fn test_closed_flows_pre_aggregation() {
         use crate::session::SocksAddr;
         use std::net::SocketAddr;
@@ -801,6 +905,16 @@ mod tests {
         mgr.untrack(sess2.id);
 
         tokio::task::yield_now().await;
+
+        let history = mgr.closed_connections(None).await.unwrap();
+        assert_eq!(history.len(), 2);
+        let latest = serde_json::to_value(&history[0]).unwrap();
+        assert_eq!(latest["id"], sess2.id.to_string());
+        assert_eq!(latest["metadata"]["sourcePort"], 12346);
+        assert_eq!(latest["upload"], 300);
+        assert_eq!(latest["download"], 400);
+        assert!(history[0].closed_at >= history[0].info.start_time);
+        assert!(latest["closedAt"].is_string());
 
         let closed = mgr.closed_flows_snapshot().await;
         let key = FlowKey {
