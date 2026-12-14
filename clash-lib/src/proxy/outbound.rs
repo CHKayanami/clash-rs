@@ -343,30 +343,32 @@ impl Policy<'_> {
     }
 }
 
+// Only multi-attempt policies allocate a Box to keep retry state out of
+// the common inline frame. HashSet buckets are allocated on the first retry.
+struct RetryState {
+    excluded: HashSet<usize>,
+    attempt: u32,
+    limit: u32,
+    checkpoint: dial_trace::Checkpoint,
+}
+
 struct Frame<'a> {
     policy: Policy<'a>,
-    excluded: HashSet<usize>,
-    attempts: u32,
-    limit: u32,
+    retry: Option<Box<RetryState>>,
     selected: Option<OutboundNode>,
     started: Option<Instant>,
 }
 
 impl<'a> Frame<'a> {
     fn new(policy: Policy<'a>, sess: &Session, single_attempt: bool) -> Self {
-        let limit = if single_attempt {
-            1
-        } else {
-            policy.group().attempts(sess).max(1)
-        };
-        Self {
-            policy,
+        let limit = if single_attempt { 1 } else { policy.group().attempts(sess) };
+        let retry = (limit > 1).then(|| Box::new(RetryState {
             excluded: HashSet::new(),
-            attempts: 0,
+            attempt: 1,
             limit,
-            selected: None,
-            started: None,
-        }
+            checkpoint: dial_trace::Checkpoint::capture(&sess.proxy_chain),
+        }));
+        Self { policy, retry, selected: None, started: None }
     }
 }
 
@@ -480,18 +482,24 @@ impl<'a> PreparedOutbound<'a> {
 }
 
 struct GroupExecution<'a> {
+    // One guard covers selection, all attempts and cancellation, including
+    // dropping a prepared route before its first connection.
+    trace: dial_trace::Attempt<'a>,
     frames: Frames<'a>,
     route: Option<Arc<dialer_route::Route>>,
     single_attempt: bool,
 }
 
 impl<'a> GroupExecution<'a> {
-    fn new(root: &'a ProxyGroup, sess: &Session, single_attempt: bool) -> Self {
+    fn new(root: &'a ProxyGroup, sess: &'a Session, single_attempt: bool) -> Self {
         // Retain the association once; derived TCP connections share its UDP route.
         let route = dialer_route::retain();
         let root_frame = Frame::new(Policy::Root(root), sess, single_attempt);
         let frames = Frames::new(root_frame);
-        Self { frames, route, single_attempt }
+        Self {
+            trace: dial_trace::Attempt::new(&sess.proxy_chain),
+            frames, route, single_attempt,
+        }
     }
 
     fn leaf(&self) -> &ProtocolOutbound {
@@ -504,35 +512,24 @@ impl<'a> GroupExecution<'a> {
     fn select_path(&mut self, sess: &Session) -> io::Result<()> {
         loop {
             let frame = self.frames.last_mut().expect("group frame");
-            frame.attempts += 1;
             let group = frame.policy.group();
             let pinned = self.route.as_ref().and_then(|route| {
                 route.selected(group.identity())
             });
             let cached = pinned.is_some();
             dial_trace::watch_members(group);
-            let selection = match pinned {
-                Some(node) => Ok(Some(node)),
-                None => group.select(sess, &frame.excluded),
-            };
-            let node = match selection {
-                Ok(Some(node)) => node,
-                Ok(None) => {
-                    frame.attempts = frame.limit;
-                    return Err(io::Error::other(format!(
-                        "no proxy available for {}", group.name(),
-                    )));
-                }
-                Err(err) => {
-                    frame.attempts = frame.limit;
-                    return Err(err);
+            let node = match pinned {
+                Some(node) => node,
+                None => {
+                    static EMPTY: LazyLock<HashSet<usize>> = LazyLock::new(HashSet::new);
+                    let excluded = frame.retry.as_ref().map_or(&*EMPTY, |r| &r.excluded);
+                    group.select(sess, excluded)?.ok_or_else(|| io::Error::other(
+                        format!("no proxy available for {}", group.name()),
+                    ))?
                 }
             };
             if !cached && let Some(route) = &self.route {
                 route.remember(group.identity(), &node);
-            }
-            if frame.limit > 1 {
-                frame.excluded.insert(node.identity());
             }
             frame.started = (!self.single_attempt).then(Instant::now);
             let Some(nested_group) = node.as_group() else {
@@ -574,9 +571,10 @@ impl<'a> GroupExecution<'a> {
     ) -> Option<Duration> {
         while let Some(frame) = self.frames.last_mut() {
             let group = frame.policy.group();
-            if let Some(selected) = frame.selected.take() {
+            let selected = frame.selected.take();
+            if let Some(selected) = &selected {
                 if success {
-                    dial_trace::watch_group(group, &selected);
+                    dial_trace::watch_group(group, selected);
                 }
                 if let Some(started) = frame.started.take() {
                     group.record_result(
@@ -591,12 +589,19 @@ impl<'a> GroupExecution<'a> {
                 if let Some(route) = &self.route {
                     route.forget(group.identity());
                 }
-                if frame.attempts < frame.limit {
-                    return Some(group.retry_delay(frame.attempts));
+                if let (Some(retry), Some(selected)) = (&mut frame.retry, selected)
+                    && retry.attempt < retry.limit
+                {
+                    retry.checkpoint.rollback(&sess.proxy_chain);
+                    retry.excluded.insert(selected.identity());
+                    let delay = group.retry_delay(retry.attempt);
+                    retry.attempt += 1;
+                    return Some(delay);
                 }
             }
             self.frames.pop();
         }
+        if success { self.trace.commit(); }
         None
     }
 

@@ -214,10 +214,6 @@ impl XudpCarrier {
         }
     }
 
-    fn should_keep_idle(&self) -> bool {
-        self.keep_idle.load(Ordering::SeqCst) && self.route.current()
-    }
-
     fn try_claim_idle_close(&self) -> bool {
         self.active_streams
             .compare_exchange(0, XUDP_CLOSING_BIT, Ordering::SeqCst, Ordering::SeqCst)
@@ -262,7 +258,10 @@ impl XudpCarrier {
                 pool.remove_carrier(self.carrier_id);
             }
             self.begin_graceful_close();
-        } else if became_zero && !self.should_keep_idle() && self.try_claim_idle_close() {
+        } else if became_zero
+            && !self.route.can_keep_idle(self.keep_idle.load(Ordering::SeqCst))
+            && self.try_claim_idle_close()
+        {
             // Re-check `keep_idle` / `evicted` after publishing zero (SeqCst)
             // so a concurrent `set_keep_idle(false)` or eviction cannot miss.
             #[cfg(test)]
@@ -325,6 +324,7 @@ impl XudpCarrier {
             sessions.insert(ChildSession { tx, peer: target })?
         };
 
+        self.route.replay();
         Ok(XudpChildDatagram {
             session_id,
             carrier: self.clone(),
@@ -821,10 +821,7 @@ impl XudpPool {
 
             match action {
                 AcquireAction::Reuse(carrier) => match carrier.open_child(destination.clone()) {
-                    Ok(datagram) => {
-                        carrier.route.replay();
-                        return Ok(datagram);
-                    }
+                    Ok(datagram) => return Ok(datagram),
                     Err(e) => {
                         debug!(
                             "failed to open child on XUDP carrier [{}]: {}, retrying",
@@ -856,7 +853,6 @@ impl XudpPool {
                         }
                     };
 
-                    new_carrier.route.replay();
                     self.inner.publish_carrier(new_carrier.clone());
                     self.ensure_cleanup_task();
 

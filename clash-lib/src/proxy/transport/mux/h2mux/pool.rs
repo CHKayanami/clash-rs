@@ -255,14 +255,9 @@ impl H2MuxPool {
             let (session, lease) =
                 self.acquire_session(min_streams, max_conns, &dial_carrier).await?;
 
-            match session
-                .open_stream_with_lease(destination, is_udp, lease)
-                .await
-            {
-                Ok(stream) => {
-                    session.route.replay();
-                    return Ok(stream);
-                }
+            let result = session.open_stream_with_lease(destination, is_udp, lease).await;
+            match session.route.finish(result) {
+                Ok(stream) => return Ok(stream),
                 Err(e) => {
                     warn!("h2mux open_stream failed (attempt {attempt}): {e}");
                     if e.kind() == io::ErrorKind::WouldBlock {

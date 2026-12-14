@@ -210,3 +210,129 @@ async fn udp_capability_preserves_group_selection_policies() {
     let empty = OutboundNode::group(Arc::new(selector("empty", Vec::new()).await));
     assert!(!empty.support_udp().await);
 }
+
+#[tokio::test]
+async fn dialer_group_retry_discards_failed_branch_and_its_subscriptions() {
+    use crate::proxy::{
+        RouteChange, mocks::MockDummyOutboundHandler,
+        utils::dial_trace::{self, PooledRoute},
+    };
+
+    let change = RouteChange::default();
+    let failed = change.clone();
+    let mut bad = MockDummyOutboundHandler::new();
+    bad.expect_name().return_const("bad".to_owned());
+    bad.expect_connect_stream().times(1).return_once(move |sess, _| {
+        dial_trace::watch_change(&failed);
+        sess.push_chain("partial");
+        Err(io::Error::other("handshake failed"))
+    });
+    let good = Leaf { name: "good", fail: false, calls: AtomicUsize::new(0) };
+    let group = OutboundNode::group(Arc::new(RetryGroup::new("retry", vec![
+        OutboundNode::protocol(Arc::new(bad)), OutboundNode::protocol(Arc::new(good)),
+    ])));
+    let (_, route) = PooledRoute::record(true, async {
+        let sess = Session::with_chain(dial_trace::chain());
+        sess.push_chain("parent");
+        group.connect_stream(&sess, Arc::new(NoopResolver)).await
+    }).await.unwrap();
+    change.notify();
+    assert!(route.current());
+    let sess = Session::default();
+    dial_trace::connect(true, &sess, async {
+        route.replay();
+        Ok(())
+    }).await.unwrap();
+    assert_eq!(sess.proxy_chain.snapshot(), ["parent", "good", "retry"]);
+}
+
+#[tokio::test]
+async fn dialer_group_rolls_back_selection_failure_cancellation_and_exhaustion() {
+    use super::loadbalance;
+    use crate::{
+        app::remote_content_manager::ProxyManager,
+        config::internal::proxy::LoadBalanceStrategy,
+        proxy::{
+            ProtocolOperation, ProtocolOutbound, RouteChange,
+            utils::dial_trace::{self, PooledRoute},
+        },
+    };
+    use futures::poll;
+    use std::future::pending;
+
+    struct PartialDial<'a> {
+        change: &'a RouteChange,
+        cancel: bool,
+    }
+
+    impl ProtocolOperation for PartialDial<'_> {
+        type Output = ();
+
+        async fn execute<'a>(
+            &'a self, _: &'a ProtocolOutbound, sess: &'a Session,
+        ) -> io::Result<()> {
+            sess.push_chain("partial");
+            dial_trace::watch_change(self.change);
+            if self.cancel { pending::<()>().await; }
+            Err(io::Error::other("handshake failed"))
+        }
+    }
+
+    let leaf = |name| OutboundNode::protocol(Arc::new(Leaf {
+        name, fail: false, calls: AtomicUsize::new(0),
+    }));
+    let members = RouteChange::default();
+    let partial = RouteChange::default();
+    let dynamic = |nodes: Vec<OutboundNode>| {
+        let mut provider = MockDummyProxyProvider::new();
+        let snapshot = Arc::new(nodes);
+        provider.expect_proxies().returning(move || snapshot.clone());
+        let source = members.clone();
+        provider.expect_route_changes().returning(move || Some(source.clone()));
+        OutboundNode::group(Arc::new(loadbalance::Handler::new(
+            loadbalance::HandlerOptions {
+                name: "dynamic".into(), strategy: LoadBalanceStrategy::RoundRobin,
+                ..Default::default()
+            },
+            vec![Arc::new(provider)],
+            ProxyManager::new(Arc::new(NoopResolver), None),
+        )))
+    };
+
+    let (_, route) = PooledRoute::record(true, async {
+        let sess = Session::with_chain(dial_trace::chain());
+        sess.push_chain("parent");
+        let group = dynamic(vec![leaf("a")]);
+        let mut dial = Box::pin(group.execute_protocol(
+            &sess, PartialDial { change: &partial, cancel: true },
+        ));
+        assert!(poll!(&mut dial).is_pending());
+        assert_eq!(members.subscribers(), 1);
+        assert_eq!(partial.subscribers(), 1);
+        assert_eq!(sess.proxy_chain.snapshot(), ["parent", "partial"]);
+        drop(dial);
+        assert_eq!(members.subscribers(), 0);
+        assert_eq!(partial.subscribers(), 0);
+        assert_eq!(sess.proxy_chain.snapshot(), ["parent"]);
+
+        let prepared = group.prepare_datagram(&sess).unwrap();
+        assert_eq!(members.subscribers(), 1);
+        drop(prepared);
+        assert_eq!(members.subscribers(), 0);
+
+        // No selection, one attempt, no remaining candidates, exhausted budget.
+        let retry = |nodes| OutboundNode::group(Arc::new(RetryGroup::new("retry", nodes)));
+        for node in [dynamic(vec![]), group, retry(vec![leaf("a")]),
+            retry(vec![leaf("a"), leaf("b")])] {
+            let op = PartialDial { change: &partial, cancel: false };
+            assert!(node.execute_protocol(&sess, op).await.is_err());
+            assert_eq!(members.subscribers(), 0);
+            assert_eq!(partial.subscribers(), 0);
+            assert_eq!(sess.proxy_chain.snapshot(), ["parent"]);
+        }
+        Ok::<_, io::Error>(())
+    }).await.unwrap();
+    members.notify();
+    partial.notify();
+    assert!(route.current());
+}

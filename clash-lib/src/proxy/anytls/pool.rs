@@ -356,6 +356,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dialer_switch_prunes_already_idle_session_even_at_minimum() {
+        use crate::proxy::{RouteChange, utils::dial_trace::{PooledRoute, watch_change}};
+        use std::io;
+
+        let pool = SessionPool::new(SessionPoolConfig {
+            min_connections: 1, ..Default::default()
+        });
+        let change = RouteChange::default();
+        let (client, _server) = duplex(4096);
+        let (transport, route) = PooledRoute::record(true, async {
+            watch_change(&change);
+            Ok::<_, io::Error>(AnyStream::new(client))
+        }).await.unwrap();
+        let session = AnyTlsClientSession::with_route(
+            transport, "secret", PaddingFactory::default_factory(), route,
+        ).await.unwrap();
+        pool.add_session(session.clone()).await;
+        pool.prune_sessions();
+        assert_eq!(pool.inner.sessions.read().len(), 1);
+        change.notify();
+        assert!(pool.reserve().is_none());
+        pool.prune_sessions();
+        assert!(pool.inner.sessions.read().is_empty());
+        assert!(session.is_closed());
+    }
+
+    #[tokio::test]
     async fn test_pool_active_background_pruning() {
         let config = SessionPoolConfig {
             min_connections: 0,

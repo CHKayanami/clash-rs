@@ -11,7 +11,8 @@ mod dialer_proxy;
 pub(crate) mod dial_trace;
 pub(crate) mod dialer_route;
 pub use dialer_proxy::DialerProxyConnector;
-pub(crate) use dialer_proxy::PoolContext;
+mod dial_context;
+pub(crate) use dial_context::DialContext;
 mod shared_handler;
 mod socket_helpers;
 #[cfg(all(target_os = "linux", any(feature = "tproxy", feature = "ebpf")))]

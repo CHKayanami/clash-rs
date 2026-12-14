@@ -2,7 +2,7 @@ use std::{io, sync::Arc};
 use tracing::debug;
 use crate::{
     app::{dns::ThreadSafeDNSResolver, net::OutboundInterface},
-    proxy::{AnyStream, HandlerCommonOptions, utils::{PoolContext, RemoteConnector}},
+    proxy::{AnyStream, HandlerCommonOptions, utils::{DialContext, RemoteConnector}},
     session::Session,
 };
 use super::{TlsClient, RealityClient, Transport, TransportLayer, xhttp::{ConnectionFactory, DialFuture}};
@@ -29,7 +29,7 @@ impl TransportSecurity {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PoolKey {
     connector: usize,
-    context: PoolContext,
+    context: DialContext,
     resolver: usize,
     iface: Option<Arc<OutboundInterface>>,
     mark: Option<u32>,

@@ -23,9 +23,9 @@ async fn xhttp_factory_keys_and_redials_follow_captured_ancestry() {
         server: "127.0.0.1", port: 80, common: &common, session: &session, tls: None,
         resolver: Arc::new(NoopResolver), connector: &connector,
     };
-    let old = scope.scoped(&a, async { dialer.factory() }).await.unwrap();
-    let same = scope.scoped(&a, async { dialer.factory() }).await.unwrap();
-    let new = scope.scoped(&b, async { dialer.factory() }).await.unwrap();
+    let old = scope.context.enter(&scope.name, &a, async { dialer.factory() }).await.unwrap();
+    let same = scope.context.enter(&scope.name, &a, async { dialer.factory() }).await.unwrap();
+    let new = scope.context.enter(&scope.name, &b, async { dialer.factory() }).await.unwrap();
     assert_eq!(old.key, same.key);
     assert_ne!(old.key, new.key);
     let error = tokio::spawn(async move { (old.dial)().await }).await.unwrap().err().unwrap();
@@ -49,7 +49,7 @@ async fn association_pins_registry_targets_and_does_not_retain_nodes_in_factorie
     }).await;
     assert!(connector.handler().unwrap().ptr_eq(&second));
     let RemoteConnector::DialerProxy(captured) = worker.as_ref() else { unreachable!() };
-    let selected = dialer_route::scoped(captured.route.as_ref(), async {
+    let selected = captured.context.with_route(async {
         dialer_route::target(captured.pool_key(), || captured.handler())
     }).await.unwrap();
     assert!(selected.ptr_eq(&first));

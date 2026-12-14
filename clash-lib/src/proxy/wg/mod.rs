@@ -84,8 +84,8 @@ impl Inner {
                     Some(val + 1)
                 }
             })
-            .ok()
-            .map(|_| StreamLease(self.clone()))
+            .ok()?;
+        Some(StreamLease(self.clone()))
     }
 
     fn evict_from_cache(self: &Arc<Self>) {
@@ -95,10 +95,6 @@ impl Inner {
                 _ => current.clone(),
             });
         }
-    }
-
-    fn should_keep_idle(&self) -> bool {
-        self.keep_idle.load(Ordering::SeqCst) && self.route.current()
     }
 
     fn release_lease(self: &Arc<Self>) {
@@ -123,7 +119,7 @@ impl Inner {
         );
         if evict {
             self.evict_from_cache();
-        } else if became_zero && !self.should_keep_idle() {
+        } else if became_zero && !self.route.can_keep_idle(self.keep_idle.load(Ordering::SeqCst)) {
             self.close_if_idle();
         }
     }
@@ -238,7 +234,6 @@ impl Handler {
             return None;
         }
         let lease = inner.try_acquire_lease()?;
-        inner.route.replay();
         Some((inner, lease))
     }
 
@@ -372,7 +367,6 @@ impl Handler {
             device_manager_clone.poll_sockets(device).await;
         });
 
-        route.replay();
         let inner = Arc::new(Inner {
             route,
             device_manager,
@@ -458,6 +452,7 @@ impl OutboundHandler for Handler {
             .device_manager
             .new_tcp_socket_with_lease(remote, lease)
             .await;
+        inner.route.replay();
         sess.push_chain(self.name());
         Ok(AnyStream::new(socket))
     }
@@ -478,6 +473,7 @@ impl OutboundHandler for Handler {
             .new_udp_socket()
             .await
             .with_lease(lease);
+        inner.route.replay();
         sess.push_chain(self.name());
         Ok(AnyOutboundDatagram::new(socket))
     }
@@ -513,6 +509,17 @@ impl PlainProxyAPIResponse for Handler {
 #[cfg(test)]
 #[tokio::test]
 async fn dialer_cached_tunnel_replays_once_and_evicts_after_last_lease() {
+    check_cached_tunnel(false).await;
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn dialer_idle_tunnel_is_evicted_on_first_lookup_after_switch() {
+    check_cached_tunnel(true).await;
+}
+
+#[cfg(test)]
+async fn check_cached_tunnel(idle_before_switch: bool) {
     use crate::proxy::{
         RouteChange, utils::{dial_trace, test_utils::noop::NoopResolver},
     };
@@ -543,11 +550,11 @@ async fn dialer_cached_tunnel_replays_once_and_evicts_after_last_lease() {
 
     let acquire = || async {
         let sess = Session::default();
-        let (_, lease) = dial_trace::connect(true, &sess,
-            handler.initialize_inner(Arc::new(NoopResolver), &sess).map_err(map_io_error),
+        let datagram = dial_trace::connect(true, &sess,
+            handler.connect_datagram(&sess, Arc::new(NoopResolver)),
         ).await.unwrap();
-        assert_eq!(sess.proxy_chain.snapshot(), ["entry"]);
-        lease
+        assert_eq!(sess.proxy_chain.snapshot(), ["entry", "wg"]);
+        datagram
     };
     let guard = handler.init_lock.lock().await;
     let waiter = acquire();
@@ -557,11 +564,28 @@ async fn dialer_cached_tunnel_replays_once_and_evicts_after_last_lease() {
     drop(guard);
     let slow = waiter.await;
     let fast = acquire().await;
-    change.notify();
-    assert!(handler.cached_tunnel().is_none());
-    drop(slow);
-    assert!(!inner.is_closing());
-    drop(fast);
+
+    // Bypass the protocol rollback guard so early replay cannot hide behind it.
+    let (_, failed) = PooledRoute::record(true, async {
+        let sess = Session::with_chain(dial_trace::chain());
+        let result = handler.connect_stream(&sess, Arc::new(NoopResolver)).await;
+        assert!(result.is_err());
+        assert!(sess.proxy_chain.is_empty());
+        Ok::<_, io::Error>(())
+    }).await.unwrap();
+    if idle_before_switch {
+        drop((slow, fast));
+        assert!(handler.inner.load().is_some());
+        change.notify();
+        assert!(handler.cached_tunnel().is_none());
+    } else {
+        change.notify();
+        assert!(handler.cached_tunnel().is_none());
+        drop(slow);
+        assert!(!inner.is_closing());
+        drop(fast);
+    }
+    assert!(failed.current());
     assert!(inner.is_closing());
     assert!(handler.inner.load().is_none());
 }

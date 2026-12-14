@@ -320,7 +320,7 @@ impl AnyTlsClientSession {
             // (SeqCst) so a concurrent `set_keep_idle(false)` or pool drop
             // cannot miss this session.
             let (pool_after, close_after) = self.should_close_on_idle();
-            if (close_after || !self.route.current()) && self.try_claim_idle_close() {
+            if !self.route.can_keep_idle(!close_after) && self.try_claim_idle_close() {
                 self.begin_graceful_close();
                 if let Some(pool) = pool_after {
                     pool.prune_closed_sessions();

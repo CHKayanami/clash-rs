@@ -162,10 +162,6 @@ impl H2MuxSession {
         self.live_status().is_some_and(|(_, available)| available)
     }
 
-    fn should_keep_idle(&self) -> bool {
-        self.keep_idle.load(Ordering::SeqCst) && self.route.current()
-    }
-
     pub(super) fn try_claim_idle_close(&self) -> bool {
         self.active_streams
             .compare_exchange(
@@ -223,7 +219,9 @@ impl H2MuxSession {
                 pool.remove_session(self);
             }
             self.begin_graceful_close();
-        } else if became_zero && !self.should_keep_idle() && self.try_claim_idle_close()
+        } else if became_zero
+            && !self.route.can_keep_idle(self.keep_idle.load(Ordering::SeqCst))
+            && self.try_claim_idle_close()
         {
             // Re-check `keep_idle` / `evicted` after publishing zero (SeqCst)
             // so a concurrent `set_keep_idle(false)` or eviction cannot miss.

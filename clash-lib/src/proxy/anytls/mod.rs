@@ -182,10 +182,6 @@ impl Handler {
             .await?;
 
         match session.open_stream_with_initial_data(dest, initial_data).await {
-            Ok(stream) => {
-                session.route.replay();
-                Ok(stream)
-            }
             Err(err) if session.is_transport_closed()
                 && err.kind() != io::ErrorKind::ConnectionRefused => {
                 debug!(
@@ -197,10 +193,10 @@ impl Handler {
 
                 let fresh_session =
                     self.get_or_create_session(resolver, connector, sess).await?;
-                fresh_session.open_stream_with_initial_data(dest, initial_data).await
-                    .inspect(|_| fresh_session.route.replay())
+                let result = fresh_session.open_stream_with_initial_data(dest, initial_data).await;
+                fresh_session.route.finish(result)
             }
-            Err(err) => Err(err),
+            result => session.route.finish(result),
         }
     }
 
