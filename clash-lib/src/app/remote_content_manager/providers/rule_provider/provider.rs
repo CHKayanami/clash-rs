@@ -195,7 +195,7 @@ type RuleParser =
 
 pub struct RuleProviderImpl {
     name: String,
-    fetcher: Option<Fetcher<RuleUpdater, RuleParser>>,
+    fetcher: Option<Fetcher<RuleUpdater, RuleParser, RuleContent>>,
     content: Arc<ArcSwap<RuleContent>>,
     behavior: RuleSetBehavior,
     format: RuleSetFormat,

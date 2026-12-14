@@ -28,7 +28,7 @@ use tracing::debug;
 
 use super::frame::XudpFrame;
 use crate::{
-    proxy::{AnyStream, datagram::UdpPacket},
+    proxy::{AnyStream, datagram::UdpPacket, utils::dial_trace::PooledRoute},
     session::SocksAddr,
 };
 
@@ -80,6 +80,7 @@ impl Drop for XudpStreamLease {
 }
 
 pub struct XudpCarrier {
+    route: PooledRoute,
     carrier_id: u64,
     sessions: Arc<RwLock<SessionTable>>,
     writer_tx: mpsc::Sender<OutgoingFrame>,
@@ -107,6 +108,7 @@ impl XudpCarrier {
             Arc::new(AtomicBool::new(true)),
             Weak::new(),
             IDLE_CARRIER_TIMEOUT_MS,
+            PooledRoute::default(),
         )
     }
 
@@ -117,6 +119,7 @@ impl XudpCarrier {
         keep_idle: Arc<AtomicBool>,
         pool: Weak<XudpPoolInner>,
         idle_timeout_ms: u64,
+        route: PooledRoute,
     ) -> Arc<Self> {
         let (writer_tx, writer_rx) = mpsc::channel(WRITER_QUEUE_CAPACITY);
 
@@ -130,6 +133,7 @@ impl XudpCarrier {
             Arc::new(AtomicU64::new(XUDP_DRAIN_TIMEOUT.as_millis() as u64));
 
         let carrier = Arc::new(Self {
+            route,
             carrier_id,
             sessions: sessions.clone(),
             writer_tx,
@@ -211,7 +215,7 @@ impl XudpCarrier {
     }
 
     fn should_keep_idle(&self) -> bool {
-        self.keep_idle.load(Ordering::SeqCst)
+        self.keep_idle.load(Ordering::SeqCst) && self.route.current()
     }
 
     fn try_claim_idle_close(&self) -> bool {
@@ -228,7 +232,7 @@ impl XudpCarrier {
     }
 
     fn release_lease(&self) {
-        let keep_idle = self.should_keep_idle();
+        let keep_idle = self.keep_idle.load(Ordering::SeqCst);
         let mut closed_now = false;
         let mut became_zero = false;
         let _ = self.active_streams.try_update(
@@ -544,7 +548,9 @@ impl XudpPoolInner {
             let c = &carriers[i];
             if c.is_closed() {
                 carriers.swap_remove(i);
-            } else if (!keep_idle || c.is_idle_expired()) && c.try_claim_idle_close() {
+            } else if (!keep_idle || c.is_idle_expired() || !c.route.current())
+                && c.try_claim_idle_close()
+            {
                 to_close.push(carriers.swap_remove(i));
             } else {
                 i += 1;
@@ -765,11 +771,16 @@ impl XudpPool {
                         continue;
                     }
                     let active = raw;
-                    if active == 0 && (!keep_idle || c.is_idle_expired()) {
+                    let current = c.route.current();
+                    if active == 0 && (!keep_idle || !current || c.is_idle_expired()) {
                         if c.try_claim_idle_close() {
                             to_close.push(carriers.swap_remove(i));
                         }
                         // Re-check index `i` whether swapped or concurrently mutated.
+                        continue;
+                    }
+                    if !current {
+                        i += 1;
                         continue;
                     }
                     live_carriers += 1;
@@ -810,7 +821,10 @@ impl XudpPool {
 
             match action {
                 AcquireAction::Reuse(carrier) => match carrier.open_child(destination.clone()) {
-                    Ok(datagram) => return Ok(datagram),
+                    Ok(datagram) => {
+                        carrier.route.replay();
+                        return Ok(datagram);
+                    }
                     Err(e) => {
                         debug!(
                             "failed to open child on XUDP carrier [{}]: {}, retrying",
@@ -822,7 +836,7 @@ impl XudpPool {
                 AcquireAction::Dial => {
                     let _guard = DialGuard { pool: &self.inner };
                     debug!("dialing new carrier connection for XUDP pool");
-                    let stream = dial_carrier().await?;
+                    let (stream, route) = PooledRoute::dial(dial_carrier()).await?;
                     let cid = self.inner.next_carrier_id.fetch_add(1, Ordering::SeqCst);
                     let idle_timeout_ms = self.inner.idle_timeout_ms.load(Ordering::Relaxed);
                     let new_carrier = XudpCarrier::new_managed(
@@ -832,6 +846,7 @@ impl XudpPool {
                         self.inner.keep_idle.clone(),
                         Arc::downgrade(&self.inner),
                         idle_timeout_ms,
+                        route,
                     );
                     let datagram = match new_carrier.open_child(destination.clone()) {
                         Ok(datagram) => datagram,
@@ -841,6 +856,7 @@ impl XudpPool {
                         }
                     };
 
+                    new_carrier.route.replay();
                     self.inner.publish_carrier(new_carrier.clone());
                     self.ensure_cleanup_task();
 
@@ -876,6 +892,27 @@ mod tests {
     };
     use tokio::time::{Duration, timeout};
     use crate::proxy::ProxyStream;
+
+    #[tokio::test]
+    async fn dialer_switch_prunes_idle_carrier_before_timeout() {
+        use crate::proxy::{RouteChange, utils::dial_trace::watch_change};
+
+        let pool = XudpPool::new(1, 4);
+        let change = RouteChange::default();
+        let target = "127.0.0.1:53".parse().unwrap();
+        let (client, _server) = duplex(4096);
+        let stream = Mutex::new(Some(AnyStream::new(client)));
+        let open = pool.open_stream(&target, || async {
+            watch_change(&change);
+            Ok(stream.lock().take().unwrap())
+        });
+        drop(PooledRoute::record(true, open).await.unwrap());
+        pool.inner.prune_carriers();
+        assert_eq!(pool.carrier_count_for_test(), 1);
+        change.notify();
+        pool.inner.prune_carriers();
+        assert_eq!(pool.carrier_count_for_test(), 0);
+    }
 
     #[tokio::test]
     async fn test_xudp_session_ids_skip_zero_and_live_ids_after_wrap() {

@@ -1,9 +1,10 @@
-use crate::proxy::RouteChange;
-use super::UdpPolicy;
-use std::collections::HashSet;
-use super::GroupHandler;
-
-use std::{fmt::Debug, io, sync::Arc};
+use super::{GroupHandler, UdpPolicy};
+use arc_swap::ArcSwapOption;
+use std::{
+    collections::HashSet,
+    fmt::Debug, io,
+    sync::{Arc, Weak, atomic::{AtomicU64, Ordering}},
+};
 use tracing::debug;
 
 use crate::{
@@ -11,7 +12,7 @@ use crate::{
         ProxyManager, providers::proxy_provider::ArcProxyProvider,
     },
     proxy::{
-        HandlerCommonOptions, OutboundNode, OutboundType,
+        HandlerCommonOptions, OutboundNode, OutboundType, RouteChange,
         group::GroupProxyAPIResponse,
         utils::provider_helper::{MemberUrls, Providers},
     },
@@ -25,7 +26,16 @@ pub struct HandlerOptions {
     pub udp: bool,
 }
 
+// Share one health version across all carriers for the same membership.
+struct CachedFallback {
+    members: Weak<Vec<OutboundNode>>,
+    version: Arc<AtomicU64>,
+    observed: u64,
+    index: usize,
+}
+
 pub struct Handler {
+    cached: ArcSwapOption<CachedFallback>,
     opts: HandlerOptions,
     providers: Providers,
     proxy_manager: ProxyManager,
@@ -47,7 +57,7 @@ impl Handler {
         proxies: &[OutboundNode],
         urls: &MemberUrls,
     ) -> Option<OutboundNode> {
-        self.find_alive_proxy_in(proxies, urls)
+        proxies.get(self.first_alive(proxies, urls)).cloned()
     }
 
     pub(crate) fn providers(&self) -> &Providers {
@@ -80,6 +90,7 @@ impl Handler {
             proxy_manager.register_probe_url(url);
         }
         Self {
+            cached: ArcSwapOption::empty(),
             opts,
             providers: Providers::new(providers),
             proxy_manager,
@@ -92,23 +103,47 @@ impl Handler {
 
     fn find_alive_proxy(&self, touch: bool) -> Option<OutboundNode> {
         let (proxies, urls) = self.providers.get_members(touch);
-        self.find_alive_proxy_in(&proxies, &urls)
+        if proxies.is_empty() { return None; }
+        let cached = self.cached.load();
+        let version = match cached.as_deref() {
+            Some(entry) if entry.members.as_ptr() == Arc::as_ptr(&proxies) => {
+                if entry.observed == entry.version.load(Ordering::Acquire) {
+                    return proxies.get(entry.index).cloned();
+                }
+                entry.version.clone()
+            }
+            _ => {
+                let version = Arc::new(AtomicU64::new(0));
+                let url = self.opts.common_opts.url.as_deref();
+                for (index, node) in proxies.iter().enumerate() {
+                    self.proxy_manager.health_handle_for(node, urls.url_at(index, url))
+                        .register_version(Arc::downgrade(&version));
+                }
+                version
+            }
+        };
+        let observed = version.load(Ordering::Acquire);
+        let index = self.first_alive(&proxies, &urls);
+        self.cached.store(Some(Arc::new(CachedFallback {
+            members: Arc::downgrade(&proxies), version, observed, index,
+        })));
+        proxies.get(index).cloned()
     }
 
-    fn find_alive_proxy_in(
+    fn first_alive(
         &self,
         proxies: &[OutboundNode],
         urls: &MemberUrls,
-    ) -> Option<OutboundNode> {
+    ) -> usize {
         let fallback_url = self.opts.common_opts.url.as_deref();
         for (index, proxy) in proxies.iter().enumerate() {
             let probe_url = urls.url_at(index, fallback_url);
             if self.proxy_manager.alive_for(proxy, probe_url) {
                 debug!("`{}` fallback to `{}`", self.name(), proxy.name());
-                return Some(proxy.clone());
+                return index;
             }
         }
-        proxies.first().cloned()
+        0
     }
 }
 

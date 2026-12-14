@@ -7,7 +7,7 @@ use std::{
 
 use tracing::debug;
 
-use super::{DialerProxyConnector, dial_tcp_with_happy_eyeballs, new_udp_socket};
+use super::{DialerProxyConnector, PoolContext, dial_tcp_with_happy_eyeballs, new_udp_socket};
 #[cfg(test)]
 use crate::proxy::{socks::outbound::dialer_tests::RecordingConnector, anytls::tests::retry::CountingConnector};
 use crate::{
@@ -71,8 +71,8 @@ impl RemoteConnector {
         }
     }
 
-    pub fn pool_context(&self) -> String {
-        match self { Self::DialerProxy(connector) => connector.pool_context(), _ => String::new() }
+    pub(crate) fn pool_context(&self) -> PoolContext {
+        match self { Self::DialerProxy(connector) => connector.pool_context(), _ => PoolContext::default() }
     }
 
     pub async fn connect_stream(

@@ -11,7 +11,7 @@ use crate::{
         AnyOutboundDatagram, AnyStream, DialWithConnector,
         HandlerCommonOptions, OutboundHandler, OutboundType, PlainProxyAPIResponse,
         transport::TransportLayer,
-        utils::RemoteConnector,
+        utils::{RemoteConnector, dial_trace::PooledRoute},
     },
     session::{Session, SocksAddr},
 };
@@ -96,17 +96,16 @@ impl Handler {
         connector: &RemoteConnector,
         sess: &Session,
     ) -> io::Result<Arc<AnyTlsClientSession>> {
-        let stream = connector
-            .connect_stream(
-                resolver,
-                self.opts.server.as_str(),
-                self.opts.port,
-                self.opts.common_opts.tfo,
-                sess.iface.as_ref(),
-                #[cfg(target_os = "linux")]
-                sess.so_mark,
-            )
-            .await?;
+        let dial = connector.connect_stream(
+            resolver,
+            self.opts.server.as_str(),
+            self.opts.port,
+            self.opts.common_opts.tfo,
+            sess.iface.as_ref(),
+            #[cfg(target_os = "linux")]
+            sess.so_mark,
+        );
+        let (stream, route) = PooledRoute::dial(dial).await?;
 
         let stream = if let Some(tls_client) = self.opts.tls.as_ref() {
             tls_client.wrap(stream).await?
@@ -120,10 +119,11 @@ impl Handler {
             stream
         };
 
-        let session = AnyTlsClientSession::new(
+        let session = AnyTlsClientSession::with_route(
             stream,
             &self.opts.password,
             Arc::clone(&self.padding),
+            route,
         )
         .await?;
         let session_arc = Arc::clone(&session);
@@ -182,7 +182,10 @@ impl Handler {
             .await?;
 
         match session.open_stream_with_initial_data(dest, initial_data).await {
-            Ok(stream) => Ok(stream),
+            Ok(stream) => {
+                session.route.replay();
+                Ok(stream)
+            }
             Err(err) if session.is_transport_closed()
                 && err.kind() != io::ErrorKind::ConnectionRefused => {
                 debug!(
@@ -195,6 +198,7 @@ impl Handler {
                 let fresh_session =
                     self.get_or_create_session(resolver, connector, sess).await?;
                 fresh_session.open_stream_with_initial_data(dest, initial_data).await
+                    .inspect(|_| fresh_session.route.replay())
             }
             Err(err) => Err(err),
         }

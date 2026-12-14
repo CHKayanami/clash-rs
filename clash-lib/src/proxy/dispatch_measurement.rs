@@ -12,7 +12,7 @@ use crate::{
     config::internal::proxy::LoadBalanceStrategy,
     proxy::{
         AnyStream, OutboundHandler, OutboundNode, ProtocolOutbound, direct::{self, datagram::OutboundDatagramImpl, native::NativeDatagram}, socks, selector, loadbalance, reject,
-        group::{GroupHandler, smart}, utils::DialerProxyConnector,
+        group::{GroupHandler, smart}, utils::{DialerProxyConnector, dial_trace::{self, PooledRoute}, provider_helper::Providers},
     },
     session::{Session, SocksAddr},
     app::sniffer::{Sniffer, SnifferConfig},
@@ -81,6 +81,25 @@ pub async fn measure_dispatch_futures(start: impl Fn(), finish: impl Fn(&str, us
     (measurement.finish)("Session shared interface clone", size_of_val(&cloned_session), Some(0));
     assert!(Arc::ptr_eq(cloned_session.iface.as_ref().unwrap(), &shared_iface));
     let sess = Session::default();
+    // Measure replay separately from allocating the destination vector.
+    let (_, route) = PooledRoute::record(true, async {
+        let chain = dial_trace::chain();
+        chain.push("entry".to_owned());
+        chain.push("group".to_owned());
+        Ok::<_, ()>(())
+    }).await.unwrap();
+    let replay = || dial_trace::connect(true, &sess, async {
+        route.replay();
+        Ok(())
+    });
+    replay().await.unwrap();
+    let future = replay();
+    (measurement.start)();
+    future.await.unwrap();
+    (measurement.finish)("pooled chain replay with capacity", 0, Some(0));
+    assert_eq!(sess.proxy_chain.snapshot(), ["entry", "group"]);
+
+    let sess = Session::default();
     let sniffer = Sniffer::new(SnifferConfig { enable: true, ..Default::default() });
     let sniff_session = Session { destination: "192.0.2.1:443".parse().unwrap(), ..Default::default() };
     let (stream, _) = tokio::io::duplex(64);
@@ -130,6 +149,13 @@ pub async fn measure_dispatch_futures(start: impl Fn(), finish: impl Fn(&str, us
         "smart-probes".into(), vec![slow.clone(), fast.clone()],
         HealthCheck::new(vec![], probe_url.into(), 0, true, manager.clone()),
     ).unwrap());
+    let merged = Providers::new(vec![provider.clone(), provider.clone()]);
+    let initial = merged.get_proxies(false);
+    (measurement.start)();
+    let cached = merged.get_proxies(false);
+    (measurement.finish)("merged provider cache hit", size_of_val(&cached), Some(0));
+    assert!(Arc::ptr_eq(&initial, &cached));
+
     let smart = smart::Handler::measurement_fixture(manager.clone(), vec![provider]);
     for (node, delay) in [(&slow, 100), (&fast, 10)] {
         let delay = Duration::from_millis(delay);
@@ -231,6 +257,18 @@ pub async fn measure_dispatch_futures(start: impl Fn(), finish: impl Fn(&str, us
     let result = baseline.await;
     let allocations = (measurement.finish)("protocol execution", bytes, None);
     assert!(result.is_err());
+    // Exclude the already measured boxed boundary. A single IP hop shares
+    // the caller's chain and needs no heap storage beyond leaf execution.
+    registry.store(Arc::new(HashMap::from([("direct".to_owned(), rejected.clone())])));
+    let hop = dialer.connect_stream(resolver.clone(), "2001:db8::1", 443, false, None,
+        #[cfg(target_os = "linux")] None,
+    );
+    let hop = dial_trace::connect(true, &sess, hop);
+    (measurement.start)();
+    let result = hop.await;
+    (measurement.finish)("single IP dialer hop execution", 0, Some(allocations));
+    assert!(result.is_err());
+
     let future = selected.connect_stream(&sess, resolver.clone());
     let bytes = size_of_val(&future);
     (measurement.start)();

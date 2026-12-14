@@ -8,8 +8,10 @@ pub mod provider_helper;
 mod proxy_connector;
 pub(crate) mod quic_stream;
 mod dialer_proxy;
+pub(crate) mod dial_trace;
 pub(crate) mod dialer_route;
 pub use dialer_proxy::DialerProxyConnector;
+pub(crate) use dialer_proxy::PoolContext;
 mod shared_handler;
 mod socket_helpers;
 #[cfg(all(target_os = "linux", any(feature = "tproxy", feature = "ebpf")))]

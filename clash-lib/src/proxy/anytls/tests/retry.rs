@@ -382,3 +382,72 @@ async fn peer_fin_and_ack_timeout_preserve_sibling_stream() {
     assert_eq!(first.read_u8().await.unwrap(), b'x');
     first.write_all(b"ok").await.unwrap();
 }
+
+#[tokio::test]
+async fn dialer_switch_replaces_carrier_and_preserves_open_streams() {
+    use arc_swap::ArcSwap;
+    use std::collections::HashMap;
+    use crate::proxy::{
+        OutboundNode, mocks::{MockDummyOutboundHandler, MockDummyProxyProvider},
+        selector::{self, SelectorControl}, utils::DialerProxyConnector,
+    };
+
+    let upstream = |name: &'static str| {
+        let mut leaf = MockDummyOutboundHandler::new();
+        leaf.expect_name().return_const(name.to_owned());
+        leaf.expect_connect_stream().times(1).return_once(move |sess, _| {
+            assert_eq!(sess.destination, "[::1]:10002".parse::<SocketAddr>().unwrap().into());
+            sess.push_chain(name);
+            let (client, mut server) = duplex(65536);
+            spawn(async move {
+                consume_auth(&mut server).await;
+                let mut buffer = [0; 4096];
+                while server.read(&mut buffer).await.is_ok_and(|n| n > 0) {}
+            });
+            Ok(AnyStream::new(client))
+        });
+        OutboundNode::protocol(Arc::new(leaf))
+    };
+    let nodes = Arc::new(vec![upstream("a"), upstream("b")]);
+    let mut provider = MockDummyProxyProvider::new();
+    provider.expect_proxies().returning(move || nodes.clone());
+    provider.expect_touch().return_const(());
+    provider.expect_route_changes().returning(|| None);
+    let group = Arc::new(selector::Handler::new(selector::HandlerOptions {
+        name: "entry".to_owned(), ..Default::default()
+    }, vec![Arc::new(provider)], None).await);
+    let registry = Arc::new(ArcSwap::from_pointee(HashMap::from([
+        ("entry".to_owned(), OutboundNode::group(group.clone())),
+    ])));
+    let connector = DialerProxyConnector::new("entry".to_owned(), &registry);
+    let mut handler = make_handler_with_connector(false, false,
+        Some(Arc::new(RemoteConnector::DialerProxy(connector))));
+    handler.opts.server = "::1".to_owned();
+    handler.opts.common_opts.connector = Some("entry".to_owned());
+    let exit = OutboundNode::protocol(Arc::new(handler));
+    let mut streams = Vec::new();
+    let dial = || async {
+        let sess = Session {
+            destination: "127.0.0.1:80".parse().unwrap(),
+            ..Default::default()
+        };
+        let stream = exit.connect_stream(&sess, Arc::new(MockClashResolver::new()))
+            .await.unwrap();
+        (sess, stream)
+    };
+    let mut sessions = Vec::new();
+    for name in ["a", "b"] {
+        group.select(name).unwrap();
+        let (first, second) = tokio::join!(dial(), dial());
+        for (sess, stream) in [first, second] {
+            sessions.push((sess, name));
+            streams.push(stream);
+        }
+    }
+    for (sess, name) in sessions {
+        assert_eq!(sess.proxy_chain.snapshot(), [name, "entry", "test"]);
+    }
+    for stream in &mut streams {
+        stream.write_all(b"still open").await.unwrap();
+    }
+}

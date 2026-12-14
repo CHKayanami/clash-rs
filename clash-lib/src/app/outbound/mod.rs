@@ -3,7 +3,7 @@ pub(crate) mod reference;
 
 mod utils;
 
-mod dependencies;
+pub(crate) mod dependencies;
 
 use std::{collections::HashMap, sync::Arc};
 

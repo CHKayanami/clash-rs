@@ -97,6 +97,12 @@ impl Providers {
         a.len() == b.len() && a.iter().zip(b).all(|(x, y)| Arc::ptr_eq(x, y))
     }
 
+    fn snapshots_current(&self, snapshots: &[Arc<Vec<OutboundNode>>]) -> bool {
+        snapshots.len() == self.providers.len()
+            && snapshots.iter().zip(&self.providers)
+                .all(|(snapshot, provider)| provider.is_snapshot_current(snapshot))
+    }
+
     /// Drops cached derived snapshots when any underlying provider has moved
     /// to a new snapshot generation so superseded handlers are not kept alive
     /// by idle groups.
@@ -105,16 +111,10 @@ impl Providers {
             provider.invalidate_stale_cache();
         }
         let _guard = self.publish_lock.lock();
-        if let Some(cached) = self.cached_merged.load().as_deref() {
-            let still_current = cached.sub_snapshots.len() == self.providers.len()
-                && cached
-                    .sub_snapshots
-                    .iter()
-                    .zip(&self.providers)
-                    .all(|(old, p)| p.is_snapshot_current(old));
-            if !still_current {
-                self.cached_merged.store(None);
-            }
+        if let Some(cached) = self.cached_merged.load().as_deref()
+            && !self.snapshots_current(&cached.sub_snapshots)
+        {
+            self.cached_merged.store(None);
         }
     }
 
@@ -169,11 +169,7 @@ impl Providers {
         {
             return (cached.merged.clone(), cached.urls.clone());
         }
-        let still_current = sub_snapshots
-            .iter()
-            .zip(&self.providers)
-            .all(|(snap, p)| p.is_snapshot_current(snap));
-        if still_current {
+        if self.snapshots_current(&sub_snapshots) {
             self.cached_merged.store(Some(Arc::new(AggregatedSnapshot {
                 sub_snapshots,
                 merged: merged.clone(),
@@ -185,6 +181,11 @@ impl Providers {
     }
 
     fn get_merged_members(&self) -> (Arc<Vec<OutboundNode>>, MemberUrls) {
+        if let Some(cached) = self.cached_merged.load().as_deref()
+            && self.snapshots_current(&cached.sub_snapshots)
+        {
+            return (cached.merged.clone(), cached.urls.clone());
+        }
         let current_sub_snapshots: Vec<Arc<Vec<OutboundNode>>> =
             self.providers.iter().map(|p| p.proxies()).collect();
         self.publish_or_reuse_merged(current_sub_snapshots)
@@ -250,7 +251,6 @@ impl Providers {
 
     /// Resolves members directly from a fixed provider snapshot table without
     /// re-reading live providers or mutating group caches.
-    #[cfg(test)]
     pub(crate) fn get_members_from_snapshots(
         &self,
         snapshots: &HashMap<usize, Arc<Vec<OutboundNode>>>,

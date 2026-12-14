@@ -1,9 +1,9 @@
 #[macro_export]
 macro_rules! impl_default_connector {
     ($handler:ident) => {
-                impl DialWithConnector for $handler {
-            fn dialer_dependency(&self) -> Option<$crate::proxy::OutboundNode> {
-                self.connector.as_ref().and_then(|connector| connector.outbound_dependency())
+        impl DialWithConnector for $handler {
+            fn dialer_connector(&self) -> Option<&$crate::proxy::utils::RemoteConnector> {
+                self.connector.as_deref()
             }
 
             fn support_dialer(&self) -> Option<&str> {

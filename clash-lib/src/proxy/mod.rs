@@ -1,6 +1,7 @@
 use crate::{
     app::dns::ThreadSafeDNSResolver, session::Session,
 };
+use self::utils::RemoteConnector;
 use erased_serde::Serialize as ErasedSerialize;
 use datagram::batch::DatagramBatch;
 use serde::{Deserialize, Serialize};
@@ -305,7 +306,7 @@ pub use outbound::{OutboundNode, WeakOutboundNode};
 pub(crate) use outbound::PreparedOutbound;
 
 pub trait DialWithConnector {
-    fn dialer_dependency(&self) -> Option<OutboundNode> { None }
+    fn dialer_connector(&self) -> Option<&RemoteConnector> { None }
     fn support_dialer(&self) -> Option<&str> {
         None
     }

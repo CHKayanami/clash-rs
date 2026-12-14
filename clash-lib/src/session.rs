@@ -519,12 +519,13 @@ pub struct Session {
     pub orig_destination: Option<SocksAddr>,
     /// Custom UDP session idle timeout
     pub udp_timeout: Option<std::time::Duration>,
-    /// Proxy chain traversed during dispatch
+    /// Clones refer to the same logical flow and share its chain. Independent
+    /// concurrent flows need separate chains, even when sharing a carrier.
     pub proxy_chain: ProxyChain,
 }
 
 #[derive(Default, Clone, Debug)]
-pub struct ProxyChain(Arc<parking_lot::RwLock<Vec<String>>>);
+pub struct ProxyChain(Arc<parking_lot::RwLock<Vec<Arc<str>>>>);
 
 impl Serialize for ProxyChain {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
@@ -541,7 +542,11 @@ impl ProxyChain {
     }
 
     pub fn push(&self, s: String) {
-        self.0.write().push(s);
+        self.push_name(s.into());
+    }
+
+    fn push_name(&self, name: Arc<str>) {
+        self.0.write().push(name);
     }
 
     pub fn len(&self) -> usize {
@@ -556,8 +561,26 @@ impl ProxyChain {
         self.0.write().truncate(len);
     }
 
-    pub fn snapshot(&self) -> Vec<String> {
+    pub(crate) fn into_names(self) -> Vec<Arc<str>> {
+        match Arc::try_unwrap(self.0) {
+            Ok(names) => names.into_inner(),
+            Err(shared) => shared.read().clone(),
+        }
+    }
+
+    pub(crate) fn extend(&self, names: &[Arc<str>]) {
+        if !names.is_empty() {
+            self.0.write().extend_from_slice(names);
+        }
+    }
+
+    // Carriers share immutable names, never the logical flow's mutable list.
+    pub(crate) fn shared_names(&self) -> Vec<Arc<str>> {
         self.0.read().clone()
+    }
+
+    pub fn snapshot(&self) -> Vec<String> {
+        self.0.read().iter().map(|name| name.to_string()).collect()
     }
 }
 
@@ -571,7 +594,7 @@ impl Session {
     }
 
     pub fn push_chain(&self, name: &str) {
-        self.proxy_chain.push(name.to_owned());
+        self.proxy_chain.push_name(name.into());
     }
 }
 
@@ -644,6 +667,12 @@ impl Serialize for Session {
 
 impl Default for Session {
     fn default() -> Self {
+        Self::with_chain(ProxyChain::default())
+    }
+}
+
+impl Session {
+    pub(crate) fn with_chain(proxy_chain: ProxyChain) -> Self {
         Self {
             id: generate_session_id(),
             network: Network::Tcp,
@@ -662,7 +691,7 @@ impl Default for Session {
             mapped_domain: None,
             orig_destination: None,
             udp_timeout: None,
-            proxy_chain: ProxyChain::default(),
+            proxy_chain,
         }
     }
 }
@@ -816,9 +845,41 @@ fn test_proxy_chain_truncate() {
     chain.push("group".to_owned());
     assert!(!chain.is_empty());
     assert_eq!(chain.len(), 2);
+    assert_eq!(serde_json::to_string(&chain).unwrap(), r#"["node","group"]"#);
     chain.truncate(1);
     assert_eq!(chain.len(), 1);
     assert_eq!(chain.snapshot(), vec!["node".to_owned()]);
     chain.truncate(0);
     assert!(chain.is_empty());
+}
+
+#[tokio::test]
+async fn pooled_dialer_does_not_keep_session_chain_alive() {
+    use crate::proxy::utils::dial_trace::{self, PooledRoute};
+
+    let sess = Session::default();
+    let chain = Arc::downgrade(&sess.proxy_chain.0);
+    let tracker = sess.clone();
+    let route = dial_trace::connect(true, &sess, async {
+        let (_, route) = PooledRoute::dial(async {
+            dial_trace::chain().push("entry".to_owned());
+            Ok::<_, io::Error>(())
+        }).await?;
+        route.replay();
+        sess.push_chain("exit");
+        Ok(route)
+    }).await.unwrap();
+    for _ in 0..16 {
+        let reuse = sess.clone();
+        dial_trace::connect(true, &reuse, async {
+            route.replay();
+            reuse.push_chain("exit");
+            Ok(())
+        }).await.unwrap();
+    }
+    drop(sess);
+    assert_eq!(tracker.proxy_chain.snapshot(), ["entry", "exit"]);
+    drop(tracker);
+    assert!(chain.upgrade().is_none());
+    assert!(route.current());
 }

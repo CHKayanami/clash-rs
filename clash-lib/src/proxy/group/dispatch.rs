@@ -92,7 +92,6 @@ impl ProxyGroup {
             Self::Retry(_) => (Arc::new(Vec::new()), MemberUrls::Uniform(None)),
         }
     }
-    #[cfg(test)]
     pub(crate) fn members_from_snapshots(
         &self,
         snapshots: &HashMap<usize, Arc<Vec<OutboundNode>>>,
@@ -138,7 +137,6 @@ impl ProxyGroup {
             _ => None,
         }
     }
-    #[cfg(all(target_os = "linux", feature = "ebpf"))]
     pub(crate) fn peek_stable_selected(&self) -> Option<OutboundNode> {
         match self {
             Self::UrlTest(group) => group.peek_selected(),

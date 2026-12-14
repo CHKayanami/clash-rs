@@ -277,7 +277,7 @@ impl UdpAssociationPool {
         let result = self.register(&association, sess, tracker.clone(), resolved, fake || direct).await;
         match result {
             Ok(flow) => {
-                if reused { for name in &association.chain { sess.push_chain(name); } }
+                if reused { sess.proxy_chain.extend(&association.chain); }
                 Ok(flow)
             }
             Err(err) if err.kind() == ErrorKind::AlreadyExists && isolation.is_none() => {
@@ -371,7 +371,7 @@ impl UdpAssociationPool {
             let direct = Some(direct::Lease { generation, state: session.direct.clone() });
             executor.install(session)?;
             return Ok(Arc::new(Association { id, outgoing, control, direct,
-                chain: sess.proxy_chain.snapshot(), task }));
+                chain: sess.proxy_chain.shared_names(), task }));
         }
         let context = AssociationRelay::new(packets, commands, &self.config,
             sess.source, sess.inbound_user.clone(), force_source, native);
@@ -386,7 +386,7 @@ impl UdpAssociationPool {
             }
         }));
         let task = tokio::spawn(future).into();
-        Ok(Arc::new(Association { id, outgoing, control, #[cfg(feature = "tun")] direct: None, chain: sess.proxy_chain.snapshot(), task }))
+        Ok(Arc::new(Association { id, outgoing, control, #[cfg(feature = "tun")] direct: None, chain: sess.proxy_chain.shared_names(), task }))
     }
 
     async fn register(&self, association: &Arc<Association>, sess: &Session,
@@ -427,7 +427,7 @@ struct Association {
     #[cfg(feature = "tun")]
     direct: Option<direct::Lease>,
     outgoing: mpsc::Sender<Outgoing>, control: mpsc::Sender<Registration>,
-    chain: Vec<String>, task: Task,
+    chain: Vec<Arc<str>>, task: Task,
 }
 impl Drop for Association { fn drop(&mut self) { self.task.abort(); } }
 struct Outgoing { id: u64, packet: UdpPacket }

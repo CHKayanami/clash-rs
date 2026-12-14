@@ -10,7 +10,10 @@ use std::{
 use parking_lot::Mutex;
 use tokio::{sync::Notify, task::JoinHandle, time::{Instant, sleep_until}};
 use crate::config::internal::proxy::XHttpReuseSettings;
+use super::super::dial::PoolKey;
 use super::{connection::{ConnectionFactory, HttpTransport}, options::Options, range::{invalid, range}};
+
+const ROUTE_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 
 struct Settings {
     enabled: bool,
@@ -45,7 +48,7 @@ impl Settings {
 }
 
 struct Entry {
-    key: String,
+    key: PoolKey,
     transport: Arc<HttpTransport>,
     users: AtomicUsize,
     tasks: AtomicUsize,
@@ -65,11 +68,16 @@ impl Entry {
         self.users.load(Ordering::SeqCst) != 0 || self.tasks.load(Ordering::SeqCst) != 0
     }
 
-    fn reusable_at(&self, now: Instant) -> bool {
+    fn within_limits_at(&self, now: Instant) -> bool {
         let uses = self.uses.load(Ordering::Acquire);
         (self.reuses == 0 || uses <= self.reuses)
             && (self.requests == 0 || uses < self.requests)
             && self.expires.is_none_or(|expiry| now < expiry)
+            && (self.key.can_keep_idle() || self.in_use())
+    }
+
+    fn reusable_at(&self, now: Instant) -> bool {
+        self.within_limits_at(now) && (!self.key.chained() || self.transport.routes_current())
     }
 
     fn reusable(&self) -> bool {
@@ -245,7 +253,13 @@ impl Pool {
                 }
                 let same_key = entry.key == factory.key;
                 if !in_use || same_key {
-                    let reusable = entry.reusable_at(now);
+                    // The transport validates the connection before sending.
+                    // A bounded pool must also exclude stale entries from its cap.
+                    let reusable = if same_key && settings.connections == 0 {
+                        entry.within_limits_at(now)
+                    } else {
+                        entry.reusable_at(now)
+                    };
                     if !in_use && !reusable {
                         evicted.push(entries.swap_remove(i));
                         continue;
@@ -292,11 +306,30 @@ impl Pool {
                 expiry_task: Mutex::new(None),
             });
             entries.push(entry.clone());
-            if let Some(expiry) = entry.expires {
+            let expiry = entry.expires;
+            let check_route = entry.key.chained() && entry.key.can_keep_idle();
+            if expiry.is_some() || check_route {
                 let pool = Arc::downgrade(&self.0);
+                let weak = Arc::downgrade(&entry);
                 let task = tokio::spawn(async move {
-                    sleep_until(expiry).await;
-                    if let Some(pool) = pool.upgrade() { pool.prune(); pool.changed.notify_waiters(); }
+                    loop {
+                        let next = Instant::now() + ROUTE_CHECK_INTERVAL;
+                        let deadline = match expiry {
+                            Some(end) if !check_route => end,
+                            Some(end) => end.min(next),
+                            None => next,
+                        };
+                        sleep_until(deadline).await;
+                        let Some(entry) = weak.upgrade() else { break };
+                        let now = Instant::now();
+                        if entry.reusable_at(now) { continue; }
+                        let Some(pool) = pool.upgrade() else { break };
+                        pool.prune();
+                        pool.changed.notify_waiters();
+                        // An active upload can replace a stale connection. Keep
+                        // watching until expiry or Entry::drop aborts this task.
+                        if expiry.is_some_and(|end| now >= end) { break; }
+                    }
                 });
                 *entry.expiry_task.lock() = Some(task);
             }
@@ -311,6 +344,44 @@ impl Pool {
 mod tests {
     use super::*;
     use crate::config::internal::proxy::XHttpOpt;
+
+    #[tokio::test]
+    async fn dialer_association_releases_cached_factory_after_last_task() {
+        use crate::{
+            proxy::{
+                HandlerCommonOptions, transport::TransportDialer,
+                utils::{DialerProxyConnector, RemoteConnector, dialer_route,
+                    test_utils::noop::NoopResolver},
+            },
+            session::Session,
+        };
+
+        let pool = Pool::new(Some(&XHttpReuseSettings::default())).unwrap();
+        let opts = Arc::new(
+            Options::new(&XHttpOpt::default(), "example.test", false, false, None).unwrap(),
+        );
+        let registry = Arc::default();
+        let connector = RemoteConnector::DialerProxy(
+            DialerProxyConnector::new("entry".to_owned(), &registry),
+        );
+        let dialer = TransportDialer {
+            server: "example.test", port: 443, tls: None, connector: &connector,
+            common: &HandlerCommonOptions::default(), session: &Session::default(),
+            resolver: Arc::new(NoopResolver),
+        };
+        for _ in 0..32 {
+            let lease = dialer_route::association(true, async {
+                pool.acquire(opts.clone(), dialer.factory().unwrap()).await
+            }).await;
+            let entry = Arc::downgrade(&lease.entry);
+            let task = lease.task_lease();
+            drop(lease);
+            assert!(entry.upgrade().is_some());
+            drop(task);
+            assert!(entry.upgrade().is_none());
+            assert!(pool.0.entries.lock().is_empty());
+        }
+    }
 
     #[tokio::test]
     async fn task_lease_prunes_only_when_last_task_and_zero_users() {

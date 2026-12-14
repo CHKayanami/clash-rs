@@ -1,4 +1,5 @@
 //! Static dispatch for protocol establishment and API metadata.
+use super::utils::{RemoteConnector, dial_trace};
 use super::{AnyOutboundDatagram, AnyStream, OutboundHandler, OutboundType, OutboundNode, DialWithConnector, PlainProxyAPIResponse};
 use crate::{app::dns::ThreadSafeDNSResolver, session::Session};
 use erased_serde::Serialize;
@@ -195,17 +196,28 @@ impl ProtocolOutbound {
     pub fn server_name(&self) -> Option<&str> { dispatch!(self.handler(), h, OutboundHandler::server_name(h.as_ref())) }
     pub fn support_udp(&self) -> bool { dispatch!(self.handler(), h, OutboundHandler::support_udp(h.as_ref())) }
     pub fn support_dialer(&self) -> Option<&str> { dispatch!(self.handler(), h, DialWithConnector::support_dialer(h.as_ref())) }
-    pub fn dialer_dependency(&self) -> Option<OutboundNode> { dispatch!(self.handler(), h, DialWithConnector::dialer_dependency(h.as_ref())) }
+    pub(crate) fn dialer_connector(&self) -> Option<&RemoteConnector> {
+        dispatch!(self.handler(), h, h.dialer_connector())
+    }
+    pub fn dialer_dependency(&self) -> Option<OutboundNode> {
+        self.dialer_connector().and_then(RemoteConnector::outbound_dependency)
+    }
     pub fn set_keep_idle(&self, keep: bool) { dispatch!(self.handler(), h, OutboundHandler::set_keep_idle(h.as_ref(), keep)) }
     pub fn close_idle_connections(&self) { dispatch!(self.handler(), h, OutboundHandler::close_idle_connections(h.as_ref())) }
 
     // Box each concrete protocol future, rather than an async match that would
     // reserve the largest protocol state in every connection and its callers.
     pub fn connect_stream<'a>(&'a self, sess: &'a Session, resolver: ThreadSafeDNSResolver) -> BoxFuture<'a, io::Result<AnyStream>> {
-        dispatch!(self.handler(), h, Box::pin(OutboundHandler::connect_stream(h.as_ref(), sess, resolver)))
+        dispatch!(self.handler(), h, dial_trace::connect(
+            h.support_dialer().is_some(), sess,
+            OutboundHandler::connect_stream(h.as_ref(), sess, resolver),
+        ))
     }
     pub fn connect_datagram<'a>(&'a self, sess: &'a Session, resolver: ThreadSafeDNSResolver) -> BoxFuture<'a, io::Result<AnyOutboundDatagram>> {
-        dispatch!(self.handler(), h, Box::pin(OutboundHandler::connect_datagram(h.as_ref(), sess, resolver)))
+        dispatch!(self.handler(), h, dial_trace::connect(
+            h.support_dialer().is_some(), sess,
+            OutboundHandler::connect_datagram(h.as_ref(), sess, resolver),
+        ))
     }
 
     pub async fn as_map(&self) -> HashMap<String, Box<dyn Serialize + Send>> {

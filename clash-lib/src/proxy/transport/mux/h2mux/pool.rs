@@ -15,7 +15,7 @@ use super::{
     session::{H2MuxSession, StreamLease},
 };
 use crate::{
-    proxy::{AnyStream, transport::mux::MuxOption},
+    proxy::{AnyStream, transport::mux::MuxOption, utils::dial_trace::PooledRoute},
     session::SocksAddr,
 };
 
@@ -32,7 +32,7 @@ impl PoolInner {
         sessions.retain(|s| !Arc::ptr_eq(s, target) && !s.is_closed());
     }
 
-    fn close_idle_connections(&self) {
+    fn prune_idle(&self, all: bool) {
         let mut to_close = Vec::new();
         {
             let mut sessions = self.sessions.write();
@@ -40,7 +40,9 @@ impl PoolInner {
             while i < sessions.len() {
                 if sessions[i].is_closed() {
                     sessions.swap_remove(i);
-                } else if sessions[i].try_claim_idle_close() {
+                } else if (all || !sessions[i].route.current())
+                    && sessions[i].try_claim_idle_close()
+                {
                     to_close.push(sessions.swap_remove(i));
                 } else {
                     i += 1;
@@ -72,7 +74,7 @@ pub struct H2MuxPool {
 impl Drop for H2MuxPool {
     fn drop(&mut self) {
         self.inner.keep_idle.store(false, Ordering::SeqCst);
-        self.inner.close_idle_connections();
+        self.inner.prune_idle(true);
     }
 }
 
@@ -100,7 +102,7 @@ impl H2MuxPool {
     }
 
     pub fn close_idle_connections(&self) {
-        self.inner.close_idle_connections();
+        self.inner.prune_idle(true);
     }
 
     #[cfg(test)]
@@ -140,6 +142,7 @@ impl H2MuxPool {
         let mut live_count = 0usize;
         let mut best: Option<(&Arc<H2MuxSession>, usize)> = None;
         for session in sessions {
+            if !session.route.current() { continue; }
             let Some((active, available)) = session.live_status() else {
                 continue;
             };
@@ -183,20 +186,18 @@ impl H2MuxPool {
                     };
                     if should_create {
                         debug!("dialing new carrier connection for h2mux session");
-                        let carrier = dial_carrier().await?;
+                        let (carrier, route) = PooledRoute::dial(dial_carrier()).await?;
                         let new_session = H2MuxSession::new_managed(
                             carrier,
                             self.inner.opt.clone(),
                             self.inner.keep_idle.clone(),
                             Arc::downgrade(&self.inner),
+                            route,
                         )
                         .await?;
                         let lease = new_session.reserve_stream()?;
-                        {
-                            let mut sessions = self.inner.sessions.write();
-                            sessions.retain(|s| !s.is_closed());
-                            sessions.push(new_session.clone());
-                        }
+                        self.inner.prune_idle(false);
+                        self.inner.sessions.write().push(new_session.clone());
                         return Ok((new_session, lease));
                     }
                     existing
@@ -258,7 +259,10 @@ impl H2MuxPool {
                 .open_stream_with_lease(destination, is_udp, lease)
                 .await
             {
-                Ok(stream) => return Ok(stream),
+                Ok(stream) => {
+                    session.route.replay();
+                    return Ok(stream);
+                }
                 Err(e) => {
                     warn!("h2mux open_stream failed (attempt {attempt}): {e}");
                     if e.kind() == io::ErrorKind::WouldBlock {

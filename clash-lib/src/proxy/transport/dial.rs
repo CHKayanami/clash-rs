@@ -1,8 +1,8 @@
 use std::{io, sync::Arc};
 use tracing::debug;
 use crate::{
-    app::dns::ThreadSafeDNSResolver,
-    proxy::{AnyStream, HandlerCommonOptions, utils::RemoteConnector},
+    app::{dns::ThreadSafeDNSResolver, net::OutboundInterface},
+    proxy::{AnyStream, HandlerCommonOptions, utils::{PoolContext, RemoteConnector}},
     session::Session,
 };
 use super::{TlsClient, RealityClient, Transport, TransportLayer, xhttp::{ConnectionFactory, DialFuture}};
@@ -26,6 +26,36 @@ impl TransportSecurity {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PoolKey {
+    connector: usize,
+    context: PoolContext,
+    resolver: usize,
+    iface: Option<Arc<OutboundInterface>>,
+    mark: Option<u32>,
+    server: Arc<str>,
+    port: u16,
+    tfo: bool,
+}
+
+impl PoolKey {
+    #[cfg(test)]
+    pub(super) fn chained_for_test() -> Self {
+        Self { connector: 1, ..Self::default() }
+    }
+
+    pub(super) fn chained(&self) -> bool { self.connector != 0 }
+
+    pub(super) fn can_keep_idle(&self) -> bool { self.context.can_keep_idle() }
+}
+
+#[cfg(test)]
+impl From<&str> for PoolKey {
+    fn from(server: &str) -> Self {
+        Self { server: server.into(), ..Self::default() }
+    }
+}
+
 pub(crate) struct TransportDialer<'a> {
     pub(crate) server: &'a str,
     pub(crate) port: u16,
@@ -45,10 +75,16 @@ impl TransportDialer<'_> {
         &self, server: &str, port: u16, security: Option<TransportSecurity>,
     ) -> io::Result<ConnectionFactory> {
         let connector = self.connector.clone_connector();
-        let key = format!("{}:{}:{:p}:{:?}:{:?}:{server:?}:{port}:{}", connector.pool_key(), connector.pool_context(),
-            Arc::as_ptr(&self.resolver), self.session.iface, self.session.so_mark, self.common.tfo);
         let resolver = self.resolver.clone();
-        let server = server.to_owned();
+        let server: Arc<str> = server.into();
+        let key = PoolKey {
+            connector: connector.pool_key(),
+            context: connector.pool_context(),
+            resolver: Arc::as_ptr(&resolver) as *const () as usize,
+            iface: self.session.iface.clone(),
+            mark: self.session.so_mark,
+            server: server.clone(), port, tfo: self.common.tfo,
+        };
         let iface = self.session.iface.clone();
         let tfo = self.common.tfo;
         #[cfg(target_os = "linux")]
@@ -64,9 +100,9 @@ impl TransportDialer<'_> {
                     #[cfg(target_os = "linux")]
                     mark,
                 ).await?;
-                debug!(server, port, "XHTTP TCP connection established");
+                debug!(%server, port, "XHTTP TCP connection established");
                 let stream = match security { Some(security) => security.wrap(stream).await?, None => stream };
-                debug!(server, port, "XHTTP transport security established");
+                debug!(%server, port, "XHTTP transport security established");
                 Ok(stream)
             }) as DialFuture
         });

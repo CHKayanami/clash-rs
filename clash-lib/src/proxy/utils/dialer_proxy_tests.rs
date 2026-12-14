@@ -65,7 +65,9 @@ async fn three_hop_dialer_proxy_preserves_every_hop() {
         registry.store(Arc::new(handlers.into_iter().map(|h| (h.name().to_owned(), h)).collect()));
         let handler = registry.load().get("c").unwrap().clone();
         let resolver: ThreadSafeDNSResolver = Arc::new(NoopResolver);
-        let mut stream = handler.connect_stream(&Session { destination: target.into(), ..Default::default() }, resolver).await.unwrap();
+        let sess = Session { destination: target.into(), ..Default::default() };
+        let mut stream = handler.connect_stream(&sess, resolver).await.unwrap();
+        assert_eq!(sess.proxy_chain.snapshot(), ["a", "b", "c"]);
         stream.write_all(b"ping").await.unwrap();
         let mut response = [0; 4];
         stream.read_exact(&mut response).await.unwrap();

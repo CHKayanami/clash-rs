@@ -181,6 +181,8 @@ impl OutboundHandler for Handler {
     ) -> std::io::Result<AnyOutboundDatagram> {
         let connector = RemoteConnector::resolve_or_direct(self.connector.as_ref(), self);
         dialer_route::association(matches!(connector, RemoteConnector::DialerProxy(_)), async {
+            let chain_len = matches!(connector, RemoteConnector::DialerProxy(_))
+                .then(|| sess.proxy_chain.len());
             let s = connector
                 .connect_stream(
                     resolver.clone(),
@@ -193,6 +195,8 @@ impl OutboundHandler for Handler {
                 )
                 .await?;
 
+            // The data socket repeats the pinned control path. Record it once.
+            if let Some(len) = chain_len { sess.proxy_chain.truncate(len); }
             let d = self.inner_connect_datagram(s, sess, resolver, connector).await?;
 
             sess.push_chain(self.name());

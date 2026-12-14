@@ -21,7 +21,7 @@ use super::{
 use crate::{
     common::errors::map_io_error,
     proxy::{
-        AnyStream,
+        AnyStream, utils::dial_trace::PooledRoute,
         transport::{
             h2_common::{ConnectionDriver, ConnectionState, client_builder},
             mux::MuxOption,
@@ -44,6 +44,7 @@ impl Drop for StreamLease {
 }
 
 pub struct H2MuxSession {
+    pub(super) route: PooledRoute,
     send_request: Arc<Mutex<Option<SendRequest<Bytes>>>>,
     active_streams: AtomicUsize,
     driver_state: Arc<ConnectionState>,
@@ -66,6 +67,7 @@ impl H2MuxSession {
             opt,
             Arc::new(AtomicBool::new(true)),
             Weak::new(),
+            PooledRoute::default(),
         )
         .await
     }
@@ -75,6 +77,7 @@ impl H2MuxSession {
         opt: MuxOption,
         keep_idle: Arc<AtomicBool>,
         pool: Weak<PoolInner>,
+        route: PooledRoute,
     ) -> io::Result<Arc<Self>> {
         // Send sing-box session request header over raw carrier stream
         let session_req = SessionRequest::new_h2mux(opt.padding);
@@ -95,6 +98,7 @@ impl H2MuxSession {
         let driver_state = driver.state();
 
         Ok(Arc::new(Self {
+            route,
             send_request: Arc::new(Mutex::new(Some(send_request))),
             active_streams: AtomicUsize::new(0),
             driver_state,
@@ -159,7 +163,7 @@ impl H2MuxSession {
     }
 
     fn should_keep_idle(&self) -> bool {
-        self.keep_idle.load(Ordering::SeqCst)
+        self.keep_idle.load(Ordering::SeqCst) && self.route.current()
     }
 
     pub(super) fn try_claim_idle_close(&self) -> bool {
@@ -195,7 +199,7 @@ impl H2MuxSession {
     }
 
     fn release_lease(self: &Arc<Self>) {
-        let keep_idle = self.should_keep_idle();
+        let keep_idle = self.keep_idle.load(Ordering::SeqCst);
         let mut closed_now = false;
         let mut became_zero = false;
         let _ = self.active_streams.try_update(

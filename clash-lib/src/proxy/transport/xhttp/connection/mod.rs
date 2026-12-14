@@ -13,7 +13,11 @@ use parking_lot::Mutex;
 use tracing::debug;
 use tokio::{sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore}, task::JoinHandle, time::timeout};
 
-use crate::proxy::{AnyStream, transport::h2_common::{ConnectionDriver, client_builder}};
+use crate::proxy::{
+    AnyStream,
+    transport::{dial::PoolKey, h2_common::{ConnectionDriver, client_builder}},
+    utils::dial_trace::PooledRoute,
+};
 use super::{body::RequestBody, options::{HttpVersion, Mode, Options}, range::invalid};
 use self::{capacity::Capacity, http2::{UploadTask, send as send_h2}, response_body::IncomingBody};
 pub(super) use self::response_body::ResponseBody;
@@ -24,7 +28,7 @@ pub(crate) type DialFuture = BoxFuture<'static, io::Result<AnyStream>>;
 
 #[derive(Clone)]
 pub(crate) struct ConnectionFactory {
-    pub(crate) key: String,
+    pub(crate) key: PoolKey,
     pub(crate) dial: Arc<dyn Fn() -> DialFuture + Send + Sync>,
 }
 
@@ -66,6 +70,7 @@ impl Sender {
 enum Driver { Http1 { _tasks: Tasks }, Http2 { _driver: ConnectionDriver } }
 
 struct Connection {
+    route: PooledRoute,
     sender: AsyncMutex<Sender>,
     capacity: Arc<Capacity>,
     version: Version,
@@ -133,10 +138,27 @@ impl HttpTransport {
             slots: Arc::new(Semaphore::new(32)), download_slots: Arc::new(Semaphore::new(32)), keep_alive }
     }
 
-    fn available(&self, download: bool) -> Option<Arc<Connection>> {
-        let mut connections = self.connections.lock();
-        connections.retain(|connection| !connection.capacity.closed());
-        connections.iter().find(|connection| self.reserve(&connection.capacity, connection.version, download)).cloned()
+    pub(super) fn routes_current(&self) -> bool {
+        self.connections.lock().iter().all(|c| c.route.current())
+    }
+
+    fn available(&self, download: bool, sweep: bool) -> Option<Arc<Connection>> {
+        let candidate = {
+            let mut connections = self.connections.lock();
+            // Before dialing, also retire stale connections with no free slots.
+            // Existing leases keep them alive until their streams finish.
+            connections.retain(|c| !c.capacity.closed() && (!sweep || c.route.current()));
+            connections.iter()
+                .find(|c| self.reserve(&c.capacity, c.version, download))?
+                .clone()
+        };
+        // PacketUp normally checks only the reserved connection, outside the lock.
+        if sweep || candidate.route.current() {
+            Some(candidate)
+        } else {
+            candidate.capacity.release();
+            None
+        }
     }
 
     fn reserve(&self, capacity: &Capacity, version: Version, download: bool) -> bool {
@@ -149,10 +171,15 @@ impl HttpTransport {
         // the bytes which make those downloads progress.
         let slots = if download { &self.download_slots } else { &self.slots };
         let permit = slots.clone().acquire_owned().await.map_err(io::Error::other)?;
-        if let Some(connection) = self.available(download) { return Ok(ConnectionLease { connection, _permit: permit }); }
+        if let Some(connection) = self.available(download, false) {
+            return Ok(ConnectionLease { connection, _permit: permit });
+        }
         let _creating = self.creating.lock().await;
-        if let Some(connection) = self.available(download) { return Ok(ConnectionLease { connection, _permit: permit }); }
-        let stream = timeout(REQUEST_TIMEOUT, (self.factory.dial)()).await
+        if let Some(connection) = self.available(download, true) {
+            return Ok(ConnectionLease { connection, _permit: permit });
+        }
+        let dial = PooledRoute::record(self.factory.key.chained(), (self.factory.dial)());
+        let (stream, route) = timeout(REQUEST_TIMEOUT, dial).await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "XHTTP dial timed out"))??;
         let version = version(&self.options, &stream)?;
         debug!(?version, "XHTTP starting HTTP connection");
@@ -179,7 +206,7 @@ impl HttpTransport {
             (Sender::Http1(sender), capacity, Driver::Http1 { _tasks: driver })
         };
         if !self.reserve(&capacity, version, download) { return Err(io::ErrorKind::BrokenPipe.into()); }
-        let connection = Arc::new(Connection { sender: AsyncMutex::new(sender), capacity,
+        let connection = Arc::new(Connection { route, sender: AsyncMutex::new(sender), capacity,
             version, _driver: driver });
         self.connections.lock().push(connection.clone());
         Ok(ConnectionLease { connection, _permit: permit })
@@ -213,6 +240,7 @@ impl HttpTransport {
             }
             let (future, upload) = sender.send(request.take().expect("undispatched XHTTP request")(lease.connection.version)?)?;
             drop(sender);
+            if download { lease.connection.route.replay(); }
             return Ok(Reply { future, upload, lease });
         }
         unreachable!()

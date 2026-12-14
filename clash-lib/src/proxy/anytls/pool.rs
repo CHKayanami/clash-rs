@@ -82,14 +82,18 @@ impl SessionPoolInner {
         let mut to_close = Vec::new();
         {
             let mut sessions = self.sessions.write();
+            let mut current_count = sessions.iter().filter(|s| {
+                s.route.current() && s.available_stream_count().is_some()
+            }).count();
             let mut i = 0;
             while i < sessions.len() {
                 let session = &sessions[i];
                 let unavailable = session.available_stream_count().is_none();
-                let should_prune_idle = if !keep_idle {
+                let current = session.route.current();
+                let should_prune_idle = if !keep_idle || !current {
                     session.total_streams_count() == 0
                 } else {
-                    sessions.len() > min_connections
+                    current_count > min_connections
                         && session.idle_duration().is_some_and(|idle| {
                             idle >= self.config.idle_timeout
                         })
@@ -98,6 +102,7 @@ impl SessionPoolInner {
                 if unavailable {
                     sessions.swap_remove(i);
                 } else if should_prune_idle && session.try_claim_idle_close() {
+                    if current { current_count = current_count.saturating_sub(1); }
                     to_close.push(sessions.swap_remove(i));
                 } else {
                     i += 1;
@@ -214,6 +219,7 @@ impl SessionPool {
         let mut best = None;
         let mut minimum = usize::MAX;
         for session in sessions.iter() {
+            if !session.route.current() { continue; }
             let Some(count) = session.available_stream_count() else { continue };
             live += 1;
             if count < minimum {
@@ -236,7 +242,7 @@ impl SessionPool {
             return Some(session.clone());
         }
         // Concurrent reservations can fill the chosen session under the read lock.
-        sessions.iter().find(|s| s.try_reserve_stream(limit)).cloned()
+        sessions.iter().find(|s| s.route.current() && s.try_reserve_stream(limit)).cloned()
     }
 
     /// Add a newly created session to the pool
@@ -246,7 +252,7 @@ impl SessionPool {
             let mut guard = self.inner.sessions.write();
             // Backstop for the cap. `reserve` enforces it on the read
             // path, but nothing stopped concurrent creators from pushing past it.
-            if guard.len() >= self.inner.config.max_connections {
+            if guard.iter().filter(|s| s.route.current()).count() >= self.inner.config.max_connections {
                 tracing::debug!(
                     "anytls session pool at capacity ({}), retiring the extra \
                      session when idle",

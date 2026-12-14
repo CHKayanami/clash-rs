@@ -16,7 +16,7 @@ use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::{Instant, timeout};
 use tracing::{debug, trace, warn};
 
-use crate::proxy::AnyStream;
+use crate::proxy::{AnyStream, utils::dial_trace::PooledRoute};
 use crate::session::SocksAddr;
 
 use super::padding::{IntoSharedPadding, PaddingFactory, SharedPaddingFactory};
@@ -80,6 +80,7 @@ enum PoolMembership {
 
 /// AnyTLS client session - manages multiplexed streams over a connection
 pub struct AnyTlsClientSession {
+    pub(super) route: PooledRoute,
     /// Active streams mapping (stream_id -> StreamEntry)
     streams: RwLock<HashMap<u32, StreamEntry>>,
     /// Packed stream counters: high 32 bits for active streams, low 32 bits for reserved streams.
@@ -143,9 +144,18 @@ impl Drop for AnyTlsClientSession {
 impl AnyTlsClientSession {
     /// Create a new client session on the given transport.
     pub async fn new<P: IntoSharedPadding>(
+        transport: AnyStream,
+        password: &str,
+        padding: P,
+    ) -> io::Result<Arc<Self>> {
+        Self::with_route(transport, password, padding, PooledRoute::default()).await
+    }
+
+    pub(super) async fn with_route<P: IntoSharedPadding>(
         mut transport: AnyStream,
         password: &str,
         padding: P,
+        route: PooledRoute,
     ) -> io::Result<Arc<Self>> {
         let shared_padding = padding.into_shared_padding();
         let session_padding = shared_padding.load_full();
@@ -158,6 +168,7 @@ impl AnyTlsClientSession {
         let initial_buffer = Self::create_initial_buffer(&session_padding);
 
         let session = Arc::new(Self {
+            route,
             streams: RwLock::new(HashMap::new()),
             stream_counts: AtomicU64::new(0),
             stream_id_counter: AtomicU32::new(0),
@@ -309,7 +320,7 @@ impl AnyTlsClientSession {
             // (SeqCst) so a concurrent `set_keep_idle(false)` or pool drop
             // cannot miss this session.
             let (pool_after, close_after) = self.should_close_on_idle();
-            if close_after && self.try_claim_idle_close() {
+            if (close_after || !self.route.current()) && self.try_claim_idle_close() {
                 self.begin_graceful_close();
                 if let Some(pool) = pool_after {
                     pool.prune_closed_sessions();

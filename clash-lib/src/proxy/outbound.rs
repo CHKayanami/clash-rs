@@ -11,7 +11,7 @@ use crate::{
     session::Session,
 };
 use erased_serde::Serialize;
-use super::utils::dialer_route;
+use super::utils::{dial_trace, dialer_route};
 use futures::future::BoxFuture;
 use tokio::time::sleep;
 use std::{
@@ -509,6 +509,8 @@ impl<'a> GroupExecution<'a> {
             let pinned = self.route.as_ref().and_then(|route| {
                 route.selected(group.identity())
             });
+            let cached = pinned.is_some();
+            dial_trace::watch_members(group);
             let selection = match pinned {
                 Some(node) => Ok(Some(node)),
                 None => group.select(sess, &frame.excluded),
@@ -526,7 +528,7 @@ impl<'a> GroupExecution<'a> {
                     return Err(err);
                 }
             };
-            if let Some(route) = &self.route {
+            if !cached && let Some(route) = &self.route {
                 route.remember(group.identity(), &node);
             }
             if frame.limit > 1 {
@@ -572,12 +574,15 @@ impl<'a> GroupExecution<'a> {
     ) -> Option<Duration> {
         while let Some(frame) = self.frames.last_mut() {
             let group = frame.policy.group();
-            if let (Some(selected), Some(started)) =
-                (frame.selected.take(), frame.started.take())
-            {
-                group.record_result(
-                    sess, selected.stats_key(), started.elapsed(), success,
-                );
+            if let Some(selected) = frame.selected.take() {
+                if success {
+                    dial_trace::watch_group(group, &selected);
+                }
+                if let Some(started) = frame.started.take() {
+                    group.record_result(
+                        sess, selected.stats_key(), started.elapsed(), success,
+                    );
+                }
             }
 
             if success {

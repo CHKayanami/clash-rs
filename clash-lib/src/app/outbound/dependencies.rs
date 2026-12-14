@@ -1,27 +1,43 @@
 //! Validate the combined node, group and named-dialer graph before publication.
 
-use crate::{Error, config::internal::proxy::OutboundProxyProtocol, proxy::OutboundNode};
-use std::collections::{HashMap, HashSet};
+use crate::{
+    Error, config::internal::proxy::OutboundProxyProtocol,
+    proxy::{OutboundNode, utils::{ProviderRegistry, ProviderSnapshot, RemoteConnector}},
+};
+use std::{collections::{HashMap, HashSet}, sync::Arc};
 
 fn identity(handler: &OutboundNode) -> usize {
     handler.identity()
 }
 
-pub(super) async fn validate(
+pub(crate) fn validate(
     handlers: &HashMap<String, OutboundNode>,
+    candidate: Option<(&ProviderRegistry, &ProviderSnapshot)>,
 ) -> Result<(), Error> {
     let mut pending: Vec<_> = handlers.values().cloned().collect();
+    let mut snapshots = HashMap::new();
+    if let Some((registry, snapshot)) = candidate {
+        snapshots.insert(Arc::as_ptr(registry) as usize, snapshot.proxies.clone());
+        pending.extend(snapshot.proxies.iter().cloned());
+    }
     let mut graph = HashMap::new();
     while let Some(handler) = pending.pop() {
         let id = identity(&handler);
         if graph.contains_key(&id) { continue; }
         let mut children = if let Some(group) = handler.as_group() {
-            group.get_proxies().await
+            group.members_from_snapshots(&snapshots).0.as_ref().clone()
         } else { Vec::new() };
         if let Some(name) = handler.support_dialer() {
-            let dialer = handler.dialer_dependency().or_else(|| handlers.get(name).cloned()).ok_or_else(|| Error::InvalidConfig(format!(
-                "missing dialer-proxy: {} -> {name}", handler.name()
-            )))?;
+            // Match the provider registry itself, independent of names or
+            // bootstrap entries. Only the graph under validation supplies globals.
+            let local = match handler.as_protocol().and_then(|h| h.dialer_connector()) {
+                Some(RemoteConnector::DialerProxy(dialer)) => dialer.local_dependency(candidate),
+                _ => None,
+            };
+            let dialer = local.or_else(|| handlers.get(name).cloned())
+                .ok_or_else(|| Error::InvalidConfig(format!(
+                    "missing dialer-proxy: {} -> {name}", handler.name()
+                )))?;
             children.push(dialer);
         }
         // Retain each handler so pointer identities cannot be reused while a
@@ -90,6 +106,9 @@ mod tests {
             "type: socks5\nname: exit\nserver: 127.0.0.1\nport: 1080\ndialer-proxy: entry\n"
         ).unwrap();
         let exit = OutboundManager::load_plain_outbounds(vec![config], &registry).unwrap().remove(0);
+        registry.store(Arc::new(HashMap::from([(
+            "entry".to_owned(), OutboundNode::protocol(Arc::new(direct::Handler::new("entry"))),
+        )])));
         let snapshot = Arc::new(vec![exit.clone()]);
         let mut provider = MockDummyProxyProvider::new();
         provider.expect_proxies().returning(move || snapshot.clone());
@@ -100,7 +119,7 @@ mod tests {
             ("exit".to_owned(), exit),
             ("entry".to_owned(), OutboundNode::group(Arc::new(entry))),
         ]);
-        assert!(validate(&handlers).await.unwrap_err().to_string().contains("cyclic"));
+        assert!(validate(&handlers, None).unwrap_err().to_string().contains("cyclic"));
     }
 
     #[tokio::test]
@@ -112,7 +131,7 @@ mod tests {
         ).unwrap();
         let exit = OutboundManager::load_provider_outbounds(vec![config], &registry, Some(&local)).unwrap().remove(0);
         local.store(Arc::new(ProviderSnapshot::new(vec![OutboundNode::protocol(Arc::new(direct::Handler::new("local-entry")))])));
-        validate(&HashMap::from([("exit".to_owned(), exit)])).await.unwrap();
+        validate(&HashMap::from([("exit".to_owned(), exit)]), None).unwrap();
     }
 
     #[cfg(feature = "shadowsocks")]
@@ -128,10 +147,10 @@ mod tests {
         local.store(Arc::new(ProviderSnapshot::new(vec![entry.clone()])));
         assert!(exit.dialer_dependency().unwrap().ptr_eq(&entry));
         let handlers = HashMap::from([("exit".to_owned(), exit.clone())]);
-        validate(&handlers).await.unwrap();
+        validate(&handlers, None).unwrap();
         let mut snapshot = ProviderSnapshot::default();
         snapshot.entries.insert("local-entry".to_owned(), exit);
         local.store(Arc::new(snapshot));
-        assert!(validate(&handlers).await.unwrap_err().to_string().contains("cyclic"));
+        assert!(validate(&handlers, None).unwrap_err().to_string().contains("cyclic"));
     }
 }

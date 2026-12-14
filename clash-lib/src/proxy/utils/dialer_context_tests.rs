@@ -63,3 +63,19 @@ async fn association_pins_registry_targets_and_does_not_retain_nodes_in_factorie
     drop(first);
     assert!(weak.upgrade().is_none());
 }
+
+#[tokio::test]
+async fn pooled_dialer_rejects_retired_snapshot_while_a_reader_holds_it() {
+    use super::dial_trace::PooledRoute;
+    let entry = OutboundNode::protocol(Arc::new(direct::Handler::new("entry")));
+    let old = Arc::new(ProviderSnapshot::new(vec![entry]));
+    let registry = Arc::new(ArcSwap::from(old.clone()));
+    let global = Arc::new(ArcSwap::from_pointee(HashMap::new()));
+    let connector = DialerProxyConnector::new("entry".to_owned(), &global)
+        .with_local(&registry);
+    let (_, route) = PooledRoute::record(true, async { connector.handler() }).await.unwrap();
+    assert!(route.current());
+    registry.store(Arc::new(ProviderSnapshot::default()));
+    assert!(!route.current());
+    assert_eq!(Arc::strong_count(&old), 1);
+}

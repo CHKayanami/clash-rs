@@ -118,7 +118,7 @@ impl Server {
     pub(super) fn factory(self: &Arc<Self>, h2: bool) -> ConnectionFactory {
         let state = self.clone();
         let key = format!("{:p}/{h2}", Arc::as_ptr(self));
-        ConnectionFactory { key, dial: Arc::new(move || {
+        ConnectionFactory { key: key.as_str().into(), dial: Arc::new(move || {
             let state = state.clone();
             Box::pin(async move {
                 state.connections.fetch_add(1, Ordering::AcqRel);

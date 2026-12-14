@@ -2,7 +2,7 @@ use super::{Handler, HandlerOptions};
 use crate::{
     app::{dns::ThreadSafeDNSResolver, net::OutboundInterface},
     proxy::{
-        AnyOutboundDatagram, AnyStream, HandlerCommonOptions, OutboundHandler,
+        AnyOutboundDatagram, AnyStream, HandlerCommonOptions, OutboundNode,
         datagram::UdpPacket, utils::{DirectConnector, RemoteConnector, test_utils::noop::NoopResolver},
     },
     session::{Session, SocksAddr},
@@ -72,7 +72,7 @@ async fn socks_udp_association(pin_route: bool) {
             use crate::{
                 app::remote_content_manager::ProxyManager,
                 config::internal::proxy::LoadBalanceStrategy,
-                proxy::{OutboundNode, loadbalance, selector, mocks::{MockDummyOutboundHandler, MockDummyProxyProvider}, utils::DialerProxyConnector},
+                proxy::{loadbalance, selector, mocks::{MockDummyOutboundHandler, MockDummyProxyProvider}, utils::DialerProxyConnector},
             };
             let mut first = MockDummyOutboundHandler::new();
             first.expect_name().return_const("first".to_owned());
@@ -105,14 +105,17 @@ async fn socks_udp_association(pin_route: bool) {
         } else {
             (Arc::new(RemoteConnector::Recording(Arc::new(RecordingConnector(calls.clone())))), None)
         };
-        let handler = Handler::new(HandlerOptions {
+        let handler = OutboundNode::protocol(Arc::new(Handler::new(HandlerOptions {
             name: "socks".to_owned(), server: "127.0.0.1".to_owned(), port: server.port(), udp: true,
             common_opts: HandlerCommonOptions { connector: Some("entry".to_owned()), ..Default::default() },
             ..Default::default()
-        }, Some(connector.0.clone()));
+        }, Some(connector.0.clone()))));
         let target: SocksAddr = "127.0.0.1:9000".parse().unwrap();
         let sess = Session { destination: target.clone(), ..Default::default() };
         let mut datagram = handler.connect_datagram(&sess, Arc::new(NoopResolver)).await.unwrap();
+        if pin_route {
+            assert_eq!(sess.proxy_chain.snapshot(), ["rr", "entry", "socks"]);
+        }
         datagram.send(UdpPacket { dst_addr: target.clone(), data: b"ping".as_slice().into(), ..Default::default() }).await.unwrap();
         let response = datagram.next().await.unwrap();
         assert_eq!(response.src_addr, target);

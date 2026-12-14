@@ -1,6 +1,7 @@
 use std::{sync::{Arc, atomic::Ordering}, time::Duration};
 use tokio::{io::{AsyncReadExt, AsyncWriteExt}, time::{sleep, timeout}};
 use crate::config::internal::proxy::XHttpReuseSettings;
+use crate::proxy::AnyStream;
 use super::{Client, options, server::Server};
 
 fn configured(settings: XHttpReuseSettings) -> Client {
@@ -86,13 +87,60 @@ async fn xhttp_long_lived_downloads_do_not_starve_uploads() {
 async fn round_trip(client: &Client, server: &Arc<Server>, key: Option<&str>) {
     let mut factory = server.factory(true);
     if let Some(key) = key { factory.key = key.into(); }
-    let mut stream = client.connect_with_factories(factory, None).await.unwrap();
+    exchange(client.connect_with_factories(factory, None).await.unwrap()).await;
+}
+
+async fn exchange(mut stream: AnyStream) {
     let mut received = Vec::new();
     let (mut reader, mut writer) = tokio::io::split(&mut stream);
     let (read, write) = tokio::join!(reader.read_to_end(&mut received), async {
         writer.write_all(b"x").await?; writer.shutdown().await
     });
     read.unwrap(); write.unwrap(); assert_eq!(received, b"x");
+}
+
+#[tokio::test(start_paused = true)]
+async fn dialer_switch_reclaims_idle_http2_without_another_request() {
+    // The old download may occupy the only available stream on the peer.
+    for limit in [1, 100] {
+        check_dialer_switch(limit).await;
+    }
+}
+
+async fn check_dialer_switch(limit: u32) {
+    use crate::proxy::{RouteChange, transport::dial::PoolKey, utils::dial_trace::watch_change};
+    use tokio::{task::yield_now, time::advance};
+
+    let mut server = Server::new(1);
+    server.h2_streams = limit;
+    let server = Arc::new(server);
+    let client = configured(XHttpReuseSettings::default());
+    let mut factory = server.factory(true);
+    factory.key = PoolKey::chained_for_test();
+    let change = RouteChange::default();
+    let source = change.clone();
+    let dial = factory.dial;
+    factory.dial = Arc::new(move || {
+        let source = source.clone();
+        let future = dial();
+        Box::pin(async move {
+            watch_change(&source);
+            future.await
+        })
+    });
+    // Keep the download on A across a route check, then let PacketUp
+    // replace the stale connection with B on the same pool entry.
+    let stream = client.connect_with_factories(factory, None).await.unwrap();
+    wait_active_connections(&server, 1).await;
+    change.notify();
+    advance(Duration::from_secs(31)).await;
+    yield_now().await;
+    exchange(stream).await;
+    assert_eq!(server.connections.load(Ordering::Acquire), 2);
+    wait_active_connections(&server, 1).await;
+    change.notify();
+    advance(Duration::from_secs(31)).await;
+    wait_active_connections(&server, 0).await;
 }
 
 #[tokio::test]

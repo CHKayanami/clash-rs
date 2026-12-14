@@ -6,7 +6,7 @@ use self::wireguard::Config;
 use super::{
     AnyOutboundDatagram, AnyStream, DialWithConnector,
     HandlerCommonOptions, OutboundHandler, OutboundType, PlainProxyAPIResponse,
-    utils::RemoteConnector,
+    utils::{RemoteConnector, dial_trace::PooledRoute},
 };
 use crate::{
     Error,
@@ -63,6 +63,7 @@ pub struct HandlerOptions {
 const WG_CLOSING_BIT: usize = 1usize << (usize::BITS - 1);
 
 pub(super) struct Inner {
+    route: PooledRoute,
     device_manager: Arc<device::DeviceManager>,
     #[allow(unused)]
     wg_handle: JoinHandle<()>,
@@ -96,6 +97,10 @@ impl Inner {
         }
     }
 
+    fn should_keep_idle(&self) -> bool {
+        self.keep_idle.load(Ordering::SeqCst) && self.route.current()
+    }
+
     fn release_lease(self: &Arc<Self>) {
         let keep_idle = self.keep_idle.load(Ordering::SeqCst);
         let mut evict = false;
@@ -118,7 +123,7 @@ impl Inner {
         );
         if evict {
             self.evict_from_cache();
-        } else if became_zero && !self.keep_idle.load(Ordering::SeqCst) {
+        } else if became_zero && !self.should_keep_idle() {
             self.close_if_idle();
         }
     }
@@ -147,6 +152,7 @@ impl Inner {
         cache_slot: Weak<ArcSwapOption<Inner>>,
     ) -> Arc<Self> {
         Arc::new(Self {
+            route: PooledRoute::default(),
             device_manager,
             wg_handle,
             device_manager_handle,
@@ -225,6 +231,17 @@ impl Handler {
         }
     }
 
+    fn cached_tunnel(&self) -> Option<(Arc<Inner>, StreamLease)> {
+        let inner = self.inner.load_full()?;
+        if !inner.route.current() {
+            inner.close_if_idle();
+            return None;
+        }
+        let lease = inner.try_acquire_lease()?;
+        inner.route.replay();
+        Some((inner, lease))
+    }
+
     /// Initialize or return the cached WireGuard tunnel and smoltcp device
     /// manager together with a stream lease that covers the full dial path.
     async fn initialize_inner(
@@ -232,16 +249,12 @@ impl Handler {
         resolver: ThreadSafeDNSResolver,
         sess: &Session,
     ) -> Result<(Arc<Inner>, StreamLease), Error> {
-        if let Some(inner) = self.inner.load_full()
-            && let Some(lease) = inner.try_acquire_lease()
-        {
-            return Ok((inner, lease));
+        if let Some(cached) = self.cached_tunnel() {
+            return Ok(cached);
         }
         let _guard = self.init_lock.lock().await;
-        if let Some(inner) = self.inner.load_full()
-            && let Some(lease) = inner.try_acquire_lease()
-        {
-            return Ok((inner, lease));
+        if let Some(cached) = self.cached_tunnel() {
+            return Ok(cached);
         }
 
         let recv_pair = mpsc::channel(1024);
@@ -269,7 +282,7 @@ impl Handler {
             .transpose()?
             .unwrap_or_default();
 
-        let wg = wireguard::WireguardTunnel::new(
+        let (wg, route) = PooledRoute::dial(wireguard::WireguardTunnel::new(
             Config {
                 private_key: self
                     .opts
@@ -310,7 +323,7 @@ impl Handler {
             resolver.clone(),
             RemoteConnector::resolve_or_direct(self.connector.as_ref(), self),
             sess,
-        )
+        ))
         .await
         .map_err(map_io_error)?;
 
@@ -359,7 +372,9 @@ impl Handler {
             device_manager_clone.poll_sockets(device).await;
         });
 
+        route.replay();
         let inner = Arc::new(Inner {
+            route,
             device_manager,
             wg_handle,
             device_manager_handle,
@@ -493,6 +508,62 @@ impl PlainProxyAPIResponse for Handler {
         );
         m
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn dialer_cached_tunnel_replays_once_and_evicts_after_last_lease() {
+    use crate::proxy::{
+        RouteChange, utils::{dial_trace, test_utils::noop::NoopResolver},
+    };
+    use futures::poll;
+    use std::future::pending;
+
+    let handler = Handler::new(HandlerOptions {
+        name: "wg".into(), common_opts: Default::default(),
+        server: "127.0.0.1".into(), port: 1, ip: Ipv4Addr::LOCALHOST,
+        ipv6: None, private_key: String::new(), public_key: String::new(),
+        pre_shared_key: None, remote_dns_resolve: false, dns: None,
+        mtu: None, udp: true, allowed_ips: None, reserved_bits: None,
+    }, None);
+    let change = RouteChange::default();
+    let (_, route) = PooledRoute::record(true, async {
+        dial_trace::watch_change(&change);
+        dial_trace::chain().push("entry".into());
+        Ok::<_, io::Error>(())
+    }).await.unwrap();
+    let manager = device::DeviceManager::new(
+        Ipv4Addr::LOCALHOST, None, Arc::new(NoopResolver), Vec::new(), mpsc::channel(1).1,
+    );
+    let mut inner = Inner::new_for_test(
+        Arc::new(manager), tokio::spawn(pending()), tokio::spawn(pending()),
+        handler.keep_idle.clone(), Arc::downgrade(&handler.inner),
+    );
+    Arc::get_mut(&mut inner).unwrap().route = route;
+
+    let acquire = || async {
+        let sess = Session::default();
+        let (_, lease) = dial_trace::connect(true, &sess,
+            handler.initialize_inner(Arc::new(NoopResolver), &sess).map_err(map_io_error),
+        ).await.unwrap();
+        assert_eq!(sess.proxy_chain.snapshot(), ["entry"]);
+        lease
+    };
+    let guard = handler.init_lock.lock().await;
+    let waiter = acquire();
+    tokio::pin!(waiter);
+    assert!(poll!(&mut waiter).is_pending());
+    handler.inner.store(Some(inner.clone()));
+    drop(guard);
+    let slow = waiter.await;
+    let fast = acquire().await;
+    change.notify();
+    assert!(handler.cached_tunnel().is_none());
+    drop(slow);
+    assert!(!inner.is_closing());
+    drop(fast);
+    assert!(inner.is_closing());
+    assert!(handler.inner.load().is_none());
 }
 
 #[cfg(all(test, docker_test))]

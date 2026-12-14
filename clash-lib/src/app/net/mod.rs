@@ -185,7 +185,7 @@ impl Drop for NetworkConfigGuard {
 }
 
 /// Represents a parsed outbound interface for use in runtime.
-#[derive(Serialize, Debug, Clone, Default)]
+#[derive(Serialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct OutboundInterface {
     pub name: String,
     pub addr_v4: Option<Ipv4Addr>,

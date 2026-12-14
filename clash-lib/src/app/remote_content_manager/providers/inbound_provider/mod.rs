@@ -37,7 +37,7 @@ type InboundParser =
     Box<dyn Fn(&[u8]) -> anyhow::Result<Vec<InboundOpts>> + Send + Sync + 'static>;
 
 pub struct InboundSetProvider {
-    fetcher: Fetcher<InboundUpdater, InboundParser>,
+    fetcher: Fetcher<InboundUpdater, InboundParser, Vec<InboundOpts>>,
     on_update: Arc<ListenerUpdater>,
 }
 

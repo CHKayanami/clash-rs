@@ -2,6 +2,7 @@
 use arc_swap::ArcSwap;
 #[cfg(test)]
 use crate::proxy::utils::provider_helper::MemberUrls;
+use parking_lot::Mutex;
 use super::{
     OutboundSnapshots,
     dependencies::{validate, validate_plain},
@@ -141,8 +142,9 @@ impl OutboundManager {
         };
 
         debug!("initializing proxy providers");
-        m.load_proxy_providers(cwd, proxy_providers, dns_resolver, system_resolver)
-            .await?;
+        let providers = m.load_proxy_providers(
+            cwd, proxy_providers, dns_resolver, system_resolver,
+        ).await?;
 
         debug!("initializing handlers");
         m.load_handlers(
@@ -154,10 +156,13 @@ impl OutboundManager {
         )
         .await?;
 
-        validate(&handlers).await?;
+        validate(&handlers, None)?;
 
         // Publish the complete generation, removing stale bootstrap entries.
         m.registry.store(Arc::new(handlers));
+        // An overdue cache can trigger an immediate refresh. Only start it
+        // after the complete, validated group graph is visible.
+        for provider in providers { provider.start_polling(); }
 
         Ok(m)
     }
@@ -1126,30 +1131,11 @@ impl OutboundManager {
         proxy_providers: HashMap<String, OutboundProxyProviderDef>,
         resolver: ThreadSafeDNSResolver,
         system_resolver: Option<ThreadSafeDNSResolver>,
-    ) -> Result<(), Error> {
+    ) -> Result<Vec<Arc<ProxySetProvider>>, Error> {
         let proxy_manager = &self.proxy_manager;
         let provider_registry = &mut self.proxy_providers;
-        fn make_proxy_set_provider(
-            name: &str,
-            vehicle: ThreadSafeProviderVehicle,
-            interval_secs: u64,
-            hc: HealthCheck,
-            registry: &OutboundNodeRegistry,
-            cwd: PathBuf,
-        ) -> Result<ArcProxyProvider, Error> {
-            ProxySetProvider::new(
-                name.to_owned(),
-                Duration::from_secs(interval_secs),
-                vehicle,
-                hc,
-                Some(registry.clone()),
-                cwd,
-            )
-            .map(|p| Arc::new(p) as ArcProxyProvider)
-            .map_err(|x| {
-                Error::InvalidConfig(format!("invalid provider config: {x}"))
-            })
-        }
+        let publication = Arc::new(Mutex::new(()));
+        let mut initialized = Vec::with_capacity(proxy_providers.len());
 
         for (name, provider) in proxy_providers.into_iter() {
             let (vehicle, interval_secs, health_check) = match provider {
@@ -1201,33 +1187,26 @@ impl OutboundManager {
 
             let hc = HealthCheck::for_provider(health_check, proxy_manager.clone());
 
-            let provider = make_proxy_set_provider(
-                &name,
+            let provider = ProxySetProvider::new(
+                name.clone(),
+                Duration::from_secs(interval_secs),
                 vehicle,
-                interval_secs,
                 hc,
-                &self.registry,
+                Some((self.registry.clone(), publication.clone())),
                 PathBuf::from(&cwd),
-            )?;
-            provider_registry.insert(name, provider);
-        }
-
-        let mut failed = Vec::new();
-        for p in provider_registry.values() {
-            let name = p.name().to_owned();
-            info!("initializing provider {}", name);
-            if let Err(err) = p.initialize().await {
+            )
+            .map(Arc::new)
+            .map_err(|err| Error::InvalidConfig(format!("invalid provider config: {err}")))?;
+            if let Err(err) = provider.load_snapshot().await {
                 error!("failed to initialize proxy provider {}: {}", name, err);
-                failed.push(name);
                 continue;
             }
             info!("initialized provider {}", name);
-        }
-        for name in &failed {
-            provider_registry.remove(name);
+            provider_registry.insert(name, provider.clone());
+            initialized.push(provider);
         }
 
-        Ok(())
+        Ok(initialized)
     }
 }
 
@@ -1319,7 +1298,7 @@ mod tests {
             let registry = Arc::new(ArcSwap::from_pointee(HashMap::new()));
             if let Ok(handlers) = OutboundManager::load_plain_outbounds(configs, &registry) {
                 let handlers = handlers.into_iter().map(|h| (h.name().to_owned(), h)).collect();
-                assert!(validate(&handlers).await.is_err());
+                assert!(validate(&handlers, None).is_err());
             }
         }
     }

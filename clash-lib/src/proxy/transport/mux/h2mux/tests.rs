@@ -335,24 +335,47 @@ async fn test_h2mux_pool_does_not_dial_past_connection_limit() {
     drop(first);
 }
 
+fn mock_carrier() -> AnyStream {
+    let (client_io, mut server_io) = tokio::io::duplex(4096);
+    tokio::spawn(async move {
+        server_io.read_u8().await.unwrap();
+        server_io.read_u8().await.unwrap();
+        let mut server = h2::server::handshake(server_io).await.unwrap();
+        while let Some(Ok((_req, mut respond))) = server.accept().await {
+            let response = Response::builder().status(200).body(()).unwrap();
+            let mut send = respond.send_response(response, false).unwrap();
+            send.send_data(Bytes::from_static(&[STATUS_SUCCESS]), false)
+                .unwrap();
+        }
+    });
+    AnyStream::new(client_io)
+}
+
+#[tokio::test]
+async fn dialer_switch_gracefully_closes_idle_session() {
+    use crate::proxy::{RouteChange, utils::dial_trace::{PooledRoute, watch_change}};
+
+    let pool = H2MuxPool::new(MuxOption {
+        enable: true, max_connections: 1, min_streams: 1, max_streams: 10,
+        padding: false, ..Default::default()
+    });
+    let dst = SocksAddr::Ip("127.0.0.1:80".parse().unwrap());
+    let change = RouteChange::default();
+    let dial = || async {
+        watch_change(&change);
+        Ok(mock_carrier())
+    };
+    drop(PooledRoute::record(true, pool.open_stream(&dst, false, dial)).await.unwrap());
+    let old = pool.sessions_for_test().pop().unwrap();
+    assert!(!old.is_closing());
+    change.notify();
+    let _new = PooledRoute::record(true, pool.open_stream(&dst, false, dial)).await.unwrap();
+    assert!(old.is_closing());
+    assert_eq!(pool.session_count_for_test(), 1);
+}
+
 #[tokio::test]
 async fn test_h2mux_pool_reuses_session_during_slow_dial() {
-    fn mock_carrier() -> AnyStream {
-        let (client_io, mut server_io) = tokio::io::duplex(4096);
-        tokio::spawn(async move {
-            server_io.read_u8().await.unwrap();
-            server_io.read_u8().await.unwrap();
-            let mut server = h2::server::handshake(server_io).await.unwrap();
-            while let Some(Ok((_req, mut respond))) = server.accept().await {
-                let response = Response::builder().status(200).body(()).unwrap();
-                let mut send = respond.send_response(response, false).unwrap();
-                send.send_data(Bytes::from_static(&[STATUS_SUCCESS]), false)
-                    .unwrap();
-            }
-        });
-        AnyStream::new(client_io)
-    }
-
     let pool = H2MuxPool::new(MuxOption {
         enable: true,
         max_connections: 2,

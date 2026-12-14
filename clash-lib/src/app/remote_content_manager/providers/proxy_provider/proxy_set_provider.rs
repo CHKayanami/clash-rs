@@ -3,12 +3,12 @@ use super::ProxyProvider;
 use crate::{
     Error,
     app::{
-        outbound::manager::OutboundManager,
+        outbound::{dependencies::validate, manager::OutboundManager},
         remote_content_manager::{
             healthcheck::HealthCheck,
             providers::{
                 Provider, ProviderType, ProviderVehicleType,
-                ThreadSafeProviderVehicle, fetcher::Fetcher,
+                ThreadSafeProviderVehicle, fetcher::{Fetcher, StagedCache},
             },
         },
     },
@@ -17,6 +17,7 @@ use crate::{
     proxy::{OutboundNode, RouteChange, utils::{OutboundNodeRegistry, ProviderRegistry, ProviderSnapshot}},
 };
 use arc_swap::ArcSwap;
+use parking_lot::Mutex;
 use async_trait::async_trait;
 use erased_serde::Serialize as ESerialize;
 use futures::future::BoxFuture;
@@ -47,19 +48,37 @@ type ProxyParser = Box<
 >;
 
 pub struct ProxySetProvider {
-    fetcher: Fetcher<ProxyUpdater, ProxyParser>,
+    fetcher: Fetcher<ProxyUpdater, ProxyParser, Vec<OutboundNode>>,
     hc: Arc<HealthCheck>,
     proxies: ProviderRegistry,
     changes: RouteChange,
 }
 
 impl ProxySetProvider {
+    pub(crate) async fn load_snapshot(&self) -> std::io::Result<()> {
+        let ele = self.fetcher.load_initial().await.map_err(map_io_error)?;
+        // Startup validates the complete graph after all groups exist.
+        self.proxies.store(Arc::new(ProviderSnapshot::new(ele.clone())));
+        self.changes.notify();
+        debug!("{} initialized with {} proxies", self.name(), ele.len());
+        if let Some(updater) = self.fetcher.on_update.as_ref() {
+            updater(ele).await;
+        }
+        // Publishing a snapshot already schedules its initial health check.
+        self.hc.start_periodic();
+        Ok(())
+    }
+
+    pub(crate) fn start_polling(&self) {
+        self.fetcher.start_polling();
+    }
+
     pub fn new(
         name: String,
         interval: Duration,
         vehicle: ThreadSafeProviderVehicle,
         hc: HealthCheck,
-        registry: Option<OutboundNodeRegistry>,
+        context: Option<(OutboundNodeRegistry, Arc<Mutex<()>>)>,
         cwd: PathBuf,
     ) -> anyhow::Result<Self> {
         let hc = Arc::new(hc);
@@ -68,19 +87,30 @@ impl ProxySetProvider {
         let proxies_clone = proxies.clone();
         let changes = RouteChange::default();
         let change_updater = changes.clone();
+        let (registry, publication) = context.unzip();
+        let global = registry.as_ref().map(Arc::downgrade);
 
         let n = name.clone();
         let hc_updater = hc.clone();
+        let commit = Arc::new(move |input: &Vec<OutboundNode>, cache: StagedCache| {
+            let candidate = Arc::new(ProviderSnapshot::new(input.clone()));
+            // Two providers can create a cycle together even if both would
+            // validate against the previous graph. Serialize just the commit.
+            let _guard = publication.as_ref().map(|lock| lock.lock());
+            let registry = global.as_ref().and_then(Weak::upgrade);
+            let handlers = registry.as_ref().map(|r| r.load_full()).unwrap_or_default();
+            validate(&handlers, Some((&proxies_clone, &candidate)))?;
+            cache.publish()?;
+            proxies_clone.store(candidate);
+            change_updater.notify();
+            Ok(())
+        });
         let updater: ProxyUpdater = Box::new(
             move |input: Vec<OutboundNode>| -> BoxFuture<'static, ()> {
                 let hc = hc_updater.clone();
                 let n = n.clone();
-                let proxies = proxies_clone.clone();
-                let changes = change_updater.clone();
                 Box::pin(async move {
                     debug!("updating {} proxies for: {}", n, input.len());
-                    proxies.store(Arc::new(ProviderSnapshot::new(input.clone())));
-                    changes.notify();
                     hc.update(input).await;
                     if hc.enabled() {
                         tokio::spawn(async move {
@@ -162,7 +192,8 @@ impl ProxySetProvider {
             },
         );
 
-        let fetcher = Fetcher::new(name, interval, vehicle, parser, Some(updater));
+        let fetcher = Fetcher::new(name, interval, vehicle, parser, Some(updater))
+            .with_commit(commit);
         Ok(Self {
             fetcher,
             hc,
@@ -187,14 +218,8 @@ impl Provider for ProxySetProvider {
     }
 
     async fn initialize(&self) -> std::io::Result<()> {
-        let ele = self.fetcher.load_initial().await.map_err(map_io_error)?;
-        debug!("{} initialized with {} proxies", self.name(), ele.len());
-        if let Some(updater) = self.fetcher.on_update.as_ref() {
-            updater(ele).await;
-        }
-        // Publishing a snapshot already schedules its initial health check.
-        self.hc.start_periodic();
-        self.fetcher.start_polling();
+        self.load_snapshot().await?;
+        self.start_polling();
         Ok(())
     }
 
@@ -225,6 +250,17 @@ impl Provider for ProxySetProvider {
 impl ProxyProvider for ProxySetProvider {
     fn route_changes(&self) -> Option<RouteChange> {
         Some(self.changes.clone())
+    }
+
+    fn raw_snapshot_from_snapshots(
+        &self,
+        snapshots: &HashMap<usize, Arc<Vec<OutboundNode>>>,
+    ) -> Arc<Vec<OutboundNode>> {
+        // The parser owns the registry before the provider is wrapped in Arc.
+        snapshots.get(&(Arc::as_ptr(&self.proxies) as usize))
+            .or_else(|| snapshots.get(&(self as *const Self as usize)))
+            .cloned()
+            .unwrap_or_else(|| self.proxies())
     }
 
     fn proxies(&self) -> Arc<Vec<OutboundNode>> {
@@ -329,7 +365,9 @@ mod tests {
 
     #[tokio::test]
     async fn dialer_snapshot_changes_only_after_successful_commit() {
-        use std::fs;
+        use std::{collections::HashMap, fs};
+        use arc_swap::ArcSwap;
+        use crate::proxy::{OutboundNode, selector};
         use parking_lot::Mutex;
         use tempfile::tempdir;
         use crate::proxy::utils::test_utils::noop::NoopResolver;
@@ -345,16 +383,22 @@ mod tests {
         vehicle.expect_typ().return_const(ProviderVehicleType::Http);
         let manager = ProxyManager::new(Arc::new(NoopResolver), None);
         let hc = HealthCheck::new(vec![], "invalid-url".to_owned(), 0, true, manager);
-        let provider = ProxySetProvider::new(
+        let registry = Arc::new(ArcSwap::from_pointee(HashMap::new()));
+        let provider = Arc::new(ProxySetProvider::new(
             "snapshot".to_owned(),
             Duration::ZERO,
             Arc::new(vehicle),
             hc,
-            None,
+            Some((registry.clone(), Arc::default())),
             ".".into(),
-        )
-        .unwrap();
+        ).unwrap());
         provider.initialize().await.unwrap();
+        let group = selector::Handler::new(selector::HandlerOptions {
+            name: "entry".to_owned(), ..Default::default()
+        }, vec![provider.clone()], None).await;
+        registry.store(Arc::new(HashMap::from([
+            ("entry".to_owned(), OutboundNode::group(Arc::new(group))),
+        ])));
         let mut changes = provider.route_changes().unwrap().subscribe();
         let original = provider.proxies();
         let entry = original[0].clone();
@@ -367,6 +411,23 @@ mod tests {
         assert!(!changes.has_changed().unwrap());
         assert!(Arc::ptr_eq(&original, &provider.proxies()));
         assert!(exit.dialer_dependency().unwrap().ptr_eq(&entry));
+
+        *content.lock() = b"proxies:\n  - {type: direct, name: dup}\n  - {type: direct, name: dup}\n".to_vec();
+        let err = provider.update().await.unwrap_err();
+        assert!(err.to_string().contains("duplicate proxy name"), "{err}");
+        assert_eq!(fs::read(&path).unwrap(), config(1080));
+        assert!(Arc::ptr_eq(&original, &provider.proxies()));
+
+        for (target, expected) in [("local-entry", "missing"), ("entry", "cyclic")] {
+            *content.lock() = format!(
+                "proxies:\n  - type: socks5\n    name: exit\n    server: 127.0.0.1\n    port: 1081\n    dialer-proxy: {target}\n"
+            ).into_bytes();
+            let err = provider.update().await.unwrap_err();
+            assert!(err.to_string().contains(expected), "{err}");
+            assert_eq!(fs::read(&path).unwrap(), config(1080));
+            assert!(!changes.has_changed().unwrap());
+            assert!(Arc::ptr_eq(&original, &provider.proxies()));
+        }
 
         *content.lock() = config(1081);
         fs::remove_file(&path).unwrap();

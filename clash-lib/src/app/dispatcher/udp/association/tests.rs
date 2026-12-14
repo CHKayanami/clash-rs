@@ -119,6 +119,12 @@ async fn shared_association_preserves_targets_and_unsolicited_sources() {
     let second = session(30002);
     let (a, b) = tokio::join!(fixture.connect(&outbound, &first), fixture.connect(&outbound, &second));
     assert_eq!(count.load(Ordering::Relaxed), 1);
+    assert!(Arc::ptr_eq(
+        &first.proxy_chain.shared_names()[0],
+        &second.proxy_chain.shared_names()[0],
+    ));
+    first.proxy_chain.truncate(0);
+    assert_eq!(second.proxy_chain.snapshot(), ["test-proxy"]);
     let mut server = servers.recv().await.unwrap();
     send(&a, b"first");
     assert_eq!(request(&mut server).await.dst_addr, first.destination);
@@ -514,7 +520,7 @@ async fn shared_routes_can_register_before_an_earlier_registration_is_acknowledg
     let (control, mut commands) = mpsc::channel(64);
     *slot.association.lock().await = Some(Arc::new(Association {
         #[cfg(feature = "tun")] direct: None,
-        id: 0, outgoing, control, chain: vec!["test-proxy".to_owned()], task: tokio::spawn(std::future::pending()).into(),
+        id: 0, outgoing, control, chain: vec!["test-proxy".into()], task: tokio::spawn(std::future::pending()).into(),
     }));
     let pool = fixture.pool.clone();
     let leaf = outbound.clone();

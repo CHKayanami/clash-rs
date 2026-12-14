@@ -1,6 +1,7 @@
 use std::{
     fs::{self, FileTimes, metadata},
-    path::Path,
+    io::Write,
+    path::{Path, PathBuf},
     sync::{Arc, atomic::{AtomicBool, Ordering}},
     time::{Duration, SystemTime},
 };
@@ -8,11 +9,13 @@ use std::{
 use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
 use parking_lot::Mutex;
+use tempfile::NamedTempFile;
 use tokio::{
     sync::Mutex as AsyncMutex,
-    task::JoinHandle,
+    task::{JoinHandle, spawn_blocking},
     time::{Instant, MissedTickBehavior, interval_at},
 };
+use tokio_util::sync::CancellationToken;
 use tracing::{info, trace, warn};
 
 use crate::common::utils;
@@ -34,18 +37,43 @@ impl Drop for Inner {
     }
 }
 
-pub struct Fetcher<U, P> {
+// Stage the file before taking the graph lock. A rejected candidate drops
+// its temporary file without replacing the last accepted cache.
+pub(crate) struct StagedCache(Option<(NamedTempFile, PathBuf)>);
+
+impl StagedCache {
+    fn prepare(vehicle: &ThreadSafeProviderVehicle, content: &[u8]) -> anyhow::Result<Self> {
+        if vehicle.typ() == ProviderVehicleType::File { return Ok(Self(None)); }
+        let path = PathBuf::from(vehicle.path());
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)?;
+        let mut tmp = NamedTempFile::new_in(parent)?;
+        tmp.write_all(content)?;
+        Ok(Self(Some((tmp, path))))
+    }
+
+    pub(crate) fn publish(self) -> anyhow::Result<()> {
+        if let Some((tmp, path)) = self.0 { tmp.persist(path)?; }
+        Ok(())
+    }
+}
+
+type Commit<T> = dyn Fn(&T, StagedCache) -> anyhow::Result<()> + Send + Sync;
+
+pub struct Fetcher<U, P, T> {
+    commit: Option<Arc<Commit<T>>>,
     name: String,
     interval: Duration,
     vehicle: ThreadSafeProviderVehicle,
     inner: Arc<Inner>,
     parser: Arc<P>,
     pub on_update: Option<Arc<U>>,
-    cancellation_token: tokio_util::sync::CancellationToken,
+    cancellation_token: CancellationToken,
     update_retry: Option<Arc<AtomicBool>>,
 }
 
-impl<U, P> Drop for Fetcher<U, P> {
+impl<U, P, T> Drop for Fetcher<U, P, T> {
     fn drop(&mut self) {
         // A sleeping pull loop may still hold Inner, so Inner::drop alone
         // cannot promptly release its vehicle, parser and update callback.
@@ -53,7 +81,7 @@ impl<U, P> Drop for Fetcher<U, P> {
     }
 }
 
-impl<T, U, P> Fetcher<U, P>
+impl<T, U, P> Fetcher<U, P, T>
 where
     T: Send + Sync + 'static,
     U: Fn(T) -> BoxFuture<'static, ()> + Send + Sync + 'static,
@@ -67,6 +95,7 @@ where
         on_update: Option<U>,
     ) -> Self {
         Self {
+            commit: None,
             name,
             interval,
             vehicle,
@@ -77,9 +106,14 @@ where
             }),
             parser: Arc::new(parser),
             on_update: on_update.map(Arc::new),
-            cancellation_token: tokio_util::sync::CancellationToken::new(),
+            cancellation_token: CancellationToken::new(),
             update_retry: None,
         }
+    }
+
+    pub(crate) fn with_commit(mut self, commit: Arc<Commit<T>>) -> Self {
+        self.commit = Some(commit);
+        self
     }
 
     pub fn name(&self) -> &str {
@@ -170,7 +204,7 @@ where
         let mut hash = self.inner.hash.lock().await;
         let items = Self::fetch(
             &self.inner, &mut hash, &self.vehicle, &self.parser,
-            self.update_retry.as_deref(),
+            self.update_retry.as_deref(), self.commit.as_ref(), None,
         ).await?;
         if let (Some(items), Some(updater)) = (items, &self.on_update) {
             updater(items).await;
@@ -184,8 +218,18 @@ where
         vehicle: &ThreadSafeProviderVehicle,
         parser: &P,
         retry: Option<&AtomicBool>,
+        commit: Option<&Arc<Commit<T>>>,
+        cancel: Option<&CancellationToken>,
     ) -> anyhow::Result<Option<T>> {
-        let content = vehicle.read().await?;
+        let content = if let Some(cancel) = cancel {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Ok(None),
+                result = vehicle.read() => result?,
+            }
+        } else {
+            vehicle.read().await?
+        };
         let hash = Self::content_hash(&content);
         let now = SystemTime::now();
         let items = if Some(hash) == *previous {
@@ -202,7 +246,17 @@ where
             items
         } else {
             let items = parser(&content)?;
-            Self::save_cache(vehicle, &content)?;
+            let items = if let Some(commit) = commit.cloned() {
+                let vehicle = vehicle.clone();
+                spawn_blocking(move || {
+                    let staged = StagedCache::prepare(&vehicle, &content)?;
+                    commit(&items, staged)?;
+                    Ok::<_, anyhow::Error>(items)
+                }).await??
+            } else {
+                Self::save_cache(vehicle, &content)?;
+                items
+            };
             *previous = Some(hash);
             Some(items)
         };
@@ -228,6 +282,7 @@ where
         let weak_inner = Arc::downgrade(&self.inner);
         let vehicle = self.vehicle.clone();
         let parser = self.parser.clone();
+        let commit = self.commit.clone();
         let on_update = self.on_update.clone();
         let name = self.name.clone();
         let cancel = self.cancellation_token.clone();
@@ -249,13 +304,10 @@ where
                     _ = cancel.cancelled() => break,
                     hash = inner.hash.lock() => hash,
                 };
-                let result = tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => break,
-                    result = Self::fetch(
-                        &inner, &mut hash, &vehicle, &parser, update_retry.as_deref(),
-                    ) => result,
-                };
+                let result = Self::fetch(
+                    &inner, &mut hash, &vehicle, &parser, update_retry.as_deref(),
+                    commit.as_ref(), Some(&cancel),
+                ).await;
                 match result {
                     Ok(Some(items)) => {
                         if let Some(updater) = &on_update {
