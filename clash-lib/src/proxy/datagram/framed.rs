@@ -23,6 +23,12 @@ pub(crate) struct FramedBatch {
 impl FramedBatch {
     pub fn is_active(&self) -> bool { self.count != 0 || self.error.is_some() || self.terminated }
 
+    // A pending single send already owns the first payload, even if more
+    // packets have since been appended to the batch.
+    pub fn use_single_writer(&self, batch: &PacketBatch) -> bool {
+        batch.is_flushing() || (!self.is_active() && batch.len() == 1)
+    }
+
     pub fn prepare(&mut self, batch: &PacketBatch,
         mut encode_header: impl FnMut(&UdpPacket, &mut BytesMut) -> io::Result<()>) {
         debug_assert!(!self.is_active());

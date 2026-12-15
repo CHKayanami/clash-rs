@@ -56,7 +56,7 @@ async fn invalid_packet_commits_prefix_and_preserves_suffix() {
 }
 
 #[tokio::test]
-async fn single_batch_resumes_without_resubmitting_packet() {
+async fn single_batch_resumes_after_append_without_resubmitting_packet() {
     timeout(Duration::from_secs(3), async {
         let (writer, reader) = duplex(1);
         let mut sender = OutboundDatagramTrojan::new(AnyStream::new(writer));
@@ -66,11 +66,17 @@ async fn single_batch_resumes_without_resubmitting_packet() {
         let mut cx = Context::from_waker(noop_waker_ref());
         assert!(sender.poll_send_batch(&mut cx, &mut batch).is_pending());
         assert!(sender.poll_send_batch(&mut cx, &mut batch).is_pending());
-        let send = poll_fn(|cx| sender.poll_send_batch(cx, &mut batch));
-        let (result, received) = tokio::join!(send, receiver.next());
-        assert_eq!(result.sent, 1);
-        assert!(result.error.is_none());
-        assert_eq!(received.unwrap().data, b"one"[..]);
+        assert!(batch.is_flushing());
+        batch.push(packet("example.org", b"two")).unwrap();
+        for expected in [b"one", b"two"] {
+            let send = poll_fn(|cx| sender.poll_send_batch(cx, &mut batch));
+            let (result, received) = tokio::join!(send, receiver.next());
+            assert_eq!(result.sent, 1);
+            assert!(result.error.is_none());
+            assert_eq!(received.unwrap().data, expected[..]);
+            batch.complete();
+        }
+        assert!(batch.is_empty());
     }).await.unwrap();
 }
 

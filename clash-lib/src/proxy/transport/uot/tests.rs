@@ -1,5 +1,5 @@
 use super::*;
-use super::super::codec::MAX_PACKET_LENGTH;
+use super::super::{codec::MAX_PACKET_LENGTH, reader::INITIAL_BUFFER_SIZE};
 use bytes::BufMut;
 use futures::{SinkExt, StreamExt};
 use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt};
@@ -253,7 +253,7 @@ async fn malformed_packet_mode_frames_are_terminal() {
 async fn maximum_frame_after_small_packet_preserves_retained_payloads() {
     let (mut wire, stream) = duplex(131072);
     let mut datagram = OutboundDatagramUotV2::packet_mode(AnyStream::new(stream));
-    assert_eq!(datagram.read_buf.capacity(), 0);
+    assert_eq!(datagram.reader.buffer.capacity(), 0);
     let address = make_target_addr();
     let mut encoded = BytesMut::new();
     for size in [300, MAX_PACKET_LENGTH, 20] {
@@ -265,14 +265,14 @@ async fn maximum_frame_after_small_packet_preserves_retained_payloads() {
     wire.write_all(&encoded).await.unwrap();
     drop(wire);
     let first = datagram.next().await.unwrap();
-    assert!(datagram.read_buf.capacity() <= INITIAL_BUFFER_SIZE);
+    assert!(datagram.reader.buffer.capacity() <= INITIAL_BUFFER_SIZE);
     let maximum = datagram.next().await.unwrap();
     let last = datagram.next().await.unwrap();
     // Returned storage must survive subsequent reads and buffer growth.
     assert_eq!(first.data, vec![300usize as u8; 300]);
     assert_eq!(maximum.data, vec![255; MAX_PACKET_LENGTH]);
     assert_eq!(last.data, vec![20; 20]);
-    assert!(datagram.read_buf.capacity() <= INITIAL_BUFFER_SIZE);
+    assert!(datagram.reader.buffer.capacity() <= INITIAL_BUFFER_SIZE);
     assert!(datagram.next().await.is_none());
     assert!(datagram.read_error.get().is_none());
 }
@@ -351,3 +351,52 @@ async fn tcp_batch_roundtrip() { tcp_packets_roundtrip(true).await; }
 
 #[tokio::test]
 async fn tcp_single_roundtrip() { tcp_packets_roundtrip(false).await; }
+
+#[tokio::test]
+async fn append_while_single_packet_is_flushing() {
+    use futures::{FutureExt, future::poll_fn};
+
+    let (writer, reader) = duplex(1);
+    let mut sender = OutboundDatagramUotV2::packet_mode(writer);
+    let mut receiver = OutboundDatagramUotV2::packet_mode(reader);
+    let mut batch = PacketBatch::default();
+    batch.push(make_packet(vec![1])).unwrap();
+    assert!(poll_fn(|cx| sender.poll_send_batch(cx, &mut batch))
+        .now_or_never().is_none());
+    assert!(batch.is_flushing());
+    batch.push(make_packet(vec![2])).unwrap();
+    for value in [1, 2] {
+        let (result, reply) = tokio::join!(
+            poll_fn(|cx| sender.poll_send_batch(cx, &mut batch)),
+            receiver.next(),
+        );
+        assert_eq!(result.sent, 1);
+        assert_eq!(reply.unwrap().data[..], [value]);
+        batch.complete();
+    }
+}
+
+#[tokio::test]
+async fn small_reads_reclaim_storage_and_bursts_grow_the_window() {
+    let (mut wire, stream) = duplex(65536);
+    let mut datagram = OutboundDatagramUotV2::new(stream, make_target_addr());
+    wire.write_all(&encode_wire(&[1; 100])).await.unwrap();
+    let first = datagram.next().await.unwrap();
+    let ptr = first.data.as_ptr();
+    drop(first);
+    wire.write_all(&encode_wire(&[2; 100])).await.unwrap();
+    let second = datagram.next().await.unwrap();
+    assert_eq!(second.data.as_ptr(), ptr);
+    assert_eq!(datagram.reader.window, INITIAL_BUFFER_SIZE);
+    for value in 0..32 {
+        wire.write_all(&encode_wire(&[value; 1200])).await.unwrap();
+    }
+    let mut peak = 0;
+    for value in 0..32 {
+        let packet = datagram.next().await.unwrap();
+        assert_eq!(packet.data[..], [value; 1200]);
+        peak = peak.max(datagram.reader.window);
+    }
+    assert!(peak >= 8192);
+    assert_eq!(second.data[..], [2; 100]);
+}

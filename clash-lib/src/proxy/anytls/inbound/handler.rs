@@ -211,7 +211,7 @@ async fn dispatch_udp(
     };
     sess.network = Network::Udp;
     sess.destination = dest.clone();
-    let datagram = InboundDatagramAnytls::with_mode(
+    let datagram = InboundDatagramAnytls::from_stream(
         stream, dest, SocksAddr::Ip(sess.source), is_connect,
     );
     let closer = dispatcher

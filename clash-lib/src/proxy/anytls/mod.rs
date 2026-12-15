@@ -257,14 +257,15 @@ impl OutboundHandler for Handler {
         let connector = RemoteConnector::resolve_or_direct(self.connector.as_ref(), self);
 
         // Send routing metadata early; UDP routing may also need the first packet.
-        let request = encode_uot_packet_request(&sess.destination);
+        let request = encode_uot_packet_request(&sess.destination)?;
         let stream = self
             .open_stream_with_initial_data_retry(
                 resolver, connector, sess, uot_v2_magic_addr(), &request,
             )
             .await?;
 
-        let datagram = OutboundDatagramUotV2::packet_mode(stream);
+        let datagram = OutboundDatagramUotV2::packet_mode(stream)
+            .with_chunks(AnyTlsStream::poll_chunk);
         sess.push_chain(self.name());
         Ok(AnyOutboundDatagram::new(datagram))
     }

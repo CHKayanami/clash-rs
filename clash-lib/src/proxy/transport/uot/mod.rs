@@ -4,6 +4,7 @@ use tokio::{io::{AsyncRead, AsyncReadExt}, time::timeout};
 use crate::session::SocksAddr;
 
 mod codec;
+mod reader;
 pub mod datagram;
 
 pub use datagram::OutboundDatagramUotV2;
@@ -44,11 +45,12 @@ pub fn encode_uot_connect_request(dst_addr: &SocksAddr) -> BytesMut {
 
 /// Packet-address mode keeps one UDP association for all destinations.
 /// The initial destination supplies server-side routing and dial metadata.
-pub fn encode_uot_packet_request(destination: &SocksAddr) -> BytesMut {
+pub fn encode_uot_packet_request(destination: &SocksAddr) -> io::Result<BytesMut> {
+    codec::validate_address(destination)?;
     let mut request = BytesMut::with_capacity(1 + destination.size());
     request.put_u8(0);
     destination.write_buf(&mut request);
-    request
+    Ok(request)
 }
 
 #[cfg(test)]
@@ -77,7 +79,7 @@ mod tests {
     #[tokio::test]
     async fn request_header_leaves_first_packet_unconsumed() {
         let (mut writer, mut reader) = duplex(32);
-        let mut wire = encode_uot_packet_request(&SocksAddr::any_ipv4());
+        let mut wire = encode_uot_packet_request(&SocksAddr::any_ipv4()).unwrap();
         wire.extend_from_slice(b"packet");
         writer.write_all(&wire).await.unwrap();
         let (is_connect, target) = read_uot_request(&mut reader).await.unwrap();
@@ -95,7 +97,7 @@ mod tests {
             "[2001:db8::1]:443".parse().unwrap(),
             SocksAddr::domain_name("example.org", 443),
         ] {
-            let wire = encode_uot_packet_request(&target);
+            let wire = encode_uot_packet_request(&target).unwrap();
             let mut reader = &wire[..];
             let (is_connect, destination) = read_uot_request(&mut reader).await.unwrap();
             assert!(!is_connect);
@@ -105,8 +107,21 @@ mod tests {
     }
 
     #[test]
+    fn packet_request_checks_domain_wire_length() {
+        for len in [0, 255, 256] {
+            let target = SocksAddr::domain_name("x".repeat(len), 53);
+            let result = encode_uot_packet_request(&target);
+            if len == 255 {
+                assert_eq!(result.unwrap()[2], 255);
+            } else {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+            }
+        }
+    }
+
+    #[test]
     fn packet_request_uses_socks_address_not_packet_address_type() {
-        let wire = encode_uot_packet_request(&SocksAddr::any_ipv4());
+        let wire = encode_uot_packet_request(&SocksAddr::any_ipv4()).unwrap();
         assert_eq!(&wire[..], &[0, 1, 0, 0, 0, 0, 0, 0]);
     }
 }

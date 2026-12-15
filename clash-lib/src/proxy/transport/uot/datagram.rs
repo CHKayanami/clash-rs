@@ -6,19 +6,17 @@ use std::{
     task::{Context, Poll},
 };
 
-use bytes::{Buf, BufMut, Bytes, BytesMut};
+use bytes::{Bytes, BytesMut};
 use futures::{ready, Sink, Stream};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio_util::io::poll_read_buf;
 use tracing::{trace, warn};
 
 use crate::{
     proxy::{datagram::{DatagramReadError, UdpPacket}, AnyStream},
     session::SocksAddr,
 };
-use super::codec::{PacketHeader, decode_header, encode_header, append_header};
+use super::{codec::{encode_header, append_header}, reader::{PollChunk, Reader}};
 
-const INITIAL_BUFFER_SIZE: usize = 2048;
 const COALESCE_PAYLOAD_LIMIT: usize = 2048;
 
 pub struct OutboundDatagramUotV2<S = AnyStream> {
@@ -33,8 +31,7 @@ pub struct OutboundDatagramUotV2<S = AnyStream> {
     payload_written: usize,
     flushed: bool,
 
-    read_buf: BytesMut,
-    read_header: Option<PacketHeader>,
+    reader: Reader<S>,
     read_error: DatagramReadError,
     is_eof: bool,
 }
@@ -45,7 +42,7 @@ impl<S> OutboundDatagramUotV2<S> {
             inner, batch_writer: FramedBatch::default(), target_addr, packet_mode: false,
             header_buf: BytesMut::new(), header_written: 0,
             payload_buf: None, payload_written: 0, flushed: true,
-            read_buf: BytesMut::new(), read_header: None,
+            reader: Reader::default(),
             read_error: Arc::new(OnceLock::new()), is_eof: false,
         }
     }
@@ -56,7 +53,14 @@ impl<S> OutboundDatagramUotV2<S> {
         datagram
     }
 
-    pub(crate) fn is_batch_active(&self) -> bool { self.batch_writer.is_active() }
+    pub(crate) fn with_chunks(mut self, poll_chunk: PollChunk<S>) -> Self {
+        self.reader.poll_chunk = Some(poll_chunk);
+        self
+    }
+
+    pub(crate) fn use_single_writer(&self, batch: &PacketBatch) -> bool {
+        self.batch_writer.use_single_writer(batch)
+    }
 
     pub(crate) fn supports_multi_target(&self) -> bool { self.packet_mode }
 
@@ -68,8 +72,7 @@ impl<S> OutboundDatagramUotV2<S> {
         warn!(%error, "UoT receive failed");
         let _ = self.read_error.set(error);
         self.is_eof = true;
-        self.read_buf = BytesMut::new();
-        self.read_header = None;
+        self.reader = Reader::default();
         Poll::Ready(None)
     }
 }
@@ -166,57 +169,14 @@ impl<S: AsyncRead + Unpin> Stream for OutboundDatagramUotV2<S> {
     ) -> Poll<Option<UdpPacket>> {
         let this = self.get_mut();
         if this.is_eof { return Poll::Ready(None); }
-        loop {
-            if this.read_header.is_none() {
-                match decode_header(&this.read_buf, &this.target_addr, this.packet_mode) {
-                    Ok(Some(header)) => {
-                        this.read_buf.advance(header.header_len);
-                        // Grow once to the validated payload length, never to an
-                        // unbounded stream length. Small retained packets only
-                        // share the initial slab, rather than a large receive slab.
-                        if this.read_buf.capacity() < header.payload_len {
-                            let mut buffer = BytesMut::with_capacity(header.payload_len);
-                            buffer.extend_from_slice(&this.read_buf);
-                            this.read_buf = buffer;
-                        }
-                        this.read_header = Some(header);
-                    }
-                    Ok(None) => {}
-                    Err(error) => return this.fail_read(error),
-                }
+        match ready!(this.reader.poll_packet(
+            &mut this.inner, cx, &this.target_addr, this.packet_mode,
+        )) {
+            Ok(packet) => {
+                this.is_eof = packet.is_none();
+                Poll::Ready(packet)
             }
-            if let Some(header) = &this.read_header
-                && this.read_buf.len() >= header.payload_len
-            {
-                let header = this.read_header.take().unwrap();
-                // Bytes owns the storage independently of this stream. Subsequent
-                // reads cannot overwrite a returned or queued packet.
-                let data = this.read_buf.split_to(header.payload_len).freeze();
-                if this.read_buf.is_empty() { this.read_buf = BytesMut::new(); }
-                return Poll::Ready(Some(UdpPacket {
-                    data, src_addr: header.address.clone(), dst_addr: header.address,
-                    inbound_user: None,
-                }));
-            }
-            let read_limit = this.read_header.as_ref().map_or(
-                INITIAL_BUFFER_SIZE, |header| header.payload_len - this.read_buf.len(),
-            );
-            this.read_buf.reserve(read_limit);
-            let mut buffer = (&mut this.read_buf).limit(read_limit);
-            match poll_read_buf(Pin::new(&mut this.inner), cx, &mut buffer) {
-                Poll::Ready(Ok(0)) => {
-                    if this.read_header.is_some() || !this.read_buf.is_empty() {
-                        return this.fail_read(io::Error::new(
-                            io::ErrorKind::UnexpectedEof, "UoT stream ended mid-packet",
-                        ));
-                    }
-                    this.is_eof = true;
-                    return Poll::Ready(None);
-                }
-                Poll::Ready(Ok(_)) => {}
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(error)) => return this.fail_read(error),
-            }
+            Err(error) => this.fail_read(error),
         }
     }
 }
@@ -258,7 +218,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> OutboundDatagramUotV2<S> {
 
 impl<S: AsyncRead + AsyncWrite + Unpin> DatagramBatch for OutboundDatagramUotV2<S> {
     fn poll_send_batch(&mut self, cx: &mut Context<'_>, batch: &mut PacketBatch) -> Poll<BatchResult> {
-        if !self.batch_writer.is_active() && batch.len() == 1 {
+        if self.use_single_writer(batch) {
             return poll_send_stream(self, cx, batch);
         }
         self.poll_send_batch_with_addr(cx, batch, |packet| &packet.dst_addr)

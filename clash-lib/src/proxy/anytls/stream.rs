@@ -5,10 +5,11 @@
 
 use bytes::{Buf, Bytes};
 use std::io::{self, IoSlice};
+use std::mem::take;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::PollSender;
@@ -194,43 +195,32 @@ impl AnyTlsStream {
             Err(_) => None,
         }
     }
-}
 
-impl AsyncRead for AnyTlsStream {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        // 1. 如果缓冲区中还有未消费的数据，必须优先交给应用，绝不能被任何后续错误或断开连接遮蔽！
+    pub(super) fn poll_chunk(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Bytes>> {
+        // Drain a partial read before reporting any later stream error.
         if !self.read_buffer.is_empty() {
-            read_data(&mut self.read_buffer, buf);
-            return Poll::Ready(Ok(()));
+            return Poll::Ready(Ok(take(&mut self.read_buffer)));
         }
 
-        // 2. 缓冲区排空后，检查远端是否有拒绝错误
+        // 缓冲区排空后，检查远端是否有拒绝错误
         if let Some(err) = self.check_stream_error() {
             return Poll::Ready(Err(err));
         }
 
         if self.eof {
-            return Poll::Ready(Ok(()));
+            return Poll::Ready(Ok(Bytes::new()));
         }
 
-        // 3. 从 data_rx 正常异步读取
+        // 从 data_rx 正常异步读取
         match Pin::new(&mut self.data_rx).poll_recv(cx) {
-            Poll::Ready(Some(mut data)) => {
-                read_data(&mut data, buf);
-                self.read_buffer = data;
-                Poll::Ready(Ok(()))
-            }
+            Poll::Ready(Some(data)) => Poll::Ready(Ok(data)),
             Poll::Ready(None) => {
                 if let Some(err) = self.check_stream_error() {
                     return Poll::Ready(Err(err));
                 }
                 if self.eof || self.peer_closed.load(Ordering::Acquire) {
                     self.eof = true;
-                    Poll::Ready(Ok(()))
+                    Poll::Ready(Ok(Bytes::new()))
                 } else if self.session.is_transport_closed() {
                     Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::BrokenPipe,
@@ -238,7 +228,7 @@ impl AsyncRead for AnyTlsStream {
                     )))
                 } else {
                     self.eof = true;
-                    Poll::Ready(Ok(()))
+                    Poll::Ready(Ok(Bytes::new()))
                 }
             }
             Poll::Pending => {
@@ -255,6 +245,19 @@ impl AsyncRead for AnyTlsStream {
                 }
             }
         }
+    }
+}
+
+impl AsyncRead for AnyTlsStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if buf.remaining() == 0 { return Poll::Ready(Ok(())); }
+        if self.read_buffer.is_empty() {
+            self.read_buffer = ready!(self.poll_chunk(cx))?;
+        }
+        read_data(&mut self.read_buffer, buf);
+        Poll::Ready(Ok(()))
     }
 }
 

@@ -25,6 +25,16 @@ impl<S> fmt::Debug for InboundDatagramAnytls<S> {
     }
 }
 
+impl InboundDatagramAnytls<InboundStream> {
+    pub(super) fn from_stream(
+        stream: InboundStream, target: SocksAddr, source: SocksAddr, is_connect: bool,
+    ) -> Self {
+        let mut datagram = Self::with_mode(stream, target, source, is_connect);
+        datagram.inner = datagram.inner.with_chunks(InboundStream::poll_chunk);
+        datagram
+    }
+}
+
 impl<S> InboundDatagramAnytls<S> {
     #[cfg(test)]
     pub fn new(inner: S, target: SocksAddr) -> Self {
@@ -314,7 +324,7 @@ mod tests {
 
 impl<S: AsyncRead + AsyncWrite + Unpin> DatagramBatch for InboundDatagramAnytls<S> {
     fn poll_send_batch(&mut self, cx: &mut Context<'_>, batch: &mut PacketBatch) -> Poll<BatchResult> {
-        if !self.inner.is_batch_active() && batch.len() == 1 {
+        if self.inner.use_single_writer(batch) {
             return poll_send_stream(self, cx, batch);
         }
         self.inner.poll_send_batch_with_addr(cx, batch, |packet| &packet.src_addr)
@@ -468,5 +478,64 @@ mod batch_tests {
         assert_eq!(&p1.data[..], b"ok1");
         assert_eq!(p3.dst_addr, target);
         assert_eq!(&p3.data[..], b"ok3");
+    }
+}
+
+#[cfg(test)]
+mod chunk_tests {
+    use super::*;
+    use bytes::Bytes;
+    use futures::StreamExt;
+    use tokio::{io::AsyncReadExt, sync::mpsc};
+    use tokio_util::sync::CancellationToken;
+
+    fn stream() -> (mpsc::Sender<Bytes>, InboundStream) {
+        let (tx, rx) = mpsc::channel(32);
+        let (out, _) = mpsc::channel(1);
+        (tx, InboundStream::new(1, rx, out, CancellationToken::new()))
+    }
+
+    #[tokio::test]
+    async fn chunk_after_request_shares_storage_and_preserves_following_packet() {
+        let (tx, mut stream) = stream();
+        let wire = Bytes::from_static(b"prefix\x00\x03one\x00\x03two");
+        tx.send(wire.clone()).await.unwrap();
+        drop(tx);
+        let mut prefix = [0; 6];
+        stream.read_exact(&mut prefix).await.unwrap();
+        let mut input = InboundDatagramAnytls::from_stream(
+            stream, SocksAddr::any_ipv4(), SocksAddr::any_ipv4(), true,
+        );
+        let first = input.next().await.unwrap();
+        let second = input.next().await.unwrap();
+        assert!(input.next().await.is_none());
+        assert_eq!(first.data.as_ptr(), wire[8..].as_ptr());
+        assert_eq!(second.data.as_ptr(), wire[13..].as_ptr());
+        assert_eq!(first.data, b"one"[..]);
+        assert_eq!(second.data, b"two"[..]);
+    }
+
+    #[tokio::test]
+    async fn fragmented_domain_payload_and_empty_packet_at_every_split() {
+        let wire = Bytes::from_static(
+            b"\x02\x03abc\x00\x35\x00\x03one\x00\x7f\x00\x00\x01\x00\x35\x00\x00",
+        );
+        for split in 1..wire.len() {
+            let (tx, stream) = stream();
+            tx.send(wire.slice(..split)).await.unwrap();
+            tx.send(wire.slice(split..)).await.unwrap();
+            drop(tx);
+            let mut input = InboundDatagramAnytls::from_stream(
+                stream, SocksAddr::any_ipv4(), SocksAddr::any_ipv4(), false,
+            );
+            let first = input.next().await.unwrap();
+            assert_eq!(first.dst_addr, SocksAddr::domain_name("abc", 53));
+            assert_eq!(first.data, b"one"[..]);
+            let second = input.next().await.unwrap();
+            assert_eq!(second.dst_addr, "127.0.0.1:53".parse().unwrap());
+            assert!(second.data.is_empty());
+            assert!(input.next().await.is_none());
+            assert!(input.inner.read_error_handle().get().is_none());
+        }
     }
 }

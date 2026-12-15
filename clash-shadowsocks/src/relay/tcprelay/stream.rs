@@ -1,6 +1,6 @@
 //! Stream protocol implementation
 use std::{
-    io::{self, ErrorKind},
+    io::{self, ErrorKind, IoSlice},
     marker::Unpin,
     pin::Pin,
     slice,
@@ -13,7 +13,7 @@ use futures::ready;
 use log::trace;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use super::write::PendingWrite;
+use super::write::{PendingWrite, Plaintext};
 use crate::{
     context::Context,
     crypto::{CipherKind, v1::Cipher},
@@ -239,12 +239,27 @@ impl EncryptedWriter {
     where
         S: AsyncWrite + Unpin + ?Sized,
     {
+        self.poll_write_vectored(cx, stream, &[IoSlice::new(buf)])
+    }
+
+    pub(super) fn poll_write_vectored<S>(
+        &mut self,
+        cx: &mut task::Context<'_>,
+        stream: &mut S,
+        slices: &[IoSlice<'_>],
+    ) -> Poll<ProtocolResult<usize>>
+    where
+        S: AsyncWrite + Unpin + ?Sized,
+    {
         ready!(self.poll_drain(cx, stream))?;
+        let mut input = Plaintext::new(slices);
+        let len = input.prefix_len(usize::MAX);
         let n = self.buffer.len();
-        self.buffer.put_slice(buf);
+        self.buffer.reserve(len);
+        input.append(&mut self.buffer, len);
         self.cipher.encrypt_packet(&mut self.buffer[n..]);
 
         self.pending.submit(cx, stream, &mut self.buffer)?;
-        Poll::Ready(Ok(buf.len()))
+        Poll::Ready(Ok(len))
     }
 }

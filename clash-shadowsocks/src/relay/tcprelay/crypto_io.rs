@@ -1,7 +1,8 @@
 //! IO facilities for TCP relay
 
 use std::{
-    fmt, io,
+    fmt,
+    io::{self, IoSlice},
     marker::Unpin,
     pin::Pin,
     sync::Arc,
@@ -307,6 +308,26 @@ impl EncryptedWriter {
             Self::None => Pin::new(stream).poll_write(cx, buf).map_err(Into::into),
             #[cfg(feature = "aead-cipher-2022")]
             Self::Aead2022(ref mut writer) => writer.poll_write_encrypted(cx, stream, buf).map_err(Into::into),
+        }
+    }
+
+    fn poll_write_vectored<S>(
+        &mut self,
+        cx: &mut task::Context<'_>,
+        stream: &mut S,
+        buf: &[IoSlice<'_>],
+    ) -> Poll<ProtocolResult<usize>>
+    where
+        S: AsyncWrite + Unpin + ?Sized,
+    {
+        match *self {
+            #[cfg(feature = "stream-cipher")]
+            Self::Stream(ref mut writer) => writer.poll_write_vectored(cx, stream, buf).map_err(Into::into),
+            #[cfg(feature = "aead-cipher")]
+            Self::Aead(ref mut writer) => writer.poll_write_vectored(cx, stream, buf).map_err(Into::into),
+            Self::None => Pin::new(stream).poll_write_vectored(cx, buf).map_err(Into::into),
+            #[cfg(feature = "aead-cipher-2022")]
+            Self::Aead2022(ref mut writer) => writer.poll_write_vectored(cx, stream, buf).map_err(Into::into),
         }
     }
 
@@ -631,6 +652,17 @@ impl<S> CryptoStream<S>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    pub(super) fn is_write_vectored(&self) -> bool {
+        !matches!(self.enc, EncryptedWriter::None) || self.stream.is_write_vectored()
+    }
+
+    pub(super) fn poll_write_vectored(
+        self: Pin<&mut Self>, cx: &mut task::Context<'_>, slices: &[IoSlice<'_>],
+    ) -> Poll<ProtocolResult<usize>> {
+        let this = self.get_mut();
+        this.enc.poll_write_vectored(cx, &mut this.stream, slices)
+    }
+
     /// Polls `flush` on the underlying stream
     #[inline]
     pub fn poll_flush(&mut self, cx: &mut task::Context<'_>) -> Poll<ProtocolResult<()>> {

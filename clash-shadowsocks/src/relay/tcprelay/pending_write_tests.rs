@@ -1,4 +1,9 @@
-use std::{io, mem, pin::Pin, task::{Context, Poll}};
+use std::{
+    io::{self, IoSlice},
+    mem,
+    pin::Pin,
+    task::{Context, Poll},
+};
 use futures::task::noop_waker;
 use tokio::io::AsyncWrite;
 use crate::crypto::CipherKind;
@@ -70,4 +75,50 @@ fn aead_pending_write_only_counts_current_input() {
 fn stream_pending_write_only_counts_current_input() {
     let mut writer = StreamEncryptedWriter::new(CipherKind::AES_128_CTR, &[7; 16], &[9; 16]);
     check_pending_write(|cx, output, data| writer.poll_write_encrypted(cx, output, data).map_err(Into::into));
+}
+
+#[test]
+fn vectored_records_match_contiguous_input_across_limits() {
+    let payload: Vec<_> = (0..70000).map(|i| (i % 251) as u8).collect();
+    let slices = [
+        IoSlice::new(&payload[..9]),
+        IoSlice::new(&[]),
+        IoSlice::new(&payload[9..32769]),
+        IoSlice::new(&payload[32769..]),
+    ];
+    let waker = noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    macro_rules! compare {
+        ($writer:expr, $limit:expr) => {{
+            let mut writer = $writer;
+            let mut reference = $writer;
+            let mut output = BackpressuredWriter { block_next: false, bytes: Vec::new() };
+            // Consume the initial IV/salt and the timestamped 2022 request.
+            for state in [&mut writer, &mut reference] {
+                assert!(matches!(
+                    state.poll_write_encrypted(&mut cx, &mut output, b"request"),
+                    Poll::Ready(Ok(7))
+                ));
+            }
+            output.bytes.clear();
+            let expected = $limit;
+            assert!(matches!(
+                writer.poll_write_vectored(&mut cx, &mut output, &slices),
+                Poll::Ready(Ok(n)) if n == expected
+            ));
+            let wire = mem::take(&mut output.bytes);
+            assert!(matches!(
+                reference.poll_write_encrypted(&mut cx, &mut output, &payload),
+                Poll::Ready(Ok(n)) if n == expected
+            ));
+            assert_eq!(wire, output.bytes);
+        }};
+    }
+    #[cfg(feature = "aead-cipher")]
+    compare!(AeadEncryptedWriter::new(CipherKind::AES_256_GCM, &[7; 32], &[9; 32]), 65536);
+    #[cfg(feature = "aead-cipher-2022")]
+    compare!(Aead2022EncryptedWriter::new(StreamType::Client,
+        CipherKind::AEAD2022_BLAKE3_AES_128_GCM, &[7; 16], &[9; 16]), 65535);
+    #[cfg(feature = "stream-cipher")]
+    compare!(StreamEncryptedWriter::new(CipherKind::AES_128_CTR, &[7; 16], &[9; 16]), payload.len());
 }

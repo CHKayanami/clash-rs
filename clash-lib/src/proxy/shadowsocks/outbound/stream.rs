@@ -1,6 +1,6 @@
 use std::{
     fmt::Debug,
-    io,
+    io::{self, IoSlice},
     pin::Pin,
     task::{Context, Poll},
 };
@@ -43,6 +43,14 @@ impl AsyncWrite for ShadowSocksStream {
         buf: &[u8],
     ) -> std::task::Poll<Result<usize, std::io::Error>> {
         Pin::new(&mut self.get_mut().0).poll_write(cx, buf)
+    }
+
+    fn is_write_vectored(&self) -> bool { self.0.is_write_vectored() }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>, cx: &mut Context<'_>, slices: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().0).poll_write_vectored(cx, slices)
     }
 
     fn poll_flush(
@@ -167,6 +175,73 @@ mod tests {
             cfg.key(),
         );
         (AnyStream::new(ShadowSocksStream(client)), server, writes)
+    }
+
+    #[tokio::test]
+    async fn plain_cipher_preserves_transport_write_capabilities() {
+        use crate::proxy::{datagram::UdpPacket, transport::uot::OutboundDatagramUotV2};
+        use crate::session::SocksAddr;
+        use bytes::Bytes;
+        use futures::SinkExt;
+
+        let addr: Address = ("example.test".to_owned(), 443).into();
+        let cfg = ServerConfig::new(
+            ("127.0.0.1", 8388), String::new(), CipherKind::NONE,
+        ).unwrap();
+        let wrap = |inner| {
+            AnyStream::new(ShadowSocksStream(ProxyClientStream::from_stream(
+                SsContext::new_shared(ServerType::Local), inner, &cfg, addr.clone(),
+            )))
+        };
+        let (writer, _peer) = duplex(1024);
+        assert!(wrap(AnyStream::new(writer)).is_write_vectored());
+
+        let (inner, _reader) = duplex(1024);
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let mut client = wrap(AnyStream::dynamic(RecordingStream {
+            inner, writes: writes.clone(),
+        }));
+        assert!(!client.is_write_vectored());
+        client.write_all(b"request").await.unwrap();
+        writes.lock().unwrap().clear();
+        let mut sender = OutboundDatagramUotV2::packet_mode(client);
+        sender.send(UdpPacket::new(
+            Bytes::from_static(b"data"), SocksAddr::any_ipv4(), SocksAddr::any_ipv4(),
+        )).await.unwrap();
+        assert_eq!(&*writes.lock().unwrap(), &[9 + 4]);
+    }
+
+    #[tokio::test]
+    async fn vectored_request_and_records_survive_backpressure() {
+        let addr: Address = ("example.test".to_owned(), 443).into();
+        let (mut client, mut server, _) = ss_pair(&addr);
+        assert!(client.is_write_vectored());
+        let payload: Vec<_> = (0..70000).map(|i| (i % 251) as u8).collect();
+        let send = async {
+            let mut slices = [
+                IoSlice::new(&[]),
+                IoSlice::new(b"request"),
+                IoSlice::new(&payload[..13]),
+                IoSlice::new(&[]),
+                IoSlice::new(&payload[13..69000]),
+                IoSlice::new(&payload[69000..]),
+            ];
+            let mut remaining = &mut slices[..];
+            while !remaining.is_empty() {
+                let n = client.write_vectored(remaining).await.unwrap();
+                assert!(n > 0);
+                IoSlice::advance_slices(&mut remaining, n);
+            }
+            client.flush().await.unwrap();
+        };
+        let receive = async {
+            assert_eq!(server.handshake().await.unwrap(), addr);
+            let mut data = vec![0; 7 + payload.len()];
+            server.read_exact(&mut data).await.unwrap();
+            assert_eq!(&data[..7], b"request");
+            assert_eq!(data[7..], payload);
+        };
+        tokio::join!(send, receive);
     }
 
     async fn forwarding_first_packet(cached: bool) {

@@ -58,9 +58,14 @@ pub(super) fn append_header(
     Ok(())
 }
 
+pub(super) enum Header {
+    Need(usize),
+    Ready(PacketHeader),
+}
+
 pub(super) fn decode_header(
     data: &[u8], target: &SocksAddr, packet_mode: bool,
-) -> io::Result<Option<PacketHeader>> {
+) -> io::Result<Header> {
     let (address_len, atyp) = if packet_mode {
         match data.first().copied() {
             Some(IPV4) => (7, SocksAddrType::V4),
@@ -70,16 +75,16 @@ pub(super) fn decode_header(
                     io::ErrorKind::InvalidData, "empty UoT domain",
                 )),
                 Some(len) => (usize::from(len) + 4, SocksAddrType::DOMAIN),
-                None => return Ok(None),
+                None => return Ok(Header::Need(2)),
             },
             Some(_) => return Err(io::Error::new(
                 io::ErrorKind::InvalidData, "invalid UoT address type",
             )),
-            None => return Ok(None),
+            None => return Ok(Header::Need(2)),
         }
     } else { (0, 0) };
     let header_len = address_len + 2;
-    if data.len() < header_len { return Ok(None); }
+    if data.len() < header_len { return Ok(Header::Need(header_len)); }
     let address = if packet_mode {
         SocksAddr::parse_wire_address(&data[..address_len], atyp)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?
@@ -87,5 +92,5 @@ pub(super) fn decode_header(
     let payload_len = usize::from(u16::from_be_bytes([
         data[address_len], data[address_len + 1],
     ]));
-    Ok(Some(PacketHeader { address, header_len, payload_len }))
+    Ok(Header::Ready(PacketHeader { address, header_len, payload_len }))
 }

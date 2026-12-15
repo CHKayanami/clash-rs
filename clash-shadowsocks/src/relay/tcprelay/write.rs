@@ -1,5 +1,5 @@
 use std::{
-    io,
+    io::{self, IoSlice},
     pin::Pin,
     task::{Context, Poll, ready},
 };
@@ -46,5 +46,64 @@ impl PendingWrite {
             result?;
         }
         Ok(())
+    }
+}
+
+/// A record can end in the middle of any input slice. No borrowed slice
+/// survives encryption or a return to the caller.
+pub(super) struct Plaintext<'a> {
+    slices: &'a [IoSlice<'a>],
+    offset: usize,
+}
+
+impl<'a> Plaintext<'a> {
+    pub fn new(slices: &'a [IoSlice<'a>]) -> Self {
+        Self { slices, offset: 0 }
+    }
+
+    pub fn prefix_len(&self, limit: usize) -> usize {
+        let Some((first, rest)) = self.slices.split_first() else { return 0; };
+        let mut len = (first.len() - self.offset).min(limit);
+        for slice in rest {
+            if len == limit { break; }
+            len += slice.len().min(limit - len);
+        }
+        len
+    }
+
+    pub fn append(&mut self, buffer: &mut BytesMut, mut len: usize) {
+        while len != 0 {
+            let slice = &self.slices[0][self.offset..];
+            let n = len.min(slice.len());
+            buffer.extend_from_slice(&slice[..n]);
+            len -= n;
+            if n == slice.len() {
+                self.slices = &self.slices[1..];
+                self.offset = 0;
+            } else {
+                self.offset += n;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefix_len_counts_only_unconsumed_bytes() {
+        let slices = [IoSlice::new(b"abc"), IoSlice::new(&[]), IoSlice::new(b"defg")];
+        let mut input = Plaintext::new(&slices);
+        let mut out = BytesMut::new();
+        input.append(&mut out, 2);
+        assert_eq!(input.prefix_len(0), 0);
+        assert_eq!(input.prefix_len(3), 3);
+        assert_eq!(input.prefix_len(usize::MAX), 5);
+        input.append(&mut out, 3);
+        assert_eq!(input.prefix_len(usize::MAX), 2);
+        input.append(&mut out, 2);
+        assert_eq!(input.prefix_len(usize::MAX), 0);
+        assert_eq!(&out[..], b"abcdefg");
     }
 }

@@ -1,6 +1,7 @@
 use bytes::Bytes;
 use std::{
     io::{self, IoSlice},
+    mem::take,
     pin::Pin,
     task::{Context, Poll, ready},
 };
@@ -41,6 +42,13 @@ impl InboundStream {
             cancel,
         }
     }
+
+    pub(super) fn poll_chunk(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Bytes>> {
+        if !self.read_buffer.is_empty() {
+            return Poll::Ready(Ok(take(&mut self.read_buffer)));
+        }
+        Poll::Ready(Ok(ready!(self.incoming.poll_recv(cx)).unwrap_or_default()))
+    }
 }
 
 impl AsyncRead for InboundStream {
@@ -51,10 +59,7 @@ impl AsyncRead for InboundStream {
             return Poll::Ready(Ok(()));
         }
         if self.read_buffer.is_empty() {
-            let Some(data) = ready!(self.incoming.poll_recv(cx)) else {
-                return Poll::Ready(Ok(()));
-            };
-            self.read_buffer = data;
+            self.read_buffer = ready!(self.poll_chunk(cx))?;
         }
         read_data(&mut self.read_buffer, buf);
         Poll::Ready(Ok(()))

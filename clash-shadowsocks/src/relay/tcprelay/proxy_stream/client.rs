@@ -1,7 +1,7 @@
 //! TCP stream for communicating with shadowsocks' proxy server
 
 use std::{
-    io,
+    io::{self, IoSlice},
     pin::Pin,
     task::{self, Poll},
 };
@@ -271,6 +271,23 @@ where
             return Poll::Ready(Ok(accepted));
         }
         self.project().stream.poll_write_encrypted(cx, buf).map_err(Into::into)
+    }
+
+    fn is_write_vectored(&self) -> bool { self.stream.is_write_vectored() }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>, cx: &mut task::Context<'_>, slices: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let Some(first) = slices.iter().find(|slice| !slice.is_empty()) else {
+            return Poll::Ready(Ok(0));
+        };
+        // Preserve first-write address coalescing and acknowledge only the
+        // prefix actually included in the request.
+        let accepted = ready!(self.as_mut().poll_request(cx, Some(first)))?;
+        if accepted != 0 {
+            return Poll::Ready(Ok(accepted));
+        }
+        self.project().stream.poll_write_vectored(cx, slices).map_err(Into::into)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<io::Result<()>> {

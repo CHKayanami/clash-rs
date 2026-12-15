@@ -85,7 +85,7 @@ mod tests;
 
 impl DatagramBatch for H2MuxDatagram {
     fn poll_send_batch(&mut self, cx: &mut Context<'_>, batch: &mut PacketBatch) -> Poll<BatchResult> {
-        if batch.is_flushing() || (!self.batch_writer.is_active() && batch.len() == 1) {
+        if self.batch_writer.use_single_writer(batch) {
             return poll_send_stream(self, cx, batch);
         }
         if !self.batch_writer.is_active() {

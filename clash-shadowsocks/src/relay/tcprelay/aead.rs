@@ -32,7 +32,7 @@
 //! +--------------+---------------+--------------+------------+
 //! ```
 use std::{
-    io::{self, ErrorKind},
+    io::{self, ErrorKind, IoSlice},
     marker::Unpin,
     pin::Pin,
     slice,
@@ -45,7 +45,7 @@ use futures::ready;
 use log::trace;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use super::write::PendingWrite;
+use super::write::{PendingWrite, Plaintext};
 use crate::{
     context::Context,
     crypto::{CipherKind, v1::Cipher},
@@ -411,27 +411,17 @@ impl EncryptedWriter {
         self.salt.as_ref()
     }
 
-    fn encode_record(&mut self, chunk: &[u8]) {
+    fn encode_record(&mut self, input: &mut Plaintext<'_>, len: usize) {
         let tag_len = self.cipher.tag_len();
-        let length_size = 2 + tag_len;
-        let mbuf = &mut self.buffer.chunk_mut()[..length_size];
-        let mbuf = unsafe { slice::from_raw_parts_mut(mbuf.as_mut_ptr(), mbuf.len()) };
+        let start = self.buffer.len();
+        self.buffer.put_u16(len as u16);
+        self.buffer.resize(start + 2 + tag_len, 0);
+        self.cipher.encrypt_packet(&mut self.buffer[start..]);
 
-        self.buffer.put_u16(chunk.len() as u16);
-        self.cipher.encrypt_packet(mbuf);
-        // SAFETY: `poll_write_encrypted` reserved capacity for all records upfront,
-        // and `encrypt_packet` initializes the trailing tag bytes.
-        unsafe { self.buffer.advance_mut(tag_len) };
-
-        let data_size = chunk.len() + tag_len;
-        let mbuf = &mut self.buffer.chunk_mut()[..data_size];
-        let mbuf = unsafe { slice::from_raw_parts_mut(mbuf.as_mut_ptr(), mbuf.len()) };
-
-        self.buffer.put_slice(chunk);
-        self.cipher.encrypt_packet(mbuf);
-        // SAFETY: `poll_write_encrypted` reserved capacity for all records upfront,
-        // and `encrypt_packet` initializes the trailing tag bytes.
-        unsafe { self.buffer.advance_mut(tag_len) };
+        let start = self.buffer.len();
+        input.append(&mut self.buffer, len);
+        self.buffer.resize(start + len + tag_len, 0);
+        self.cipher.encrypt_packet(&mut self.buffer[start..]);
     }
 
     pub(super) fn poll_drain<S: AsyncWrite + Unpin + ?Sized>(
@@ -445,34 +435,35 @@ impl EncryptedWriter {
         &mut self,
         cx: &mut task::Context<'_>,
         stream: &mut S,
-        mut buf: &[u8],
+        buf: &[u8],
     ) -> Poll<io::Result<usize>>
     where
         S: AsyncWrite + Unpin + ?Sized,
     {
-        if buf.len() > MAX_COALESCED_WRITE_SIZE {
-            buf = &buf[..MAX_COALESCED_WRITE_SIZE];
-        }
+        self.poll_write_vectored(cx, stream, &[IoSlice::new(buf)])
+    }
 
+    pub(super) fn poll_write_vectored<S>(
+        &mut self,
+        cx: &mut task::Context<'_>,
+        stream: &mut S,
+        slices: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>>
+    where
+        S: AsyncWrite + Unpin + ?Sized,
+    {
         ready!(self.poll_drain(cx, stream))?;
+        let mut input = Plaintext::new(slices);
+        let len = input.prefix_len(MAX_COALESCED_WRITE_SIZE);
         let tag_len = self.cipher.tag_len();
-        let record_count = if buf.is_empty() {
-            1
-        } else {
-            buf.len().div_ceil(MAX_PACKET_SIZE)
-        };
-        self.buffer.reserve(buf.len() + record_count * (2 + 2 * tag_len));
-
-        if buf.is_empty() {
-            self.encode_record(&[]);
-        } else {
-            for chunk in buf.chunks(MAX_PACKET_SIZE) {
-                self.encode_record(chunk);
-            }
+        let record_count = len.div_ceil(MAX_PACKET_SIZE).max(1);
+        self.buffer.reserve(len + record_count * (2 + 2 * tag_len));
+        for index in 0..record_count {
+            self.encode_record(&mut input, (len - index * MAX_PACKET_SIZE).min(MAX_PACKET_SIZE));
         }
 
         self.pending.submit(cx, stream, &mut self.buffer)?;
-        Poll::Ready(Ok(buf.len()))
+        Poll::Ready(Ok(len))
     }
 }
 

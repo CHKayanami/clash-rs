@@ -44,7 +44,7 @@
 //! +--------------+---------------+--------------+------------+
 //! ```
 use std::{
-    io::{self, Cursor, ErrorKind, Read},
+    io::{self, Cursor, ErrorKind, IoSlice, Read},
     marker::Unpin,
     pin::Pin,
     sync::Arc,
@@ -63,7 +63,7 @@ use super::{
     crypto_io::StreamType,
     proxy_stream::protocol::v2::{Aead2022TcpRequestHeader, SERVER_STREAM_TIMESTAMP_MAX_DIFF},
 };
-use super::write::PendingWrite;
+use super::write::{PendingWrite, Plaintext};
 use crate::{
     config::{ServerUserManager, method_support_eih},
     context::Context,
@@ -625,16 +625,26 @@ impl EncryptedWriter {
         &mut self,
         cx: &mut task::Context<'_>,
         stream: &mut S,
-        mut buf: &[u8],
+        buf: &[u8],
     ) -> Poll<io::Result<usize>>
     where
         S: AsyncWrite + Unpin + ?Sized,
     {
-        if buf.len() > MAX_PACKET_SIZE {
-            buf = &buf[..MAX_PACKET_SIZE];
-        }
+        self.poll_write_vectored(cx, stream, &[IoSlice::new(buf)])
+    }
 
+    pub(super) fn poll_write_vectored<S>(
+        &mut self,
+        cx: &mut task::Context<'_>,
+        stream: &mut S,
+        slices: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>>
+    where
+        S: AsyncWrite + Unpin + ?Sized,
+    {
         ready!(self.poll_drain(cx, stream))?;
+        let mut input = Plaintext::new(slices);
+        let len = input.prefix_len(MAX_PACKET_SIZE);
         let first = self.first;
         self.first = false;
         let tag_len = self.cipher.tag_len();
@@ -643,7 +653,7 @@ impl EncryptedWriter {
         } else {
             0
         };
-        self.buffer.reserve(header_len + 2 + buf.len() + 2 * tag_len);
+        self.buffer.reserve(header_len + 2 + len + 2 * tag_len);
 
         let start = self.buffer.len();
         if first {
@@ -657,15 +667,15 @@ impl EncryptedWriter {
                 self.buffer.put_slice(salt);
             }
         }
-        self.buffer.put_u16(buf.len() as u16);
+        self.buffer.put_u16(len as u16);
         self.encrypt_chunk(start);
 
         let start = self.buffer.len();
-        self.buffer.put_slice(buf);
+        input.append(&mut self.buffer, len);
         self.encrypt_chunk(start);
 
         self.pending.submit(cx, stream, &mut self.buffer)?;
-        Poll::Ready(Ok(buf.len()))
+        Poll::Ready(Ok(len))
     }
 }
 

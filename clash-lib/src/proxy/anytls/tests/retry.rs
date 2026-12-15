@@ -245,7 +245,7 @@ async fn udp_first_packet_ack(reject: bool) {
             let mut expected = BytesMut::new();
             dest.write_buf(&mut expected);
             let target = "192.0.2.1:53".parse().unwrap();
-            expected.extend_from_slice(&encode_uot_packet_request(&target));
+            expected.extend_from_slice(&encode_uot_packet_request(&target).unwrap());
             let stream_id = loop {
                 let (command, id, data) = read_frame_raw(&mut server).await;
                 if command == Command::Psh as u8 {
