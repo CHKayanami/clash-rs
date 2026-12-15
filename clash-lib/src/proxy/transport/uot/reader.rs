@@ -1,18 +1,19 @@
 use std::{
     io,
-    pin::Pin,
     task::{Context, Poll, ready},
 };
 
-use bytes::{Buf, BufMut, Bytes, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use tokio::io::AsyncRead;
-use tokio_util::io::poll_read_buf;
 
 use super::codec::{Header, PacketHeader, decode_header};
-use crate::{proxy::datagram::UdpPacket, session::SocksAddr};
-
-pub(super) const INITIAL_BUFFER_SIZE: usize = 2048;
-const MAX_WINDOW: usize = 16 * 1024;
+use crate::{
+    proxy::datagram::{
+        UdpPacket,
+        stream::{INITIAL_BUFFER_SIZE, MAX_WINDOW, poll_fill},
+    },
+    session::SocksAddr,
+};
 
 /// Returns a nonempty stream chunk, or `Ok(Bytes::new())` at EOF.
 /// A zero-length UDP payload still has a nonempty UoT frame header.
@@ -118,30 +119,7 @@ impl<S: AsyncRead + Unpin> Reader<S> {
     fn poll_fill(
         &mut self, stream: &mut S, cx: &mut Context<'_>, needed: usize,
     ) -> Poll<io::Result<usize>> {
-        let len = self.buffer.len();
-        let large = needed > self.window;
-        let size = needed.max(self.window);
-        // Reclaim a released slab before allocating. Avoid BytesMut's geometric
-        // growth when a queued packet still owns the prefix of this slab.
-        if !self.buffer.try_reclaim(size - len)
-            && (self.buffer.capacity() < needed || self.buffer.capacity() < size / 2)
-        {
-            let mut next = BytesMut::with_capacity(size);
-            next.extend_from_slice(&self.buffer);
-            self.buffer = next;
-        }
-        // Oversized payloads get their own allocation, with no read-ahead.
-        let limit = size.min(self.buffer.capacity()) - len;
-        let mut dst = (&mut self.buffer).limit(limit);
-        let n = ready!(poll_read_buf(Pin::new(stream), cx, &mut dst))?;
-        if !large {
-            if n == limit && limit >= self.window / 2 {
-                self.window = (self.window * 2).min(MAX_WINDOW);
-            } else if n < limit && n < self.window / 4 {
-                self.window = (self.window / 2).max(INITIAL_BUFFER_SIZE);
-            }
-        }
-        Poll::Ready(Ok(n))
+        poll_fill(&mut self.buffer, &mut self.window, stream, cx, needed)
     }
 }
 

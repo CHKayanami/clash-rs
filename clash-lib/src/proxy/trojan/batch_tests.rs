@@ -117,3 +117,66 @@ async fn batch_receive_drains_complete_frames_with_independent_payloads() {
         assert_eq!(received.src_addr, expected.dst_addr);
     }
 }
+
+#[tokio::test]
+async fn maximum_single_packet_does_not_pin_large_buffer_for_next_packet() {
+    use futures::SinkExt;
+
+    timeout(Duration::from_secs(3), async {
+        let (writer, reader) = duplex(997);
+        let mut sender = OutboundDatagramTrojan::new(AnyStream::new(writer));
+        let mut receiver = OutboundDatagramTrojan::new(AnyStream::new(reader));
+        let mut large = packet("example.org", b"");
+        large.data = Bytes::from(vec![0x5a; u16::MAX as usize]);
+        let send = async {
+            sender.send(large.clone()).await.unwrap();
+            sender.send(packet("::1", b"tail")).await.unwrap();
+        };
+        let receive = async {
+            let first = receiver.next().await.unwrap();
+            assert_eq!(first.src_addr, large.dst_addr);
+            assert_eq!(receiver.window, INITIAL_BUFFER_SIZE);
+            assert_eq!(receiver.read_buf.capacity(), 0);
+            assert_eq!(receiver.next().await.unwrap().data, b"tail"[..]);
+            assert_eq!(first.data, large.data);
+        };
+        tokio::join!(send, receive);
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn invalid_headers_fail_before_waiting_for_large_payload() {
+    use tokio::io::AsyncWriteExt;
+
+    for header in [
+        &b"\x03\x00\x00\x35\xff\xff\r\n"[..],
+        &b"\x03\x01\xff\0\x35\xff\xff\r\n"[..],
+        &b"\x01\x01\x01\x01\x01\0\x35\xff\xffxx"[..],
+    ] {
+        assert!(matches!(
+            parse_packet(header),
+            Err(err) if err.kind() == io::ErrorKind::InvalidData
+        ));
+        let (mut writer, reader) = duplex(64);
+        let mut receiver = OutboundDatagramTrojan::new(AnyStream::new(reader));
+        writer.write_all(header).await.unwrap();
+        assert!(timeout(Duration::from_secs(1), receiver.next()).await.unwrap().is_none());
+        assert_eq!(receiver.read_buf.capacity(), 0);
+    }
+}
+
+#[tokio::test]
+async fn truncated_large_frame_releases_read_buffer_at_eof() {
+    use futures::poll;
+    use tokio::io::AsyncWriteExt;
+
+    let (mut writer, reader) = duplex(64);
+    let mut receiver = OutboundDatagramTrojan::new(AnyStream::new(reader));
+    writer.write_all(b"\x01\x7f\0\0\x01\0\x35\xff\xff\r\nx").await.unwrap();
+    assert!(poll!(receiver.next()).is_pending());
+    assert!(receiver.read_buf.capacity() > MAX_WINDOW);
+    drop(writer);
+    assert!(receiver.next().await.is_none());
+    assert_eq!(receiver.read_buf.capacity(), 0);
+    assert!(receiver.next().await.is_none());
+}

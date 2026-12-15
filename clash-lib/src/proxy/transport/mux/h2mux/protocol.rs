@@ -28,9 +28,13 @@ pub const STATUS_ERROR: u8 = 1;
 pub const MIN_PADDING: u16 = 256;
 pub const MAX_PADDING: u16 = 767;
 
+pub(crate) fn carrier_destination() -> SocksAddr {
+    SocksAddr::Domain(MUX_DESTINATION_HOST.into(), MUX_DESTINATION_PORT)
+}
+
 pub fn carrier_session(sess: &Session) -> Session {
     Session {
-        destination: SocksAddr::Domain(MUX_DESTINATION_HOST.into(), MUX_DESTINATION_PORT),
+        destination: carrier_destination(),
         ..sess.clone()
     }
 }

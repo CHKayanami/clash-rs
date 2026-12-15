@@ -9,14 +9,16 @@ use std::{
 use bytes::{Buf, BufMut, BytesMut};
 use futures::{Sink, Stream, ready};
 use tokio::io::AsyncWrite;
-use tokio_util::io::poll_read_buf;
 use tracing::debug;
+
+use super::validate_address;
 
 use crate::{
     proxy::{AnyStream, datagram::{
         UdpPacket,
         batch::{BatchResult, DatagramBatch, PacketBatch, poll_send_stream},
         framed::FramedBatch,
+        stream::{INITIAL_BUFFER_SIZE, MAX_WINDOW, PacketWriter, poll_fill},
     }},
     session::{SocksAddr, SocksAddrType},
 };
@@ -25,9 +27,9 @@ pub struct OutboundDatagramTrojan {
     inner: AnyStream,
     read_buf: BytesMut,
     read_done: bool,
-    write_buf: BytesMut,
-    written: usize,
-    flushed: bool,
+    window: usize,
+    needed: usize,
+    writer: PacketWriter,
     batch_writer: FramedBatch,
 }
 
@@ -37,11 +39,17 @@ impl OutboundDatagramTrojan {
             inner,
             read_buf: BytesMut::new(),
             read_done: false,
-            write_buf: BytesMut::new(),
-            written: 0,
-            flushed: true,
+            window: INITIAL_BUFFER_SIZE,
+            needed: 1,
+            writer: PacketWriter::default(),
             batch_writer: FramedBatch::default(),
         }
+    }
+
+    fn finish_read(&mut self) -> Poll<Option<UdpPacket>> {
+        self.read_done = true;
+        self.read_buf = BytesMut::new();
+        Poll::Ready(None)
     }
 }
 
@@ -55,48 +63,20 @@ impl Sink<UdpPacket> for OutboundDatagramTrojan {
         self.as_mut().poll_flush(cx)
     }
 
-    fn start_send(mut self: Pin<&mut Self>, item: UdpPacket) -> io::Result<()> {
-        if !self.flushed {
-            return Err(io::Error::other("previous Trojan UDP packet is pending"));
-        }
-        self.write_buf.clear();
-        encode_header(&item, &mut self.write_buf)?;
-        self.write_buf.put_slice(&item.data);
-        self.written = 0;
-        self.flushed = false;
-        Ok(())
+    fn start_send(self: Pin<&mut Self>, item: UdpPacket) -> io::Result<()> {
+        let this = self.get_mut();
+        let len = item.data.len();
+        this.writer.prepare(this.inner.is_write_vectored(), item.data, |buf| {
+            encode_header(&item.dst_addr, len, buf)
+        })
     }
 
     fn poll_flush(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<()>> {
-        if self.flushed {
-            return Poll::Ready(Ok(()));
-        }
-
-        while self.written < self.write_buf.len() {
-            let n = {
-                let this = &mut *self;
-                ready!(
-                    Pin::new(&mut this.inner)
-                        .poll_write(cx, &this.write_buf[this.written..])
-                )?
-            };
-            if n == 0 {
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::WriteZero,
-                    "failed to write Trojan UDP packet",
-                )));
-            }
-            self.written += n;
-        }
-
-        ready!(Pin::new(&mut self.inner).poll_flush(cx))?;
-        self.write_buf.clear();
-        self.written = 0;
-        self.flushed = true;
-        Poll::Ready(Ok(()))
+        let this = self.get_mut();
+        this.writer.poll_flush(&mut this.inner, cx)
     }
 
     fn poll_close(
@@ -108,18 +88,15 @@ impl Sink<UdpPacket> for OutboundDatagramTrojan {
     }
 }
 
-fn encode_header(packet: &UdpPacket, buffer: &mut BytesMut) -> io::Result<()> {
-    let len = u16::try_from(packet.data.len()).map_err(|_| {
+fn encode_header(
+    address: &SocksAddr, len: usize, buffer: &mut BytesMut,
+) -> io::Result<()> {
+    let len = u16::try_from(len).map_err(|_| {
         io::Error::new(io::ErrorKind::InvalidInput,
             "Trojan UDP packet exceeds u16 length")
     })?;
-    if let SocksAddr::Domain(host, _) = &packet.dst_addr {
-        if host.is_empty() || host.len() > u8::MAX as usize {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput,
-                "invalid Trojan UDP domain length"));
-        }
-    }
-    packet.dst_addr.write_buf(buffer);
+    validate_address(address)?;
+    address.write_buf(buffer);
     buffer.put_u16(len);
     buffer.put_slice(b"\r\n");
     Ok(())
@@ -136,23 +113,34 @@ impl DatagramBatch for OutboundDatagramTrojan {
             if let Err(error) = ready!(Pin::new(&mut *self).poll_flush(cx)) {
                 return Poll::Ready(BatchResult::terminated(error));
             }
-            self.batch_writer.prepare(batch, encode_header);
+            self.batch_writer.prepare(batch, |packet, buf| {
+                encode_header(&packet.dst_addr, packet.data.len(), buf)
+            });
         }
         self.batch_writer.poll_write(&mut self.inner, cx)
     }
 }
 
-fn parse_packet(buf: &[u8]) -> io::Result<Option<(SocksAddr, usize, usize)>> {
-    if buf.is_empty() {
-        return Ok(None);
-    }
+enum Frame {
+    Need(usize),
+    Ready { addr: SocksAddr, header_len: usize, frame_len: usize },
+}
 
-    let addr_len = match buf[0] {
+fn parse_packet(buf: &[u8]) -> io::Result<Frame> {
+    let Some(&atyp) = buf.first() else {
+        return Ok(Frame::Need(1));
+    };
+    let addr_len = match atyp {
         SocksAddrType::V4 => 1 + 4,
         SocksAddrType::V6 => 1 + 16,
         SocksAddrType::DOMAIN => {
             if buf.len() < 2 {
-                return Ok(None);
+                return Ok(Frame::Need(2));
+            }
+            if buf[1] == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData, "empty Trojan UDP domain",
+                ));
             }
             2 + buf[1] as usize
         }
@@ -165,30 +153,8 @@ fn parse_packet(buf: &[u8]) -> io::Result<Option<(SocksAddr, usize, usize)>> {
     };
     let header_len = addr_len + 2 + 2 + 2; // port, payload length, CRLF
     if buf.len() < header_len {
-        return Ok(None);
+        return Ok(Frame::Need(header_len));
     }
-
-    let port = u16::from_be_bytes([buf[addr_len], buf[addr_len + 1]]);
-    let addr = match buf[0] {
-        SocksAddrType::V4 => {
-            SocksAddr::from((Ipv4Addr::new(buf[1], buf[2], buf[3], buf[4]), port))
-        }
-        SocksAddrType::V6 => {
-            let ip = Ipv6Addr::from(<[u8; 16]>::try_from(&buf[1..17]).unwrap());
-            SocksAddr::from((ip, port))
-        }
-        SocksAddrType::DOMAIN => {
-            let domain = from_utf8(&buf[2..addr_len]).map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "invalid Trojan UDP domain",
-                )
-            })?;
-            SocksAddr::try_from((domain.to_owned(), port))
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
-        }
-        _ => unreachable!(),
-    };
 
     let data_len =
         u16::from_be_bytes([buf[addr_len + 2], buf[addr_len + 3]]) as usize;
@@ -199,11 +165,36 @@ fn parse_packet(buf: &[u8]) -> io::Result<Option<(SocksAddr, usize, usize)>> {
         ));
     }
     let frame_len = header_len + data_len;
+    // Reject malformed headers before reserving space for their payload.
+    let domain = || {
+        from_utf8(&buf[2..addr_len]).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "invalid Trojan UDP domain")
+        })
+    };
     if buf.len() < frame_len {
-        return Ok(None);
+        if atyp == SocksAddrType::DOMAIN {
+            domain()?;
+        }
+        return Ok(Frame::Need(frame_len));
     }
 
-    Ok(Some((addr, header_len, frame_len)))
+    let port = u16::from_be_bytes([buf[addr_len], buf[addr_len + 1]]);
+    let addr = match atyp {
+        SocksAddrType::V4 => {
+            SocksAddr::from((Ipv4Addr::new(buf[1], buf[2], buf[3], buf[4]), port))
+        }
+        SocksAddrType::V6 => {
+            let ip = Ipv6Addr::from(<[u8; 16]>::try_from(&buf[1..17]).unwrap());
+            SocksAddr::from((ip, port))
+        }
+        SocksAddrType::DOMAIN => {
+            SocksAddr::try_from((domain()?, port))
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+        }
+        _ => unreachable!(),
+    };
+
+    Ok(Frame::Ready { addr, header_len, frame_len })
 }
 
 impl Stream for OutboundDatagramTrojan {
@@ -218,10 +209,38 @@ impl Stream for OutboundDatagramTrojan {
         }
 
         loop {
+            if self.read_buf.len() < self.needed {
+                let this = &mut *self;
+                match ready!(poll_fill(
+                    &mut this.read_buf, &mut this.window, &mut this.inner,
+                    cx, this.needed,
+                )) {
+                    Ok(0) => {
+                        if !self.read_buf.is_empty() {
+                            debug!("Trojan UDP stream ended mid-frame");
+                        }
+                        return self.finish_read();
+                    }
+                    Ok(_) => continue,
+                    Err(err) => {
+                        debug!("failed to read Trojan UDP stream: {err}");
+                        return self.finish_read();
+                    }
+                }
+            }
+
             match parse_packet(&self.read_buf) {
-                Ok(Some((addr, header_len, frame_len))) => {
+                Ok(Frame::Ready { addr, header_len, frame_len }) => {
+                    self.needed = 1;
                     let mut frame = self.read_buf.split_to(frame_len);
                     frame.advance(header_len);
+                    if frame_len > MAX_WINDOW {
+                        debug_assert!(self.read_buf.is_empty());
+                        if self.read_buf.is_empty() {
+                            self.read_buf = BytesMut::new();
+                            self.window = INITIAL_BUFFER_SIZE;
+                        }
+                    }
                     return Poll::Ready(Some(UdpPacket {
                         data: frame.freeze(),
                         src_addr: addr,
@@ -229,33 +248,10 @@ impl Stream for OutboundDatagramTrojan {
                         inbound_user: None,
                     }));
                 }
-                Ok(None) => {}
+                Ok(Frame::Need(len)) => self.needed = len,
                 Err(err) => {
                     debug!("invalid Trojan UDP frame: {err}");
-                    self.read_done = true;
-                    return Poll::Ready(None);
-                }
-            }
-
-            let this = &mut *self;
-            this.read_buf.reserve(4096);
-            match ready!(poll_read_buf(
-                Pin::new(&mut this.inner),
-                cx,
-                &mut this.read_buf,
-            )) {
-                Ok(0) => {
-                    if !self.read_buf.is_empty() {
-                        debug!("Trojan UDP stream ended mid-frame");
-                    }
-                    self.read_done = true;
-                    return Poll::Ready(None);
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    debug!("failed to read Trojan UDP stream: {err}");
-                    self.read_done = true;
-                    return Poll::Ready(None);
+                    return self.finish_read();
                 }
             }
         }

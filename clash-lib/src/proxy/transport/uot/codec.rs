@@ -26,14 +26,6 @@ pub(super) fn validate_address(address: &SocksAddr) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn encode_header(
-    buffer: &mut BytesMut, address: &SocksAddr, payload_len: usize,
-    packet_mode: bool,
-) -> io::Result<()> {
-    buffer.clear();
-    append_header(buffer, address, payload_len, packet_mode)
-}
-
 pub(super) fn append_header(
     buffer: &mut BytesMut, address: &SocksAddr, payload_len: usize,
     packet_mode: bool,

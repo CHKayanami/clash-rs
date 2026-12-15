@@ -5,13 +5,13 @@ pub(crate) use datagram::OutboundDatagramTrojan;
 use erased_serde::Serialize as ErasedSerialize;
 use std::{collections::HashMap, io, sync::Arc};
 
-use bytes::{BufMut, BytesMut};
+use bytes::BufMut;
+use hex::encode_to_slice;
 use sha2::{Digest, Sha224};
 use tokio::io::AsyncWriteExt;
 
 use crate::{
     app::dns::ThreadSafeDNSResolver,
-    common::utils,
     impl_default_connector,
     proxy::{
         AnyOutboundDatagram, AnyStream, DialWithConnector,
@@ -19,13 +19,15 @@ use crate::{
         PlainProxyAPIResponse, transport::TransportLayer,
         utils::RemoteConnector,
     },
-    session::Session,
+    session::{Session, SocksAddr},
 };
 
 mod datagram;
+#[cfg(test)]
+mod request_tests;
 
 use crate::proxy::transport::mux::{
-    H2MuxPool, MuxOption, h2mux::protocol::carrier_session,
+    H2MuxPool, MuxOption, h2mux::protocol::carrier_destination,
 };
 
 pub struct HandlerOptions {
@@ -41,7 +43,45 @@ pub struct HandlerOptions {
     pub smux: Option<MuxOption>,
 }
 
+const AUTH_LEN: usize = 56 + 2;
+const MAX_HEADER_LEN: usize = AUTH_LEN + 1 + (1 + 1 + 255 + 2) + 2;
+
+fn authentication(password: &str) -> [u8; AUTH_LEN] {
+    let mut auth = [0; AUTH_LEN];
+    encode_to_slice(Sha224::digest(password.as_bytes()), &mut auth[..56])
+        .expect("SHA224 encodes to 56 hex digits");
+    auth[56..].copy_from_slice(b"\r\n");
+    auth
+}
+
+fn validate_address(address: &SocksAddr) -> io::Result<()> {
+    if let SocksAddr::Domain(host, _) = address
+        && (host.is_empty() || host.len() > u8::MAX as usize)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput, "invalid Trojan domain length",
+        ));
+    }
+    Ok(())
+}
+
+fn encode_request(
+    buf: &mut [u8; MAX_HEADER_LEN],
+    auth: &[u8; AUTH_LEN],
+    address: &SocksAddr,
+    udp: bool,
+) -> io::Result<usize> {
+    validate_address(address)?;
+    let mut dst = &mut buf[..];
+    dst.put_slice(auth);
+    dst.put_u8(if udp { 0x03 } else { 0x01 });
+    address.write_buf(&mut dst);
+    dst.put_slice(b"\r\n");
+    Ok(MAX_HEADER_LEN - dst.len())
+}
+
 pub struct Handler {
+    auth: [u8; AUTH_LEN],
     opts: HandlerOptions,
 
     connector: Option<Arc<RemoteConnector>>,
@@ -65,19 +105,7 @@ impl Handler {
         resolver: ThreadSafeDNSResolver,
         connector: &RemoteConnector,
     ) -> io::Result<AnyStream> {
-        let stream = connector
-            .connect_stream(
-                resolver,
-                self.opts.server.as_str(),
-                self.opts.port,
-                self.opts.common_opts.tfo,
-                sess.iface.as_ref(),
-                #[cfg(target_os = "linux")]
-                sess.so_mark,
-            )
-            .await?;
-        let carrier_sess = carrier_session(sess);
-        self.inner_proxy_stream(stream, &carrier_sess, false).await
+        self.dial(sess, resolver, connector, &carrier_destination(), false).await
     }
 
     pub fn new(opts: HandlerOptions, connector: Option<Arc<RemoteConnector>>) -> Self {
@@ -88,20 +116,33 @@ impl Handler {
             .map(|s| H2MuxPool::new(s.clone()));
 
         Self {
+            auth: authentication(&opts.password),
             opts,
             connector,
             mux_pool,
         }
     }
 
-    /// TCP: 0x01,
-    /// UDP: 0x03,
-    async fn inner_proxy_stream(
+    async fn dial(
         &self,
-        s: AnyStream,
         sess: &Session,
+        resolver: ThreadSafeDNSResolver,
+        connector: &RemoteConnector,
+        destination: &SocksAddr,
         udp: bool,
     ) -> io::Result<AnyStream> {
+        validate_address(destination)?;
+        let s = connector
+            .connect_stream(
+                resolver,
+                self.opts.server.as_str(),
+                self.opts.port,
+                self.opts.common_opts.tfo,
+                sess.iface.as_ref(),
+                #[cfg(target_os = "linux")]
+                sess.so_mark,
+            )
+            .await?;
         let s = if let Some(tls_client) = self.opts.tls.as_ref() {
             tls_client.wrap(s).await?
         } else {
@@ -114,16 +155,9 @@ impl Handler {
             s
         };
 
-        let mut buf = BytesMut::new();
-        let password = Sha224::digest(self.opts.password.as_bytes());
-        let password = utils::encode_hex(&password[..]);
-        buf.put_slice(password.as_bytes());
-        buf.put_slice(b"\r\n");
-        buf.put_u8(if udp { 0x03 } else { 0x01 });
-        sess.destination.write_buf(&mut buf);
-        buf.put_slice(b"\r\n");
-        s.write_all(&buf).await?;
-
+        let mut header = [0; MAX_HEADER_LEN];
+        let len = encode_request(&mut header, &self.auth, destination, udp)?;
+        s.write_all(&header[..len]).await?;
         Ok(s)
     }
 }
@@ -159,19 +193,9 @@ impl OutboundHandler for Handler {
             return Ok(s);
         }
 
-        let stream = connector
-            .connect_stream(
-                resolver,
-                self.opts.server.as_str(),
-                self.opts.port,
-                self.opts.common_opts.tfo,
-                sess.iface.as_ref(),
-                #[cfg(target_os = "linux")]
-                sess.so_mark,
-            )
+        let s = self
+            .dial(sess, resolver, connector, &sess.destination, false)
             .await?;
-
-        let s = self.inner_proxy_stream(stream, sess, false).await?;
         sess.push_chain(self.name());
         Ok(s)
     }
@@ -189,19 +213,9 @@ impl OutboundHandler for Handler {
             return Ok(AnyOutboundDatagram::new(datagram));
         }
 
-        let stream = connector
-            .connect_stream(
-                resolver,
-                self.opts.server.as_str(),
-                self.opts.port,
-                self.opts.common_opts.tfo,
-                sess.iface.as_ref(),
-                #[cfg(target_os = "linux")]
-                sess.so_mark,
-            )
+        let stream = self
+            .dial(sess, resolver, connector, &sess.destination, true)
             .await?;
-
-        let stream = self.inner_proxy_stream(stream, sess, true).await?;
 
         let d = OutboundDatagramTrojan::new(stream);
 

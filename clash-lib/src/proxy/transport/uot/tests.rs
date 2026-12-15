@@ -1,6 +1,7 @@
 use super::*;
-use super::super::{codec::MAX_PACKET_LENGTH, reader::INITIAL_BUFFER_SIZE};
-use bytes::BufMut;
+use super::super::codec::MAX_PACKET_LENGTH;
+use crate::proxy::datagram::stream::INITIAL_BUFFER_SIZE;
+use bytes::{BufMut, Bytes, BytesMut};
 use futures::{SinkExt, StreamExt};
 use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt};
 
@@ -207,12 +208,19 @@ async fn packet_mode_wire_addresses_and_fragmented_frames() {
 
 #[tokio::test]
 async fn connect_rejects_changed_destination_without_writing() {
-    let (wire, stream) = duplex(32);
+    let (mut wire, stream) = duplex(32);
     let mut datagram = OutboundDatagramUotV2::new(AnyStream::new(stream), make_target_addr());
     let mut packet = make_packet(vec![1]);
     packet.dst_addr = SocksAddr::any_ipv4();
+    Pin::new(&mut datagram).start_send(make_packet(vec![2])).unwrap();
+    let error = Pin::new(&mut datagram).start_send(packet.clone()).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    datagram.flush().await.unwrap();
     assert_eq!(datagram.send(packet).await.unwrap_err().kind(), io::ErrorKind::InvalidInput);
-    drop(wire);
+    drop(datagram);
+    let mut received = Vec::new();
+    wire.read_to_end(&mut received).await.unwrap();
+    assert_eq!(received, encode_wire(&[2]));
 }
 
 #[tokio::test]
@@ -258,7 +266,7 @@ async fn maximum_frame_after_small_packet_preserves_retained_payloads() {
     let mut encoded = BytesMut::new();
     for size in [300, MAX_PACKET_LENGTH, 20] {
         let mut header = BytesMut::new();
-        encode_header(&mut header, &address, size, true).unwrap();
+        append_header(&mut header, &address, size, true).unwrap();
         encoded.extend_from_slice(&header);
         encoded.resize(encoded.len() + size, size as u8);
     }

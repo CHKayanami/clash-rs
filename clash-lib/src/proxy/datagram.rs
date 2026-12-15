@@ -2,6 +2,7 @@ pub mod batch;
 pub(crate) mod receiver;
 pub mod segments;
 pub(crate) mod framed;
+pub(crate) mod stream;
 #[cfg(test)]
 mod channel;
 #[cfg(test)]
