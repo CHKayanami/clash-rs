@@ -7,11 +7,11 @@ use parking_lot::Mutex;
 use std::{
     future::poll_fn,
     io,
-    sync::{Arc, atomic::Ordering},
+    sync::Arc,
 };
 use tokio::sync::{Semaphore, SemaphorePermit};
 
-use super::{H2MUX_CLOSING_BIT, H2MuxSession};
+use super::H2MuxSession;
 use crate::proxy::transport::h2_common::ConnectionDriver;
 
 // Bound the number of independent pending-open handles per carrier. The
@@ -77,8 +77,8 @@ impl H2MuxSession {
                 .map_err(|_| io::ErrorKind::ConnectionAborted)?,
         };
         // SETTINGS may have shrunk while this lease waited for a handle.
-        let active = self.active_streams.load(Ordering::Acquire);
-        if active & H2MUX_CLOSING_BIT != 0 || self.driver_state.closed() {
+        let active = self.leases.open_count().ok_or(io::ErrorKind::ConnectionAborted)?;
+        if self.driver_state.closed() {
             return Err(io::ErrorKind::ConnectionAborted.into());
         }
         if active > self.stream_limit() {

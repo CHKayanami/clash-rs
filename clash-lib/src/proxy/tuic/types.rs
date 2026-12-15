@@ -1,3 +1,4 @@
+use crate::proxy::utils::lease::{LeaseState, Release};
 use crate::{
     app::dns::ThreadSafeDNSResolver,
     proxy::utils::quic_stream::{
@@ -12,7 +13,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     sync::{
         Arc, Weak,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -75,9 +76,6 @@ impl TuicEndpoint {
     }
 }
 
-/// Highest bit of `active_streams`: once set, the connection is closing
-/// and must not accept any new stream leases.
-const TUIC_CLOSING_BIT: usize = 1usize << (usize::BITS - 1);
 pub(super) const TUIC_STREAM_DRAIN_TIMEOUT: Duration = QUIC_STREAM_DRAIN_TIMEOUT;
 pub(super) const TUIC_HALF_CLOSED_DRAIN_GRACE: Duration =
     QUIC_HALF_CLOSED_DRAIN_GRACE;
@@ -113,7 +111,7 @@ pub struct TuicConnection {
     pub(crate) udp_sessions: Arc<RwLock<UdpSessionTable<u16, ParsedPacket>>>,
     pub gc_interval: Duration,
     pub gc_lifetime: Duration,
-    active_streams: AtomicUsize,
+    leases: LeaseState,
     keep_idle: Arc<AtomicBool>,
     /// Set once evicted or retired (e.g. handler dropped on provider refresh or
     /// config reload) so the connection closes as soon as active streams finish.
@@ -142,16 +140,8 @@ impl TuicConnection {
     }
 
     pub fn try_acquire_lease(self: &Arc<Self>) -> Option<TuicStreamLease> {
-        self.active_streams
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |val| {
-                if val & TUIC_CLOSING_BIT != 0 {
-                    None
-                } else {
-                    Some(val + 1)
-                }
-            })
-            .ok()
-            .map(|_| TuicStreamLease { conn: self.clone() })
+        self.leases.try_acquire()
+            .then(|| TuicStreamLease { conn: self.clone() })
     }
 
     pub(super) fn evict_from_cache(self: &Arc<Self>) {
@@ -173,50 +163,21 @@ impl TuicConnection {
     }
 
     fn release_lease(self: &Arc<Self>) {
-        let keep_idle = self.should_keep_idle();
-        let mut closed_now = false;
-        let mut became_zero = false;
-        let _ = self.active_streams.try_update(
-            Ordering::SeqCst,
-            Ordering::SeqCst,
-            |val| {
-                let closing = (val & TUIC_CLOSING_BIT) != 0;
-                let count = (val & !TUIC_CLOSING_BIT).saturating_sub(1);
-                let next_closing = closing || (!keep_idle && count == 0);
-                closed_now = !closing && next_closing;
-                became_zero = !next_closing && count == 0;
-                Some(if next_closing {
-                    TUIC_CLOSING_BIT | count
-                } else {
-                    count
-                })
-            },
-        );
-        if closed_now {
-            self.evict_from_cache();
+        let action = self.leases
+            .release(self.should_keep_idle(), || self.should_keep_idle());
+        if action == Release::Close {
             self.close_with_grace();
-        } else if became_zero && !self.should_keep_idle() {
-            self.close_if_idle();
         }
     }
 
     pub fn close_if_idle(self: &Arc<Self>) {
-        if self
-            .active_streams
-            .compare_exchange(
-                0,
-                TUIC_CLOSING_BIT,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            )
-            .is_ok()
-        {
-            self.evict_from_cache();
+        if self.leases.try_close_if_idle() {
             self.close_with_grace();
         }
     }
 
     fn close_with_grace(self: &Arc<Self>) {
+        self.evict_from_cache();
         close_after_grace(
             &self.runtime,
             &self.upload_grace,
@@ -233,7 +194,7 @@ impl TuicConnection {
 
     #[cfg(test)]
     pub(super) fn active_streams_for_test(&self) -> usize {
-        self.active_streams.load(Ordering::Acquire) & !TUIC_CLOSING_BIT
+        self.leases.count()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -258,7 +219,7 @@ impl TuicConnection {
             udp_sessions: Arc::new(RwLock::new(UdpSessionTable::default())),
             gc_interval,
             gc_lifetime,
-            active_streams: AtomicUsize::new(0),
+            leases: LeaseState::default(),
             keep_idle,
             evicted: AtomicBool::new(false),
             init_exited: AtomicBool::new(false),
@@ -397,7 +358,7 @@ impl TuicConnection {
             udp_sessions: Arc::new(RwLock::new(UdpSessionTable::default())),
             gc_interval,
             gc_lifetime,
-            active_streams: AtomicUsize::new(0),
+            leases: LeaseState::default(),
             keep_idle: Arc::new(AtomicBool::new(true)),
             evicted: AtomicBool::new(false),
             init_exited: AtomicBool::new(false),

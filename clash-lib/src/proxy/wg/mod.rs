@@ -8,6 +8,7 @@ use super::{
     HandlerCommonOptions, OutboundHandler, OutboundType, PlainProxyAPIResponse,
     utils::{RemoteConnector, dial_trace::PooledRoute},
 };
+use crate::proxy::utils::lease::{LeaseState, Release};
 use crate::{
     Error,
     app::dns::ThreadSafeDNSResolver,
@@ -26,7 +27,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::{
         Arc, Weak,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
 };
 use tokio::{
@@ -60,8 +61,6 @@ pub struct HandlerOptions {
     pub reserved_bits: Option<Vec<u8>>,
 }
 
-const WG_CLOSING_BIT: usize = 1usize << (usize::BITS - 1);
-
 pub(super) struct Inner {
     route: PooledRoute,
     device_manager: Arc<device::DeviceManager>,
@@ -69,23 +68,14 @@ pub(super) struct Inner {
     wg_handle: JoinHandle<()>,
     #[allow(unused)]
     device_manager_handle: JoinHandle<()>,
-    active_streams: AtomicUsize,
+    leases: LeaseState,
     keep_idle: Arc<AtomicBool>,
     cache_slot: Weak<ArcSwapOption<Inner>>,
 }
 
 impl Inner {
     fn try_acquire_lease(self: &Arc<Self>) -> Option<StreamLease> {
-        self.active_streams
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |val| {
-                if val & WG_CLOSING_BIT != 0 {
-                    None
-                } else {
-                    Some(val + 1)
-                }
-            })
-            .ok()?;
-        Some(StreamLease(self.clone()))
+        self.leases.try_acquire().then(|| StreamLease(self.clone()))
     }
 
     fn evict_from_cache(self: &Arc<Self>) {
@@ -98,43 +88,16 @@ impl Inner {
     }
 
     fn release_lease(self: &Arc<Self>) {
-        let keep_idle = self.keep_idle.load(Ordering::SeqCst);
-        let mut evict = false;
-        let mut became_zero = false;
-        let _ = self.active_streams.try_update(
-            Ordering::SeqCst,
-            Ordering::SeqCst,
-            |val| {
-                let closing = (val & WG_CLOSING_BIT) != 0;
-                let count = (val & !WG_CLOSING_BIT).saturating_sub(1);
-                let next_closing = closing || (!keep_idle && count == 0);
-                evict = !closing && next_closing;
-                became_zero = !next_closing && count == 0;
-                Some(if next_closing {
-                    WG_CLOSING_BIT | count
-                } else {
-                    count
-                })
-            },
-        );
-        if evict {
+        let action = self.leases.release(self.keep_idle.load(Ordering::SeqCst), || {
+            self.route.can_keep_idle(self.keep_idle.load(Ordering::SeqCst))
+        });
+        if action == Release::Close {
             self.evict_from_cache();
-        } else if became_zero && !self.route.can_keep_idle(self.keep_idle.load(Ordering::SeqCst)) {
-            self.close_if_idle();
         }
     }
 
     fn close_if_idle(self: &Arc<Self>) {
-        if self
-            .active_streams
-            .compare_exchange(
-                0,
-                WG_CLOSING_BIT,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            )
-            .is_ok()
-        {
+        if self.leases.try_close_if_idle() {
             self.evict_from_cache();
         }
     }
@@ -152,7 +115,7 @@ impl Inner {
             device_manager,
             wg_handle,
             device_manager_handle,
-            active_streams: AtomicUsize::new(0),
+            leases: LeaseState::default(),
             keep_idle,
             cache_slot,
         })
@@ -160,7 +123,7 @@ impl Inner {
 
     #[cfg(test)]
     pub(super) fn is_closing(&self) -> bool {
-        (self.active_streams.load(Ordering::Acquire) & WG_CLOSING_BIT) != 0
+        self.leases.is_closing()
     }
 }
 
@@ -372,7 +335,7 @@ impl Handler {
             device_manager,
             wg_handle,
             device_manager_handle,
-            active_streams: AtomicUsize::new(0),
+            leases: LeaseState::default(),
             keep_idle: self.keep_idle.clone(),
             cache_slot: Arc::downgrade(&self.inner),
         });

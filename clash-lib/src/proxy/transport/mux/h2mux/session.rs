@@ -6,7 +6,7 @@ use std::{
     io,
     sync::{
         Arc, Weak,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -22,6 +22,7 @@ use super::{
     protocol::{SessionRequest, StreamRequest, build_h2_connect_request},
     stream::H2MuxStream,
 };
+use crate::proxy::utils::lease::{AcquireError, LeaseState, Release};
 use crate::{
     common::errors::map_io_error,
     proxy::{
@@ -34,7 +35,6 @@ use crate::{
     session::SocksAddr,
 };
 
-const H2MUX_CLOSING_BIT: usize = 1usize << (usize::BITS - 1);
 const OPEN_TIMEOUT: Duration = Duration::from_millis(100);
 const KEEP_ALIVE: Duration = Duration::from_secs(30);
 const IDLE_INTERVAL: Duration = Duration::from_secs(60);
@@ -62,7 +62,7 @@ pub struct H2MuxSession {
     openers: Openers,
     used: AtomicBool,
     _idle_task: AbortOnDropHandle<()>,
-    active_streams: AtomicUsize,
+    leases: LeaseState,
     driver_state: Arc<ConnectionState>,
     keep_idle: Arc<AtomicBool>,
     pool: Weak<PoolInner>,
@@ -120,7 +120,7 @@ impl H2MuxSession {
             openers: Openers::new(driver, send_request),
             used: AtomicBool::new(true),
             _idle_task: Self::watch_idle(weak.clone()),
-            active_streams: AtomicUsize::new(0),
+            leases: LeaseState::default(),
             driver_state,
             keep_idle,
             pool,
@@ -169,8 +169,7 @@ impl H2MuxSession {
 
     /// Reject new streams but keep driving outstanding leases through GOAWAY.
     pub(super) fn retire(&self) {
-        let old = self.active_streams.fetch_or(H2MUX_CLOSING_BIT, Ordering::SeqCst);
-        if old == 0 {
+        if self.leases.mark_closing() {
             self.begin_graceful_close();
         }
     }
@@ -181,7 +180,7 @@ impl H2MuxSession {
     }
 
     pub fn is_closing(&self) -> bool {
-        (self.active_streams.load(Ordering::Acquire) & H2MUX_CLOSING_BIT) != 0
+        self.leases.is_closing()
     }
 
     pub fn is_closed(&self) -> bool {
@@ -190,7 +189,7 @@ impl H2MuxSession {
 
     #[cfg(test)]
     pub fn active_streams(&self) -> usize {
-        self.active_streams.load(Ordering::Acquire) & !H2MUX_CLOSING_BIT
+        self.leases.count()
     }
 
     pub(super) fn open_pressure(&self) -> OpenPressure {
@@ -203,8 +202,8 @@ impl H2MuxSession {
 
     /// Returns `(active_streams, can_accept_more)` if the session is still open.
     pub(super) fn live_status(&self) -> Option<(usize, bool)> {
-        let raw = self.active_streams.load(Ordering::Acquire);
-        if (raw & H2MUX_CLOSING_BIT) != 0 || self.driver_state.closed() {
+        let raw = self.leases.open_count()?;
+        if self.driver_state.closed() {
             return None;
         }
         let available = raw < self.stream_limit();
@@ -217,19 +216,11 @@ impl H2MuxSession {
     }
 
     pub(super) fn try_claim_idle_close(&self) -> bool {
-        self.active_streams
-            .compare_exchange(
-                0,
-                H2MUX_CLOSING_BIT,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            )
-            .is_ok()
+        self.leases.try_close_if_idle()
     }
 
     pub(super) fn begin_graceful_close(&self) {
-        self.active_streams
-            .fetch_or(H2MUX_CLOSING_BIT, Ordering::SeqCst);
+        self.leases.mark_closing();
         let Some(mut driver) = self.openers.close() else {
             return;
         };
@@ -245,36 +236,10 @@ impl H2MuxSession {
 
     fn release_lease(self: &Arc<Self>) {
         self.used.store(true, Ordering::Relaxed);
-        let keep_idle = self.keep_idle.load(Ordering::SeqCst);
-        let mut closed_now = false;
-        let mut became_zero = false;
-        let _ = self.active_streams.try_update(
-            Ordering::SeqCst,
-            Ordering::SeqCst,
-            |val| {
-                let closing = (val & H2MUX_CLOSING_BIT) != 0;
-                let count = (val & !H2MUX_CLOSING_BIT).saturating_sub(1);
-                let next_closing = closing || (!keep_idle && count == 0);
-                closed_now = next_closing && count == 0;
-                became_zero = !next_closing && count == 0;
-                Some(if next_closing {
-                    H2MUX_CLOSING_BIT | count
-                } else {
-                    count
-                })
-            },
-        );
-        if closed_now {
-            if let Some(pool) = self.pool.upgrade() {
-                pool.remove_session(self);
-            }
-            self.begin_graceful_close();
-        } else if became_zero
-            && !self.route.can_keep_idle(self.keep_idle.load(Ordering::SeqCst))
-            && self.try_claim_idle_close()
-        {
-            // Re-check `keep_idle` / `evicted` after publishing zero (SeqCst)
-            // so a concurrent `set_keep_idle(false)` or eviction cannot miss.
+        let action = self.leases.release(self.keep_idle.load(Ordering::SeqCst), || {
+            self.route.can_keep_idle(self.keep_idle.load(Ordering::SeqCst))
+        });
+        if matches!(action, Release::Close | Release::Drained) {
             if let Some(pool) = self.pool.upgrade() {
                 pool.remove_session(self);
             }
@@ -283,30 +248,16 @@ impl H2MuxSession {
     }
 
     pub(super) fn reserve_stream(self: &Arc<Self>) -> io::Result<StreamLease> {
-        let mut closing = false;
-        self.active_streams
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |val| {
-                if (val & H2MUX_CLOSING_BIT) != 0 {
-                    closing = true;
-                    return None;
-                }
-                if val >= self.stream_limit() {
-                    return None;
-                }
-                val.checked_add(1)
-            })
-            .map_err(|_| {
-                if closing {
-                    io::Error::new(
-                        io::ErrorKind::ConnectionAborted,
-                        "h2mux session is closing",
-                    )
-                } else {
-                    io::Error::new(
-                        io::ErrorKind::WouldBlock,
-                        "h2mux stream limit reached",
-                    )
-                }
+        self.leases.try_acquire_below(|| self.stream_limit())
+            .map_err(|reason| match reason {
+                AcquireError::Closing => io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "h2mux session is closing",
+                ),
+                AcquireError::Full => io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "h2mux stream limit reached",
+                ),
             })?;
         Ok(StreamLease {
             session: self.clone(),

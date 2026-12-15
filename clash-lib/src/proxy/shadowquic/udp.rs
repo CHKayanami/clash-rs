@@ -3,7 +3,7 @@ use std::{
     io,
     sync::{
         Arc, Once, Weak,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
@@ -23,6 +23,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+use crate::proxy::utils::lease::{LeaseState, Release};
 use crate::{
     common::errors::new_io_error,
     proxy::{
@@ -40,10 +41,6 @@ use super::{
     protocol::{ASSOCIATE_DATAGRAM, ASSOCIATE_STREAM, encode_addr, payload_len, write_request},
     registry::{Packet, REGISTER_TIMEOUT, Registry, Route},
 };
-
-/// Highest bit of `active_streams`: once set, the connection is closing
-/// and must not accept any new stream leases.
-const SQ_CLOSING_BIT: usize = 1usize << (usize::BITS - 1);
 
 pub(super) struct ShadowQuicLease {
     state: Arc<ConnectionState>,
@@ -69,7 +66,7 @@ pub(super) struct ConnectionState {
     registry: Arc<Registry>,
     cancel: CancellationToken,
     receiver_started: Once,
-    active_streams: AtomicUsize,
+    leases: LeaseState,
     keep_idle: Arc<AtomicBool>,
     evicted: AtomicBool,
     closed_notified: AtomicBool,
@@ -89,16 +86,8 @@ impl Drop for ConnectionState {
 
 impl ConnectionState {
     pub(super) fn try_acquire_lease(self: &Arc<Self>) -> Option<ShadowQuicLease> {
-        self.active_streams
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |val| {
-                if val & SQ_CLOSING_BIT != 0 {
-                    None
-                } else {
-                    Some(val + 1)
-                }
-            })
-            .ok()
-            .map(|_| ShadowQuicLease { state: self.clone() })
+        self.leases.try_acquire()
+            .then(|| ShadowQuicLease { state: self.clone() })
     }
 
     pub(super) fn evict_from_cache(self: &Arc<Self>) {
@@ -130,47 +119,15 @@ impl ConnectionState {
     }
 
     fn release_lease(self: &Arc<Self>) {
-        let keep_idle = self.should_keep_idle();
-        let mut closed_now = false;
-        let mut became_zero = false;
-        let _ = self.active_streams.try_update(
-            Ordering::SeqCst,
-            Ordering::SeqCst,
-            |val| {
-                let closing = (val & SQ_CLOSING_BIT) != 0;
-                let count = (val & !SQ_CLOSING_BIT).saturating_sub(1);
-                let next_closing = closing || (!keep_idle && count == 0);
-                closed_now = !closing && next_closing;
-                became_zero = !next_closing && count == 0;
-                Some(if next_closing {
-                    SQ_CLOSING_BIT | count
-                } else {
-                    count
-                })
-            },
-        );
-        if closed_now {
-            self.evict_from_cache();
+        let action = self.leases
+            .release(self.should_keep_idle(), || self.should_keep_idle());
+        if action == Release::Close {
             self.close_with_grace();
-        } else if became_zero && !self.should_keep_idle() {
-            // Re-check `keep_idle` / `evicted` after publishing zero (SeqCst)
-            // so a concurrent `set_keep_idle(false)` or eviction cannot miss.
-            self.close_if_idle();
         }
     }
 
     pub(super) fn close_if_idle(self: &Arc<Self>) {
-        if self
-            .active_streams
-            .compare_exchange(
-                0,
-                SQ_CLOSING_BIT,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            )
-            .is_ok()
-        {
-            self.evict_from_cache();
+        if self.leases.try_close_if_idle() {
             self.close_with_grace();
         }
     }
@@ -187,6 +144,7 @@ impl ConnectionState {
     }
 
     fn close_with_grace(self: &Arc<Self>) {
+        self.evict_from_cache();
         self.cancel.cancel();
         close_after_grace(
             &self.runtime,
@@ -230,7 +188,7 @@ impl ClientConnection {
             registry,
             cancel: cancel.clone(),
             receiver_started: Once::new(),
-            active_streams: AtomicUsize::new(0),
+            leases: LeaseState::default(),
             keep_idle,
             evicted: AtomicBool::new(false),
             closed_notified: AtomicBool::new(false),
@@ -293,7 +251,7 @@ impl ClientConnection {
 
     #[cfg(test)]
     pub(super) fn active_streams_for_test(&self) -> usize {
-        self.0.active_streams.load(Ordering::Acquire) & !SQ_CLOSING_BIT
+        self.0.leases.count()
     }
 
     #[cfg(test)]

@@ -27,6 +27,7 @@ use tokio_util::sync::PollSender;
 use tracing::debug;
 
 use super::frame::XudpFrame;
+use crate::proxy::utils::lease::{AcquireError, LeaseState, Release};
 use crate::{
     proxy::{AnyStream, datagram::UdpPacket, utils::dial_trace::PooledRoute},
     session::SocksAddr,
@@ -40,8 +41,6 @@ const RECV_BUFFER_INITIAL_CAPACITY: usize = 64 * 1024;
 const IDLE_CARRIER_TIMEOUT_MS: u64 = 120 * 1000;
 const IDLE_CLEANUP_INTERVAL_MS: u64 = 30 * 1000;
 const XUDP_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
-const XUDP_CLOSING_BIT: usize = 1usize << (usize::BITS - 1);
-
 struct ChildSession {
     tx: mpsc::Sender<UdpPacket>,
     peer: SocksAddr,
@@ -84,7 +83,7 @@ pub struct XudpCarrier {
     carrier_id: u64,
     sessions: Arc<RwLock<SessionTable>>,
     writer_tx: mpsc::Sender<OutgoingFrame>,
-    active_streams: Arc<AtomicUsize>,
+    leases: Arc<LeaseState>,
     clock_origin: Instant,
     idle_since_ms: Arc<AtomicU64>,
     max_streams: usize,
@@ -124,7 +123,7 @@ impl XudpCarrier {
         let (writer_tx, writer_rx) = mpsc::channel(WRITER_QUEUE_CAPACITY);
 
         let sessions = Arc::new(RwLock::new(SessionTable { children: HashMap::new(), next_id: 1 }));
-        let active_streams = Arc::new(AtomicUsize::new(0));
+        let leases = Arc::new(LeaseState::default());
         let clock_origin = Instant::now();
         let idle_since_ms = Arc::new(AtomicU64::new(0));
         let (drain_tx, drain_rx) = oneshot::channel();
@@ -137,7 +136,7 @@ impl XudpCarrier {
             carrier_id,
             sessions: sessions.clone(),
             writer_tx,
-            active_streams: active_streams.clone(),
+            leases: leases.clone(),
             clock_origin,
             idle_since_ms: idle_since_ms.clone(),
             max_streams,
@@ -155,7 +154,7 @@ impl XudpCarrier {
             let result = carrier_io::run(stream, carrier_id, &sessions, writer_rx, drain_rx, || {
                 Duration::from_millis(drain_timeout_ms.load(Ordering::Relaxed))
             }).await;
-            active_streams.fetch_or(XUDP_CLOSING_BIT, Ordering::SeqCst);
+            leases.mark_closing();
             sessions.write().children.clear();
             if let Err(error) = result {
                 debug!("XUDP carrier [{}] I/O ended: {}", carrier_id, error);
@@ -192,7 +191,7 @@ impl XudpCarrier {
     }
 
     pub fn is_closing(&self) -> bool {
-        (self.active_streams.load(Ordering::Acquire) & XUDP_CLOSING_BIT) != 0
+        self.leases.is_closing()
     }
 
     pub fn is_closed(&self) -> bool {
@@ -201,11 +200,11 @@ impl XudpCarrier {
 
     #[cfg(test)]
     pub fn active_streams(&self) -> usize {
-        self.active_streams.load(Ordering::SeqCst) & !XUDP_CLOSING_BIT
+        self.leases.count()
     }
 
     pub fn is_idle_expired(&self) -> bool {
-        if self.active_streams.load(Ordering::Acquire) == 0 {
+        if self.leases.open_count() == Some(0) {
             let last = self.idle_since_ms.load(Ordering::Relaxed);
             let now = self.clock_origin.elapsed().as_millis() as u64;
             now.saturating_sub(last) >= self.idle_timeout_ms
@@ -215,55 +214,26 @@ impl XudpCarrier {
     }
 
     fn try_claim_idle_close(&self) -> bool {
-        self.active_streams
-            .compare_exchange(0, XUDP_CLOSING_BIT, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
+        self.leases.try_close_if_idle()
     }
 
     fn begin_graceful_close(&self) {
-        self.active_streams.fetch_or(XUDP_CLOSING_BIT, Ordering::SeqCst);
+        self.leases.mark_closing();
         if let Some(tx) = self.drain_tx.lock().take() {
             let _ = tx.send(());
         }
     }
 
     fn release_lease(&self) {
-        let keep_idle = self.keep_idle.load(Ordering::SeqCst);
-        let mut closed_now = false;
-        let mut became_zero = false;
-        let _ = self.active_streams.try_update(
-            Ordering::SeqCst,
-            Ordering::SeqCst,
-            |val| {
-                let closing = (val & XUDP_CLOSING_BIT) != 0;
-                let count = (val & !XUDP_CLOSING_BIT).saturating_sub(1);
-                if count == 0 {
-                    let elapsed = self.clock_origin.elapsed().as_millis() as u64;
-                    self.idle_since_ms.store(elapsed, Ordering::Relaxed);
-                }
-                let next_closing = closing || (!keep_idle && count == 0);
-                closed_now = !closing && next_closing;
-                became_zero = !next_closing && count == 0;
-                Some(if next_closing {
-                    XUDP_CLOSING_BIT | count
-                } else {
-                    count
-                })
+        let action = self.leases.release_with_idle_hook(
+            self.keep_idle.load(Ordering::SeqCst),
+            || self.route.can_keep_idle(self.keep_idle.load(Ordering::SeqCst)),
+            || {
+                let elapsed = self.clock_origin.elapsed().as_millis() as u64;
+                self.idle_since_ms.store(elapsed, Ordering::Relaxed);
             },
         );
-        if closed_now {
-            #[cfg(test)]
-            self.run_before_remove_hook_for_test();
-            if let Some(pool) = self.pool.upgrade() {
-                pool.remove_carrier(self.carrier_id);
-            }
-            self.begin_graceful_close();
-        } else if became_zero
-            && !self.route.can_keep_idle(self.keep_idle.load(Ordering::SeqCst))
-            && self.try_claim_idle_close()
-        {
-            // Re-check `keep_idle` / `evicted` after publishing zero (SeqCst)
-            // so a concurrent `set_keep_idle(false)` or eviction cannot miss.
+        if action == Release::Close {
             #[cfg(test)]
             self.run_before_remove_hook_for_test();
             if let Some(pool) = self.pool.upgrade() {
@@ -284,31 +254,16 @@ impl XudpCarrier {
             ));
         }
 
-        let mut closing = false;
-        self.active_streams
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |active| {
-                if (active & XUDP_CLOSING_BIT) != 0 {
-                    closing = true;
-                    return None;
-                }
-                if active < self.max_streams {
-                    Some(active + 1)
-                } else {
-                    None
-                }
-            })
-            .map_err(|_| {
-                if closing {
-                    io::Error::new(
-                        io::ErrorKind::NotConnected,
-                        "XUDP carrier is closing",
-                    )
-                } else {
-                    io::Error::new(
-                        io::ErrorKind::WouldBlock,
-                        "XUDP carrier stream limit reached",
-                    )
-                }
+        self.leases.try_acquire_below(|| self.max_streams)
+            .map_err(|reason| match reason {
+                AcquireError::Closing => io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "XUDP carrier is closing",
+                ),
+                AcquireError::Full => io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "XUDP carrier stream limit reached",
+                ),
             })?;
         let lease = XudpStreamLease { carrier: self.clone() };
 
@@ -765,12 +720,10 @@ impl XudpPool {
                 let mut i = 0;
                 while i < carriers.len() {
                     let c = &carriers[i];
-                    let raw = c.active_streams.load(Ordering::SeqCst);
-                    if (raw & XUDP_CLOSING_BIT) != 0 {
+                    let Some(active) = c.leases.open_count() else {
                         carriers.swap_remove(i);
                         continue;
-                    }
-                    let active = raw;
+                    };
                     let current = c.route.current();
                     if active == 0 && (!keep_idle || !current || c.is_idle_expired()) {
                         if c.try_claim_idle_close() {
@@ -1919,7 +1872,7 @@ mod tests {
         assert_eq!(dial_count.load(Ordering::SeqCst), 1);
         assert_eq!(pool.carrier_count_for_test(), 1);
 
-        // Pause `release_lease` after setting XUDP_CLOSING_BIT and before calling
+        // Pause `release_lease` after claiming idle close and before calling
         // `pool.remove_carrier`, freezing the exact race window.
         let (entered_tx, entered_rx) = oneshot::channel();
         let (resume_tx, resume_rx) = std_mpsc::channel();

@@ -33,6 +33,7 @@ use super::{
         },
     },
 };
+use crate::proxy::utils::lease::{LeaseState, Release};
 use crate::{
     app::dns::ThreadSafeDNSResolver,
     common::quic::QuicTlsOptions,
@@ -58,7 +59,7 @@ use std::{
     str::FromStr,
     sync::{
         Arc, Weak,
-        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     task::{Context, Poll},
     time::Duration,
@@ -672,10 +673,6 @@ impl PlainProxyAPIResponse for Handler {
     }
 }
 
-/// Highest bit of `active_streams`: once set, the connection is closing
-/// and must not accept any new stream leases.
-const HY2_CLOSING_BIT: usize = 1usize << (usize::BITS - 1);
-
 pub struct HystStreamLease {
     conn: Arc<HysteriaConnection>,
 }
@@ -701,7 +698,7 @@ pub struct HysteriaConnection {
     #[allow(dead_code)]
     _preface: Option<Arc<H3Preface>>,
     pub(crate) udp_sessions: Arc<SyncMutex<UdpSessionTable<u32, HysUdpPacket>>>,
-    active_streams: AtomicUsize,
+    leases: LeaseState,
     keep_idle: Arc<AtomicBool>,
     /// Set once evicted from the handler cache so the connection closes as
     /// soon as all active streams finish, even when `keep_idle` is enabled.
@@ -739,7 +736,7 @@ impl HysteriaConnection {
             conn,
             _preface: preface,
             udp_sessions: Arc::new(SyncMutex::new(UdpSessionTable::default())),
-            active_streams: AtomicUsize::new(0),
+            leases: LeaseState::default(),
             keep_idle,
             evicted: AtomicBool::new(false),
             upload_grace: QuicUploadGrace::default(),
@@ -753,21 +750,13 @@ impl HysteriaConnection {
     }
 
     pub(super) fn try_acquire_lease(self: &Arc<Self>) -> Option<HystStreamLease> {
-        self.active_streams
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |val| {
-                if val & HY2_CLOSING_BIT != 0 {
-                    None
-                } else {
-                    Some(val + 1)
-                }
-            })
-            .ok()
-            .map(|_| HystStreamLease { conn: self.clone() })
+        self.leases.try_acquire()
+            .then(|| HystStreamLease { conn: self.clone() })
     }
 
     #[cfg(test)]
     pub(super) fn is_closing(&self) -> bool {
-        (self.active_streams.load(Ordering::Acquire) & HY2_CLOSING_BIT) != 0
+        self.leases.is_closing()
     }
 
     fn evict_from_cache(self: &Arc<Self>) {
@@ -789,52 +778,21 @@ impl HysteriaConnection {
     }
 
     fn release_lease(self: &Arc<Self>) {
-        let keep_idle = self.should_keep_idle();
-        let mut closed_now = false;
-        let mut became_zero = false;
-        let _ = self.active_streams.try_update(
-            Ordering::SeqCst,
-            Ordering::SeqCst,
-            |val| {
-                let closing = (val & HY2_CLOSING_BIT) != 0;
-                let count = (val & !HY2_CLOSING_BIT).saturating_sub(1);
-                let next_closing = closing || (!keep_idle && count == 0);
-                closed_now = !closing && next_closing;
-                became_zero = !next_closing && count == 0;
-                Some(if next_closing {
-                    HY2_CLOSING_BIT | count
-                } else {
-                    count
-                })
-            },
-        );
-        if closed_now {
-            self.evict_from_cache();
+        let action = self.leases
+            .release(self.should_keep_idle(), || self.should_keep_idle());
+        if action == Release::Close {
             self.close_with_grace();
-        } else if became_zero && !self.should_keep_idle() {
-            // Re-check `keep_idle` / `evicted` after publishing zero (SeqCst)
-            // so a concurrent `set_keep_idle(false)` or eviction cannot miss.
-            self.close_if_idle();
         }
     }
 
     pub(super) fn close_if_idle(self: &Arc<Self>) {
-        if self
-            .active_streams
-            .compare_exchange(
-                0,
-                HY2_CLOSING_BIT,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            )
-            .is_ok()
-        {
-            self.evict_from_cache();
+        if self.leases.try_close_if_idle() {
             self.close_with_grace();
         }
     }
 
     fn close_with_grace(self: &Arc<Self>) {
+        self.evict_from_cache();
         close_after_grace(
             &self.runtime,
             &self.upload_grace,
@@ -1178,7 +1136,7 @@ mod unit_tests {
             conn: connection.clone(),
             _preface: preface,
             udp_sessions: Arc::new(parking_lot::Mutex::new(UdpSessionTable::default())),
-            active_streams: AtomicUsize::new(0),
+            leases: LeaseState::default(),
             keep_idle: Arc::new(AtomicBool::new(true)),
             evicted: AtomicBool::new(false),
             upload_grace: QuicUploadGrace::default(),
@@ -1285,7 +1243,7 @@ mod unit_tests {
             conn: connection.clone(),
             _preface: Some(preface),
             udp_sessions: Arc::new(parking_lot::Mutex::new(UdpSessionTable::default())),
-            active_streams: AtomicUsize::new(0),
+            leases: LeaseState::default(),
             keep_idle: handler.keep_idle.clone(),
             evicted: AtomicBool::new(false),
             upload_grace: QuicUploadGrace::default(),
@@ -1462,7 +1420,7 @@ mod unit_tests {
             conn: connection.clone(),
             _preface: None,
             udp_sessions: Arc::new(parking_lot::Mutex::new(UdpSessionTable::default())),
-            active_streams: AtomicUsize::new(0),
+            leases: LeaseState::default(),
             keep_idle: handler.keep_idle.clone(),
             evicted: AtomicBool::new(false),
             upload_grace: QuicUploadGrace::default(),
@@ -1565,7 +1523,7 @@ mod unit_tests {
             conn: connection.clone(),
             _preface: None,
             udp_sessions: Arc::new(parking_lot::Mutex::new(UdpSessionTable::default())),
-            active_streams: AtomicUsize::new(0),
+            leases: LeaseState::default(),
             keep_idle: handler.keep_idle.clone(),
             evicted: AtomicBool::new(false),
             upload_grace: QuicUploadGrace::default(),
@@ -1653,7 +1611,7 @@ mod unit_tests {
             conn: connection.clone(),
             _preface: None,
             udp_sessions: Arc::new(SyncMutex::new(UdpSessionTable::default())),
-            active_streams: AtomicUsize::new(0),
+            leases: LeaseState::default(),
             keep_idle: handler.keep_idle.clone(),
             evicted: AtomicBool::new(false),
             upload_grace: QuicUploadGrace::default(),
@@ -1706,7 +1664,7 @@ mod unit_tests {
         // Because keep_idle == true, the lease must release promptly right
         // after send.stopped() without waiting the 1-second closing grace.
         tokio::time::timeout(Duration::from_millis(500), async {
-            while managed.active_streams.load(Ordering::Acquire) != 0 {
+            while managed.leases.open_count() != Some(0) {
                 tokio::task::yield_now().await;
             }
         })
@@ -1764,7 +1722,7 @@ mod unit_tests {
             conn: connection.clone(),
             _preface: Some(preface),
             udp_sessions: Arc::new(SyncMutex::new(UdpSessionTable::default())),
-            active_streams: AtomicUsize::new(0),
+            leases: LeaseState::default(),
             keep_idle: handler.keep_idle.clone(),
             evicted: AtomicBool::new(false),
             upload_grace: QuicUploadGrace::default(),
@@ -1784,7 +1742,7 @@ mod unit_tests {
 
         // Wait until QUIC ACKs the FIN and the stream lease is released.
         tokio::time::timeout(Duration::from_secs(2), async {
-            while managed.active_streams.load(Ordering::Acquire) != 0 {
+            while managed.leases.open_count() != Some(0) {
                 tokio::task::yield_now().await;
             }
         })
