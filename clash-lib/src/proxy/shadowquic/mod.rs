@@ -3,7 +3,7 @@ use crate::proxy::OutboundNode;
 
 #[cfg(test)]
 use parking_lot::Mutex;
-use arc_swap::ArcSwapOption;
+use crate::proxy::utils::quic_cache::ConnectionCache;
 use erased_serde::Serialize as ErasedSerialize;
 use std::{
     collections::HashMap,
@@ -11,12 +11,9 @@ use std::{
     io,
     net::SocketAddr,
     str::FromStr,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
 };
-use tokio::sync::{Mutex as AsyncMutex, OnceCell};
+use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 
 pub mod config;
@@ -52,9 +49,7 @@ pub struct Handler {
     name: String,
     opts: HandlerOptions,
     client_config: OnceCell<quinn_jls::ClientConfig>,
-    conn: Arc<ArcSwapOption<ConnectionState>>,
-    keep_idle: Arc<AtomicBool>,
-    reconnect: AsyncMutex<()>,
+    cache: ConnectionCache<ConnectionState>,
     #[cfg(test)]
     last_dial_local_addr: Mutex<Option<SocketAddr>>,
 }
@@ -65,24 +60,13 @@ impl Debug for Handler {
     }
 }
 
-impl Drop for Handler {
-    fn drop(&mut self) {
-        self.keep_idle.store(false, Ordering::SeqCst);
-        if let Some(conn) = self.conn.swap(None) {
-            conn.mark_evicted();
-        }
-    }
-}
-
 impl Handler {
     pub fn new(name: String, opts: HandlerOptions) -> Self {
         Self {
             name,
             opts,
             client_config: OnceCell::new(),
-            conn: Arc::new(ArcSwapOption::empty()),
-            keep_idle: Arc::new(AtomicBool::new(true)),
-            reconnect: AsyncMutex::new(()),
+            cache: ConnectionCache::new(),
             #[cfg(test)]
             last_dial_local_addr: Mutex::new(None),
         }
@@ -111,23 +95,15 @@ impl Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<(ClientConnection, ShadowQuicLease)> {
-        if let Some(conn) = self.conn.load().as_ref()
-            && conn.is_alive()
-            && let Some(lease) = conn.try_acquire_lease()
-        {
-            return Ok((ClientConnection::from_state(conn.clone()), lease));
-        }
-        let _reconnect = self.reconnect.lock().await;
-        let existing = self.conn.load_full();
-        if let Some(conn) = &existing
-            && conn.is_alive()
-            && let Some(lease) = conn.try_acquire_lease()
-        {
-            return Ok((ClientConnection::from_state(conn.clone()), lease));
-        }
-        if let Some(old) = existing.as_ref() {
-            old.evict_from_cache();
-        }
+        let lease = self.cache.get_or_connect(self.dial(sess, resolver)).await?;
+        Ok((ClientConnection::from_state(lease.conn().clone()), lease))
+    }
+
+    async fn dial(
+        &self,
+        sess: &Session,
+        resolver: ThreadSafeDNSResolver,
+    ) -> io::Result<Arc<ConnectionState>> {
         // Resolve again after disconnects, retaining TLS/JLS tickets in
         // `client_config` across endpoint rebuilds.
         let addr = self.resolve_server(resolver).await?;
@@ -147,37 +123,9 @@ impl Handler {
         }
         let quic_conn = ep_guard.as_arc().connect(&self.opts, addr).await?;
         let endpoint = ep_guard.disarm();
-        let conn = ClientConnection::new_managed(
-            quic_conn,
-            Some(endpoint),
-            self.keep_idle.clone(),
-            Arc::downgrade(&self.conn),
-        );
-        let lease = conn
-            .try_acquire_lease()
-            .expect("fresh shadowquic connection must accept initial lease");
-
-        self.publish_conn(&conn);
-        Ok((conn, lease))
-    }
-
-    fn publish_conn(&self, conn: &ClientConnection) {
-        if conn.is_alive() {
-            if let Some(old) = self.conn.swap(Some(conn.state().clone())) {
-                old.mark_evicted();
-            }
-            // Re-check liveness after publishing so an immediate close callback
-            // that ran before caching cannot leave a dead connection cached, and
-            // reclaim immediately if `keep_idle` is false and no leases remain.
-            if !conn.is_alive() {
-                conn.evict_from_cache();
-                conn.mark_evicted();
-            } else if !self.keep_idle.load(Ordering::SeqCst) {
-                conn.close_if_idle();
-            }
-        } else {
-            conn.mark_evicted();
-        }
+        Ok(ClientConnection::new_managed(
+            quic_conn, Some(endpoint), self.cache.entry(),
+        ).into_state())
     }
 
     #[cfg(test)]
@@ -187,12 +135,12 @@ impl Handler {
 
     #[cfg(test)]
     fn cached_endpoint_for_test(&self) -> Option<Arc<ClientEndpoint>> {
-        self.conn.load_full().and_then(|c| c.endpoint_for_test())
+        self.cache.cached().and_then(|c| c.endpoint_for_test())
     }
 
     #[cfg(test)]
     fn cached_conn_for_test(&self) -> Option<ClientConnection> {
-        self.conn.load_full().map(ClientConnection::from_state)
+        self.cache.cached().map(ClientConnection::from_state)
     }
 
     #[cfg(test)]
@@ -268,16 +216,11 @@ impl OutboundHandler for Handler {
     }
 
     fn set_keep_idle(&self, keep: bool) {
-        self.keep_idle.store(keep, Ordering::SeqCst);
-        if !keep {
-            self.close_idle_connections();
-        }
+        self.cache.set_keep_idle(keep);
     }
 
     fn close_idle_connections(&self) {
-        if let Some(conn) = self.conn.load_full() {
-            conn.close_if_idle();
-        }
+        self.cache.close_idle();
     }
 }
 

@@ -27,13 +27,10 @@ use super::{
     PlainProxyAPIResponse, converters::hysteria2::PortGenerator,
     utils::{
         new_udp_socket,
-        quic_stream::{
-            QuicBidiStream, QuicStreamLease, QuicUploadGrace, UdpSessionTable,
-            close_after_grace,
-        },
+        quic_cache::{CacheEntry, CachedConnection, ConnectionCache, ConnectionLease},
+        quic_stream::{QuicBidiStream, UdpSessionTable, close_after_grace},
     },
 };
-use crate::proxy::utils::lease::{LeaseState, Release};
 use crate::{
     app::dns::ThreadSafeDNSResolver,
     common::quic::QuicTlsOptions,
@@ -44,7 +41,6 @@ use anyhow::{Context as _, anyhow};
 use bytes::Bytes;
 use codec::{Fragments, UdpDestination};
 use erased_serde::Serialize as ErasedSerialize;
-use arc_swap::ArcSwapOption;
 use parking_lot::Mutex as SyncMutex;
 use quinn::{ClientConfig, Connection, TokioRuntime};
 use quinn_proto::{MtuDiscoveryConfig, TransportConfig};
@@ -58,19 +54,15 @@ use std::{
     pin::Pin,
     str::FromStr,
     sync::{
-        Arc, Weak,
+        Arc,
         atomic::{AtomicBool, AtomicU32, Ordering},
     },
     task::{Context, Poll},
-    time::Duration,
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     runtime::Handle,
-    sync::{
-        Mutex,
-        mpsc::{Sender, error::TrySendError},
-    },
+    sync::mpsc::{Sender, error::TrySendError},
 };
 
 #[derive(Clone)]
@@ -135,9 +127,7 @@ pub struct Handler {
     opts: HystOption,
     ep_config: quinn::EndpointConfig,
     client_config: ClientConfig,
-    conn: Arc<ArcSwapOption<HysteriaConnection>>,
-    keep_idle: Arc<AtomicBool>,
-    reconnect_lock: Mutex<()>,
+    cache: ConnectionCache<HysteriaConnection>,
     next_session_id: AtomicU32,
     // support udp is decided by server
     support_udp: AtomicBool,
@@ -146,15 +136,6 @@ pub struct Handler {
 impl Debug for Handler {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HystClient").finish()
-    }
-}
-
-impl Drop for Handler {
-    fn drop(&mut self) {
-        self.keep_idle.store(false, Ordering::SeqCst);
-        if let Some(conn) = self.conn.swap(None) {
-            conn.mark_evicted();
-        }
     }
 }
 
@@ -170,21 +151,11 @@ impl Handler {
     }
 
     pub fn evict_connection(&self, failed: &Arc<HysteriaConnection>) {
-        // Retry against the current snapshot so a stale failure cannot evict
-        // a replacement connection. Keep side effects outside the retry loop.
-        let previous = self.conn.rcu(|current| match current {
-            Some(cached) if Arc::ptr_eq(cached, failed) => None,
-            _ => current.clone(),
-        });
-        if previous
-            .as_ref()
-            .is_some_and(|cached| Arc::ptr_eq(cached, failed))
-        {
+        if self.cache.invalidate(failed) {
             tracing::warn!(
                 "hysteria2 connection to {} failed, actively evicting from cache",
                 self.opts.addr
             );
-            failed.mark_evicted();
         }
     }
 
@@ -279,9 +250,7 @@ impl Handler {
             ep_config,
             client_config,
             next_session_id: AtomicU32::new(0),
-            conn: Arc::new(ArcSwapOption::empty()),
-            keep_idle: Arc::new(AtomicBool::new(true)),
-            reconnect_lock: Mutex::new(()),
+            cache: ConnectionCache::new(),
             support_udp: AtomicBool::new(true),
         })
     }
@@ -488,41 +457,21 @@ impl Handler {
         Ok(((control, qpack_enc, qpack_dec), cc_rx, support_udp))
     }
 
-    pub async fn new_authed_connection(
+    async fn new_authed_connection(
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<(Arc<HysteriaConnection>, HystStreamLease)> {
-        // Fast path: atomically acquire a stream lease on the cached connection
-        // before returning so idle reclamation cannot race with stream setup.
-        if let Some(cached) = self.conn.load().as_ref()
-            && cached.conn.close_reason().is_none()
-            && let Some(lease) = cached.try_acquire_lease()
-        {
-            tracing::trace!(
-                "hysteria2 reusing active QUIC connection to {}",
-                self.opts.addr
-            );
-            return Ok((cached.clone(), lease));
-        }
+        let lease = self.cache
+            .get_or_connect(self.dial_authed(sess, resolver)).await?;
+        Ok((lease.conn().clone(), lease))
+    }
 
-        // Slow path: acquire async reconnect_lock for double-checked locking & reconnect
-        let _reconnect_guard = self.reconnect_lock.lock().await;
-
-        // Double check after acquiring lock
-        if let Some(cached) = self.conn.load().as_ref() {
-            match cached.conn.close_reason() {
-                Some(reason) => {
-                    tracing::debug!("old connection closed: {:?}", reason);
-                }
-                None => {
-                    if let Some(lease) = cached.try_acquire_lease() {
-                        return Ok((cached.clone(), lease));
-                    }
-                }
-            }
-        }
-
+    async fn dial_authed(
+        &self,
+        sess: &Session,
+        resolver: ThreadSafeDNSResolver,
+    ) -> io::Result<Arc<HysteriaConnection>> {
         let (session, preface) = self
             .new_authed_connection_inner(sess, resolver)
             .await
@@ -532,23 +481,12 @@ impl Handler {
                     self.opts.addr, e
                 ))
             })?;
-        let session = Arc::new(session);
-        let hyst_conn = HysteriaConnection::new_managed(
-            session,
+        Ok(HysteriaConnection::new_managed(
+            Arc::new(session),
             Some(Arc::new(preface)),
             self.opts.udp_mtu,
-            self.keep_idle.clone(),
-            Arc::downgrade(&self.conn),
-        );
-        let lease = hyst_conn
-            .try_acquire_lease()
-            .expect("fresh hysteria2 connection must accept initial lease");
-
-        if let Some(old) = self.conn.swap(Some(hyst_conn.clone())) {
-            old.mark_evicted();
-        }
-
-        Ok((hyst_conn, lease))
+            self.cache.entry(),
+        ))
     }
 }
 
@@ -624,16 +562,11 @@ impl OutboundHandler for Handler {
     }
 
     fn set_keep_idle(&self, keep: bool) {
-        self.keep_idle.store(keep, Ordering::SeqCst);
-        if !keep {
-            self.close_idle_connections();
-        }
+        self.cache.set_keep_idle(keep);
     }
 
     fn close_idle_connections(&self) {
-        if let Some(cached) = self.conn.load_full() {
-            cached.close_if_idle();
-        }
+        self.cache.close_idle();
     }
 
 }
@@ -673,21 +606,7 @@ impl PlainProxyAPIResponse for Handler {
     }
 }
 
-pub struct HystStreamLease {
-    conn: Arc<HysteriaConnection>,
-}
-
-impl Drop for HystStreamLease {
-    fn drop(&mut self) {
-        self.conn.release_lease();
-    }
-}
-
-impl QuicStreamLease for HystStreamLease {
-    fn record_upload_ack_grace(&self, grace: Duration) {
-        self.conn.upload_grace.extend(grace);
-    }
-}
+type HystStreamLease = ConnectionLease<HysteriaConnection>;
 
 pub struct HysteriaConnection {
     pub conn: Arc<Connection>,
@@ -698,17 +617,31 @@ pub struct HysteriaConnection {
     #[allow(dead_code)]
     _preface: Option<Arc<H3Preface>>,
     pub(crate) udp_sessions: Arc<SyncMutex<UdpSessionTable<u32, HysUdpPacket>>>,
-    leases: LeaseState,
-    keep_idle: Arc<AtomicBool>,
-    /// Set once evicted from the handler cache so the connection closes as
-    /// soon as all active streams finish, even when `keep_idle` is enabled.
-    evicted: AtomicBool,
-    upload_grace: QuicUploadGrace,
+    entry: CacheEntry<HysteriaConnection>,
     runtime: Handle,
-    cache_slot: Weak<ArcSwapOption<HysteriaConnection>>,
 
     // config
     pub udp_mtu: Option<usize>,
+}
+
+impl CachedConnection for HysteriaConnection {
+    fn entry(&self) -> &CacheEntry<Self> {
+        &self.entry
+    }
+
+    fn is_alive(&self) -> bool {
+        self.conn.close_reason().is_none()
+    }
+
+    fn close_with_grace(self: &Arc<Self>) {
+        close_after_grace(
+            &self.runtime,
+            &self.entry.upload_grace,
+            &self.conn,
+            b"idle",
+            self._preface.clone(),
+        );
+    }
 }
 
 impl HysteriaConnection {
@@ -716,32 +649,21 @@ impl HysteriaConnection {
         conn: Arc<Connection>,
         udp_mtu: Option<u32>,
     ) -> Arc<Self> {
-        Self::new_managed(
-            conn,
-            None,
-            udp_mtu,
-            Arc::new(AtomicBool::new(true)),
-            Weak::new(),
-        )
+        Self::new_managed(conn, None, udp_mtu, CacheEntry::detached())
     }
 
     fn new_managed(
         conn: Arc<Connection>,
         preface: Option<Arc<H3Preface>>,
         udp_mtu: Option<u32>,
-        keep_idle: Arc<AtomicBool>,
-        cache_slot: Weak<ArcSwapOption<HysteriaConnection>>,
+        entry: CacheEntry<HysteriaConnection>,
     ) -> Arc<Self> {
         let s = Arc::new(Self {
             conn,
             _preface: preface,
             udp_sessions: Arc::new(SyncMutex::new(UdpSessionTable::default())),
-            leases: LeaseState::default(),
-            keep_idle,
-            evicted: AtomicBool::new(false),
-            upload_grace: QuicUploadGrace::default(),
+            entry,
             runtime: Handle::current(),
-            cache_slot,
             udp_mtu: udp_mtu.map(|x| x as usize),
         });
         tokio::spawn(Self::spawn_tasks(s.clone()));
@@ -749,57 +671,9 @@ impl HysteriaConnection {
         s
     }
 
-    pub(super) fn try_acquire_lease(self: &Arc<Self>) -> Option<HystStreamLease> {
-        self.leases.try_acquire()
-            .then(|| HystStreamLease { conn: self.clone() })
-    }
-
     #[cfg(test)]
     pub(super) fn is_closing(&self) -> bool {
-        self.leases.is_closing()
-    }
-
-    fn evict_from_cache(self: &Arc<Self>) {
-        if let Some(cache_slot) = self.cache_slot.upgrade() {
-            let _ = cache_slot.rcu(|current| match current {
-                Some(cached) if Arc::ptr_eq(cached, self) => None,
-                _ => current.clone(),
-            });
-        }
-    }
-
-    fn should_keep_idle(&self) -> bool {
-        self.keep_idle.load(Ordering::SeqCst) && !self.evicted.load(Ordering::SeqCst)
-    }
-
-    pub(super) fn mark_evicted(self: &Arc<Self>) {
-        self.evicted.store(true, Ordering::SeqCst);
-        self.close_if_idle();
-    }
-
-    fn release_lease(self: &Arc<Self>) {
-        let action = self.leases
-            .release(self.should_keep_idle(), || self.should_keep_idle());
-        if action == Release::Close {
-            self.close_with_grace();
-        }
-    }
-
-    pub(super) fn close_if_idle(self: &Arc<Self>) {
-        if self.leases.try_close_if_idle() {
-            self.close_with_grace();
-        }
-    }
-
-    fn close_with_grace(self: &Arc<Self>) {
-        self.evict_from_cache();
-        close_after_grace(
-            &self.runtime,
-            &self.upload_grace,
-            &self.conn,
-            b"idle",
-            self._preface.clone(),
-        );
+        self.entry.leases().is_closing()
     }
 
     async fn spawn_tasks(self: Arc<Self>) {
@@ -820,6 +694,9 @@ impl HysteriaConnection {
             }
         };
         self.udp_sessions.lock().close();
+        if !self.is_alive() {
+            self.evict_from_cache();
+        }
         tracing::debug!("hysteria2 connection closed: {:?}", err);
     }
 
@@ -836,7 +713,7 @@ impl HysteriaConnection {
         sessions.insert(session_id, tx)
     }
 
-    pub async fn connect_tcp(
+    async fn connect_tcp(
         self: &Arc<Self>,
         sess: &Session,
         lease: HystStreamLease,
@@ -904,7 +781,7 @@ impl HysteriaConnection {
         Ok(HystStream::new(tx, rx, lease))
     }
 
-    pub fn connect_udp(
+    fn connect_udp(
         self: Arc<Self>,
         sess: &Session,
         session_id: u32,
@@ -1136,12 +1013,8 @@ mod unit_tests {
             conn: connection.clone(),
             _preface: preface,
             udp_sessions: Arc::new(parking_lot::Mutex::new(UdpSessionTable::default())),
-            leases: LeaseState::default(),
-            keep_idle: Arc::new(AtomicBool::new(true)),
-            evicted: AtomicBool::new(false),
-            upload_grace: QuicUploadGrace::default(),
+            entry: CacheEntry::detached(),
             runtime: Handle::current(),
-            cache_slot: Weak::new(),
             udp_mtu: None,
         });
         let failed = make_connection(None);
@@ -1150,15 +1023,15 @@ mod unit_tests {
             "name: cache-test\nserver: localhost\nport: 443\npassword: test-only",
         ).unwrap();
         let handler = Handler::try_from(options).unwrap();
-        handler.conn.store(Some(replacement.clone()));
-        let snapshot = handler.conn.load_full();
+        handler.cache.publish(&replacement);
+        let snapshot = handler.cache.cached();
 
         handler.evict_connection(&failed);
         assert!(Arc::ptr_eq(
-            handler.conn.load().as_ref().unwrap(), &replacement,
+            handler.cache.cached().as_ref().unwrap(), &replacement,
         ));
         handler.evict_connection(&replacement);
-        assert!(handler.conn.load().is_none());
+        assert!(handler.cache.cached().is_none());
         assert!(weak_preface.upgrade().is_some());
         drop(replacement);
         assert!(weak_preface.upgrade().is_some());
@@ -1243,15 +1116,11 @@ mod unit_tests {
             conn: connection.clone(),
             _preface: Some(preface),
             udp_sessions: Arc::new(parking_lot::Mutex::new(UdpSessionTable::default())),
-            leases: LeaseState::default(),
-            keep_idle: handler.keep_idle.clone(),
-            evicted: AtomicBool::new(false),
-            upload_grace: QuicUploadGrace::default(),
+            entry: handler.cache.entry(),
             runtime: Handle::current(),
-            cache_slot: Arc::downgrade(&handler.conn),
             udp_mtu: None,
         });
-        handler.conn.store(Some(managed.clone()));
+        handler.cache.publish(&managed);
 
         let lease = managed
             .try_acquire_lease()
@@ -1263,7 +1132,7 @@ mod unit_tests {
 
         // Disable keep_idle while stream is active: must stay open and cached.
         handler.set_keep_idle(false);
-        assert!(handler.conn.load().is_some());
+        assert!(handler.cache.cached().is_some());
         assert!(connection.close_reason().is_none());
         assert!(weak_preface.upgrade().is_some());
 
@@ -1300,7 +1169,7 @@ mod unit_tests {
             .expect("connection should close after peer completes stream");
         assert!(managed.is_closing());
         assert!(managed.try_acquire_lease().is_none());
-        assert!(handler.conn.load().is_none());
+        assert!(handler.cache.cached().is_none());
         assert!(connection.close_reason().is_some());
 
         drop(managed);
@@ -1352,16 +1221,15 @@ mod unit_tests {
             connection.clone(),
             Some(preface),
             None,
-            handler.keep_idle.clone(),
-            Arc::downgrade(&handler.conn),
+            handler.cache.entry(),
         );
-        handler.conn.store(Some(managed.clone()));
+        handler.cache.publish(&managed);
 
         // Keep keep_idle enabled (default): evicting a healthy connection must
         // close it once idle so its datagram receive loop and preface exit.
         let lease = managed.try_acquire_lease().unwrap();
         handler.evict_connection(&managed);
-        assert!(handler.conn.load().is_none());
+        assert!(handler.cache.cached().is_none());
         assert!(connection.close_reason().is_none());
 
         drop(lease);
@@ -1420,15 +1288,11 @@ mod unit_tests {
             conn: connection.clone(),
             _preface: None,
             udp_sessions: Arc::new(parking_lot::Mutex::new(UdpSessionTable::default())),
-            leases: LeaseState::default(),
-            keep_idle: handler.keep_idle.clone(),
-            evicted: AtomicBool::new(false),
-            upload_grace: QuicUploadGrace::default(),
+            entry: handler.cache.entry(),
             runtime: Handle::current(),
-            cache_slot: Arc::downgrade(&handler.conn),
             udp_mtu: None,
         });
-        handler.conn.store(Some(managed.clone()));
+        handler.cache.publish(&managed);
 
         let lease = managed.try_acquire_lease().unwrap();
         handler.set_keep_idle(false);
@@ -1523,15 +1387,11 @@ mod unit_tests {
             conn: connection.clone(),
             _preface: None,
             udp_sessions: Arc::new(parking_lot::Mutex::new(UdpSessionTable::default())),
-            leases: LeaseState::default(),
-            keep_idle: handler.keep_idle.clone(),
-            evicted: AtomicBool::new(false),
-            upload_grace: QuicUploadGrace::default(),
+            entry: handler.cache.entry(),
             runtime: Handle::current(),
-            cache_slot: Arc::downgrade(&handler.conn),
             udp_mtu: None,
         });
-        handler.conn.store(Some(managed.clone()));
+        handler.cache.publish(&managed);
 
         let lease = managed.try_acquire_lease().unwrap();
         handler.set_keep_idle(false);
@@ -1611,15 +1471,11 @@ mod unit_tests {
             conn: connection.clone(),
             _preface: None,
             udp_sessions: Arc::new(SyncMutex::new(UdpSessionTable::default())),
-            leases: LeaseState::default(),
-            keep_idle: handler.keep_idle.clone(),
-            evicted: AtomicBool::new(false),
-            upload_grace: QuicUploadGrace::default(),
+            entry: handler.cache.entry(),
             runtime: Handle::current(),
-            cache_slot: Arc::downgrade(&handler.conn),
             udp_mtu: None,
         });
-        handler.conn.store(Some(managed.clone()));
+        handler.cache.publish(&managed);
 
         // keep_idle stays enabled; client writes an HTTP-like request then drops
         // the stream while the peer is still open for downlink transmission.
@@ -1664,7 +1520,7 @@ mod unit_tests {
         // Because keep_idle == true, the lease must release promptly right
         // after send.stopped() without waiting the 1-second closing grace.
         tokio::time::timeout(Duration::from_millis(500), async {
-            while managed.leases.open_count() != Some(0) {
+            while managed.entry.leases().open_count() != Some(0) {
                 tokio::task::yield_now().await;
             }
         })
@@ -1722,15 +1578,11 @@ mod unit_tests {
             conn: connection.clone(),
             _preface: Some(preface),
             udp_sessions: Arc::new(SyncMutex::new(UdpSessionTable::default())),
-            leases: LeaseState::default(),
-            keep_idle: handler.keep_idle.clone(),
-            evicted: AtomicBool::new(false),
-            upload_grace: QuicUploadGrace::default(),
+            entry: handler.cache.entry(),
             runtime: Handle::current(),
-            cache_slot: Arc::downgrade(&handler.conn),
             udp_mtu: None,
         });
-        handler.conn.store(Some(managed.clone()));
+        handler.cache.publish(&managed);
 
         // keep_idle is enabled while client uploads and drops the stream.
         let lease = managed.try_acquire_lease().unwrap();
@@ -1742,7 +1594,7 @@ mod unit_tests {
 
         // Wait until QUIC ACKs the FIN and the stream lease is released.
         tokio::time::timeout(Duration::from_secs(2), async {
-            while managed.leases.open_count() != Some(0) {
+            while managed.entry.leases().open_count() != Some(0) {
                 tokio::task::yield_now().await;
             }
         })
@@ -1753,7 +1605,7 @@ mod unit_tests {
         // connection must honor the remaining grace period from the ACK.
         handler.set_keep_idle(false);
         assert!(managed.is_closing());
-        assert!(handler.conn.load().is_none());
+        assert!(handler.cache.cached().is_none());
 
         // Drop the test's own `managed` handle so only the delayed close task
         // can keep the H3 preface alive across the grace window.
@@ -1848,10 +1700,10 @@ mod unit_tests {
             idle_conn.clone(),
             Some(idle_preface),
             None,
-            idle_handler.keep_idle.clone(),
-            Arc::downgrade(&idle_handler.conn),
+            idle_handler.cache.entry(),
         );
-        idle_handler.conn.store(Some(idle_managed));
+        idle_handler.cache.publish(&idle_managed);
+        drop(idle_managed);
         drop(idle_handler);
 
         tokio::time::timeout(Duration::from_secs(2), idle_conn.closed())
@@ -1883,10 +1735,9 @@ mod unit_tests {
             active_conn.clone(),
             Some(active_preface),
             None,
-            active_handler.keep_idle.clone(),
-            Arc::downgrade(&active_handler.conn),
+            active_handler.cache.entry(),
         );
-        active_handler.conn.store(Some(active_managed.clone()));
+        active_handler.cache.publish(&active_managed);
         let lease = active_managed.try_acquire_lease().unwrap();
         drop(active_managed);
         drop(active_handler);

@@ -1,3 +1,4 @@
+use std::sync::atomic::AtomicBool;
 use super::*;
 use crate::app::dns::transport::quic_test_support;
 use crate::proxy::utils::test_utils::noop::NoopResolver;
@@ -50,7 +51,7 @@ async fn concurrent_connects_share_cache_and_cached_reads_skip_reconnect_lock() 
     let first = leases[0].conn().clone();
     assert!(leases.iter().all(|lease| Arc::ptr_eq(lease.conn(), &first)));
 
-    let reconnect = handler.reconnect.lock().await;
+    let reconnect = handler.cache.reconnect_lock().lock().await;
     // A new OS thread has no Tokio timer. Even wrapping an immediately-ready
     // cache hit in `timeout` would panic there.
     let cached_lease = thread::scope(|scope| {
@@ -504,8 +505,7 @@ async fn closed_connection_before_publish_is_not_cached_and_eviction_is_instance
     let (conn1_res, remote1) = tokio::join!(
         ep1.connect(
             &resolver,
-            handler.keep_idle.clone(),
-            Arc::downgrade(&handler.conn),
+            handler.cache.entry(),
         ),
         async { server.accept().await.unwrap().await.unwrap() },
     );
@@ -522,7 +522,7 @@ async fn closed_connection_before_publish_is_not_cached_and_eviction_is_instance
 
     // Handler remains selected (keep_idle = true), yet publishing the dead
     // connection must not retain either connection or endpoint in cache.
-    handler.publish_conn(&conn1);
+    handler.cache.publish(&conn1);
     assert!(handler.cached_conn_for_test().is_none());
     assert!(handler.cached_endpoint_for_test().is_none());
     drop(conn1);
@@ -554,8 +554,7 @@ async fn closed_connection_before_publish_is_not_cached_and_eviction_is_instance
     let (conn3_res, remote3) = tokio::join!(
         ep3.connect(
             &resolver,
-            handler.keep_idle.clone(),
-            Arc::downgrade(&handler.conn),
+            handler.cache.entry(),
         ),
         async { server.accept().await.unwrap().await.unwrap() },
     );

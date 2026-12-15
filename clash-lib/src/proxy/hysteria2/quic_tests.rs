@@ -1,9 +1,6 @@
 use std::{
     collections::HashMap,
-    sync::{
-        Arc, Weak,
-        atomic::AtomicBool,
-    },
+    sync::Arc,
     time::Duration,
 };
 
@@ -22,8 +19,8 @@ use crate::{
             codec::{Defragger, HysUdpPacket},
             datagram::HysteriaDatagramOutbound,
         },
-        utils::lease::LeaseState,
-        utils::quic_stream::{QuicUploadGrace, UdpSessionTable},
+        utils::quic_cache::{CacheEntry, CachedConnection},
+        utils::quic_stream::UdpSessionTable,
     },
     session::SocksAddr,
 };
@@ -109,12 +106,8 @@ async fn hysteria_native_batch_validation_preserves_prefix_and_suffix() {
         conn: Arc::new(raw),
         _preface: None,
         udp_sessions: Arc::new(Mutex::new(UdpSessionTable::default())),
-        leases: LeaseState::default(),
-        keep_idle: Arc::new(AtomicBool::new(true)),
-        evicted: AtomicBool::new(false),
-        upload_grace: QuicUploadGrace::default(),
+        entry: CacheEntry::detached(),
         runtime: Handle::current(),
-        cache_slot: Weak::new(),
         udp_mtu: Some(40),
     });
     let mut udp = HysteriaDatagramOutbound::new(10, conn.clone(), SocksAddr::any_ipv4());
@@ -156,12 +149,8 @@ async fn hysteria_native_send_failure_removes_session() {
         conn: Arc::new(raw),
         _preface: None,
         udp_sessions: Arc::new(Mutex::new(UdpSessionTable::default())),
-        leases: LeaseState::default(),
-        keep_idle: Arc::new(AtomicBool::new(true)),
-        evicted: AtomicBool::new(false),
-        upload_grace: QuicUploadGrace::default(),
+        entry: CacheEntry::detached(),
         runtime: Handle::current(),
-        cache_slot: Weak::new(),
         udp_mtu: None,
     });
     let mut udp = HysteriaDatagramOutbound::new(9, conn.clone(), SocksAddr::any_ipv4());
@@ -230,12 +219,8 @@ async fn hysteria_defragger_evicts_oldest_partial_packet_after_queue_drain() {
         conn: Arc::new(raw),
         _preface: None,
         udp_sessions: Arc::new(Mutex::new(UdpSessionTable::default())),
-        leases: LeaseState::default(),
-        keep_idle: Arc::new(AtomicBool::new(true)),
-        evicted: AtomicBool::new(false),
-        upload_grace: QuicUploadGrace::default(),
+        entry: CacheEntry::detached(),
         runtime: Handle::current(),
-        cache_slot: Weak::new(),
         udp_mtu: Some(1200),
     });
     let mut udp = HysteriaDatagramOutbound::new(25, conn.clone(), SocksAddr::any_ipv4());
@@ -285,12 +270,8 @@ async fn hysteria_recv_packet_detaches_payload_from_shared_slab() {
         conn: Arc::new(raw),
         _preface: None,
         udp_sessions: Arc::new(Mutex::new(UdpSessionTable::default())),
-        leases: LeaseState::default(),
-        keep_idle: Arc::new(AtomicBool::new(true)),
-        evicted: AtomicBool::new(false),
-        upload_grace: QuicUploadGrace::default(),
+        entry: CacheEntry::detached(),
         runtime: Handle::current(),
-        cache_slot: Weak::new(),
         udp_mtu: None,
     });
 
@@ -377,12 +358,8 @@ async fn hysteria_recv_packet_drops_before_addr_parse_and_returns_permit_on_bad_
         conn: Arc::new(raw),
         _preface: None,
         udp_sessions: Arc::new(Mutex::new(UdpSessionTable::default())),
-        leases: LeaseState::default(),
-        keep_idle: Arc::new(AtomicBool::new(true)),
-        evicted: AtomicBool::new(false),
-        upload_grace: QuicUploadGrace::default(),
+        entry: CacheEntry::detached(),
         runtime: Handle::current(),
-        cache_slot: Weak::new(),
         udp_mtu: None,
     });
 

@@ -1,3 +1,5 @@
+#[cfg(test)]
+use crate::proxy::utils::quic_cache::CachedConnection;
 use std::{
     fmt::{Debug, Formatter, Result as FmtResult},
     io::{self, ErrorKind},
@@ -49,7 +51,7 @@ impl HysteriaDatagramOutbound {
         Self::new_with_lease(session_id, conn, local_addr, lease)
     }
 
-    pub fn new_with_lease(
+    pub(super) fn new_with_lease(
         session_id: u32,
         conn: Arc<HysteriaConnection>,
         local_addr: SocksAddr,

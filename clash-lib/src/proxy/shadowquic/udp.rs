@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, hash_map::Entry},
     io,
     sync::{
-        Arc, Once, Weak,
+        Arc, Once,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -10,7 +10,6 @@ use std::{
 #[cfg(test)]
 use std::sync::atomic::AtomicU64;
 
-use arc_swap::ArcSwapOption;
 use bytes::{BufMut, Bytes, BytesMut};
 use futures::{StreamExt, stream::FuturesUnordered};
 use quinn_jls::{Connection, RecvStream, SendStream};
@@ -23,14 +22,14 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::proxy::utils::lease::{LeaseState, Release};
+use crate::proxy::utils::quic_cache::{CacheEntry, CachedConnection, ConnectionLease};
 use crate::{
     common::errors::new_io_error,
     proxy::{
         datagram::UdpPacket,
         utils::quic_stream::{
             QUIC_HALF_CLOSED_DRAIN_GRACE, QUIC_STREAM_DRAIN_TIMEOUT,
-            QuicStreamLease, QuicUploadGrace, close_after_grace,
+            QuicStreamLease, close_after_grace,
         },
     },
     session::SocksAddr,
@@ -42,21 +41,7 @@ use super::{
     registry::{Packet, REGISTER_TIMEOUT, Registry, Route},
 };
 
-pub(super) struct ShadowQuicLease {
-    state: Arc<ConnectionState>,
-}
-
-impl Drop for ShadowQuicLease {
-    fn drop(&mut self) {
-        self.state.release_lease();
-    }
-}
-
-impl QuicStreamLease for ShadowQuicLease {
-    fn record_upload_ack_grace(&self, grace: Duration) {
-        self.state.upload_grace.extend(grace);
-    }
-}
+pub(super) type ShadowQuicLease = ConnectionLease<ConnectionState>;
 
 #[derive(Clone)]
 pub(super) struct ClientConnection(Arc<ConnectionState>);
@@ -66,14 +51,10 @@ pub(super) struct ConnectionState {
     registry: Arc<Registry>,
     cancel: CancellationToken,
     receiver_started: Once,
-    leases: LeaseState,
-    keep_idle: Arc<AtomicBool>,
-    evicted: AtomicBool,
+    entry: CacheEntry<ConnectionState>,
     closed_notified: AtomicBool,
-    upload_grace: QuicUploadGrace,
     runtime: Handle,
     endpoint: Option<Arc<ClientEndpoint>>,
-    cache_slot: Weak<ArcSwapOption<ConnectionState>>,
     #[cfg(test)]
     udp_drain_timeout_ms: AtomicU64,
 }
@@ -84,52 +65,32 @@ impl Drop for ConnectionState {
     }
 }
 
-impl ConnectionState {
-    pub(super) fn try_acquire_lease(self: &Arc<Self>) -> Option<ShadowQuicLease> {
-        self.leases.try_acquire()
-            .then(|| ShadowQuicLease { state: self.clone() })
+impl CachedConnection for ConnectionState {
+    fn entry(&self) -> &CacheEntry<Self> {
+        &self.entry
     }
 
-    pub(super) fn evict_from_cache(self: &Arc<Self>) {
-        if let Some(cache_slot) = self.cache_slot.upgrade() {
-            let _ = cache_slot.rcu(|current| match current {
-                Some(cached) if Arc::ptr_eq(cached, self) => None,
-                _ => current.clone(),
-            });
-        }
-    }
-
-    fn should_keep_idle(&self) -> bool {
-        self.keep_idle.load(Ordering::SeqCst) && !self.evicted.load(Ordering::SeqCst)
-    }
-
-    pub(super) fn is_alive(&self) -> bool {
+    fn is_alive(&self) -> bool {
         self.conn.close_reason().is_none()
             && !self.closed_notified.load(Ordering::SeqCst)
     }
 
-    pub(super) fn mark_evicted(self: &Arc<Self>) {
-        self.evicted.store(true, Ordering::SeqCst);
-        self.close_if_idle();
+    fn close_with_grace(self: &Arc<Self>) {
+        self.cancel.cancel();
+        close_after_grace(
+            &self.runtime,
+            &self.entry.upload_grace,
+            &self.conn,
+            b"idle",
+            self.endpoint.clone(),
+        );
     }
+}
 
+impl ConnectionState {
     #[cfg(test)]
     pub(super) fn endpoint_for_test(&self) -> Option<Arc<ClientEndpoint>> {
         self.endpoint.clone()
-    }
-
-    fn release_lease(self: &Arc<Self>) {
-        let action = self.leases
-            .release(self.should_keep_idle(), || self.should_keep_idle());
-        if action == Release::Close {
-            self.close_with_grace();
-        }
-    }
-
-    pub(super) fn close_if_idle(self: &Arc<Self>) {
-        if self.leases.try_close_if_idle() {
-            self.close_with_grace();
-        }
     }
 
     fn udp_drain_timeout(&self) -> Duration {
@@ -142,18 +103,6 @@ impl ConnectionState {
             QUIC_STREAM_DRAIN_TIMEOUT
         }
     }
-
-    fn close_with_grace(self: &Arc<Self>) {
-        self.evict_from_cache();
-        self.cancel.cancel();
-        close_after_grace(
-            &self.runtime,
-            &self.upload_grace,
-            &self.conn,
-            b"idle",
-            self.endpoint.clone(),
-        );
-    }
 }
 
 impl ClientConnection {
@@ -162,8 +111,7 @@ impl ClientConnection {
         Self::new_managed(
             conn,
             None,
-            Arc::new(AtomicBool::new(true)),
-            Weak::new(),
+            CacheEntry::detached(),
         )
     }
 
@@ -171,15 +119,14 @@ impl ClientConnection {
         Self(state)
     }
 
-    pub(super) fn state(&self) -> &Arc<ConnectionState> {
-        &self.0
+    pub(super) fn into_state(self) -> Arc<ConnectionState> {
+        self.0
     }
 
     pub(super) fn new_managed(
         conn: Connection,
         endpoint: Option<Arc<ClientEndpoint>>,
-        keep_idle: Arc<AtomicBool>,
-        cache_slot: Weak<ArcSwapOption<ConnectionState>>,
+        entry: CacheEntry<ConnectionState>,
     ) -> Self {
         let registry = Arc::new(Registry::default());
         let cancel = CancellationToken::new();
@@ -188,14 +135,10 @@ impl ClientConnection {
             registry,
             cancel: cancel.clone(),
             receiver_started: Once::new(),
-            leases: LeaseState::default(),
-            keep_idle,
-            evicted: AtomicBool::new(false),
+            entry,
             closed_notified: AtomicBool::new(false),
-            upload_grace: QuicUploadGrace::default(),
             runtime: Handle::current(),
             endpoint,
-            cache_slot,
             #[cfg(test)]
             udp_drain_timeout_ms: AtomicU64::new(
                 QUIC_STREAM_DRAIN_TIMEOUT.as_millis() as u64,
@@ -229,29 +172,19 @@ impl ClientConnection {
         &self.0.conn
     }
 
+    #[cfg(test)]
     pub(super) fn is_alive(&self) -> bool {
         self.0.is_alive()
     }
 
+    #[cfg(test)]
     pub(super) fn try_acquire_lease(&self) -> Option<ShadowQuicLease> {
         self.0.try_acquire_lease()
     }
 
-    pub(super) fn mark_evicted(&self) {
-        self.0.mark_evicted();
-    }
-
-    pub(super) fn close_if_idle(&self) {
-        self.0.close_if_idle();
-    }
-
-    pub(super) fn evict_from_cache(&self) {
-        self.0.evict_from_cache();
-    }
-
     #[cfg(test)]
     pub(super) fn active_streams_for_test(&self) -> usize {
-        self.0.leases.count()
+        self.0.entry.leases().count()
     }
 
     #[cfg(test)]

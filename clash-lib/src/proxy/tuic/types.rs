@@ -1,18 +1,17 @@
-use crate::proxy::utils::lease::{LeaseState, Release};
+use crate::proxy::utils::quic_cache::{CacheEntry, CachedConnection, ConnectionLease};
 use crate::{
     app::dns::ThreadSafeDNSResolver,
     proxy::utils::quic_stream::{
-        QUIC_HALF_CLOSED_DRAIN_GRACE, QUIC_STREAM_DRAIN_TIMEOUT, QuicStreamLease,
-        QuicUploadGrace, UdpSessionTable, close_after_grace,
+        QUIC_HALF_CLOSED_DRAIN_GRACE, QUIC_STREAM_DRAIN_TIMEOUT,
+        UdpSessionTable, close_after_grace,
     },
 };
 use anyhow::{Result, anyhow};
-use arc_swap::ArcSwapOption;
 use parking_lot::RwLock;
 use std::{
     net::{IpAddr, SocketAddr},
     sync::{
-        Arc, Weak,
+        Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
@@ -35,11 +34,10 @@ pub struct TuicEndpoint {
 }
 
 impl TuicEndpoint {
-    pub async fn connect(
+    pub(super) async fn connect(
         self: &Arc<Self>,
         resolver: &ThreadSafeDNSResolver,
-        keep_idle: Arc<AtomicBool>,
-        cache_slot: Weak<ArcSwapOption<TuicConnection>>,
+        entry: CacheEntry<TuicConnection>,
     ) -> Result<Arc<TuicConnection>> {
         let remote_addr = self.server.resolve(resolver).await?;
 
@@ -69,9 +67,8 @@ impl TuicEndpoint {
             self.heartbeat,
             self.gc_interval,
             self.gc_lifetime,
-            keep_idle,
+            entry,
             Some(self.clone()),
-            cache_slot,
         ))
     }
 }
@@ -80,28 +77,7 @@ pub(super) const TUIC_STREAM_DRAIN_TIMEOUT: Duration = QUIC_STREAM_DRAIN_TIMEOUT
 pub(super) const TUIC_HALF_CLOSED_DRAIN_GRACE: Duration =
     QUIC_HALF_CLOSED_DRAIN_GRACE;
 
-pub struct TuicStreamLease {
-    conn: Arc<TuicConnection>,
-}
-
-impl TuicStreamLease {
-    #[inline]
-    pub(crate) fn conn(&self) -> &Arc<TuicConnection> {
-        &self.conn
-    }
-}
-
-impl Drop for TuicStreamLease {
-    fn drop(&mut self) {
-        self.conn.release_lease();
-    }
-}
-
-impl QuicStreamLease for TuicStreamLease {
-    fn record_upload_ack_grace(&self, grace: Duration) {
-        self.conn.upload_grace.extend(grace);
-    }
-}
+pub(super) type TuicStreamLease = ConnectionLease<TuicConnection>;
 
 pub struct TuicConnection {
     pub conn: quinn::Connection,
@@ -111,17 +87,31 @@ pub struct TuicConnection {
     pub(crate) udp_sessions: Arc<RwLock<UdpSessionTable<u16, ParsedPacket>>>,
     pub gc_interval: Duration,
     pub gc_lifetime: Duration,
-    leases: LeaseState,
-    keep_idle: Arc<AtomicBool>,
-    /// Set once evicted or retired (e.g. handler dropped on provider refresh or
-    /// config reload) so the connection closes as soon as active streams finish.
-    evicted: AtomicBool,
+    entry: CacheEntry<TuicConnection>,
     init_exited: AtomicBool,
-    upload_grace: QuicUploadGrace,
     runtime: Handle,
     drain_timeout_ms: AtomicU64,
     endpoint: Option<Arc<TuicEndpoint>>,
-    cache_slot: Weak<ArcSwapOption<TuicConnection>>,
+}
+
+impl CachedConnection for TuicConnection {
+    fn entry(&self) -> &CacheEntry<Self> {
+        &self.entry
+    }
+
+    fn is_alive(&self) -> bool {
+        self.check_open().is_ok() && !self.init_exited.load(Ordering::SeqCst)
+    }
+
+    fn close_with_grace(self: &Arc<Self>) {
+        close_after_grace(
+            &self.runtime,
+            &self.entry.upload_grace,
+            &self.conn,
+            b"idle",
+            self.endpoint.clone(),
+        );
+    }
 }
 
 impl TuicConnection {
@@ -131,60 +121,8 @@ impl TuicConnection {
             .map_or(Ok(()), |err| Err(err.into()))
     }
 
-    pub(super) fn is_alive(&self) -> bool {
-        self.check_open().is_ok() && !self.init_exited.load(Ordering::SeqCst)
-    }
-
     pub(super) fn drain_timeout(&self) -> Duration {
         Duration::from_millis(self.drain_timeout_ms.load(Ordering::Relaxed))
-    }
-
-    pub fn try_acquire_lease(self: &Arc<Self>) -> Option<TuicStreamLease> {
-        self.leases.try_acquire()
-            .then(|| TuicStreamLease { conn: self.clone() })
-    }
-
-    pub(super) fn evict_from_cache(self: &Arc<Self>) {
-        if let Some(cache_slot) = self.cache_slot.upgrade() {
-            let _ = cache_slot.rcu(|current| match current {
-                Some(cached) if Arc::ptr_eq(cached, self) => None,
-                _ => current.clone(),
-            });
-        }
-    }
-
-    fn should_keep_idle(&self) -> bool {
-        self.keep_idle.load(Ordering::SeqCst) && !self.evicted.load(Ordering::SeqCst)
-    }
-
-    pub(super) fn mark_evicted(self: &Arc<Self>) {
-        self.evicted.store(true, Ordering::SeqCst);
-        self.close_if_idle();
-    }
-
-    fn release_lease(self: &Arc<Self>) {
-        let action = self.leases
-            .release(self.should_keep_idle(), || self.should_keep_idle());
-        if action == Release::Close {
-            self.close_with_grace();
-        }
-    }
-
-    pub fn close_if_idle(self: &Arc<Self>) {
-        if self.leases.try_close_if_idle() {
-            self.close_with_grace();
-        }
-    }
-
-    fn close_with_grace(self: &Arc<Self>) {
-        self.evict_from_cache();
-        close_after_grace(
-            &self.runtime,
-            &self.upload_grace,
-            &self.conn,
-            b"idle",
-            self.endpoint.clone(),
-        );
     }
 
     #[cfg(test)]
@@ -194,7 +132,7 @@ impl TuicConnection {
 
     #[cfg(test)]
     pub(super) fn active_streams_for_test(&self) -> usize {
-        self.leases.count()
+        self.entry.leases().count()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -207,9 +145,8 @@ impl TuicConnection {
         heartbeat: Duration,
         gc_interval: Duration,
         gc_lifetime: Duration,
-        keep_idle: Arc<AtomicBool>,
+        entry: CacheEntry<TuicConnection>,
         endpoint: Option<Arc<TuicEndpoint>>,
-        cache_slot: Weak<ArcSwapOption<TuicConnection>>,
     ) -> Arc<Self> {
         let conn = Self {
             conn,
@@ -219,17 +156,13 @@ impl TuicConnection {
             udp_sessions: Arc::new(RwLock::new(UdpSessionTable::default())),
             gc_interval,
             gc_lifetime,
-            leases: LeaseState::default(),
-            keep_idle,
-            evicted: AtomicBool::new(false),
+            entry,
             init_exited: AtomicBool::new(false),
-            upload_grace: QuicUploadGrace::default(),
             runtime: Handle::current(),
             drain_timeout_ms: AtomicU64::new(
                 TUIC_STREAM_DRAIN_TIMEOUT.as_millis() as u64,
             ),
             endpoint,
-            cache_slot,
         };
         let conn = Arc::new(conn);
         tokio::spawn(conn.clone().init(zero_rtt_accepted, heartbeat));
@@ -358,26 +291,14 @@ impl TuicConnection {
             udp_sessions: Arc::new(RwLock::new(UdpSessionTable::default())),
             gc_interval,
             gc_lifetime,
-            leases: LeaseState::default(),
-            keep_idle: Arc::new(AtomicBool::new(true)),
-            evicted: AtomicBool::new(false),
+            entry: CacheEntry::detached(),
             init_exited: AtomicBool::new(false),
-            upload_grace: QuicUploadGrace::default(),
             runtime: Handle::current(),
             drain_timeout_ms: AtomicU64::new(
                 TUIC_STREAM_DRAIN_TIMEOUT.as_millis() as u64,
             ),
             endpoint: None,
-            cache_slot: Weak::new(),
         })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_keep_idle_for_test(self: &Arc<Self>, keep: bool) {
-        self.keep_idle.store(keep, Ordering::SeqCst);
-        if !keep {
-            self.close_if_idle();
-        }
     }
 
     #[cfg(test)]

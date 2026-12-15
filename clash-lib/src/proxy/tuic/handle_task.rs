@@ -66,7 +66,7 @@ impl TuicConnection {
         }
     }
 
-    pub async fn connect_tcp(
+    pub(super) async fn connect_tcp(
         lease: TuicStreamLease,
         addr: &SocksAddr,
     ) -> Result<TuicStream> {

@@ -14,7 +14,7 @@ pub struct TuicStream {
 }
 
 impl TuicStream {
-    pub fn new(
+    pub(super) fn new(
         send: quinn::SendStream,
         recv: quinn::RecvStream,
         lease: TuicStreamLease,

@@ -1,3 +1,5 @@
+#[cfg(test)]
+use crate::proxy::utils::quic_cache::CachedConnection;
 mod compat;
 mod handle_stream;
 mod handle_task;
@@ -7,10 +9,9 @@ pub(crate) mod types;
 
 use crate::{
     common::quic::QuicTlsOptions,
-    proxy::utils::{DialEndpointGuard, new_udp_socket},
+    proxy::utils::{DialEndpointGuard, new_udp_socket, quic_cache::ConnectionCache},
 };
 use anyhow::Result;
-use arc_swap::ArcSwapOption;
 use futures::{StreamExt, stream::FuturesUnordered};
 
 use quinn::{
@@ -27,7 +28,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU16, Ordering},
+        atomic::{AtomicU16, Ordering},
     },
     time::Duration,
 };
@@ -47,10 +48,10 @@ use crate::session::SocksAddr as ClashSocksAddr;
 use tokio::{
     runtime::Handle,
     sync::{
-        Mutex as AsyncMutex, OnceCell,
+        OnceCell,
         mpsc::{self, error::TryRecvError},
     },
-    time::{Instant, Sleep, sleep, sleep_until, timeout_at},
+    time::{Instant, Sleep, sleep, sleep_until, timeout, timeout_at},
 };
 use tokio_util::sync::{CancellationToken, PollSender};
 
@@ -107,9 +108,7 @@ pub struct HandlerOptions {
 pub struct Handler {
     opts: HandlerOptions,
     client_config: OnceCell<QuinnConfig>,
-    conn: Arc<ArcSwapOption<TuicConnection>>,
-    keep_idle: Arc<AtomicBool>,
-    reconnect: AsyncMutex<()>,
+    cache: ConnectionCache<TuicConnection>,
     next_assoc_id: AtomicU16,
 }
 
@@ -163,16 +162,11 @@ impl OutboundHandler for Handler {
     }
 
     fn set_keep_idle(&self, keep: bool) {
-        self.keep_idle.store(keep, Ordering::SeqCst);
-        if !keep {
-            self.close_idle_connections();
-        }
+        self.cache.set_keep_idle(keep);
     }
 
     fn close_idle_connections(&self) {
-        if let Some(conn) = self.conn.load_full() {
-            conn.close_if_idle();
-        }
+        self.cache.close_idle();
     }
 
 }
@@ -208,23 +202,12 @@ impl PlainProxyAPIResponse for Handler {
     }
 }
 
-impl Drop for Handler {
-    fn drop(&mut self) {
-        self.keep_idle.store(false, Ordering::SeqCst);
-        if let Some(conn) = self.conn.swap(None) {
-            conn.mark_evicted();
-        }
-    }
-}
-
 impl Handler {
     pub fn new(opts: HandlerOptions) -> Self {
         Self {
             opts,
             client_config: OnceCell::new(),
-            conn: Arc::new(ArcSwapOption::empty()),
-            keep_idle: Arc::new(AtomicBool::new(true)),
-            reconnect: AsyncMutex::new(()),
+            cache: ConnectionCache::new(),
             next_assoc_id: AtomicU16::new(0),
         }
     }
@@ -333,83 +316,39 @@ impl Handler {
         resolver: &ThreadSafeDNSResolver,
         sess: &Session,
     ) -> Result<TuicStreamLease> {
-        if let Some(conn) = self.conn.load().as_ref()
-            && conn.is_alive()
-            && let Some(lease) = conn.try_acquire_lease()
-        {
+        if let Some(lease) = self.cache.try_acquire() {
             return Ok(lease);
         }
-
-        let fut = async {
-            let _reconnect = self.reconnect.lock().await;
-            let existing = self.conn.load_full();
-            if let Some(conn) = &existing
-                && conn.is_alive()
-                && let Some(lease) = conn.try_acquire_lease()
-            {
-                return Ok(lease);
-            }
-            if let Some(old) = existing.as_ref() {
-                old.evict_from_cache();
-            }
-
-            let quinn_config = self
-                .client_config
-                .get_or_try_init(|| async { Self::build_client_config(&self.opts) })
-                .await?
-                .clone();
-
-            let ep_guard = DialEndpointGuard::new(
-                self.init_endpoint(quinn_config, resolver, sess).await?,
-                |ep| ep.ep.close(0u32.into(), b"dial aborted"),
-            );
-            let conn = ep_guard
-                .as_arc()
-                .connect(
-                    resolver,
-                    self.keep_idle.clone(),
-                    Arc::downgrade(&self.conn),
-                )
-                .await?;
-            let _endpoint = ep_guard.disarm();
-            let lease = conn
-                .try_acquire_lease()
-                .expect("fresh tuic connection must accept initial lease");
-
-            self.publish_conn(&conn);
-            Ok(lease)
-        };
-
-        tokio::time::timeout(self.opts.request_timeout, fut).await?
+        let reconnect = self.cache.reconnect(self.dial(resolver, sess));
+        timeout(self.opts.request_timeout, reconnect).await?
     }
 
-    pub(crate) fn publish_conn(&self, conn: &Arc<TuicConnection>) {
-        if conn.is_alive() {
-            if let Some(old) = self.conn.swap(Some(conn.clone())) {
-                old.mark_evicted();
-            }
-            // Re-check liveness after publishing so an immediate close callback
-            // that ran before caching cannot leave a dead connection cached, and
-            // reclaim immediately if `keep_idle` is false and no leases remain.
-            if !conn.is_alive() {
-                conn.evict_from_cache();
-                conn.mark_evicted();
-            } else if !self.keep_idle.load(Ordering::SeqCst) {
-                conn.close_if_idle();
-            }
-        } else {
-            conn.mark_evicted();
-        }
+    async fn dial(
+        &self,
+        resolver: &ThreadSafeDNSResolver,
+        sess: &Session,
+    ) -> Result<Arc<TuicConnection>> {
+        let config = self.client_config
+            .get_or_try_init(|| async { Self::build_client_config(&self.opts) })
+            .await?
+            .clone();
+        let guard = DialEndpointGuard::new(
+            self.init_endpoint(config, resolver, sess).await?,
+            |ep| ep.ep.close(0u32.into(), b"dial aborted"),
+        );
+        let conn = guard.as_arc().connect(resolver, self.cache.entry()).await?;
+        guard.disarm();
+        Ok(conn)
     }
 
     #[cfg(test)]
     pub(crate) fn cached_endpoint_for_test(&self) -> Option<Arc<TuicEndpoint>> {
-        self.conn.load_full().and_then(|c| c.endpoint_for_test())
+        self.cache.cached().and_then(|c| c.endpoint_for_test())
     }
 
     #[cfg(test)]
     pub(crate) fn cached_conn_for_test(&self) -> Option<Arc<TuicConnection>> {
-        self.conn.load_full()
+        self.cache.cached()
     }
 
     #[cfg(test)]
@@ -490,7 +429,7 @@ impl TuicDatagramOutbound {
         Self::new_with_lease(assoc_id, conn, local_addr, lease)
     }
 
-    pub fn new_with_lease(
+    fn new_with_lease(
         assoc_id: u16,
         conn: Arc<TuicConnection>,
         local_addr: ClashSocksAddr,

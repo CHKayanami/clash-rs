@@ -11,6 +11,7 @@ mod proxy_connector;
 mod endpoint_guard;
 #[cfg(any(feature = "tuic", feature = "shadowquic"))]
 pub(crate) use endpoint_guard::DialEndpointGuard;
+pub(crate) mod quic_cache;
 pub(crate) mod quic_stream;
 mod dialer_proxy;
 pub(crate) mod dial_trace;
