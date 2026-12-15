@@ -248,3 +248,39 @@ async fn run_fixture(manifest_env: &str) -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires a loopback sing-box VLESS mux inbound and echo servers"]
+async fn sing_box_h2mux_interop() -> Result<()> {
+    use std::env::var;
+
+    crate::tests::initialize();
+    let opts: OutboundVless = serde_json::from_str(&var("CLASH_H2MUX_NODE")?)?;
+    ensure!(opts.common_opts.server == "127.0.0.1");
+    let client = Handler::try_from(opts)?;
+    let pool = client.mux_pool.as_ref().context("enable smux")?;
+    let resolver: ThreadSafeDNSResolver = Arc::new(SystemResolver::new(false)?);
+    let tcp = session(&var("CLASH_H2MUX_TCP")?)?;
+    let udp = session(&var("CLASH_H2MUX_UDP")?)?;
+    timeout(Duration::from_secs(20), async {
+        let mut first = client.connect_stream(&tcp, resolver.clone()).await?;
+        let mut second = client.connect_stream(&tcp, resolver.clone()).await?;
+        let mut packets = client.connect_datagram(&udp, resolver).await?;
+        ensure!(pool.session_count_for_test() == 1, "expected one carrier");
+        let packet_echo = async {
+            for size in [32, 1200, 2048] {
+                let payload = Bytes::from(vec![0x5a; size]);
+                packets.send(UdpPacket::new(payload.clone(),
+                    SocksAddr::any_ipv4(), udp.destination.clone())).await?;
+                let reply = packets.next().await.context("mux UDP stream closed")?;
+                ensure!(reply.data == payload && reply.src_addr == udp.destination);
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::try_join!(echo(&mut first), echo(&mut second), packet_echo)?;
+        first.shutdown().await?;
+        echo(&mut second).await?;
+        second.shutdown().await?;
+        Ok::<_, anyhow::Error>(())
+    }).await?
+}

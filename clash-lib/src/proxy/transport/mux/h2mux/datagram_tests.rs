@@ -102,9 +102,11 @@ async fn packet_sink_preserves_partial_writes_and_close() {
 async fn packet_decode_error_terminates_read() {
     let (client, mut peer) = tokio::io::duplex(64);
     let mut datagram = H2MuxDatagram::new(AnyStream::new(client));
+    let error = datagram.read_error_handle();
     peer.write_all(&[2]).await.unwrap();
     assert!(datagram.next().await.is_none());
     assert!(datagram.next().await.is_none());
+    assert_eq!(error.get().unwrap().kind(), io::ErrorKind::InvalidData);
 }
 
 #[tokio::test]
@@ -259,4 +261,29 @@ async fn batch_preserves_addresses_and_empty_packets_under_backpressure() {
     let (result, ()) = tokio::join!(send, receive);
     assert_eq!(result.sent, 3);
     assert!(result.error.is_none());
+}
+
+#[tokio::test]
+async fn append_while_single_packet_is_flushing() {
+    use crate::proxy::datagram::batch::{DatagramBatch, PacketBatch};
+    use futures::FutureExt;
+
+    let (writer, reader) = duplex(1);
+    let mut sender = H2MuxDatagram::new(AnyStream::new(writer));
+    let mut receiver = H2MuxDatagram::new(AnyStream::new(reader));
+    let mut batch = PacketBatch::default();
+    batch.push(packet("1.2.3.4", b"one")).unwrap();
+    assert!(poll_fn(|cx| sender.poll_send_batch(cx, &mut batch))
+        .now_or_never().is_none());
+    assert!(batch.is_flushing());
+    batch.push(packet("1.2.3.4", b"two")).unwrap();
+    for expected in [b"one", b"two"] {
+        let (result, reply) = tokio::join!(
+            poll_fn(|cx| sender.poll_send_batch(cx, &mut batch)),
+            receiver.next(),
+        );
+        assert_eq!(result.sent, 1);
+        assert_eq!(&reply.unwrap().data[..], expected);
+        batch.complete();
+    }
 }

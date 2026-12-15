@@ -115,3 +115,57 @@ async fn read_first_and_shutdown_send_the_destination_prefix() {
         assert_eq!(wire, b"prefix");
     }).await.unwrap();
 }
+
+#[tokio::test]
+async fn split_reader_cannot_steal_capacity_from_first_write() {
+    use tokio::io::split;
+
+    timeout(Duration::from_secs(3), async {
+        let (stream, mut peer, mut send, _drivers) =
+            pair(3, Bytes::from_static(b"prefix")).await;
+        let (mut reader, mut writer) = split(stream);
+        let write = tokio::spawn(async move { writer.write_all(b"x").await.unwrap() });
+        assert_eq!(&peer.data().await.unwrap().unwrap()[..], b"pre");
+        let mut reply = [0];
+        let mut read = Box::pin(reader.read_exact(&mut reply));
+        assert!(read.as_mut().now_or_never().is_none());
+        for expected in [&b"fix"[..], &b"x"[..]] {
+            peer.flow_control().release_capacity(3).unwrap();
+            let chunk = tokio::select! {
+                _ = &mut read => panic!("early response"),
+                chunk = peer.data() => chunk.unwrap().unwrap(),
+            };
+            assert_eq!(&chunk[..], expected);
+        }
+        send.send_data(Bytes::from_static(&[0, b'y']), true).unwrap();
+        read.await.unwrap();
+        assert_eq!(reply, [b'y']);
+        write.await.unwrap();
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn first_write_coalesces_when_capacity_is_available() {
+    let (mut stream, mut peer, _send, _drivers) =
+        pair(128, Bytes::from_static(b"prefix")).await;
+    stream.write_all(b"payload").await.unwrap();
+    assert_eq!(&peer.data().await.unwrap().unwrap()[..], b"prefixpayload");
+}
+
+#[tokio::test]
+async fn fragmented_rejection_is_reassembled() {
+    use std::io::ErrorKind;
+
+    let (mut stream, _peer, mut send, _drivers) = pair(128, Bytes::new()).await;
+    for bytes in [&[1, 0xac][..], &[2], &[b'a'; 100], &[b'b'; 200]] {
+        send.send_data(Bytes::copy_from_slice(bytes), false).unwrap();
+    }
+    let err = stream.read(&mut [0]).await.unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::ConnectionRefused);
+    assert!(err.to_string().ends_with(&"b".repeat(200)));
+    // A rejected stream cannot be re-established by a subsequent success byte.
+    send.send_data(Bytes::from_static(&[0, b'x']), true).unwrap();
+    let again = stream.read(&mut [0]).await.unwrap_err();
+    assert_eq!(again.kind(), err.kind());
+    assert_eq!(again.to_string(), err.to_string());
+}

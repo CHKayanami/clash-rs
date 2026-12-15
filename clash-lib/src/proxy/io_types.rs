@@ -364,6 +364,7 @@ impl AnyOutboundDatagram {
 
     pub(crate) fn read_error_handle(&self) -> Option<DatagramReadError> {
         match self {
+            Self::H2Mux(datagram) => Some(datagram.read_error_handle()),
             Self::Uot(datagram) => Some(datagram.read_error_handle()),
             Self::AnyTlsUot(datagram) => Some(datagram.read_error_handle()),
             _ => None,

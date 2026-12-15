@@ -13,3 +13,6 @@ pub mod tests;
 mod outbound_tests;
 
 pub use pool::H2MuxPool;
+
+#[cfg(test)]
+mod open_bench;

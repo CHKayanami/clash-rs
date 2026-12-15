@@ -1,23 +1,27 @@
 use parking_lot::RwLock;
 use std::{
     future::Future,
+    time::Duration,
     io,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
 };
-use tokio::sync::Mutex;
+use tokio::{sync::Mutex, time::timeout};
 use tracing::{debug, warn};
 
 use super::{
     datagram::H2MuxDatagram,
-    session::{H2MuxSession, StreamLease},
+    session::{H2MuxSession, OpenPressure, StreamLease},
 };
 use crate::{
     proxy::{AnyStream, transport::mux::MuxOption, utils::dial_trace::PooledRoute},
     session::SocksAddr,
 };
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_REUSE_FAILURES: usize = 2;
 
 pub(super) struct PoolInner {
     opt: MuxOption,
@@ -106,7 +110,7 @@ impl H2MuxPool {
     }
 
     #[cfg(test)]
-    pub(super) fn session_count_for_test(&self) -> usize {
+    pub(crate) fn session_count_for_test(&self) -> usize {
         self.inner.sessions.read().len()
     }
 
@@ -135,70 +139,98 @@ impl H2MuxPool {
     }
 
     fn choose_session(
-        sessions: &[Arc<H2MuxSession>],
-        min_streams: usize,
-        max_conns: usize,
+        &self,
+        blocked: &[Arc<H2MuxSession>],
+        prefer_new: bool,
     ) -> (Option<Arc<H2MuxSession>>, bool) {
-        let mut live_count = 0usize;
-        let mut best: Option<(&Arc<H2MuxSession>, usize)> = None;
-        for session in sessions {
-            if !session.route.current() { continue; }
+        let opt = &self.inner.opt;
+        let streams_only = opt.max_connections == 0 && opt.max_streams > 0;
+        let max_conns = if streams_only {
+            usize::MAX
+        } else if opt.max_connections == 0 {
+            4
+        } else {
+            opt.max_connections
+        };
+        let min_streams = if streams_only {
+            opt.max_streams
+        } else if opt.min_streams == 0 {
+            4
+        } else {
+            opt.min_streams
+        };
+
+        let sessions = self.inner.sessions.read();
+        let mut live_count = 0;
+        let mut prune = false;
+        let mut best: Option<(&Arc<H2MuxSession>, OpenPressure, usize)> = None;
+        for session in sessions.iter() {
             let Some((active, available)) = session.live_status() else {
+                prune = true;
                 continue;
             };
+            if !session.route.current() {
+                prune |= active == 0;
+                continue;
+            }
             live_count += 1;
-            if available && best.is_none_or(|(_, min_active)| active < min_active) {
-                best = Some((session, active));
+            if !available || blocked.iter().any(|s| Arc::ptr_eq(s, session)) {
+                continue;
+            }
+            let pressure = session.open_pressure();
+            if best.is_none_or(|(_, waiting, min)| (pressure, active) < (waiting, min)) {
+                best = Some((session, pressure, active));
             }
         }
-        let should_create = live_count < max_conns
-            && best.is_none_or(|(_, active)| active >= min_streams);
-        (best.map(|(session, _)| session.clone()), should_create)
+        let create = live_count < max_conns && (prefer_new
+            || best.is_none_or(|(_, pressure, active)| {
+                pressure == OpenPressure::Saturated || active >= min_streams
+            }));
+        let best = best.map(|(session, _, _)| session.clone());
+        drop(sessions);
+        if prune { self.inner.prune_idle(false); }
+        (best, create)
     }
 
     async fn acquire_session<F, Fut>(
         &self,
-        min_streams: usize,
-        max_conns: usize,
+        blocked: &[Arc<H2MuxSession>],
+        prefer_new: bool,
         dial_carrier: &F,
-    ) -> io::Result<(Arc<H2MuxSession>, StreamLease)>
+    ) -> io::Result<(Arc<H2MuxSession>, StreamLease, bool)>
     where
         F: Fn() -> Fut + Send + Sync,
         Fut: Future<Output = io::Result<AnyStream>> + Send,
     {
         loop {
-            let (existing, should_create) = {
-                let sessions = self.inner.sessions.read();
-                Self::choose_session(&sessions, min_streams, max_conns)
-            };
+            let (existing, should_create) = self.choose_session(blocked, prefer_new);
             let candidate = if should_create {
                 // Only new connections wait on this lock. If another dial is
                 // already in progress, an available carrier can be reused.
                 let creation_guard = match self.inner.connecting.try_lock() {
                     Ok(guard) => Some(guard),
-                    Err(_) if existing.is_some() => None,
+                    Err(_) if existing.is_some() && !prefer_new => None,
                     Err(_) => Some(self.inner.connecting.lock().await),
                 };
                 if let Some(_creation_guard) = creation_guard {
-                    let (existing, should_create) = {
-                        let sessions = self.inner.sessions.read();
-                        Self::choose_session(&sessions, min_streams, max_conns)
-                    };
+                    let (existing, should_create) = self.choose_session(blocked, prefer_new);
                     if should_create {
                         debug!("dialing new carrier connection for h2mux session");
-                        let (carrier, route) = PooledRoute::dial(dial_carrier()).await?;
-                        let new_session = H2MuxSession::new_managed(
-                            carrier,
-                            self.inner.opt.clone(),
-                            self.inner.keep_idle.clone(),
-                            Arc::downgrade(&self.inner),
-                            route,
-                        )
-                        .await?;
-                        let lease = new_session.reserve_stream()?;
-                        self.inner.prune_idle(false);
-                        self.inner.sessions.write().push(new_session.clone());
-                        return Ok((new_session, lease));
+                        let session = timeout(CONNECT_TIMEOUT, async {
+                            let (carrier, route) = PooledRoute::dial(dial_carrier()).await?;
+                            H2MuxSession::new_managed(
+                                carrier,
+                                self.inner.opt.clone(),
+                                self.inner.keep_idle.clone(),
+                                Arc::downgrade(&self.inner),
+                                route,
+                            ).await
+                        }).await.map_err(|_| io::Error::new(
+                            io::ErrorKind::TimedOut, "h2mux carrier setup timed out",
+                        ))??;
+                        let lease = session.reserve_stream()?;
+                        self.inner.sessions.write().push(session.clone());
+                        return Ok((session, lease, true));
                     }
                     existing
                 } else {
@@ -214,7 +246,7 @@ impl H2MuxPool {
                 ));
             };
             match session.reserve_stream() {
-                Ok(lease) => return Ok((session, lease)),
+                Ok(lease) => return Ok((session, lease, false)),
                 Err(e)
                     if matches!(
                         e.kind(),
@@ -239,46 +271,29 @@ impl H2MuxPool {
         F: Fn() -> Fut + Send + Sync,
         Fut: Future<Output = io::Result<AnyStream>> + Send,
     {
-        let max_conns = if self.inner.opt.max_connections == 0 {
-            4
-        } else {
-            self.inner.opt.max_connections
-        };
-        let min_streams = if self.inner.opt.min_streams == 0 {
-            4
-        } else {
-            self.inner.opt.min_streams
-        };
-
-        let mut last_error = None;
-        for attempt in 0..2 {
-            let (session, lease) =
-                self.acquire_session(min_streams, max_conns, &dial_carrier).await?;
-
-            let result = session.open_stream_with_lease(destination, is_udp, lease).await;
+        let mut blocked = Vec::new();
+        let mut failures = 0;
+        loop {
+            let prefer_new = failures >= MAX_REUSE_FAILURES;
+            let (session, lease, fresh) = self
+                .acquire_session(&blocked, prefer_new, &dial_carrier).await?;
+            let result = session
+                .open_stream_with_lease(destination, is_udp, lease).await;
             match session.route.finish(result) {
                 Ok(stream) => return Ok(stream),
+                Err(e) if e.kind() == io::ErrorKind::InvalidInput => return Err(e),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    if fresh || prefer_new { return Err(e); }
+                    blocked.push(session);
+                }
                 Err(e) => {
-                    warn!("h2mux open_stream failed (attempt {attempt}): {e}");
-                    if e.kind() == io::ErrorKind::WouldBlock {
-                        last_error = Some(e);
-                        continue;
-                    }
-                    if e.kind() == io::ErrorKind::InvalidInput {
-                        return Err(e);
-                    }
+                    warn!("h2mux open_stream failed: {e}");
                     session.retire();
                     self.inner.remove_session(&session);
-                    last_error = Some(e);
+                    if fresh || prefer_new { return Err(e); }
                 }
             }
+            failures += 1;
         }
-
-        Err(last_error.unwrap_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::ConnectionAborted,
-                "failed to open h2mux stream after retry",
-            )
-        }))
     }
 }

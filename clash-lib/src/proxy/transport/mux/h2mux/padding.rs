@@ -1,4 +1,4 @@
-use std::{io, pin::Pin, task::{Context, Poll}};
+use std::{io::{self, IoSlice}, pin::Pin, task::{Context, Poll}};
 
 use futures::ready;
 use rand::RngExt;
@@ -20,7 +20,7 @@ pub struct PaddingStream {
     write_frames: usize,
     pending: Vec<u8>,
     written: usize,
-    deferred_write_error: Option<io::Error>,
+    write_error: Option<io::ErrorKind>,
 }
 
 impl PaddingStream {
@@ -28,14 +28,25 @@ impl PaddingStream {
         Self {
             inner, header: [0; 4], header_read: 0, read_frames: 0,
             data_remaining: 0, padding_remaining: 0, write_frames: 0,
-            pending: Vec::new(), written: 0, deferred_write_error: None,
+            pending: Vec::new(), written: 0, write_error: None,
         }
     }
 
     fn drain_write(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if let Some(error) = self.deferred_write_error.take() {
-            return Poll::Ready(Err(error));
+        if let Some(kind) = self.write_error {
+            return Poll::Ready(Err(kind.into()));
         }
+        let result = self.write_pending(cx);
+        if let Poll::Ready(Err(error)) = &result {
+            self.write_error = Some(error.kind());
+            self.pending = Vec::new();
+            self.written = 0;
+        }
+        result
+    }
+
+    fn write_pending(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.pending.is_empty() { return Poll::Ready(Ok(())); }
         while self.written < self.pending.len() {
             let n = ready!(Pin::new(&mut self.inner)
                 .poll_write(cx, &self.pending[self.written..]))?;
@@ -67,7 +78,7 @@ impl AsyncRead for PaddingStream {
         loop {
             if this.data_remaining > 0 {
                 let limit = buf.remaining().min(this.data_remaining);
-                let mut part = ReadBuf::new(&mut buf.initialize_unfilled()[..limit]);
+                let mut part = ReadBuf::new(buf.initialize_unfilled_to(limit));
                 ready!(Pin::new(&mut this.inner).poll_read(cx, &mut part))?;
                 let n = part.filled().len();
                 if n == 0 {
@@ -135,10 +146,23 @@ impl AsyncWrite for PaddingStream {
         this.write_frames += 1;
         // The payload is already accepted. Try to send it immediately, but
         // retain partial-write state and report any error on the next call.
-        if let Poll::Ready(Err(error)) = this.drain_write(cx) {
-            this.deferred_write_error = Some(error);
-        }
+        let _ = this.drain_write(cx);
         Poll::Ready(Ok(n))
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>, cx: &mut Context<'_>, bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        if self.write_frames < FIRST_PADDINGS {
+            let first = bufs.iter().find(|b| !b.is_empty()).map_or(&[][..], |b| &b[..]);
+            return self.poll_write(cx, first);
+        }
+        ready!(self.drain_write(cx))?;
+        Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {

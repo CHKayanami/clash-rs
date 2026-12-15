@@ -36,6 +36,7 @@ impl PacketBatch {
     }
     pub fn is_empty(&self) -> bool { self.entries.is_empty() }
     pub fn len(&self) -> usize { self.entries.len() }
+    pub(crate) fn is_flushing(&self) -> bool { self.flushing }
     pub fn is_full(&self) -> bool {
         self.len() == self.limit || self.bytes >= MAX_BATCH_BYTES
     }

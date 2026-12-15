@@ -92,10 +92,10 @@ impl StreamRequest {
 
     pub fn encode(&self) -> io::Result<BytesMut> {
         if let SocksAddr::Domain(host, _) = &self.destination {
-            if host.len() > 255 {
+            if host.is_empty() || host.len() > 255 {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    format!("hostname too long: {} bytes", host.len()),
+                    format!("invalid hostname length: {} bytes", host.len()),
                 ));
             }
         }

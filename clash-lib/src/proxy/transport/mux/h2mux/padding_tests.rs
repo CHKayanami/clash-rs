@@ -81,12 +81,14 @@ async fn eager_write_errors_are_reported_on_the_next_operation() {
             _ => stream.shutdown().await.unwrap_err(),
         };
         assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(stream.flush().await.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        assert!(stream.pending.is_empty());
     }
 }
 
 #[tokio::test]
 async fn writes_padding_frames_then_raw_data() {
-    let (client, mut peer) = tokio::io::duplex(32);
+    let (client, mut peer) = tokio::io::duplex(80 * 1024);
     let reader = tokio::spawn(async move {
         // A large write must split into two u16-sized frames.
         for size in [65535, 1].into_iter().chain([1; 14]) {
@@ -108,7 +110,10 @@ async fn writes_padding_frames_then_raw_data() {
     for _ in 0..14 {
         stream.write_all(b"x").await.unwrap();
     }
-    stream.write_all(b"raw").await.unwrap();
+    assert!(stream.is_write_vectored());
+    let n = stream.write_vectored(&[IoSlice::new(b"r"), IoSlice::new(b"aw")])
+        .await.unwrap();
+    assert_eq!(n, 3);
     stream.shutdown().await.unwrap();
     reader.await.unwrap();
 }

@@ -101,6 +101,8 @@ fn test_mux_option_validation() {
 
 #[test]
 fn test_stream_request_encoding() {
+    let empty = StreamRequest::new(SocksAddr::Domain("".into(), 80), false);
+    assert_eq!(empty.encode().unwrap_err().kind(), ErrorKind::InvalidInput);
     let req_ip =
         StreamRequest::new(SocksAddr::Ip("1.2.3.4:80".parse().unwrap()), false);
     let bytes_ip = req_ip.encode().unwrap();
@@ -742,4 +744,76 @@ async fn test_h2mux_graceful_close_is_bounded_when_peer_stalls() {
         .await
         .expect("bounded drain timeout must drop underlying carrier")
         .unwrap();
+}
+
+#[tokio::test]
+async fn streams_only_can_expand_past_four_carriers() {
+    let pool = H2MuxPool::new(MuxOption {
+        max_streams: 1, ..Default::default()
+    });
+    let dst = SocksAddr::Ip("127.0.0.1:80".parse().unwrap());
+    let mut streams = Vec::new();
+    for _ in 0..5 {
+        streams.push(pool.open_stream(&dst, false, || async {
+            Ok(mock_carrier())
+        }).await.unwrap());
+    }
+    assert_eq!(pool.session_count_for_test(), 5);
+}
+
+#[tokio::test(start_paused = true)]
+async fn setup_timeout_releases_dial_lock_and_idle_sessions_expire() {
+    use parking_lot::Mutex;
+    use tokio::time::sleep;
+
+    let pool = H2MuxPool::new(MuxOption::default());
+    let dst = SocksAddr::Ip("127.0.0.1:80".parse().unwrap());
+    // The peer holds the connection open without consuming the session header.
+    let (client, _peer) = tokio::io::duplex(1);
+    let carrier = Mutex::new(Some(client));
+    let error = pool.open_stream(&dst, false, || async {
+        Ok(AnyStream::new(carrier.lock().take().unwrap()))
+    }).await.err().unwrap();
+    assert_eq!(error.kind(), ErrorKind::TimedOut);
+    drop(pool.open_stream(&dst, false, || async { Ok(mock_carrier()) }).await.unwrap());
+    sleep(Duration::from_secs(45)).await;
+    assert_eq!(pool.session_count_for_test(), 1);
+    sleep(Duration::from_secs(80)).await;
+    assert_eq!(pool.session_count_for_test(), 0);
+}
+
+#[tokio::test]
+async fn reuse_ready_session_before_waiting_on_a_lighter_one() {
+    use futures::FutureExt;
+
+    timeout(Duration::from_secs(3), async {
+        let pool = H2MuxPool::new(MuxOption {
+            max_connections: 2, min_streams: 1, ..Default::default()
+        });
+        let dst = SocksAddr::Ip("127.0.0.1:80".parse().unwrap());
+        let first = pool.open_stream(&dst, false, || async {
+            let (client, mut peer) = tokio::io::duplex(4096);
+            tokio::spawn(async move {
+                peer.read_u16().await.unwrap();
+                let mut conn = ServerBuilder::new().max_concurrent_streams(1)
+                    .handshake::<_, Bytes>(peer).await.unwrap();
+                while let Some(Ok(_)) = conn.accept().await {}
+            });
+            Ok(AnyStream::new(client))
+        }).await.unwrap();
+        let second = pool.open_stream(&dst, false, || async {
+            Ok(mock_carrier())
+        }).await.unwrap();
+        let sessions = pool.sessions_for_test();
+        drop(first);
+        // Cancelling before the driver runs leaves session 0 with no live
+        // leases but an unresolved open. Session 1 can accept immediately.
+        assert!(sessions[0].open_stream(&dst, false).now_or_never().is_none());
+        assert_eq!(sessions[0].active_streams(), 0);
+        let third = pool.open_stream(&dst, false, || async {
+            panic!("a ready carrier should be reused")
+        }).await.unwrap();
+        assert_eq!(sessions[1].active_streams(), 2);
+        drop((second, third));
+    }).await.unwrap();
 }

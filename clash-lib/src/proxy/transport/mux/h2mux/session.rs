@@ -1,7 +1,7 @@
+mod opening;
+
 use bytes::Bytes;
-use futures::future::poll_fn;
-use h2::client::SendRequest;
-use parking_lot::Mutex as ParkingMutex;
+use opening::{MAX_OPENING, Openers};
 use std::{
     io,
     sync::{
@@ -10,7 +10,11 @@ use std::{
     },
     time::Duration,
 };
-use tokio::{runtime::Handle, sync::Mutex, time::timeout};
+use tokio::{
+    runtime::Handle,
+    time::{sleep, timeout},
+};
+use tokio_util::task::AbortOnDropHandle;
 
 use super::{
     padding::PaddingStream,
@@ -31,7 +35,17 @@ use crate::{
 };
 
 const H2MUX_CLOSING_BIT: usize = 1usize << (usize::BITS - 1);
+const OPEN_TIMEOUT: Duration = Duration::from_millis(100);
+const KEEP_ALIVE: Duration = Duration::from_secs(30);
+const IDLE_INTERVAL: Duration = Duration::from_secs(60);
 const H2MUX_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum OpenPressure {
+    Ready,
+    Opening,
+    Saturated,
+}
 
 pub struct StreamLease {
     session: Arc<H2MuxSession>,
@@ -45,15 +59,16 @@ impl Drop for StreamLease {
 
 pub struct H2MuxSession {
     pub(super) route: PooledRoute,
-    send_request: Arc<Mutex<Option<SendRequest<Bytes>>>>,
+    openers: Openers,
+    used: AtomicBool,
+    _idle_task: AbortOnDropHandle<()>,
     active_streams: AtomicUsize,
     driver_state: Arc<ConnectionState>,
-    driver: ParkingMutex<Option<ConnectionDriver>>,
     keep_idle: Arc<AtomicBool>,
     pool: Weak<PoolInner>,
     runtime: Handle,
     drain_timeout_ms: AtomicU64,
-    opt: MuxOption,
+    max_streams: usize,
 }
 
 impl H2MuxSession {
@@ -89,27 +104,56 @@ impl H2MuxSession {
         let mut builder = client_builder();
         builder.initial_window_size(4 * 1024 * 1024);
         builder.initial_connection_window_size(16 * 1024 * 1024);
-        builder.max_concurrent_streams(1024);
+        // Wait for peer SETTINGS before admitting concurrent requests.
+        builder.initial_max_send_streams(0);
 
         let (send_request, connection) =
             builder.handshake(carrier).await.map_err(map_io_error)?;
 
-        let driver = ConnectionDriver::spawn(connection, None);
+        let driver = ConnectionDriver::spawn(connection, Some(KEEP_ALIVE));
         let driver_state = driver.state();
 
-        Ok(Arc::new(Self {
+        driver_state.initialized().await?;
+
+        Ok(Arc::new_cyclic(|weak| Self {
             route,
-            send_request: Arc::new(Mutex::new(Some(send_request))),
+            openers: Openers::new(driver, send_request),
+            used: AtomicBool::new(true),
+            _idle_task: Self::watch_idle(weak.clone()),
             active_streams: AtomicUsize::new(0),
             driver_state,
-            driver: ParkingMutex::new(Some(driver)),
             keep_idle,
             pool,
             runtime: Handle::current(),
             drain_timeout_ms: AtomicU64::new(
                 H2MUX_DRAIN_TIMEOUT.as_millis() as u64,
             ),
-            opt,
+            max_streams: opt.max_streams,
+        }))
+    }
+
+    // Two consecutive idle samples avoid a timer reset on every short stream.
+    fn watch_idle(weak: Weak<Self>) -> AbortOnDropHandle<()> {
+        AbortOnDropHandle::new(Handle::current().spawn(async move {
+            loop {
+                sleep(IDLE_INTERVAL).await;
+                let Some(session) = weak.upgrade() else { break; };
+                if session.is_closed() {
+                    if let Some(pool) = session.pool.upgrade() {
+                        pool.remove_session(&session);
+                    }
+                    break;
+                }
+                if !session.used.swap(false, Ordering::Relaxed)
+                    && session.try_claim_idle_close()
+                {
+                    if let Some(pool) = session.pool.upgrade() {
+                        pool.remove_session(&session);
+                    }
+                    session.begin_graceful_close();
+                    break;
+                }
+            }
         }))
     }
 
@@ -123,15 +167,17 @@ impl H2MuxSession {
             .store(timeout.as_millis().max(1) as u64, Ordering::Relaxed);
     }
 
-    /// Stop using a carrier immediately after a connection-level failure.
-    pub fn retire(&self) {
-        self.active_streams
-            .fetch_or(H2MUX_CLOSING_BIT, Ordering::SeqCst);
-        self.driver_state.close();
-        self.driver.lock().take();
-        if let Ok(mut sender) = self.send_request.try_lock() {
-            sender.take();
+    /// Reject new streams but keep driving outstanding leases through GOAWAY.
+    pub(super) fn retire(&self) {
+        let old = self.active_streams.fetch_or(H2MUX_CLOSING_BIT, Ordering::SeqCst);
+        if old == 0 {
+            self.begin_graceful_close();
         }
+    }
+
+    fn stream_limit(&self) -> usize {
+        let peer = self.driver_state.limit();
+        if self.max_streams == 0 { peer } else { peer.min(self.max_streams) }
     }
 
     pub fn is_closing(&self) -> bool {
@@ -147,13 +193,21 @@ impl H2MuxSession {
         self.active_streams.load(Ordering::Acquire) & !H2MUX_CLOSING_BIT
     }
 
+    pub(super) fn open_pressure(&self) -> OpenPressure {
+        match self.openers.available() {
+            0 => OpenPressure::Saturated,
+            MAX_OPENING => OpenPressure::Ready,
+            _ => OpenPressure::Opening,
+        }
+    }
+
     /// Returns `(active_streams, can_accept_more)` if the session is still open.
     pub(super) fn live_status(&self) -> Option<(usize, bool)> {
         let raw = self.active_streams.load(Ordering::Acquire);
         if (raw & H2MUX_CLOSING_BIT) != 0 || self.driver_state.closed() {
             return None;
         }
-        let available = self.opt.max_streams == 0 || raw < self.opt.max_streams;
+        let available = raw < self.stream_limit();
         Some((raw, available))
     }
 
@@ -176,25 +230,21 @@ impl H2MuxSession {
     pub(super) fn begin_graceful_close(&self) {
         self.active_streams
             .fetch_or(H2MUX_CLOSING_BIT, Ordering::SeqCst);
-        let Some(mut driver) = self.driver.lock().take() else {
+        let Some(mut driver) = self.openers.close() else {
             return;
         };
-        let send_request = self.send_request.clone();
         let drain_timeout = self.drain_timeout();
         // Do not capture `Arc<H2MuxSession>`: external callers and active
         // `StreamLease`s own session lifetime; the driver task only keeps the
         // HTTP/2 connection running until queued frames flush or drain times out.
         self.runtime.spawn(async move {
-            {
-                let mut guard = send_request.lock().await;
-                guard.take();
-            }
             let _ = timeout(drain_timeout, driver.wait()).await;
             drop(driver);
         });
     }
 
     fn release_lease(self: &Arc<Self>) {
+        self.used.store(true, Ordering::Relaxed);
         let keep_idle = self.keep_idle.load(Ordering::SeqCst);
         let mut closed_now = false;
         let mut became_zero = false;
@@ -205,7 +255,7 @@ impl H2MuxSession {
                 let closing = (val & H2MUX_CLOSING_BIT) != 0;
                 let count = (val & !H2MUX_CLOSING_BIT).saturating_sub(1);
                 let next_closing = closing || (!keep_idle && count == 0);
-                closed_now = !closing && next_closing;
+                closed_now = next_closing && count == 0;
                 became_zero = !next_closing && count == 0;
                 Some(if next_closing {
                     H2MUX_CLOSING_BIT | count
@@ -240,7 +290,7 @@ impl H2MuxSession {
                     closing = true;
                     return None;
                 }
-                if self.opt.max_streams > 0 && val >= self.opt.max_streams {
+                if val >= self.stream_limit() {
                     return None;
                 }
                 val.checked_add(1)
@@ -284,27 +334,8 @@ impl H2MuxSession {
         let request_bytes =
             Bytes::from(StreamRequest::new(destination.clone(), is_udp).encode()?);
         let req = build_h2_connect_request()?;
-        if self.is_closed() {
-            return Err(io::Error::new(
-                io::ErrorKind::ConnectionAborted,
-                "h2mux session is closed",
-            ));
-        }
-        let (resp, send_stream) = {
-            // Keep this handle's pending-open state across requests. Cloning
-            // SendRequest resets that state and bypasses peer backpressure.
-            let mut sender = self.send_request.lock().await;
-            let sender = sender.as_mut().ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::ConnectionAborted,
-                    "h2mux session is closed",
-                )
-            })?;
-            poll_fn(|cx| sender.poll_ready(cx))
-                .await
-                .map_err(map_io_error)?;
-            sender.send_request(req, false).map_err(map_io_error)?
-        };
+        let (resp, send_stream) = timeout(OPEN_TIMEOUT, self.open_request(req))
+            .await.map_err(|_| io::ErrorKind::WouldBlock)??;
         let stream =
             H2MuxStream::new(resp, send_stream, request_bytes, Some(lease));
 
