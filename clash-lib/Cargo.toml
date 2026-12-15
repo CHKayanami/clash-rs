@@ -70,7 +70,7 @@ futures = "0.3"
 async-recursion = "1"
 async-trait = "0.1"
 hyper = { version = "1", features = ["http1", "http2", "client", "server"] }
-hyper-util = "0.1"
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 
 # Network proto
 http = { version = "1" }
@@ -177,8 +177,6 @@ educe = "0.8"
 # DNS
 clash-dns = { path = "../clash-dns", default-features = false }
 
-ssh-key = { version = "0.6", features = ["std"] }
-
 rand = "0.10"
 tracing = "0.1"
 
@@ -237,6 +235,9 @@ reqwest = { version = "0.13", features = ["socks"] }
 sysinfo = { version = "0.39", features = ["network"]}
 moka = { version = "0.12", features = ["future", "sync"] }
 
+[target.'cfg(unix)'.dev-dependencies]
+hyperlocal = { version = "0.9", features = ["client"] }
+
 [build-dependencies]
 prost-build = "0.14"
 protox = "0.10"
@@ -245,7 +246,6 @@ anyhow = "1"
 [target.'cfg(any(target_os="linux", target_os="macos", target_os="windows"))'.dependencies]
 sock2proc = { git = "https://github.com/Watfaq/sock2proc.git", rev = "9f9e630" }
 [target.'cfg(unix)'.dependencies]
-hyperlocal = { version = "0.9", features = ["client"] }
 signal-hook-registry = "1.4"
 
 [target.'cfg(target_os="linux")'.dependencies]

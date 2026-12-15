@@ -340,7 +340,7 @@ mod tests {
     use std::{future::Future, path::PathBuf};
 
     use rand_chacha::rand_core::SeedableRng;
-    use russh::keys::HashAlg;
+    use russh::keys::{HashAlg, ssh_key::LineEnding};
     use tempfile::tempdir;
 
     use super::{
@@ -411,7 +411,7 @@ mod tests {
         let ssh_public_key = ssh_private_key.public_key();
 
         let ssh_private_key_str = ssh_private_key
-            .to_openssh(ssh_key::LineEnding::LF)?
+            .to_openssh(LineEnding::LF)?
             .to_string();
         let ssh_public_key_str = ssh_public_key.to_openssh()?;
 
@@ -672,7 +672,7 @@ mod e2e {
     use std::{future::Future, path::PathBuf, pin::Pin};
 
     use rand_chacha::rand_core::SeedableRng;
-    use russh::keys::Algorithm;
+    use russh::keys::{Algorithm, ssh_key::LineEnding};
 
     use crate::{
         proxy::utils::test_utils::{
@@ -699,7 +699,7 @@ mod e2e {
         let ssh_private_key = russh::keys::PrivateKey::random(&mut rng, algo)?;
         let ssh_public_key = ssh_private_key.public_key();
         let ssh_private_key_str = ssh_private_key
-            .to_openssh(ssh_key::LineEnding::LF)?
+            .to_openssh(LineEnding::LF)?
             .to_string();
         let ssh_public_key_str = ssh_public_key.to_openssh()?;
         Ok((ssh_private_key_str, ssh_public_key_str))
