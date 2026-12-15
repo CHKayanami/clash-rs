@@ -6,7 +6,7 @@ use crate::{
     proxy::{
         HandlerCommonOptions,
         http::outbound::{Handler, HandlerOptions},
-        transport::{TlsClient, TransportLayer},
+        transport::{TLSOptions, TransportLayer},
         utils::RemoteConnector,
     },
 };
@@ -16,16 +16,13 @@ pub fn build_handler(
     connector: Option<Arc<RemoteConnector>>,
 ) -> Result<Handler, Error> {
     let tls_client = if s.tls {
-        Some(TransportLayer::Tls(TlsClient::new_advanced(
-            s.skip_cert_verify,
-            s.sni.clone().unwrap_or_else(|| s.common_opts.server.clone()),
-            Some(vec!["http/1.1".to_owned()]),
-            None,
-            s.fingerprint.as_deref(),
-            None,
-            None,
-            None,
-        )?))
+        Some(TransportLayer::try_from(TLSOptions {
+            skip_cert_verify: s.skip_cert_verify,
+            sni: s.sni.clone().unwrap_or_else(|| s.common_opts.server.clone()),
+            alpn: Some(vec!["http/1.1".to_owned()]),
+            fingerprint: s.fingerprint.as_deref(),
+            ..Default::default()
+        })?)
     } else {
         None
     };

@@ -1,15 +1,13 @@
+use super::security::http_alpn;
 use std::sync::Arc;
 use tracing::warn;
-
-const DEFAULT_ALPN: [&str; 2] = ["h2", "http/1.1"];
-const DEFAULT_WS_ALPN: [&str; 1] = ["http/1.1"];
 
 use crate::{
     Error,
     config::internal::proxy::OutboundTrojan,
     proxy::{
         HandlerCommonOptions,
-        transport::{GrpcClient, TlsClient, TransportLayer, WsClient},
+        transport::{GrpcClient, TLSOptions, TransportLayer, WsClient},
         trojan::{Handler, HandlerOptions},
         utils::RemoteConnector,
     },
@@ -46,34 +44,18 @@ pub fn build_handler(
             port: s.common_opts.port,
             password: s.password.to_owned(),
             udp: s.udp.unwrap_or_default(),
-            tls: {
-                let client = TlsClient::new_advanced(
-                    skip_cert_verify,
-                    s.sni
-                        .as_ref()
-                        .map(|x| x.to_owned())
-                        .unwrap_or(s.common_opts.server.to_owned()),
-                    s.alpn.clone().or(Some({
-                        let network = s.network.as_deref();
-                        let alpn: &[&str] = if let Some("ws") = network {
-                            &DEFAULT_WS_ALPN
-                        } else {
-                            &DEFAULT_ALPN
-                        };
-
-                        alpn.iter()
-                            .copied()
-                            .map(|x| x.to_owned())
-                            .collect::<Vec<String>>()
-                    })),
-                    None,
-                    s.fingerprint.as_deref(),
-                    s.client_fingerprint.as_deref(),
-                    s.tls_cert.as_deref(),
-                    s.tls_key.as_deref(),
-                )?;
-                Some(TransportLayer::Tls(client))
-            },
+            tls: Some(TransportLayer::try_from(TLSOptions {
+                skip_cert_verify,
+                sni: s.sni.clone().unwrap_or_else(|| s.common_opts.server.clone()),
+                alpn: Some(http_alpn(
+                    s.alpn.as_deref(), s.network.as_deref() == Some("ws"),
+                )),
+                fingerprint: s.fingerprint.as_deref(),
+                client_fingerprint: s.client_fingerprint.as_deref(),
+                tls_cert: s.tls_cert.as_deref(),
+                tls_key: s.tls_key.as_deref(),
+                ..Default::default()
+            })?),
             transport: s
                 .network
                 .as_ref()

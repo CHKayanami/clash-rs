@@ -39,6 +39,7 @@ pub use shadow_tls::Client as Shadowtls;
 pub use simple_obfs::{
     SimpleOBFSMode, SimpleOBFSOption, SimpleObfsHttp, SimpleObfsTLS,
 };
+pub(crate) use tls::TLSOptions;
 pub use tls::Client as TlsClient;
 #[cfg(feature = "shadowsocks")]
 pub use v2ray::{V2RayOBFSOption, V2rayWsClient};
@@ -80,6 +81,14 @@ pub enum TransportLayer {
     SimpleObfsTls(SimpleObfsTLS),
     #[cfg(feature = "shadowsocks")]
     V2rayWs(V2rayWsClient),
+}
+
+impl TryFrom<TLSOptions<'_>> for TransportLayer {
+    type Error = io::Error;
+
+    fn try_from(options: TLSOptions<'_>) -> io::Result<Self> {
+        TlsClient::try_from(options).map(Self::Tls)
+    }
 }
 
 impl TransportLayer {

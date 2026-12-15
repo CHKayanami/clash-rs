@@ -12,10 +12,13 @@ use crate::setup_default_crypto_provider;
 fn invalid_certificate_pins_are_rejected_for_both_backends() {
     setup_default_crypto_provider();
     for fingerprint in [Some("chrome"), None] {
-        let result = Client::new_advanced(
-            true, "localhost".into(), None, None, Some("invalid"),
-            fingerprint, None, None,
-        );
+        let result = Client::try_from(TLSOptions {
+            skip_cert_verify: true,
+            sni: "localhost".into(),
+            fingerprint: Some("invalid"),
+            client_fingerprint: fingerprint,
+            ..Default::default()
+        });
         assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::InvalidInput));
     }
 }
@@ -31,10 +34,14 @@ async fn expected_alpn_is_enforced_on_all_tls_paths() {
         acceptor.set_private_key(&key).unwrap();
         acceptor.set_alpn_select_callback(|_, _| Ok(b"h2"));
         let acceptor = acceptor.build();
-        let client = Client::new_advanced(
-            true, "localhost".into(), Some(vec!["h2".into()]),
-            Some("http/1.1".into()), None, fingerprint, None, None,
-        ).unwrap();
+        let client = Client::try_from(TLSOptions {
+            skip_cert_verify: true,
+            sni: "localhost".into(),
+            alpn: Some(vec!["h2".into()]),
+            expected_alpn: Some("http/1.1".into()),
+            client_fingerprint: fingerprint,
+            ..Default::default()
+        }).unwrap();
         let (client_io, server_io) = duplex(65536);
         let client = async {
             let stream = AnyStream::new(client_io);
@@ -78,10 +85,12 @@ async fn test_vision_tls_switches_both_directions_to_raw() {
             assert_eq!(&data, b"raw?");
         };
         let client = async {
-            let client = Client::new_advanced(
-                true, "localhost".into(), None, None, None,
-                fingerprint, None, None,
-            ).unwrap();
+            let client = Client::try_from(TLSOptions {
+                skip_cert_verify: true,
+                sni: "localhost".into(),
+                client_fingerprint: fingerprint,
+                ..Default::default()
+            }).unwrap();
             let layer = TransportLayer::Tls(client);
             let (mut stream, flags) = layer.wrap_spliced(AnyStream::new(client_io)).await.unwrap();
             let flags = flags.expect("TLS Vision transport must support splice");
@@ -143,7 +152,7 @@ async fn test_transport_tls_client_chrome_fingerprint() {
         skip_cert_verify: true,
         sni: "localhost".to_string(),
         alpn: Some(vec!["h2".to_string(), "http/1.1".to_string()]),
-        client_fingerprint: Some("chrome".to_string()),
+        client_fingerprint: Some("chrome"),
         ..Default::default()
     };
 

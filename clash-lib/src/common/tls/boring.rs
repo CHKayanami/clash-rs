@@ -9,7 +9,7 @@ use std::net::IpAddr;
 use std::sync::LazyLock;
 
 use anyhow::Context as _;
-use super::{encode_alpn, load_cert_and_key, parse_fingerprint_sha256};
+use super::{certificate_pin, encode_alpn, load_cert_and_key};
 use boring::error::ErrorStack;
 use boring::hash::MessageDigest;
 use boring::pkey::PKey;
@@ -240,12 +240,7 @@ impl BoringTlsConnector {
     ) -> anyhow::Result<Self> {
         let mut builder = build_client_context_builder()?;
 
-        let pin = match fingerprint {
-            Some(s) => Some(parse_fingerprint_sha256(s).ok_or_else(|| {
-                anyhow::anyhow!("invalid certificate fingerprint (expected 64 hex chars)")
-            })?),
-            None => None,
-        };
+        let pin = certificate_pin(fingerprint)?;
 
         if skip_cert_verify || pin.is_some() {
             builder.set_verify(SslVerifyMode::NONE);

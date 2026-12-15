@@ -40,7 +40,7 @@ use udp::{ClientConnection, ConnectionState, ShadowQuicLease};
 use crate::{
     app::dns::ThreadSafeDNSResolver,
     common::errors::new_io_error,
-    proxy::{AnyOutboundDatagram, AnyStream},
+    proxy::{AnyOutboundDatagram, AnyStream, utils::DialEndpointGuard},
     session::{Session, SocksAddr},
 };
 
@@ -57,32 +57,6 @@ pub struct Handler {
     reconnect: AsyncMutex<()>,
     #[cfg(test)]
     last_dial_local_addr: Mutex<Option<SocketAddr>>,
-}
-
-struct DialEndpointGuard {
-    ep: Option<Arc<ClientEndpoint>>,
-}
-
-impl DialEndpointGuard {
-    fn new(ep: Arc<ClientEndpoint>) -> Self {
-        Self { ep: Some(ep) }
-    }
-
-    fn as_arc(&self) -> &Arc<ClientEndpoint> {
-        self.ep.as_ref().expect("shadowquic dial endpoint present")
-    }
-
-    fn disarm(&mut self) -> Arc<ClientEndpoint> {
-        self.ep.take().expect("shadowquic dial endpoint already taken")
-    }
-}
-
-impl Drop for DialEndpointGuard {
-    fn drop(&mut self) {
-        if let Some(ep) = self.ep.take() {
-            ep.close(b"dial aborted");
-        }
-    }
 }
 
 impl Debug for Handler {
@@ -163,9 +137,10 @@ impl Handler {
             .await?
             .clone();
 
-        let mut ep_guard = DialEndpointGuard::new(Arc::new(
-            ClientEndpoint::new_with_config(config, addr, sess).await?,
-        ));
+        let ep_guard = DialEndpointGuard::new(
+            Arc::new(ClientEndpoint::new_with_config(config, addr, sess).await?),
+            |ep| ep.close(b"dial aborted"),
+        );
         #[cfg(test)]
         {
             *self.last_dial_local_addr.lock() = ep_guard.as_arc().local_addr().ok();

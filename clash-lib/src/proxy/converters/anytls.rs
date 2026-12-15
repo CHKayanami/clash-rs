@@ -1,3 +1,4 @@
+use super::security::http_alpn;
 use std::{sync::Arc, time::Duration};
 use tracing::warn;
 
@@ -7,12 +8,10 @@ use crate::{
     proxy::{
         HandlerCommonOptions,
         anytls::{Handler, HandlerOptions, pool::SessionPoolConfig},
-        transport::{TlsClient, TransportLayer},
+        transport::{TLSOptions, TransportLayer},
         utils::RemoteConnector,
     },
 };
-
-const DEFAULT_ALPN: [&str; 2] = ["h2", "http/1.1"];
 
 impl TryFrom<OutboundAnytls> for Handler {
     type Error = Error;
@@ -72,23 +71,16 @@ pub fn build_handler(
                     .map(Duration::from_secs)
                     .unwrap_or(defaults.idle_session_check_interval),
             },
-            tls: {
-                let client = TlsClient::new_advanced(
-                    skip_cert_verify,
-                    s.sni
-                        .clone()
-                        .unwrap_or_else(|| s.common_opts.server.clone()),
-                    s.alpn
-                        .clone()
-                        .or(Some(DEFAULT_ALPN.map(str::to_owned).to_vec())),
-                    None,
-                    s.fingerprint.as_deref(),
-                    s.client_fingerprint.as_deref(),
-                    s.tls_cert.as_deref(),
-                    s.tls_key.as_deref(),
-                )?;
-                Some(TransportLayer::Tls(client))
-            },
+            tls: Some(TransportLayer::try_from(TLSOptions {
+                skip_cert_verify,
+                sni: s.sni.clone().unwrap_or_else(|| s.common_opts.server.clone()),
+                alpn: Some(http_alpn(s.alpn.as_deref(), false)),
+                fingerprint: s.fingerprint.as_deref(),
+                client_fingerprint: s.client_fingerprint.as_deref(),
+                tls_cert: s.tls_cert.as_deref(),
+                tls_key: s.tls_key.as_deref(),
+                ..Default::default()
+            })?),
             transport: None,
         },
         connector,

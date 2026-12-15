@@ -1,3 +1,4 @@
+use super::security::{resolve_sni, transport_alpn};
 use std::sync::Arc;
 use tracing::warn;
 
@@ -7,7 +8,7 @@ use crate::{
     proxy::{
         HandlerCommonOptions,
         transport::{
-            GrpcClient, H2Client, HttpClient, TlsClient, TransportLayer,
+            GrpcClient, H2Client, HttpClient, TLSOptions, TransportLayer,
             WsClient,
         },
         utils::RemoteConnector,
@@ -113,37 +114,20 @@ pub fn build_handler(
                 .transpose()?
                 .flatten(),
             tls: if s.tls.unwrap_or_default() {
-                let client = TlsClient::new_advanced(
-                    s.skip_cert_verify.unwrap_or_default(),
-                    s.server_name.as_ref().map(|x| x.to_owned()).unwrap_or(
-                        s.ws_opts
-                            .as_ref()
-                            .and_then(|x| {
-                                x.headers.clone().and_then(|x| {
-                                    let h = x.get("Host");
-                                    h.cloned()
-                                    })
-                            })
-                            .unwrap_or(s.common_opts.server.to_owned()),
+                Some(TransportLayer::try_from(TLSOptions {
+                    skip_cert_verify,
+                    sni: resolve_sni(
+                        s.server_name.as_deref(),
+                        s.ws_opts.as_ref(),
+                        &s.common_opts.server,
                     ),
-                    s.network
-                        .as_ref()
-                        .map(|x| match x.as_str() {
-                            "tcp" => Ok(vec![]),
-                            "ws" | "http" => Ok(vec!["http/1.1".to_owned()]),
-                            "h2" | "grpc" => Ok(vec!["h2".to_owned()]),
-                            _ => Err(Error::InvalidConfig(format!(
-                                "unsupported network: {x}"
-                            ))),
-                        })
-                        .transpose()?,
-                    None,
-                    s.fingerprint.as_deref(),
-                    s.client_fingerprint.as_deref(),
-                    s.tls_cert.as_deref(),
-                    s.tls_key.as_deref(),
-                )?;
-                Some(TransportLayer::Tls(client))
+                    alpn: transport_alpn(s.network.as_deref())?,
+                    fingerprint: s.fingerprint.as_deref(),
+                    client_fingerprint: s.client_fingerprint.as_deref(),
+                    tls_cert: s.tls_cert.as_deref(),
+                    tls_key: s.tls_key.as_deref(),
+                    ..Default::default()
+                })?)
             } else {
                 None
             },

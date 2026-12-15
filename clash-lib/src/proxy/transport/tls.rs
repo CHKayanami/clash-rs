@@ -1,4 +1,3 @@
-use serde::Serialize;
 use std::{
     io,
     sync::{Arc, LazyLock},
@@ -12,7 +11,7 @@ use crate::{
         tls::{
             boring::BoringTlsConnector,
             build_tls_client_config,
-            parse_fingerprint_sha256,
+            certificate_pin,
             validate_alpn,
             DefaultTlsVerifier,
         },
@@ -20,36 +19,20 @@ use crate::{
     proxy::AnyStream,
 };
 
-#[derive(Serialize, Clone, Default)]
-pub struct TLSOptions {
+#[derive(Default)]
+pub(crate) struct TLSOptions<'a> {
     pub skip_cert_verify: bool,
     pub sni: String,
     pub alpn: Option<Vec<String>>,
-    pub fingerprint: Option<String>,
-    pub client_fingerprint: Option<String>,
+    pub expected_alpn: Option<String>,
+    pub fingerprint: Option<&'a str>,
+    pub client_fingerprint: Option<&'a str>,
     /// File path or inline PEM client certificate for mTLS.
     /// Must be set together with `tls_key`.
-    pub tls_cert: Option<String>,
+    pub tls_cert: Option<&'a str>,
     /// File path or inline PEM client private key for mTLS.
     /// Must be set together with `tls_cert`.
-    pub tls_key: Option<String>,
-}
-
-impl TryFrom<TLSOptions> for Client {
-    type Error = io::Error;
-
-    fn try_from(opt: TLSOptions) -> Result<Self, Self::Error> {
-        Client::new_advanced(
-            opt.skip_cert_verify,
-            opt.sni,
-            opt.alpn,
-            None,
-            opt.fingerprint.as_deref(),
-            opt.client_fingerprint.as_deref(),
-            opt.tls_cert.as_deref(),
-            opt.tls_key.as_deref(),
-        )
-    }
+    pub tls_key: Option<&'a str>,
 }
 
 #[derive(Clone)]
@@ -89,36 +72,30 @@ impl Client {
         tls_cert: Option<&str>,
         tls_key: Option<&str>,
     ) -> io::Result<Self> {
-        Self::new_advanced(
+        Self::try_from(TLSOptions {
             skip_cert_verify,
             sni,
             alpn,
             expected_alpn,
-            None,
-            None,
             tls_cert,
             tls_key,
-        )
+            ..Default::default()
+        })
     }
+}
 
-    /// Create a TLS client with optional certificate pinning and browser fingerprinting.
-    pub fn new_advanced(
-        skip_cert_verify: bool,
-        sni: String,
-        alpn: Option<Vec<String>>,
-        expected_alpn: Option<String>,
-        fingerprint: Option<&str>,
-        client_fingerprint: Option<&str>,
-        tls_cert: Option<&str>,
-        tls_key: Option<&str>,
-    ) -> io::Result<Self> {
+impl TryFrom<TLSOptions<'_>> for Client {
+    type Error = io::Error;
+
+    fn try_from(options: TLSOptions<'_>) -> io::Result<Self> {
+        let TLSOptions {
+            skip_cert_verify, sni, alpn, expected_alpn, fingerprint,
+            client_fingerprint, tls_cert, tls_key,
+        } = options;
         if let Some(protocols) = &alpn {
             validate_alpn(protocols)?;
         }
-        if fingerprint.is_some_and(|pin| parse_fingerprint_sha256(pin).is_none()) {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput,
-                "invalid certificate fingerprint (expected SHA-256 hex)"));
-        }
+        let pin = certificate_pin(fingerprint)?;
         if let Some(fp) = client_fingerprint {
             let fp_lower = fp.trim().to_ascii_lowercase();
             if !fp_lower.is_empty() && fp_lower != "none" {
@@ -146,10 +123,7 @@ impl Client {
             }
         }
 
-        let verifier = Arc::new(DefaultTlsVerifier::new(
-            fingerprint.map(ToOwned::to_owned),
-            skip_cert_verify,
-        ));
+        let verifier = Arc::new(DefaultTlsVerifier::new(pin, skip_cert_verify));
         let mut tls_config = build_tls_client_config(verifier, tls_cert, tls_key)?;
 
         tls_config.alpn_protocols = alpn.as_deref().unwrap_or_default()
@@ -183,7 +157,9 @@ impl Client {
             })),
         })
     }
+}
 
+impl Client {
     fn check_alpn(&self, negotiated: Option<&[u8]>) -> io::Result<()> {
         if let Some(expected) = &self.expected_alpn
             && negotiated != Some(expected.as_bytes())

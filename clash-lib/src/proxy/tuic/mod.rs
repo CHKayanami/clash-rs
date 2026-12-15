@@ -6,8 +6,8 @@ pub(crate) mod stream;
 pub(crate) mod types;
 
 use crate::{
-    common::tls::{DefaultTlsVerifier, build_tls_client_config},
-    proxy::utils::new_udp_socket,
+    common::quic::QuicTlsOptions,
+    proxy::utils::{DialEndpointGuard, new_udp_socket},
 };
 use anyhow::Result;
 use arc_swap::ArcSwapOption;
@@ -16,7 +16,6 @@ use futures::{StreamExt, stream::FuturesUnordered};
 use quinn::{
     ClientConfig as QuinnConfig, Endpoint as QuinnEndpoint, EndpointConfig,
     TokioRuntime, TransportConfig as QuinnTransportConfig, VarInt,
-    crypto::rustls::QuicClientConfig,
 };
 use quinn_proto::congestion::{BbrConfig, CubicConfig, NewRenoConfig};
 use tracing::debug;
@@ -112,32 +111,6 @@ pub struct Handler {
     keep_idle: Arc<AtomicBool>,
     reconnect: AsyncMutex<()>,
     next_assoc_id: AtomicU16,
-}
-
-struct DialEndpointGuard {
-    ep: Option<Arc<TuicEndpoint>>,
-}
-
-impl DialEndpointGuard {
-    fn new(ep: Arc<TuicEndpoint>) -> Self {
-        Self { ep: Some(ep) }
-    }
-
-    fn as_arc(&self) -> &Arc<TuicEndpoint> {
-        self.ep.as_ref().expect("tuic dial endpoint present")
-    }
-
-    fn disarm(&mut self) -> Arc<TuicEndpoint> {
-        self.ep.take().expect("tuic dial endpoint already taken")
-    }
-}
-
-impl Drop for DialEndpointGuard {
-    fn drop(&mut self) {
-        if let Some(ep) = self.ep.take() {
-            ep.ep.close(0u32.into(), b"dial aborted");
-        }
-    }
 }
 
 impl std::fmt::Debug for Handler {
@@ -257,25 +230,6 @@ impl Handler {
     }
 
     fn build_client_config(opts: &HandlerOptions) -> Result<QuinnConfig> {
-        let verifier = Arc::new(DefaultTlsVerifier::new(
-            opts.fingerprint.clone(),
-            opts.skip_cert_verify,
-        ));
-        let mut crypto = build_tls_client_config(
-            verifier,
-            opts.tls_cert.as_deref(),
-            opts.tls_key.as_deref(),
-        )
-        .map_err(|e| anyhow::anyhow!("tuic TLS: {e}"))?;
-        // TODO(error-handling) if alpn not match the following error will be
-        // throw: aborted by peer: the cryptographic handshake failed: error
-        // 120: peer doesn't support any known protocol
-        crypto.alpn_protocols.clone_from(&opts.alpn);
-        crypto.enable_early_data = true;
-        crypto.enable_sni = !opts.disable_sni;
-
-        let mut quinn_config =
-            QuinnConfig::new(Arc::new(QuicClientConfig::try_from(crypto)?));
         let mut transport_config = QuinnTransportConfig::default();
         transport_config
             .max_concurrent_bidi_streams(opts.max_open_stream)
@@ -299,8 +253,17 @@ impl Handler {
             }
         };
 
-        quinn_config.transport_config(Arc::new(transport_config));
-        Ok(quinn_config)
+        QuicTlsOptions {
+            alpn: opts.alpn.clone(),
+            fingerprint: opts.fingerprint.as_deref(),
+            skip_cert_verify: opts.skip_cert_verify,
+            tls_cert: opts.tls_cert.as_deref(),
+            tls_key: opts.tls_key.as_deref(),
+            disable_sni: opts.disable_sni,
+            early_data: true,
+        }
+        .build(transport_config)
+        .map_err(|e| anyhow::anyhow!("tuic TLS: {e}"))
     }
 
     async fn init_endpoint(
@@ -396,8 +359,9 @@ impl Handler {
                 .await?
                 .clone();
 
-            let mut ep_guard = DialEndpointGuard::new(
+            let ep_guard = DialEndpointGuard::new(
                 self.init_endpoint(quinn_config, resolver, sess).await?,
+                |ep| ep.ep.close(0u32.into(), b"dial aborted"),
             );
             let conn = ep_guard
                 .as_arc()

@@ -9,6 +9,7 @@ pub mod http;
 pub mod io;
 pub mod mmdb;
 pub mod domainset;
+pub(crate) mod quic;
 pub mod timed_future;
 pub mod tls;
 pub mod trie;

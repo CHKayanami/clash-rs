@@ -13,31 +13,20 @@ use super::{
     owned_task::OwnedTask,
     quic_proxy::ProxyQuicSocket,
 };
+use crate::common::quic::QuicTlsOptions;
 use crate::app::{
     dns::{endpoint::DnsEndpoint, upstream_pool::AdmissionGate},
     net::OutboundInterface,
 };
 
 pub async fn dns_quic_config(alpn: &[&[u8]]) -> anyhow::Result<quinn::ClientConfig> {
-    let client_config = crate::common::tls::build_tls_client_config(
-        Arc::new(crate::common::tls::DefaultTlsVerifier::new(None, false)),
-        None,
-        None,
-    )?;
-    let mut tls_config = client_config;
-    tls_config.alpn_protocols = alpn.iter().map(|&x| x.to_vec()).collect();
-
-    let quic_client_config =
-        quinn::crypto::rustls::QuicClientConfig::try_from(tls_config)
-            .map_err(|e| anyhow::anyhow!("QUIC client config error: {e}"))?;
-    let mut config = quinn::ClientConfig::new(Arc::new(quic_client_config));
-
     let mut transport = quinn::TransportConfig::default();
     transport.max_idle_timeout(Some(Duration::from_secs(30).try_into().unwrap()));
     transport.keep_alive_interval(Some(Duration::from_secs(15)));
-    config.transport_config(Arc::new(transport));
-
-    Ok(config)
+    Ok(QuicTlsOptions {
+        alpn: alpn.iter().map(|&x| x.to_vec()).collect(),
+        ..Default::default()
+    }.build(transport)?)
 }
 
 struct CachedEndpoint {

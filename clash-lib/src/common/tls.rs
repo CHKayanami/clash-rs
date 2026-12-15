@@ -11,9 +11,10 @@ use super::utils::{encode_hex, sha256};
 
 use std::{io, sync::{Arc, LazyLock}};
 
-pub(crate) fn validate_alpn(protocols: &[String]) -> io::Result<usize> {
+pub(crate) fn validate_alpn(protocols: &[impl AsRef<[u8]>]) -> io::Result<usize> {
     let mut length = 0usize;
     for protocol in protocols {
+        let protocol = protocol.as_ref();
         if !(1..=255).contains(&protocol.len()) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput,
                 "ALPN protocol names must contain 1 to 255 bytes"));
@@ -171,7 +172,16 @@ pub fn build_tls_client_config(
 }
 
 /// Parse a SHA-256 fingerprint value (hex, optionally colon-separated) into 32 bytes.
-pub(crate) fn parse_fingerprint_sha256(s: &str) -> Option<[u8; 32]> {
+pub(crate) fn certificate_pin(pin: Option<&str>) -> io::Result<Option<[u8; 32]>> {
+    pin.map(|value| {
+        parse_fingerprint_sha256(value).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput,
+                "invalid certificate fingerprint (expected SHA-256 hex)")
+        })
+    }).transpose()
+}
+
+fn parse_fingerprint_sha256(s: &str) -> Option<[u8; 32]> {
     let mut hex = s
         .chars()
         .filter(|c| *c != ':' && !c.is_whitespace());
@@ -186,21 +196,15 @@ pub(crate) fn parse_fingerprint_sha256(s: &str) -> Option<[u8; 32]> {
 
 #[derive(Debug)]
 pub struct DefaultTlsVerifier {
-    fingerprint: Option<Result<[u8; 32], rustls::Error>>,
+    fingerprint: Option<[u8; 32]>,
     skip: bool,
     pki: Arc<WebPkiServerVerifier>,
 }
 
 impl DefaultTlsVerifier {
-    pub fn new(fingerprint: Option<String>, skip: bool) -> Self {
+    pub fn new(fingerprint: Option<[u8; 32]>, skip: bool) -> Self {
         Self {
-            fingerprint: fingerprint.map(|pin| {
-                parse_fingerprint_sha256(&pin).ok_or_else(|| {
-                    rustls::Error::General(
-                        "invalid certificate fingerprint (expected SHA-256 hex)".into(),
-                    )
-                })
-            }),
+            fingerprint,
             skip,
             pki: WebPkiServerVerifier::builder(GLOBAL_ROOT_STORE.clone())
                 .build()
@@ -246,7 +250,8 @@ mod fingerprint_tests {
         let signed = DigitallySignedStruct::read_bytes(&wire).unwrap();
         let pin = encode_hex(&sha256(cert.der().as_ref()));
         for fingerprint in [None, Some(pin)] {
-            let verifier = DefaultTlsVerifier::new(fingerprint, true);
+            let pin = certificate_pin(fingerprint.as_deref()).unwrap();
+            let verifier = DefaultTlsVerifier::new(pin, true);
             assert!(verifier.verify_tls12_signature(message, cert.der(), &signed).is_ok());
             assert!(verifier.verify_tls13_signature(message, cert.der(), &signed).is_ok());
             assert!(verifier.verify_tls12_signature(b"tampered", cert.der(), &signed).is_err());
@@ -274,17 +279,17 @@ mod fingerprint_tests {
             .collect::<Vec<_>>().join(":");
         let name = ServerName::try_from("example.com").unwrap();
         for fingerprint in [hash, colon_hash] {
-            let verifier = DefaultTlsVerifier::new(Some(fingerprint), false);
+            let pin = certificate_pin(Some(&fingerprint)).unwrap();
+            let verifier = DefaultTlsVerifier::new(pin, false);
             assert!(verifier.verify_server_cert(
                 &cert, &[], &name, &[], UnixTime::since_unix_epoch(Duration::ZERO),
             ).is_ok());
         }
-        for fingerprint in ["00".repeat(32), "invalid".to_owned()] {
-            let verifier = DefaultTlsVerifier::new(Some(fingerprint), true);
-            assert!(verifier.verify_server_cert(
-                &cert, &[], &name, &[], UnixTime::since_unix_epoch(Duration::ZERO),
-            ).is_err());
-        }
+        assert!(certificate_pin(Some("invalid")).is_err());
+        let verifier = DefaultTlsVerifier::new(Some([0; 32]), true);
+        assert!(verifier.verify_server_cert(
+            &cert, &[], &name, &[], UnixTime::since_unix_epoch(Duration::ZERO),
+        ).is_err());
         let verifier = DefaultTlsVerifier::new(None, false);
         assert!(verifier.verify_server_cert(
             &cert, &[], &name, &[], UnixTime::since_unix_epoch(Duration::ZERO),
@@ -301,8 +306,7 @@ impl ServerCertVerifier for DefaultTlsVerifier {
         ocsp_response: &[u8],
         now: rustls::pki_types::UnixTime,
     ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        if let Some(ref fingerprint) = self.fingerprint {
-            let expected = fingerprint.as_ref().map_err(Clone::clone)?;
+        if let Some(ref expected) = self.fingerprint {
             let cert_hash = sha256(end_entity.as_ref());
             if expected.as_slice() != cert_hash.as_slice() {
                 let cert_hex = encode_hex(&cert_hash);

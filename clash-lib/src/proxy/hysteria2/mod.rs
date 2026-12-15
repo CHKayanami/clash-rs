@@ -35,7 +35,7 @@ use super::{
 };
 use crate::{
     app::dns::ThreadSafeDNSResolver,
-    common::tls::{DefaultTlsVerifier, build_tls_client_config},
+    common::quic::QuicTlsOptions,
     proxy::{AnyOutboundDatagram, AnyStream},
     session::{Session, SocksAddr},
 };
@@ -45,9 +45,7 @@ use codec::{Fragments, UdpDestination};
 use erased_serde::Serialize as ErasedSerialize;
 use arc_swap::ArcSwapOption;
 use parking_lot::Mutex as SyncMutex;
-use quinn::{
-    ClientConfig, Connection, TokioRuntime, crypto::rustls::QuicClientConfig,
-};
+use quinn::{ClientConfig, Connection, TokioRuntime};
 use quinn_proto::{MtuDiscoveryConfig, TransportConfig};
 use std::{
     collections::HashMap,
@@ -135,7 +133,7 @@ type H3Preface = (quinn::SendStream, quinn::SendStream, quinn::SendStream);
 pub struct Handler {
     opts: HystOption,
     ep_config: quinn::EndpointConfig,
-    client_config: quinn::ClientConfig,
+    client_config: ClientConfig,
     conn: Arc<ArcSwapOption<HysteriaConnection>>,
     keep_idle: Arc<AtomicBool>,
     reconnect_lock: Mutex<()>,
@@ -200,24 +198,6 @@ impl Handler {
                  `fingerprint` to pin the server certificate",
             ));
         }
-        let verify = Arc::new(DefaultTlsVerifier::new(
-            opts.fingerprint.clone(),
-            opts.skip_cert_verify,
-        ));
-        let mut tls_config = build_tls_client_config(
-            verify,
-            opts.tls_cert.as_deref(),
-            opts.tls_key.as_deref(),
-        )
-        .map_err(|e| IoError::new(e.kind(), format!("hysteria2 TLS: {e}")))?;
-
-        // should set alpn_protocol `h3` default
-        tls_config.alpn_protocols = if opts.alpn.is_empty() {
-            vec![b"h3".to_vec()]
-        } else {
-            opts.alpn.iter().map(|x| x.as_bytes().to_vec()).collect()
-        };
-
         let mut transport = TransportConfig::default();
         const DEFAULT_QUIC_MAX_UDP_PAYLOAD_SIZE: u16 = 1472;
         const DEFAULT_MTU_DISCOVERY_UPPER_BOUND: u16 = 1452;
@@ -265,14 +245,20 @@ impl Handler {
         ));
         transport.keep_alive_interval(Some(Self::DEFAULT_KEEP_ALIVE_INTERVAL));
 
-        let quic_config: QuicClientConfig = tls_config.try_into().map_err(|e| {
-            IoError::new(
-                ErrorKind::InvalidInput,
-                format!("hysteria2: TLS config is not QUIC-compatible: {e}"),
-            )
-        })?;
-        let mut client_config = ClientConfig::new(Arc::new(quic_config));
-        client_config.transport_config(Arc::new(transport));
+        let client_config = QuicTlsOptions {
+            alpn: if opts.alpn.is_empty() {
+                vec![b"h3".to_vec()]
+            } else {
+                opts.alpn.iter().map(|x| x.as_bytes().to_vec()).collect()
+            },
+            fingerprint: opts.fingerprint.as_deref(),
+            skip_cert_verify: opts.skip_cert_verify,
+            tls_cert: opts.tls_cert.as_deref(),
+            tls_key: opts.tls_key.as_deref(),
+            ..Default::default()
+        }
+        .build(transport)
+        .map_err(|e| IoError::new(e.kind(), format!("hysteria2 TLS: {e}")))?;
         let mut ep_config = quinn::EndpointConfig::default();
         if has_salamander {
             ep_config
