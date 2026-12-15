@@ -258,7 +258,7 @@ async fn sing_box_h2mux_interop() -> Result<()> {
     let opts: OutboundVless = serde_json::from_str(&var("CLASH_H2MUX_NODE")?)?;
     ensure!(opts.common_opts.server == "127.0.0.1");
     let client = Handler::try_from(opts)?;
-    let pool = client.mux_pool.as_ref().context("enable smux")?;
+    let pool = client.mux.pool_for_test().context("enable smux")?;
     let resolver: ThreadSafeDNSResolver = Arc::new(SystemResolver::new(false)?);
     let tcp = session(&var("CLASH_H2MUX_TCP")?)?;
     let udp = session(&var("CLASH_H2MUX_UDP")?)?;

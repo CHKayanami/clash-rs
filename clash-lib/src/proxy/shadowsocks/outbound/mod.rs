@@ -1,4 +1,6 @@
-use crate::proxy::transport::uot::{encode_uot_packet_request, OutboundDatagramUotV2};
+use crate::proxy::transport::uot::{
+    OutboundDatagramUotV2, UDP_OVER_TCP_V2_MAGIC_HOST, encode_uot_packet_request,
+};
 #[cfg(all(test, docker_test))]
 use crate::proxy::OutboundNode;
 
@@ -16,23 +18,21 @@ use crate::{
         AnyOutboundDatagram, AnyStream, DialWithConnector,
         HandlerCommonOptions, OutboundHandler, OutboundType,
         PlainProxyAPIResponse, shadowsocks::map_cipher,
-        transport::TransportLayer,
+        transport::{TransportDialer, TransportLayer},
         utils::{RemoteConnector, new_udp_socket},
     },
     session::{Session, SocksAddr},
 };
 use erased_serde::Serialize as ErasedSerialize;
 use shadowsocks::{
-    relay::Address,
+    net::UdpSocket as ShadowsocksUdpSocket, relay::Address,
     ProxyClientStream, ProxySocket, ServerConfig, config::ServerType,
     context::Context, relay::udprelay::proxy_socket::UdpSocketType,
 };
-use std::{collections::HashMap, fmt::Debug, io, sync::Arc};
+use std::{collections::HashMap, fmt::Debug, io, net::SocketAddr, sync::Arc};
 use tokio::io::AsyncWriteExt;
 
-use crate::proxy::transport::mux::{
-    H2MuxPool, MuxOption, h2mux::protocol::carrier_session,
-};
+use crate::proxy::transport::mux::{MuxManager, MuxOption, MuxOutbound};
 
 pub struct HandlerOptions {
     pub name: String,
@@ -54,7 +54,7 @@ pub struct Handler {
     /// Built lazily and reused: `ServerConfig::new` re-derives the key from the
     /// password, and this used to run on every single connection.
     cfg: std::sync::OnceLock<ServerConfig>,
-    mux_pool: Option<Arc<H2MuxPool>>,
+    mux: MuxManager,
 }
 
 impl_default_connector!(Handler);
@@ -68,65 +68,16 @@ impl Debug for Handler {
 }
 
 impl Handler {
-    async fn dial_mux_carrier(
-        &self,
-        sess: &Session,
-        resolver: ThreadSafeDNSResolver,
-        connector: &RemoteConnector,
-    ) -> io::Result<AnyStream> {
-        let stream = connector
-            .connect_stream(
-                resolver.clone(),
-                self.opts.server.as_str(),
-                self.opts.port,
-                self.opts.common_opts.tfo,
-                sess.iface.as_ref(),
-                #[cfg(target_os = "linux")]
-                sess.so_mark,
-            )
-            .await?;
-        let carrier_sess = carrier_session(sess);
-        self.proxy_stream(stream, &carrier_sess, resolver)
-            .await
-    }
-
     pub fn new(opts: HandlerOptions, connector: Option<Arc<RemoteConnector>>) -> Self {
-        let mux_pool = opts
-            .smux
-            .as_ref()
-            .filter(|s| s.enable)
-            .map(|s| H2MuxPool::new(s.clone()));
+        let mux = MuxManager::new(opts.smux.as_ref());
 
         Self {
             opts,
             ctx: Context::new_shared(ServerType::Local),
             connector,
             cfg: std::sync::OnceLock::new(),
-            mux_pool,
+            mux,
         }
-    }
-
-    async fn proxy_stream(
-        &self,
-        s: AnyStream,
-        sess: &Session,
-        _resolver: ThreadSafeDNSResolver,
-    ) -> std::io::Result<AnyStream> {
-        let stream: AnyStream = match &self.opts.plugin {
-            Some(plugin) => plugin.wrap(s).await?,
-            None => s,
-        };
-
-        let cfg = self.server_config()?;
-
-        let stream = ProxyClientStream::from_stream(
-            self.ctx.clone(),
-            stream,
-            cfg,
-            Address::from(&sess.destination),
-        );
-
-        Ok(AnyStream::new(ShadowSocksStream(stream)))
     }
 
     fn server_config(&self) -> Result<&ServerConfig, io::Error> {
@@ -141,151 +92,52 @@ impl Handler {
         .map_err(|e| new_io_error(e.to_string()))?;
         Ok(self.cfg.get_or_init(|| cfg))
     }
-
-    async fn connect_datagram_direct(
-        &self,
-        sess: &Session,
-        resolver: ThreadSafeDNSResolver,
-    ) -> io::Result<AnyOutboundDatagram> {
-        let cfg = self.server_config()?;
-
-        let server_ip = resolver
-            .resolve(&self.opts.server, false)
-            .await
-            .map_err(|x| {
-                new_io_error(format!(
-                    "failed to resolve {}: {}",
-                    self.opts.server, x
-                ))
-            })?
-            .ok_or(new_io_error(format!(
-                "failed to resolve {}",
-                self.opts.server
-            )))?;
-        let server_addr = std::net::SocketAddr::new(server_ip, self.opts.port);
-
-        let socket = new_udp_socket(
-            None,
-            sess.iface.as_deref(),
-            #[cfg(target_os = "linux")]
-            sess.so_mark,
-            Some(server_addr),
-        )
-        .await?;
-
-        let socket: ProxySocket<shadowsocks::net::UdpSocket> =
-            ProxySocket::from_socket(
-                UdpSocketType::Client,
-                self.ctx.clone(),
-                cfg,
-                socket.into(),
-            );
-        let d = OutboundDatagramShadowsocks::new(socket, server_addr);
-        sess.push_chain(self.name());
-        Ok(AnyOutboundDatagram::new(d))
-    }
 }
 
-impl OutboundHandler for Handler {
-    fn name(&self) -> &str {
-        self.opts.name.as_str()
-    }
-
-    fn server_name(&self) -> Option<&str> {
-        Some(&self.opts.server)
-    }
-
-    fn proto(&self) -> OutboundType {
-        OutboundType::Shadowsocks
-    }
-
-    fn support_udp(&self) -> bool {
-        self.opts.udp || self.opts.uot
-            || self.mux_pool.as_ref().is_some_and(|pool| pool.supports_udp())
-    }
-
-    async fn connect_stream(
+impl MuxOutbound for Handler {
+    async fn dial_stream(
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
+        destination: &SocksAddr,
     ) -> io::Result<AnyStream> {
-        let connector = RemoteConnector::resolve_or_direct(self.connector.as_ref(), self);
-        if let Some(mux) = &self.mux_pool {
-            let dialer = || self.dial_mux_carrier(sess, resolver.clone(), connector);
-            let s = mux.open_stream(&sess.destination, false, dialer).await?;
-            sess.push_chain(self.name());
-            return Ok(s);
-        }
-
-        let stream = connector
-            .connect_stream(
-                resolver.clone(),
-                self.opts.server.as_str(),
-                self.opts.port,
-                self.opts.common_opts.tfo,
-                sess.iface.as_ref(),
-                #[cfg(target_os = "linux")]
-                sess.so_mark,
-            )
-            .await?;
-
-        let s = self.proxy_stream(stream, sess, resolver).await?;
-        sess.push_chain(self.name());
-        Ok(s)
+        let dialer = TransportDialer {
+            server: &self.opts.server,
+            port: self.opts.port,
+            common: &self.opts.common_opts,
+            session: sess,
+            tls: None,
+            resolver,
+            connector: RemoteConnector::resolve_or_direct(
+                self.connector.as_ref(), self,
+            ),
+        };
+        let stream = dialer.dial(self.opts.plugin.as_ref()).await?;
+        let stream = ProxyClientStream::from_stream(
+            self.ctx.clone(),
+            stream,
+            self.server_config()?,
+            Address::from(destination),
+        );
+        Ok(AnyStream::new(ShadowSocksStream(stream)))
     }
 
-    async fn connect_datagram(
+    async fn dial_datagram(
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<AnyOutboundDatagram> {
-        let connector = RemoteConnector::resolve_or_direct(self.connector.as_ref(), self);
-        if matches!(connector, RemoteConnector::Direct)
-            && !self.opts.uot
-            && !self.mux_pool.as_ref().is_some_and(|pool| pool.supports_udp())
-        {
-            return self.connect_datagram_direct(sess, resolver).await;
-        }
-        if let Some(mux) = self.mux_pool.as_ref().filter(|pool| pool.supports_udp()) {
-            let dialer = || self.dial_mux_carrier(sess, resolver.clone(), connector);
-            let datagram = mux.open_datagram(&sess.destination, dialer).await?;
-            sess.push_chain(self.name());
-            return Ok(AnyOutboundDatagram::new(datagram));
-        }
-
         if self.opts.uot {
-            let uot_dest = SocksAddr::try_from((
-                crate::proxy::transport::uot::UDP_OVER_TCP_V2_MAGIC_HOST.to_owned(),
-                0,
-            ))?;
-            let uot_sess = Session {
-                destination: uot_dest,
-                ..sess.clone()
-            };
-
-            let stream = connector
-                .connect_stream(
-                    resolver.clone(),
-                    self.opts.server.as_str(),
-                    self.opts.port,
-                    self.opts.common_opts.tfo,
-                    sess.iface.as_ref(),
-                    #[cfg(target_os = "linux")]
-                    sess.so_mark,
-                )
-                .await?;
-
-            let mut stream = self.proxy_stream(stream, &uot_sess, resolver).await?;
-
+            let destination = SocksAddr::Domain(UDP_OVER_TCP_V2_MAGIC_HOST.into(), 0);
+            let mut stream = self.dial_stream(sess, resolver, &destination).await?;
             let request = encode_uot_packet_request(&sess.destination)?;
-
             stream.write_all(&request).await?;
             stream.flush().await?;
-
             let datagram = OutboundDatagramUotV2::packet_mode(stream);
-            sess.push_chain(self.name());
             return Ok(AnyOutboundDatagram::new(datagram));
         }
+
+        let connector = RemoteConnector::resolve_or_direct(self.connector.as_ref(), self);
 
         let cfg = self.server_config()?;
 
@@ -304,15 +156,35 @@ impl OutboundHandler for Handler {
                     self.opts.server, x
                 ))
             })?
-            .ok_or(new_io_error(format!(
+            .ok_or_else(|| new_io_error(format!(
                 "failed to resolve {}",
                 self.opts.server
             )))?;
-        let server_addr = std::net::SocketAddr::new(server_ip, self.opts.port);
+        let server_addr = SocketAddr::new(server_ip, self.opts.port);
+        if matches!(connector, RemoteConnector::Direct) {
+            let socket = new_udp_socket(
+                None,
+                sess.iface.as_deref(),
+                #[cfg(target_os = "linux")]
+                sess.so_mark,
+                Some(server_addr),
+            )
+            .await?;
+
+            let socket: ProxySocket<ShadowsocksUdpSocket> =
+                ProxySocket::from_socket(
+                    UdpSocketType::Client,
+                    self.ctx.clone(),
+                    cfg,
+                    socket.into(),
+                );
+            let d = OutboundDatagramShadowsocks::new(socket, server_addr);
+            return Ok(AnyOutboundDatagram::new(d));
+        }
 
         let socket = connector
             .connect_datagram(
-                resolver.clone(),
+                resolver,
                 None,
                 server_addr.into(),
                 sess.iface.as_ref(),
@@ -328,22 +200,50 @@ impl OutboundHandler for Handler {
             ShadowsocksUdpIo::new(socket),
         );
         let d = OutboundDatagramShadowsocks::new(socket, server_addr);
-        sess.push_chain(self.name());
         Ok(AnyOutboundDatagram::new(d))
+    }
+}
+
+impl OutboundHandler for Handler {
+    fn name(&self) -> &str {
+        self.opts.name.as_str()
+    }
+
+    fn server_name(&self) -> Option<&str> {
+        Some(&self.opts.server)
+    }
+
+    fn proto(&self) -> OutboundType {
+        OutboundType::Shadowsocks
+    }
+
+    fn support_udp(&self) -> bool {
+        self.opts.udp || self.opts.uot || self.mux.supports_udp()
+    }
+
+    async fn connect_stream(
+        &self,
+        sess: &Session,
+        resolver: ThreadSafeDNSResolver,
+    ) -> io::Result<AnyStream> {
+        self.mux.connect_stream(self, sess, resolver).await
+    }
+
+    async fn connect_datagram(
+        &self,
+        sess: &Session,
+        resolver: ThreadSafeDNSResolver,
+    ) -> io::Result<AnyOutboundDatagram> {
+        self.mux.connect_datagram(self, sess, resolver).await
     }
 
     fn set_keep_idle(&self, keep: bool) {
-        if let Some(mux) = &self.mux_pool {
-            mux.set_keep_idle(keep);
-        }
+        self.mux.set_keep_idle(keep);
     }
 
     fn close_idle_connections(&self) {
-        if let Some(mux) = &self.mux_pool {
-            mux.close_idle_connections();
-        }
+        self.mux.close_idle_connections();
     }
-
 }
 
 impl PlainProxyAPIResponse for Handler {

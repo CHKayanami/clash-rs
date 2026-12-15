@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 use crate::config::utils::deserialize_usize;
 
 pub mod h2mux;
+mod manager;
+pub(crate) use manager::{MuxManager, MuxOutbound};
 pub use h2mux::H2MuxPool;
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]

@@ -1,10 +1,10 @@
 use bytes::{BufMut, BytesMut};
 use http::{Method, Request, Uri};
 use rand::RngExt;
-use std::io;
+use std::{io, sync::LazyLock};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
-use crate::session::{Session, SocksAddr};
+use crate::session::SocksAddr;
 
 pub const MUX_DESTINATION_HOST: &str = "sp.mux.sing-box.arpa";
 pub const MUX_DESTINATION_PORT: u16 = 444;
@@ -28,15 +28,11 @@ pub const STATUS_ERROR: u8 = 1;
 pub const MIN_PADDING: u16 = 256;
 pub const MAX_PADDING: u16 = 767;
 
-pub(crate) fn carrier_destination() -> SocksAddr {
-    SocksAddr::Domain(MUX_DESTINATION_HOST.into(), MUX_DESTINATION_PORT)
-}
-
-pub fn carrier_session(sess: &Session) -> Session {
-    Session {
-        destination: carrier_destination(),
-        ..sess.clone()
-    }
+pub(crate) fn carrier_destination() -> &'static SocksAddr {
+    static DESTINATION: LazyLock<SocksAddr> = LazyLock::new(|| {
+        SocksAddr::Domain(MUX_DESTINATION_HOST.into(), MUX_DESTINATION_PORT)
+    });
+    &DESTINATION
 }
 
 /// Session request sent over the raw carrier before HTTP/2 handshake.

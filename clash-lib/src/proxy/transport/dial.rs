@@ -2,10 +2,16 @@ use std::{io, sync::Arc};
 use tracing::debug;
 use crate::{
     app::{dns::ThreadSafeDNSResolver, net::OutboundInterface},
-    proxy::{AnyStream, HandlerCommonOptions, utils::{DialContext, RemoteConnector}},
+    proxy::{
+        AnyStream, HandlerCommonOptions,
+        utils::{DialContext, RemoteConnector, dial_trace::PooledRoute},
+    },
     session::Session,
 };
-use super::{TlsClient, RealityClient, Transport, TransportLayer, xhttp::{ConnectionFactory, DialFuture}};
+use super::{
+    TlsClient, RealityClient, Transport, TransportLayer, VisionOptions,
+    xhttp::{ConnectionFactory, DialFuture},
+};
 
 #[derive(Clone)]
 pub(crate) enum TransportSecurity { Tls(TlsClient), Reality(RealityClient) }
@@ -67,6 +73,62 @@ pub(crate) struct TransportDialer<'a> {
 }
 
 impl TransportDialer<'_> {
+    async fn dial_tcp(self) -> io::Result<AnyStream> {
+        self.connector.connect_stream(
+            self.resolver,
+            self.server,
+            self.port,
+            self.common.tfo,
+            self.session.iface.as_ref(),
+            #[cfg(target_os = "linux")]
+            self.session.so_mark,
+        ).await
+    }
+
+    async fn wrap(
+        mut stream: AnyStream,
+        tls: Option<&TransportLayer>,
+        transport: Option<&TransportLayer>,
+    ) -> io::Result<AnyStream> {
+        if let Some(security) = tls {
+            stream = security.wrap(stream).await?;
+        }
+        if let Some(layer) = transport {
+            stream = layer.wrap(stream).await?;
+        }
+        Ok(stream)
+    }
+
+    pub(crate) async fn dial(
+        self,
+        transport: Option<&TransportLayer>,
+    ) -> io::Result<AnyStream> {
+        let tls = self.tls;
+        Self::wrap(self.dial_tcp().await?, tls, transport).await
+    }
+
+    pub(crate) async fn dial_spliced(
+        self,
+    ) -> io::Result<(AnyStream, Option<VisionOptions>)> {
+        let tls = self.tls;
+        let stream = self.dial_tcp().await?;
+        match tls {
+            Some(security) => security.wrap_spliced(stream).await,
+            None => Ok((stream, None)),
+        }
+    }
+
+    pub(crate) async fn dial_pooled(
+        self,
+        transport: Option<&TransportLayer>,
+    ) -> io::Result<(AnyStream, PooledRoute)> {
+        let tls = self.tls;
+        // Record only the connector's route, before TLS and transport setup.
+        let (stream, route) = PooledRoute::dial(self.dial_tcp()).await?;
+        Ok((Self::wrap(stream, tls, transport).await?, route))
+    }
+
+
     pub(crate) fn factory(&self) -> io::Result<ConnectionFactory> {
         self.endpoint_factory(self.server, self.port, TransportSecurity::from_layer(self.tls)?)
     }

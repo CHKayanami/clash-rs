@@ -5,13 +5,13 @@ pub(crate) use vmess_impl::VmessStream;
 use super::{
     AnyOutboundDatagram, AnyStream, DialWithConnector,
     HandlerCommonOptions, OutboundHandler, OutboundType, PlainProxyAPIResponse,
-    transport::TransportLayer,
+    transport::{TransportDialer, TransportLayer},
     utils::RemoteConnector,
 };
 use crate::{
     app::dns::ThreadSafeDNSResolver,
     impl_default_connector,
-    session::Session,
+    session::{Session, SocksAddr},
 };
 use erased_serde::Serialize as ErasedSerialize;
 use std::{
@@ -23,9 +23,7 @@ pub(crate) use vmess_impl::OutboundDatagramVmess;
 
 mod vmess_impl;
 
-use crate::proxy::transport::mux::{
-    H2MuxPool, MuxOption, h2mux::protocol::carrier_session,
-};
+use crate::proxy::transport::mux::{MuxManager, MuxOption, MuxOutbound};
 
 pub struct HandlerOptions {
     pub name: String,
@@ -46,7 +44,7 @@ pub struct Handler {
     opts: HandlerOptions,
 
     connector: Option<Arc<RemoteConnector>>,
-    mux_pool: Option<Arc<H2MuxPool>>,
+    mux: MuxManager,
     client: OnceLock<Result<vmess_impl::VmessClient, &'static str>>,
 }
 
@@ -61,38 +59,13 @@ impl std::fmt::Debug for Handler {
 }
 
 impl Handler {
-    async fn dial_mux_carrier(
-        &self,
-        sess: &Session,
-        resolver: ThreadSafeDNSResolver,
-        connector: &RemoteConnector,
-    ) -> io::Result<AnyStream> {
-        let stream = connector
-            .connect_stream(
-                resolver,
-                self.opts.server.as_str(),
-                self.opts.port,
-                self.opts.common_opts.tfo,
-                sess.iface.as_ref(),
-                #[cfg(target_os = "linux")]
-                sess.so_mark,
-            )
-            .await?;
-        let carrier_sess = carrier_session(sess);
-        self.inner_proxy_stream(stream, &carrier_sess, false).await
-    }
-
     pub fn new(opts: HandlerOptions, connector: Option<Arc<RemoteConnector>>) -> Self {
-        let mux_pool = opts
-            .smux
-            .as_ref()
-            .filter(|s| s.enable)
-            .map(|s| H2MuxPool::new(s.clone()));
+        let mux = MuxManager::new(opts.smux.as_ref());
 
         Self {
             opts,
             connector,
-            mux_pool,
+            mux,
             client: OnceLock::new(),
         }
     }
@@ -110,27 +83,47 @@ impl Handler {
             .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, *msg))
     }
 
-    async fn inner_proxy_stream<'a>(
-        &'a self,
-        s: AnyStream,
-        sess: &'a Session,
+    async fn dial(
+        &self,
+        sess: &Session,
+        resolver: ThreadSafeDNSResolver,
+        destination: &SocksAddr,
         udp: bool,
     ) -> io::Result<AnyStream> {
-        let s = if let Some(tls) = self.opts.tls.as_ref() {
-            tls.wrap(s).await?
-        } else {
-            s
+        let dialer = TransportDialer {
+            server: &self.opts.server,
+            port: self.opts.port,
+            common: &self.opts.common_opts,
+            session: sess,
+            tls: self.opts.tls.as_ref(),
+            resolver,
+            connector: RemoteConnector::resolve_or_direct(
+                self.connector.as_ref(), self,
+            ),
         };
+        let stream = dialer.dial(self.opts.transport.as_ref()).await?;
+        self.client()?.proxy_stream(stream, destination, udp).await
+    }
+}
 
-        let s = if let Some(transport) = self.opts.transport.as_ref() {
-            transport.wrap(s).await?
-        } else {
-            s
-        };
+impl MuxOutbound for Handler {
+    async fn dial_stream(
+        &self,
+        sess: &Session,
+        resolver: ThreadSafeDNSResolver,
+        destination: &SocksAddr,
+    ) -> io::Result<AnyStream> {
+        self.dial(sess, resolver, destination, false).await
+    }
 
-        self.client()?
-            .proxy_stream(s, &sess.destination, udp)
-            .await
+    async fn dial_datagram(
+        &self,
+        sess: &Session,
+        resolver: ThreadSafeDNSResolver,
+    ) -> io::Result<AnyOutboundDatagram> {
+        let stream = self.dial(sess, resolver, &sess.destination, true).await?;
+        let datagram = OutboundDatagramVmess::new(stream, sess.destination.clone());
+        Ok(AnyOutboundDatagram::new(datagram))
     }
 }
 
@@ -150,8 +143,7 @@ impl OutboundHandler for Handler {
 
     /// whether the outbound handler support UDP
     fn support_udp(&self) -> bool {
-        self.opts.udp
-            || self.mux_pool.as_ref().is_some_and(|pool| pool.supports_udp())
+        self.opts.udp || self.mux.supports_udp()
     }
 
     async fn connect_stream(
@@ -159,29 +151,7 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<AnyStream> {
-        let connector = RemoteConnector::resolve_or_direct(self.connector.as_ref(), self);
-        if let Some(mux) = &self.mux_pool {
-            let dialer = || self.dial_mux_carrier(sess, resolver.clone(), connector);
-            let s = mux.open_stream(&sess.destination, false, dialer).await?;
-            sess.push_chain(self.name());
-            return Ok(s);
-        }
-
-        let stream = connector
-            .connect_stream(
-                resolver,
-                self.opts.server.as_str(),
-                self.opts.port,
-                self.opts.common_opts.tfo,
-                sess.iface.as_ref(),
-                #[cfg(target_os = "linux")]
-                sess.so_mark,
-            )
-            .await?;
-
-        let s = self.inner_proxy_stream(stream, sess, false).await?;
-        sess.push_chain(self.name());
-        Ok(s)
+        self.mux.connect_stream(self, sess, resolver).await
     }
 
     async fn connect_datagram(
@@ -189,46 +159,16 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<AnyOutboundDatagram> {
-        let connector = RemoteConnector::resolve_or_direct(self.connector.as_ref(), self);
-        if let Some(mux) = self.mux_pool.as_ref().filter(|pool| pool.supports_udp()) {
-            let dialer = || self.dial_mux_carrier(sess, resolver.clone(), connector);
-            let datagram = mux.open_datagram(&sess.destination, dialer).await?;
-            sess.push_chain(self.name());
-            return Ok(AnyOutboundDatagram::new(datagram));
-        }
-
-        let stream = connector
-            .connect_stream(
-                resolver,
-                self.opts.server.as_str(),
-                self.opts.port,
-                self.opts.common_opts.tfo,
-                sess.iface.as_ref(),
-                #[cfg(target_os = "linux")]
-                sess.so_mark,
-            )
-            .await?;
-
-        let stream = self.inner_proxy_stream(stream, sess, true).await?;
-
-        let d = OutboundDatagramVmess::new(stream, sess.destination.clone());
-
-        sess.push_chain(self.name());
-        Ok(AnyOutboundDatagram::new(d))
+        self.mux.connect_datagram(self, sess, resolver).await
     }
 
     fn set_keep_idle(&self, keep: bool) {
-        if let Some(mux) = &self.mux_pool {
-            mux.set_keep_idle(keep);
-        }
+        self.mux.set_keep_idle(keep);
     }
 
     fn close_idle_connections(&self) {
-        if let Some(mux) = &self.mux_pool {
-            mux.close_idle_connections();
-        }
+        self.mux.close_idle_connections();
     }
-
 }
 
 impl PlainProxyAPIResponse for Handler {

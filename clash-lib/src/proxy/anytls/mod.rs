@@ -10,8 +10,8 @@ use crate::{
     proxy::{
         AnyOutboundDatagram, AnyStream, DialWithConnector,
         HandlerCommonOptions, OutboundHandler, OutboundType, PlainProxyAPIResponse,
-        transport::TransportLayer,
-        utils::{RemoteConnector, dial_trace::PooledRoute},
+        transport::{TransportDialer, TransportLayer},
+        utils::RemoteConnector,
     },
     session::{Session, SocksAddr},
 };
@@ -96,28 +96,16 @@ impl Handler {
         connector: &RemoteConnector,
         sess: &Session,
     ) -> io::Result<Arc<AnyTlsClientSession>> {
-        let dial = connector.connect_stream(
+        let dialer = TransportDialer {
+            server: &self.opts.server,
+            port: self.opts.port,
+            common: &self.opts.common_opts,
+            session: sess,
+            tls: self.opts.tls.as_ref(),
             resolver,
-            self.opts.server.as_str(),
-            self.opts.port,
-            self.opts.common_opts.tfo,
-            sess.iface.as_ref(),
-            #[cfg(target_os = "linux")]
-            sess.so_mark,
-        );
-        let (stream, route) = PooledRoute::dial(dial).await?;
-
-        let stream = if let Some(tls_client) = self.opts.tls.as_ref() {
-            tls_client.wrap(stream).await?
-        } else {
-            stream
+            connector,
         };
-
-        let stream = if let Some(transport) = self.opts.transport.as_ref() {
-            transport.wrap(stream).await?
-        } else {
-            stream
-        };
+        let (stream, route) = dialer.dial_pooled(self.opts.transport.as_ref()).await?;
 
         let session = AnyTlsClientSession::with_route(
             stream,
