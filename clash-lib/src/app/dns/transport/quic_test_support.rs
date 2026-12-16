@@ -11,6 +11,7 @@ use tokio::net::{TcpListener, UdpSocket};
 use tokio::task::JoinHandle;
 
 use super::dial::DialContext;
+use crate::common::tls::{client_config_builder, server_config_builder};
 use crate::app::dns::endpoint::{DnsEndpoint, DnsProtocol, DnsStrategy};
 use crate::proxy::OutboundNode;
 use crate::proxy::socks::inbound::Socks5UdpFramed;
@@ -18,17 +19,13 @@ use crate::proxy::socks::outbound::{Handler, HandlerOptions};
 use crate::session::SocksAddr;
 
 pub(crate) fn server(alpn: &[u8]) -> (quinn::Endpoint, quinn::ClientConfig) {
-    #[cfg(feature = "aws-lc-rs")]
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    #[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let rcgen::CertifiedKey { cert, signing_key } =
         rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let cert = rustls::pki_types::CertificateDer::from(cert.der().to_vec());
     let key =
         rustls::pki_types::PrivateKeyDer::try_from(signing_key.serialize_der())
             .unwrap();
-    let mut tls = rustls::ServerConfig::builder()
+    let mut tls = server_config_builder()
         .with_no_client_auth()
         .with_single_cert(vec![cert.clone()], key)
         .unwrap();
@@ -40,7 +37,7 @@ pub(crate) fn server(alpn: &[u8]) -> (quinn::Endpoint, quinn::ClientConfig) {
         quinn::Endpoint::server(config, "127.0.0.1:0".parse().unwrap()).unwrap();
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert).unwrap();
-    let mut tls = rustls::ClientConfig::builder()
+    let mut tls = client_config_builder()
         .with_root_certificates(roots)
         .with_no_client_auth();
     tls.alpn_protocols = vec![alpn.to_vec()];

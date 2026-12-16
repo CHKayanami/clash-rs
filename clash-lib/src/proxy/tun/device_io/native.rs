@@ -167,13 +167,17 @@ impl Reader {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use futures::{future::poll_fn, task::noop_waker};
-    use tokio::{io::ReadBuf, net::UnixDatagram, time::{Duration, timeout}};
+    use tokio::{io::ReadBuf, time::{Duration, timeout}};
+    #[cfg(unix)]
+    use tokio::net::UnixDatagram as Datagram;
+    #[cfg(not(unix))]
+    use tokio::net::UdpSocket as Datagram;
 
-    impl NativeReceive for UnixDatagram {
+    impl NativeReceive for Datagram {
         fn poll_receive(&self, cx: &mut Context<'_>, buffer: &mut [u8]) -> Poll<io::Result<usize>> {
             let mut buf = ReadBuf::new(buffer);
             self.poll_recv(cx, &mut buf).map_ok(|()| buf.filled().len())
@@ -186,7 +190,16 @@ mod tests {
 
     #[tokio::test]
     async fn plain_burst_preserves_boundaries_and_rearms_after_drain() {
-        let (peer, device) = UnixDatagram::pair().unwrap();
+        #[cfg(unix)]
+        let (peer, device) = Datagram::pair().unwrap();
+        #[cfg(not(unix))]
+        let (peer, device) = {
+            let peer = Datagram::bind("127.0.0.1:0").await.unwrap();
+            let device = Datagram::bind("127.0.0.1:0").await.unwrap();
+            peer.connect(device.local_addr().unwrap()).await.unwrap();
+            device.connect(peer.local_addr().unwrap()).await.unwrap();
+            (peer, device)
+        };
         let mut reader = Reader::new_native(1500, false);
         let mut packets = VecDeque::new();
         for bytes in [&b"first"[..], &[0; 1501], b"second"] {

@@ -6,6 +6,7 @@ use super::{
     types::{Command, Frame},
 };
 use bytes::BytesMut;
+use crate::common::tls::{client_config_builder, server_config_builder};
 use crate::{proxy::AnyStream, session::SocksAddr};
 use parking_lot::Mutex;
 use std::{
@@ -22,7 +23,7 @@ use tokio_rustls::{
     client::TlsStream as ClientTlsStream,
     server::TlsStream as ServerTlsStream,
 };
-use rustls::{ClientConfig, RootCertStore, ServerConfig, pki_types::ServerName};
+use rustls::{RootCertStore, pki_types::ServerName};
 
 pub(super) type CapturedWrites = Arc<Mutex<Vec<u8>>>;
 
@@ -82,9 +83,9 @@ pub(super) async fn tls_pair() -> TlsPair {
         rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
     let mut roots = RootCertStore::empty();
     roots.add(cert.der().clone()).unwrap();
-    let client_config = ClientConfig::builder()
+    let client_config = client_config_builder()
         .with_root_certificates(roots).with_no_client_auth();
-    let server_config = ServerConfig::builder().with_no_client_auth()
+    let server_config = server_config_builder().with_no_client_auth()
         .with_single_cert(vec![cert.der().clone()], signing_key.into())
         .unwrap();
     let (client, server) = duplex(65536);

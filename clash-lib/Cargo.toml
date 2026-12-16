@@ -108,7 +108,7 @@ percent-encoding = "2"
 bytes = "1"
 ipnet = "2"
 regex = "1"
-fancy-regex = "0.20"
+fancy-regex = "0.21"
 byteorder = "1"
 moka = { version = "0.12", features = ["future", "sync"] }
 uuid = { version = "1", features = ["v4", "v5", "fast-rng", "macro-diagnostics", "serde"] }
@@ -181,19 +181,19 @@ rand = "0.10"
 tracing = "0.1"
 
 shadowsocks = { package = "clash-shadowsocks", path = "../clash-shadowsocks", optional = true, default-features = false, features = ["aead-cipher-2022", "stream-cipher", "aead-cipher-extra"] }
-maxminddb = "0.33"
-public-suffix = "0.1"
+maxminddb = "0.34"
+public-suffix = "0.2"
 murmur3 = "0.6"
 
-arti-client = { version = "0.48", optional = true, default-features = false, features = ["tokio", "rustls", "static-sqlite"] }
-tor-rtcompat = { version = "0.48", optional = true, default-features = false, features = ["tokio", "rustls"] }
+arti-client = { version = "0.49", optional = true, default-features = false, features = ["tokio", "rustls", "static-sqlite"] }
+tor-rtcompat = { version = "0.49", optional = true, default-features = false, features = ["tokio", "rustls"] }
 
 
 quinn = { version = "0.11", default-features = false, features = ["futures-io", "runtime-tokio"] }
 
 # hysteria2
-h3 = "0.0.8"
-h3-quinn = "0.0.10"
+h3 = "0.0.9"
+h3-quinn = "0.0.12"
 quinn-proto = { version = "0.11", default-features = false }
 blake2 = "0.11"
 digest = "0.11.3"
@@ -202,7 +202,11 @@ criterion = { version = "0.8", features = ["html_reports", "async_tokio"], optio
 memory-stats = "1.0.0"
 
 # ssh
-russh = { version = "0.65", default-features = false, features = ["rsa"], optional = true }
+russh = { version = "0.66.2", default-features = false, optional = true, features = [
+    "cipher-aes-cbc", "cipher-aes-ctr", "cipher-aes-gcm",
+    "kex-dh", "kex-ecdh", "hash-sha1",
+    "key-ecdsa", "key-rsa", "key-encryption",
+] }
 dirs = { version = "7.0", optional = true }
 totp-rs = { version = "6.0", features = ["serde"], optional = true }
 
@@ -218,21 +222,21 @@ aws-lc-rs = { version = "1.18.2", default-features = false, optional = true }
 
 # tproxy
 tempfile = "3.27"
-quick_cache = "0.7.0"
+quick_cache = "0.8"
 
 [dev-dependencies]
-mockall = "0.14.0"
+mockall = "0.15"
 tokio-test = "0.4.5"
-bollard = "0.21"
+bollard = "0.22"
 tar = "0.4"
 serial_test = "4.0"
 env_logger = "0.11"
 rand_chacha = "0.10"
-httpmock = "0.8.3" # TODO replace with wiremock
+httpmock = "0.9" # TODO replace with wiremock
 tracing-test = "0.2"
 http-body-util = "0.1"
 reqwest = { version = "0.13", features = ["socks"] }
-sysinfo = { version = "0.39", features = ["network"]}
+sysinfo = { version = "0.40.5", features = ["network"]}
 moka = { version = "0.12", features = ["future", "sync"] }
 
 [target.'cfg(unix)'.dev-dependencies]
@@ -262,7 +266,7 @@ core-foundation = "0.10"
 system-configuration = "0.8"
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
     "Win32_Networking_WinSock",
     "Win32_Foundation",
     "Win32_NetworkManagement_Rras",

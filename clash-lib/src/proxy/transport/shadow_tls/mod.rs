@@ -1,5 +1,4 @@
 use rand::{RngExt, distr::Distribution};
-use rustls::ClientConfig;
 use std::{io, sync::Arc};
 pub(crate) use stream::VerifiedStream;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -13,9 +12,8 @@ mod utils;
 
 use super::Transport;
 use crate::{
-    common::{errors::map_io_error, tls::GLOBAL_ROOT_STORE},
+    common::{errors::map_io_error, tls::{GLOBAL_ROOT_STORE, client_config_builder}},
     proxy::AnyStream,
-    setup_default_crypto_provider,
 };
 use prelude::*;
 
@@ -41,8 +39,7 @@ impl Client {
         let sni_name = rustls::pki_types::ServerName::try_from(self.host.clone())
             .map_err(map_io_error)?;
 
-        setup_default_crypto_provider();
-        let tls_config = ClientConfig::builder()
+        let tls_config = client_config_builder()
             .with_root_certificates(GLOBAL_ROOT_STORE.clone())
             .with_no_client_auth();
 

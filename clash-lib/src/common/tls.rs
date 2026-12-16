@@ -1,15 +1,40 @@
 pub mod boring;
 
 use rustls::{
-    RootCertStore,
+    ClientConfig, ConfigBuilder, RootCertStore, ServerConfig, WantsVerifier,
+    crypto::CryptoProvider,
     client::{WebPkiServerVerifier, danger::ServerCertVerifier},
     pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime},
 };
 use tracing::warn;
 
+use crate::setup_default_crypto_provider;
 use super::utils::{encode_hex, sha256};
 
 use std::{io, sync::{Arc, LazyLock}};
+
+fn crypto_provider() -> Arc<CryptoProvider> {
+    setup_default_crypto_provider();
+    CryptoProvider::get_default().expect("TLS provider not installed").clone()
+}
+
+pub(crate) fn client_config_builder() -> ConfigBuilder<ClientConfig, WantsVerifier> {
+    ClientConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()
+        .expect("TLS provider must support the default protocol versions")
+}
+
+pub(crate) fn server_config_builder() -> ConfigBuilder<ServerConfig, WantsVerifier> {
+    ServerConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()
+        .expect("TLS provider must support the default protocol versions")
+}
+
+fn webpki_verifier() -> Arc<WebPkiServerVerifier> {
+    WebPkiServerVerifier::builder_with_provider(GLOBAL_ROOT_STORE.clone(), crypto_provider())
+        .build()
+        .expect("invalid root certificate store")
+}
 
 pub(crate) fn validate_alpn(protocols: &[impl AsRef<[u8]>]) -> io::Result<usize> {
     let mut length = 0usize;
@@ -145,11 +170,11 @@ pub fn build_tls_client_config(
     verifier: Arc<dyn ServerCertVerifier>,
     tls_cert: Option<&str>,
     tls_key: Option<&str>,
-) -> std::io::Result<rustls::ClientConfig> {
+) -> std::io::Result<ClientConfig> {
     match (tls_cert, tls_key) {
         (Some(cert), Some(key)) => {
             let (certs, private_key) = load_cert_and_key(cert, key)?;
-            rustls::ClientConfig::builder()
+            client_config_builder()
                 .dangerous()
                 .with_custom_certificate_verifier(verifier)
                 .with_client_auth_cert(certs, private_key)
@@ -160,7 +185,7 @@ pub fn build_tls_client_config(
                     )
                 })
         }
-        (None, None) => Ok(rustls::ClientConfig::builder()
+        (None, None) => Ok(client_config_builder()
             .dangerous()
             .with_custom_certificate_verifier(verifier)
             .with_no_client_auth()),
@@ -206,9 +231,7 @@ impl DefaultTlsVerifier {
         Self {
             fingerprint,
             skip,
-            pki: WebPkiServerVerifier::builder(GLOBAL_ROOT_STORE.clone())
-                .build()
-                .unwrap(),
+            pki: webpki_verifier(),
         }
     }
 }
@@ -364,11 +387,7 @@ pub struct NoHostnameTlsVerifier(Arc<WebPkiServerVerifier>);
 #[allow(dead_code)]
 impl NoHostnameTlsVerifier {
     pub fn new() -> Self {
-        Self(
-            WebPkiServerVerifier::builder(GLOBAL_ROOT_STORE.clone())
-                .build()
-                .unwrap(),
-        )
+        Self(webpki_verifier())
     }
 }
 

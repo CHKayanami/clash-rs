@@ -3,7 +3,7 @@ use std::sync::Mutex;
 
 use anyhow::{Context, Error, Result, anyhow};
 use clash::app::memory::{JemallocStats, register_jemalloc_provider};
-use tikv_jemalloc_ctl::{Access, AsName, epoch, stats};
+use tikv_jemalloc_ctl::{epoch, raw::read, stats};
 
 // Serialize diagnostic refreshes; this does not lock application allocations.
 static SNAPSHOT_LOCK: Mutex<()> = Mutex::new(());
@@ -16,15 +16,20 @@ fn collect() -> Result<JemallocStats, String> {
     snapshot().map_err(|error| format!("{error:#}"))
 }
 
+fn page_size() -> Result<usize> {
+    // SAFETY: arenas.page is a read-only size_t (usize) in bytes.
+    Ok(unsafe { read(b"arenas.page\0") }?)
+}
+
 fn snapshot() -> Result<JemallocStats> {
     let _guard = SNAPSHOT_LOCK.lock()
         .map_err(|_| anyhow!("jemalloc snapshot lock poisoned"))?;
     epoch::advance().context("refresh jemalloc epoch")?;
-    let page: usize = b"arenas.page\0".name().read()?;
+    let page = page_size()?;
     // 4096 is jemalloc's MALLCTL_ARENAS_ALL: merged initialized-arena stats.
-    // Both pdirty and pmuzzy have type size_t (usize), and count pages.
-    let dirty_pages: usize = b"stats.arenas.4096.pdirty\0".name().read()?;
-    let muzzy_pages: usize = b"stats.arenas.4096.pmuzzy\0".name().read()?;
+    // SAFETY: Both pdirty and pmuzzy have type size_t (usize), and count pages.
+    let dirty_pages: usize = unsafe { read(b"stats.arenas.4096.pdirty\0") }?;
+    let muzzy_pages: usize = unsafe { read(b"stats.arenas.4096.pmuzzy\0") }?;
     Ok(JemallocStats {
         allocated: stats::allocated::read()?,
         active: stats::active::read()?,
@@ -49,7 +54,7 @@ mod tests {
         let details = memory_details();
         let stats = details.jemalloc.expect("registered allocator statistics");
         assert!(stats.allocated >= payload.len());
-        let page: usize = b"arenas.page\0".name().read().unwrap();
+        let page = page_size().unwrap();
         assert_eq!(stats.active % page, 0);
         assert_eq!(stats.dirty_bytes % page, 0);
         assert_eq!(stats.muzzy_bytes % page, 0);

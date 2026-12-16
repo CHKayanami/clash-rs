@@ -6,7 +6,7 @@ use crate::{
     common::{
         errors::{IntoIoResultExt as _, new_io_error},
         timed_future::TimedFuture,
-        tls::GLOBAL_ROOT_STORE,
+        tls::{GLOBAL_ROOT_STORE, client_config_builder},
         utils::serialize_duration,
     },
     proxy::{OutboundNode, WeakOutboundNode},
@@ -1405,7 +1405,7 @@ impl ProxyManager {
                     )
                 }
                 Some(scheme) if scheme == &http::uri::Scheme::HTTPS => {
-                    let mut tls_config = rustls::ClientConfig::builder()
+                    let mut tls_config = client_config_builder()
                         .with_root_certificates(GLOBAL_ROOT_STORE.clone())
                         .with_no_client_auth();
 

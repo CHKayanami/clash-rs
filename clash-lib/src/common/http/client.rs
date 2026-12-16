@@ -1,6 +1,6 @@
 use crate::{
     app::dns::ThreadSafeDNSResolver,
-    common::tls::GLOBAL_ROOT_STORE,
+    common::tls::{GLOBAL_ROOT_STORE, client_config_builder},
     config::internal::proxy::PROXY_DIRECT,
     proxy::{OutboundNode, direct, utils::OutboundNodeRegistry},
     session::{Network, Session, SocksAddr, Type},
@@ -77,7 +77,7 @@ impl HttpClient {
         bootstrap_outbounds: Option<OutboundNodeRegistry>,
         timeout: Option<Duration>,
     ) -> io::Result<HttpClient> {
-        let mut tls_config = ClientConfig::builder()
+        let mut tls_config = client_config_builder()
             .with_root_certificates(GLOBAL_ROOT_STORE.clone())
             .with_no_client_auth();
         if env::var("SSLKEYLOGFILE").is_ok() {

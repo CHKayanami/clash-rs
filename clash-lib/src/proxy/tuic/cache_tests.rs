@@ -1,5 +1,6 @@
 use std::sync::atomic::AtomicBool;
 use super::*;
+use crate::common::tls::{client_config_builder, server_config_builder};
 use crate::app::dns::transport::quic_test_support;
 use crate::proxy::utils::test_utils::noop::NoopResolver;
 
@@ -782,16 +783,11 @@ async fn quic_poll_send_batch_enqueues_batches_respects_32_cap_and_drains_on_clo
     use std::collections::HashSet;
     use std::task::{Context, Poll, Waker};
 
-    #[cfg(feature = "aws-lc-rs")]
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    #[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
     let rcgen::CertifiedKey { cert, signing_key } =
         rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let cert = CertificateDer::from(cert.der().to_vec());
     let key = PrivateKeyDer::try_from(signing_key.serialize_der()).unwrap();
-    let mut tls_srv = rustls::ServerConfig::builder()
+    let mut tls_srv = server_config_builder()
         .with_no_client_auth()
         .with_single_cert(vec![cert.clone()], key)
         .unwrap();
@@ -806,7 +802,7 @@ async fn quic_poll_send_batch_enqueues_batches_respects_32_cap_and_drains_on_clo
 
     let mut roots = RootCertStore::empty();
     roots.add(cert).unwrap();
-    let mut tls_cli = rustls::ClientConfig::builder()
+    let mut tls_cli = client_config_builder()
         .with_root_certificates(roots)
         .with_no_client_auth();
     tls_cli.alpn_protocols = vec![b"tuic".to_vec()];

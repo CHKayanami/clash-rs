@@ -222,6 +222,7 @@ async fn dispatch_udp(
 
 #[cfg(test)]
 mod tests {
+    use crate::common::tls::client_config_builder;
     use crate::{
         proxy::anytls::inbound::{
             framing::{
@@ -315,7 +316,7 @@ mod tests {
             root_store
                 .add(rustls::pki_types::CertificateDer::from(cert_der))
                 .unwrap();
-            let tls_config = rustls::ClientConfig::builder()
+            let tls_config = client_config_builder()
                 .with_root_certificates(root_store)
                 .with_no_client_auth();
             let connector = TlsConnector::from(Arc::new(tls_config));
@@ -412,7 +413,7 @@ mod tests {
         });
 
         // ── Plain TLS client — sends HTTP GET, not AnyTLS ────────────────────
-        let tls_config = rustls::ClientConfig::builder()
+        let tls_config = client_config_builder()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(NoVerifier))
             .with_no_client_auth();
@@ -574,7 +575,7 @@ mod tests {
             root_store
                 .add(rustls::pki_types::CertificateDer::from(cert_der))
                 .unwrap();
-            let tls_config = rustls::ClientConfig::builder()
+            let tls_config = client_config_builder()
                 .with_root_certificates(root_store)
                 .with_no_client_auth();
             let connector = TlsConnector::from(Arc::new(tls_config));

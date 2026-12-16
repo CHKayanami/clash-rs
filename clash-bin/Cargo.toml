@@ -47,8 +47,8 @@ anyhow = "1"
 clash-lib = { path = "../clash-lib", default-features = false }
 
 dhat = { version = "0.3", optional = true }
-tikv-jemallocator = { version = "0.7", features = ["unprefixed_malloc_on_supported_platforms"], optional = true }
-tikv-jemalloc-ctl = { version = "0.7", features = ["stats", "use_std"], optional = true }
+tikv-jemallocator = { version = "0.8", features = ["unprefixed_malloc_on_supported_platforms"], optional = true }
+tikv-jemalloc-ctl = { version = "0.8", features = ["stats", "use_std"], optional = true }
 mimalloc = { version = "0.1", optional = true }
 
 sentry = { version = "0.49", default-features = false, features = ["backtrace", "contexts", "panic", "reqwest", "rustls"] }

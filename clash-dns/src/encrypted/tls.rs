@@ -1,6 +1,18 @@
 use std::{fs, io, sync::Arc};
-use rustls::{ServerConfig, pki_types::{CertificateDer, PrivateKeyDer}};
+use rustls::{ServerConfig, crypto::CryptoProvider, pki_types::{CertificateDer, PrivateKeyDer}};
 use crate::DNSError;
+
+pub(super) fn crypto_provider() -> Arc<CryptoProvider> {
+    if let Some(provider) = CryptoProvider::get_default() {
+        return provider.clone();
+    }
+    #[cfg(feature = "aws-lc-rs")]
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    #[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
+    #[expect(deprecated, reason = "explicit ring builds lack post-quantum support")]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    CryptoProvider::get_default().expect("DNS requires a TLS provider").clone()
+}
 
 fn pem(value: &str) -> io::Result<Vec<u8>> {
     if value.contains("-----BEGIN") {
@@ -23,7 +35,10 @@ pub(super) fn config(
         .collect::<Result<_, _>>()?;
     let key: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut key_pem.as_slice())?
         .ok_or_else(|| DNSError::Configuration("DNS private key is missing or invalid".into()))?;
-    let mut config = ServerConfig::builder().with_no_client_auth()
+    let mut config = ServerConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|error| DNSError::Configuration(format!("DNS TLS versions: {error}")))?
+        .with_no_client_auth()
         .with_single_cert(certs, key)
         .map_err(|error| DNSError::Configuration(format!("DNS TLS configuration: {error}")))?;
     config.alpn_protocols = alpn.iter().map(|value| value.to_vec()).collect();

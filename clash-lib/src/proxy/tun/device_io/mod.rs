@@ -25,7 +25,7 @@ use native::Reader;
 use std::io::IoSlice;
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 use bytes::BytesMut;
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 use bytes::Bytes;
 use tun_rs::AsyncDevice;
 #[cfg(not(any(target_os = "linux", target_os = "android")))]

@@ -134,23 +134,3 @@ pub trait DnsMessageExchanger: Send + Sync + 'static {
         ingress: DnsIngress,
     ) -> impl Future<Output = Result<Vec<u8>, DNSError>> + Send;
 }
-
-#[cfg(test)]
-pub(crate) mod tests {
-    use std::sync::OnceLock;
-
-    static CRYPTO_PROVIDER_LOCK: OnceLock<()> = OnceLock::new();
-
-    pub(crate) fn setup_default_crypto_provider() {
-        CRYPTO_PROVIDER_LOCK.get_or_init(|| {
-            #[cfg(feature = "aws-lc-rs")]
-            {
-                let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-            }
-            #[cfg(feature = "ring")]
-            {
-                let _ = rustls::crypto::ring::default_provider().install_default();
-            }
-        });
-    }
-}

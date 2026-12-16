@@ -9,6 +9,7 @@ use rcgen::generate_simple_self_signed;
 use rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
 use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::{TcpListener, TcpStream, UdpSocket}};
 use tokio_rustls::TlsConnector;
+use super::tls::crypto_provider;
 use crate::{DNSListenAddr, DNSError, DnsIngress, DnsMessageExchanger, DoHConfig, DoH3Config, DoTConfig, get_dns_listener};
 
 #[derive(Clone, Default)]
@@ -25,11 +26,12 @@ impl DnsMessageExchanger for Echo {
 }
 
 fn credentials() -> (String, String, ClientConfig) {
-    crate::tests::setup_default_crypto_provider();
     let cert = generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let mut roots = RootCertStore::empty();
     roots.add(cert.cert.der().clone()).unwrap();
-    let client = ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+    let client = ClientConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions().unwrap()
+        .with_root_certificates(roots).with_no_client_auth();
     (cert.cert.pem(), cert.signing_key.serialize_pem(), client)
 }
 

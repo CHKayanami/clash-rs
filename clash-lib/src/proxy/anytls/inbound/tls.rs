@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use tokio_rustls::TlsAcceptor;
 
-use crate::common::tls::load_cert_and_key;
+use crate::common::tls::{load_cert_and_key, server_config_builder};
 
 /// Build a TLS acceptor from PEM certificate and private key.
 /// Strings containing `-----BEGIN` are treated as inline PEM; otherwise
@@ -44,7 +44,7 @@ pub(crate) fn build_tls_acceptor(
         }
     };
 
-    let config = rustls::ServerConfig::builder()
+    let config = server_config_builder()
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .map_err(|e| {

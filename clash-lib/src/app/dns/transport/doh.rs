@@ -196,10 +196,7 @@ mod tests {
 
     #[tokio::test]
     async fn http_error_keeps_shared_h2_connection() {
-        #[cfg(feature = "aws-lc-rs")]
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        #[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::setup_default_crypto_provider();
         let (client_io, server_io) = tokio::io::duplex(16384);
         let server = tokio::spawn(async move {
             let mut connection = h2::server::handshake(server_io).await.unwrap();

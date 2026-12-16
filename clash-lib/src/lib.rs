@@ -312,7 +312,8 @@ fn setup_default_crypto_provider() {
         }
         #[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
         {
-            _ = rustls::crypto::ring::default_provider().install_default();
+            #[expect(deprecated, reason = "explicit ring builds lack post-quantum support")]
+            let _ = rustls::crypto::ring::default_provider().install_default();
         }
     });
 }
