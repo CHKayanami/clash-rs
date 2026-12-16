@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use super::compact::CompactDomainSet;
 use super::{DomainSet, DomainSetBuilder, DomainSetQuery, MrsDomainTrie, StringTrie};
 
 #[test]
@@ -216,7 +217,7 @@ fn test_mrs_conversion_preserves_branches_and_wildcard_backtracking() {
         encoded.leaves.to_vec(), encoded.label_bit_map.to_vec(),
         encoded.labels.to_vec(),
     ).unwrap();
-    let direct = builder.build();
+    let direct = builder.try_build().unwrap();
     for query in [
         "a.!a.example", "a.za.example", "a.é.example", "a.any.example",
         "b.!a.example", "c.#a.example", "d.$a.example", "e.%a.example",
@@ -275,7 +276,8 @@ fn test_shared_query_and_root_wildcard() {
     let first = build(&["unrelated.example"]);
     let second = build(&["+.example", "é.test"]);
     for domain in ["A.EXAMPLE", "é.test"] {
-        let query = DomainSetQuery::new(domain);
+        let normalized = domain.to_ascii_lowercase();
+        let query = DomainSetQuery::from_normalized(&normalized).unwrap();
         assert!(!first.has_query(&query));
         assert!(second.has_query(&query));
     }
@@ -283,8 +285,8 @@ fn test_shared_query_and_root_wildcard() {
     assert!(all.has("example"));
     assert!(all.has("a.b.example"));
     for domain in ["", ".example", "a..example", "example."] {
-        let query = DomainSetQuery::new(domain);
-        assert!(!all.has_query(&query));
+        assert!(DomainSetQuery::from_normalized(domain).is_none());
+        assert_eq!(all.has_checked(domain), None);
     }
     test_dump(&vec!["+".to_owned()], &all);
 }
@@ -339,7 +341,7 @@ fn test_mrs_terminal_inside_label_and_unicode_reversal() {
     let converted = DomainSet::from_mrs_parts(
         encoded.leaves.to_vec(), encoded.label_bit_map.to_vec(), encoded.labels.to_vec(),
     ).unwrap();
-    let direct = builder.build();
+    let direct = builder.try_build().unwrap();
     assert_eq!(converted.len(), direct.len());
     for query in ["é界.x", "é界long.x", "a.é界.x", "literal+.x", "a.+.x", "界é.x", "+.x"] {
         assert_eq!(converted.has(query), direct.has(query), "{query}");
@@ -348,7 +350,7 @@ fn test_mrs_terminal_inside_label_and_unicode_reversal() {
 
 #[test]
 fn test_mrs_label_arena_handles_oversized_chunks() {
-    let label = format!("{}é", "a".repeat(70_000));
+    let label = format!("{}é", "a".repeat(140_000));
     let suffix = format!("+.{label}.x");
     let mut trie = StringTrie::new();
     assert!(trie.insert(&suffix, Arc::new(())));
@@ -362,4 +364,56 @@ fn test_mrs_label_arena_handles_oversized_chunks() {
     assert!(converted.has(&format!("child.{label}.x")));
     assert!(converted.has("other.x"));
     assert!(!converted.has("unknown.x"));
+}
+
+#[test]
+fn test_mrs_prefix_expansion_respects_budget() {
+    // Shared byte prefix in MRS expands to 50 distinct 203-byte labels.
+    let prefix = "a".repeat(200);
+    let mut trie = StringTrie::new();
+    for i in 0..50u8 {
+        let domain = format!("{}{prefix}.x", (b'a' + (i % 26)) as char);
+        let domain = format!("{i:02}{domain}");
+        assert!(trie.insert(&domain, Arc::new(())));
+    }
+    let encoded = MrsDomainTrie::from(trie);
+    assert!(encoded.labels.len() < 400);
+    let err = CompactDomainSet::from_mrs(encoded, 8192).err().unwrap();
+    assert_eq!(err, "MRS conversion exceeds memory budget");
+}
+
+#[test]
+fn test_mrs_conversion_reuses_workspace_for_wide_index() {
+    let encode = || {
+        let mut trie = StringTrie::new();
+        for i in 0..128 {
+            assert!(trie.insert(&format!("h{i}.x"), Arc::new(())));
+        }
+        MrsDomainTrie::from(trie)
+    };
+    let err = CompactDomainSet::from_mrs(encode(), 1024).err().unwrap();
+    assert_eq!(err, "MRS conversion exceeds memory budget");
+
+    // The final hash slots can reuse the released conversion workspace.
+    let loaded = CompactDomainSet::from_mrs(encode(), 7500).unwrap();
+    assert_eq!(loaded.len(), 128);
+    assert!(loaded.has(b"h0.x"));
+    assert!(loaded.has(b"h127.x"));
+}
+
+#[test]
+fn test_uppercase_stack_and_heap_normalization_paths() {
+    let exact_256 = format!("{}.com", "a".repeat(252));
+    assert_eq!(exact_256.len(), 256);
+    let over_256 = format!("{}.com", "b".repeat(300));
+    let set = build(&[&exact_256, &over_256, "short.com"]);
+    assert!(set.has("SHORT.COM"));
+    assert!(set.has(&exact_256.to_ascii_uppercase()));
+    assert!(set.has(&over_256.to_ascii_uppercase()));
+    assert!(set.has_normalized(&exact_256));
+    assert!(!set.has_normalized("a..com"));
+    let query = DomainSetQuery::from_normalized(&over_256).unwrap();
+    assert!(set.has_query(&query));
+    assert_eq!(set.has_checked("A..COM"), None);
+    assert_eq!(set.has_checked("UNKNOWN.COM"), Some(false));
 }

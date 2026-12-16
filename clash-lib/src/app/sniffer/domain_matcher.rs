@@ -1,36 +1,53 @@
+use std::{fmt, sync::Arc};
+
 use crate::app::dns::normalize_domain;
 use crate::common::domainset::{DomainSet, DomainSetBuilder};
 use crate::Error;
 
 #[derive(Default)]
-pub(super) struct DomainMatcher {
+pub(crate) struct DomainMatcher {
     domains: DomainSet,
     keywords: Vec<String>,
 }
 
+impl fmt::Debug for DomainMatcher {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DomainMatcher")
+            .field("domains", &self.domains.len())
+            .field("keywords", &self.keywords.len())
+            .finish()
+    }
+}
+
 impl DomainMatcher {
-    pub(super) fn new(patterns: &[String]) -> Self {
+    pub(crate) fn try_new(
+        name: &str, patterns: &[String],
+    ) -> Result<Arc<Self>, Error> {
         let mut builder = DomainSetBuilder::new();
-        let mut matcher = Self::default();
+        let mut keywords = Vec::new();
         for pattern in patterns {
-            let pattern = normalize_domain(pattern);
-            if let Some(keyword) = keyword(&pattern) {
-                matcher.keywords.push(keyword.to_string());
-            } else {
-                assert!(insert_domain(&mut builder, &pattern),
-                    "invalid sniffer domain pattern: {pattern}");
+            let normalized = normalize_domain(pattern);
+            if let Some(keyword) = keyword(&normalized) {
+                keywords.push(keyword.to_string());
+            } else if !insert_domain(&mut builder, &normalized) {
+                return Err(Error::InvalidConfig(format!(
+                    "sniffer.{name}: invalid domain pattern '{pattern}'"
+                )));
             }
         }
-        matcher.domains = builder.build();
-        matcher
+        let domains = builder.try_build().map_err(|err| {
+            Error::InvalidConfig(format!("sniffer.{name}: {err}"))
+        })?;
+        Ok(Arc::new(Self { domains, keywords }))
     }
 
     pub(super) fn matches(&self, domain: &str) -> bool {
         if self.domains.is_empty() && self.keywords.is_empty() {
             return false;
         }
+        // `normalize_domain` guarantees ASCII-lowercased input for `has_normalized`.
         let domain = normalize_domain(domain);
-        if self.domains.has(&domain) {
+        if self.domains.has_normalized(&domain) {
             return true;
         }
         let domain = domain.as_bytes();
@@ -60,29 +77,12 @@ fn insert_domain(builder: &mut DomainSetBuilder, pattern: &str) -> bool {
     builder.insert(&format!("+.{suffix}"))
 }
 
-pub(crate) fn validate_domain_patterns(
-    name: &str, patterns: &[String],
-) -> Result<(), Error> {
-    let mut builder = DomainSetBuilder::new();
-    for pattern in patterns {
-        let normalized = normalize_domain(pattern);
-        if keyword(&normalized).is_none()
-            && !insert_domain(&mut builder, &normalized)
-        {
-            return Err(Error::InvalidConfig(format!(
-                "sniffer.{name}: invalid domain pattern '{pattern}'"
-            )));
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn matcher(pattern: &str) -> DomainMatcher {
-        DomainMatcher::new(&[pattern.to_string()])
+    fn matcher(pattern: &str) -> Arc<DomainMatcher> {
+        DomainMatcher::try_new("skip-domain", &[pattern.to_string()]).unwrap()
     }
 
     #[test]

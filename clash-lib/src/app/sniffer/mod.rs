@@ -20,9 +20,8 @@ use crate::session::{Session, SocksAddr};
 
 pub use stream::PrefixedStream;
 
-use domain_matcher::DomainMatcher;
+pub(crate) use domain_matcher::DomainMatcher;
 use prefetch::Prefetch;
-pub(crate) use domain_matcher::validate_domain_patterns;
 
 // Reuse one timer across prefetch reads, retaining Timeout's read-first and
 // cooperative-budget behavior without allocating a pinned timer on the heap.
@@ -196,8 +195,8 @@ pub struct SnifferConfig {
     pub tls: Option<SniffProtocolConfig>,
     pub http: Option<SniffProtocolConfig>,
     pub quic: Option<SniffProtocolConfig>,
-    pub skip_domains: Vec<String>,
-    pub force_domains: Vec<String>,
+    pub skip_domains: Arc<DomainMatcher>,
+    pub force_domains: Arc<DomainMatcher>,
 }
 
 impl Default for SnifferConfig {
@@ -225,8 +224,8 @@ impl Default for SnifferConfig {
                 ports: PortMatcher::new(vec![PortRange::Single(443)]),
                 override_destination: None,
             }),
-            skip_domains: Vec::new(),
-            force_domains: Vec::new(),
+            skip_domains: Arc::default(),
+            force_domains: Arc::default(),
         }
     }
 }
@@ -241,8 +240,6 @@ pub enum SniffUdpOutcome {
 
 pub struct Sniffer {
     pub config: SnifferConfig,
-    skip_domains: DomainMatcher,
-    force_domains: DomainMatcher,
     pub tcp_neg_cache: TcpSniffNegCache,
     pub quic_pool: quic::PacketSnifferPool,
 }
@@ -252,8 +249,6 @@ pub type ArcSniffer = Arc<Sniffer>;
 impl Sniffer {
     pub fn new(config: SnifferConfig) -> Self {
         Self {
-            skip_domains: DomainMatcher::new(&config.skip_domains),
-            force_domains: DomainMatcher::new(&config.force_domains),
             config,
             tcp_neg_cache: TcpSniffNegCache::new(),
             quic_pool: quic::PacketSnifferPool::new(),
@@ -266,14 +261,14 @@ impl Sniffer {
 
     pub fn should_force_sniff(&self, dest: &SocksAddr) -> bool {
         if let Some(domain) = dest.domain() {
-            self.force_domains.matches(domain)
+            self.config.force_domains.matches(domain)
         } else {
             false
         }
     }
 
     pub fn is_domain_skipped(&self, domain: &str) -> bool {
-        self.skip_domains.matches(domain)
+        self.config.skip_domains.matches(domain)
     }
 
     /// Sniff a TCP client stream.

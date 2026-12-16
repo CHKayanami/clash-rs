@@ -28,7 +28,11 @@ impl DomainMatcher {
                 builder.insert(&normalized);
             }
         }
-        Self { set: Arc::new(builder.build()) }
+        Self {
+            set: Arc::new(
+                builder.try_build().expect("DNS domain set exceeds limits"),
+            ),
+        }
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -39,8 +43,10 @@ impl DomainMatcher {
         self.matches_normalized(&normalize_domain(domain))
     }
 
+    /// Callers must pass a domain already normalized by `normalize_domain`
+    /// (trimmed and ASCII-lowercased), as `has_normalized` skips case folding.
     pub(super) fn matches_normalized(&self, domain: &str) -> bool {
-        self.set.has(domain)
+        self.set.has_normalized(domain)
     }
 
     pub(super) fn matches_query(&self, query: &DomainSetQuery<'_>) -> bool {

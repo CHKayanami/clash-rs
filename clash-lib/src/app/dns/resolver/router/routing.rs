@@ -232,7 +232,9 @@ impl DnsRouter {
         source_ip: Option<IpAddr>,
     ) -> &RequestAction {
         let domain = normalize_domain(domain);
-        let query = self.has_request_domains.then(|| DomainSetQuery::new(&domain));
+        let query = if self.has_request_domains {
+            DomainSetQuery::from_normalized(&domain)
+        } else { None };
         let session = OnceCell::new();
         for rule in &self.request_rules {
             if rule.matches(&domain, query.as_ref(), &session, qtype, source_ip) {
@@ -253,7 +255,9 @@ impl DnsRouter {
         answer_ips: &[IpAddr],
     ) -> &ResponseAction {
         let domain = normalize_domain(domain);
-        let query = self.has_response_domains.then(|| DomainSetQuery::new(&domain));
+        let query = if self.has_response_domains {
+            DomainSetQuery::from_normalized(&domain)
+        } else { None };
         for rule in &self.response_rules {
             if rule.matches(from_upstream, query.as_ref(), qtype, rcode, answer_ips) {
                 debug!(

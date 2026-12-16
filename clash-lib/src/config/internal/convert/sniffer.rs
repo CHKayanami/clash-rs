@@ -1,7 +1,7 @@
 use crate::Error;
 use crate::app::sniffer::{
     PortMatcher, PortRange, SniffProtocolConfig, SnifferConfig,
-    validate_domain_patterns,
+    DomainMatcher,
 };
 use crate::config::def::{self, PortOrRange, SniffItemConfig};
 
@@ -14,15 +14,16 @@ pub fn convert(
         force_dns_mapping: def.force_dns_mapping.unwrap_or(false),
         parse_pure_ip: def.parse_pure_ip.unwrap_or(true),
         override_destination: def.override_destination,
-        skip_domains: def.skip_domain.unwrap_or_default(),
-        force_domains: def.force_domain.unwrap_or_default(),
+        skip_domains: DomainMatcher::try_new(
+            "skip-domain", def.skip_domain.as_deref().unwrap_or_default(),
+        )?,
+        force_domains: DomainMatcher::try_new(
+            "force-domain", def.force_domain.as_deref().unwrap_or_default(),
+        )?,
         tls: None,
         http: None,
         quic: None,
     };
-
-    validate_domain_patterns("skip-domain", &config.skip_domains)?;
-    validate_domain_patterns("force-domain", &config.force_domains)?;
 
     if let Some(sniff) = def.sniff {
         if let Some(tls) = sniff.tls {

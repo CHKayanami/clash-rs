@@ -566,7 +566,7 @@ fn make_rules(
 ) -> Result<RuleContent, Error> {
     match behavior {
         RuleSetBehavior::Domain => {
-            Ok(RuleContent::Domain(make_domain_rules(rules)))
+            Ok(RuleContent::Domain(make_domain_rules(rules)?))
         }
         RuleSetBehavior::Ipcidr => {
             Ok(RuleContent::Ipcidr(Box::new(make_ip_cidr_rules(rules)?)))
@@ -577,12 +577,14 @@ fn make_rules(
     }
 }
 
-fn make_domain_rules(rules: Vec<String>) -> DomainSet {
-    let mut builder = DomainSetBuilder::new();
+fn make_domain_rules(rules: Vec<String>) -> Result<DomainSet, Error> {
+    let mut builder = DomainSetBuilder::with_capacity(rules.len());
     for rule in rules {
         builder.insert(&rule);
     }
-    builder.build()
+    builder
+        .try_build()
+        .map_err(|err| Error::InvalidConfig(format!("invalid domain rule set: {err}")))
 }
 
 fn make_ip_cidr_rules(rules: Vec<String>) -> Result<CidrTrie, Error> {

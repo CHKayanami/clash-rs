@@ -5,11 +5,14 @@ mod conversion;
 #[path = "keys.rs"]
 mod keys;
 
-use std::{collections::{HashMap, VecDeque}, cmp::Ordering};
+use std::{
+    cmp::Ordering,
+    collections::{HashMap, VecDeque, hash_map::Entry},
+};
 
 use super::{Cursor, CursorStack};
 use wideindex::{WideIndex, HASH_LABEL_BIT};
-use keys::PreparedKeys;
+pub(super) use keys::KeyArena;
 
 pub(super) const EXACT: u8 = 1;
 pub(super) const SUFFIX: u8 = 2;
@@ -43,11 +46,6 @@ impl Node {
     }
 }
 
-pub(super) struct DomainKey {
-    pub(super) domain: String,
-    pub(super) flags: u8,
-}
-
 struct PendingNode {
     node: u32,
     start: u32,
@@ -62,17 +60,71 @@ struct PendingNode {
 // offsets below 2 GiB. The label high bit tags a wide-node descriptor index;
 // its original offset lives in that descriptor. Node size remains eight bytes.
 // No pointer arithmetic or unsafe access is used.
-fn node_index(value: usize) -> u32 {
-    let value = u32::try_from(value).expect("domain set exceeds 32-bit indices");
-    assert!(value <= CHILD_MASK, "domain set exceeds 29-bit node indices");
-    value
+fn try_node_index(value: usize) -> Result<u32, &'static str> {
+    let value = u32::try_from(value).map_err(|_| "domain set exceeds 32-bit indices")?;
+    if value > CHILD_MASK {
+        return Err("domain set exceeds 29-bit node indices");
+    }
+    Ok(value)
+}
+
+fn intern_label<'a>(
+    interned: &mut HashMap<&'a [u8], u32>, labels: &mut Vec<u8>, label: &'a [u8],
+) -> Result<u32, &'static str> {
+    match interned.entry(label) {
+        Entry::Occupied(entry) => Ok(*entry.get()),
+        Entry::Vacant(entry) => {
+            let end = labels.len().checked_add(label.len())
+                .and_then(|end| end.checked_add(1))
+                .ok_or("domain label pool size overflow")?;
+            if end > HASH_LABEL_BIT as usize {
+                return Err("domain label pool exceeds 31-bit offsets");
+            }
+            let offset = labels.len() as u32;
+            labels.extend_from_slice(label);
+            labels.push(b'.');
+            entry.insert(offset);
+            Ok(offset)
+        }
+    }
 }
 
 impl CompactDomainSet {
-    pub(super) fn from_keys(keys: Vec<DomainKey>) -> Self {
-        if keys.is_empty() { return Self::default(); }
-        let prepared = PreparedKeys::new(keys);
+    pub(super) fn try_from_arena(arena: KeyArena) -> Result<Self, &'static str> {
+        let Some((mut nodes, labels, keys)) = Self::build_trie(arena)? else {
+            return Ok(Self::default());
+        };
+        let index = WideIndex::try_build(&mut nodes, &labels)?;
+        Ok(Self {
+            nodes: nodes.into_boxed_slice(),
+            labels: labels.into_boxed_slice(),
+            keys,
+            index,
+        })
+    }
+
+    #[cfg(test)]
+    fn from_arena_with_seed(arena: KeyArena, seed: u64) -> Self {
+        let Some((mut nodes, labels, keys)) = Self::build_trie(arena).unwrap() else {
+            return Self::default();
+        };
+        let index = WideIndex::try_build_with_seed(
+            &mut nodes, &labels, || seed,
+        ).unwrap();
+        Self {
+            nodes: nodes.into_boxed_slice(),
+            labels: labels.into_boxed_slice(),
+            keys,
+            index,
+        }
+    }
+
+    fn build_trie(
+        arena: KeyArena,
+    ) -> Result<Option<(Vec<Node>, Vec<u8>, usize)>, &'static str> {
+        let prepared = arena.finish()?;
         let paths = &prepared.paths;
+        if paths.is_empty() { return Ok(None); }
         let key_count = paths.iter().map(|path| path.flags.count_ones() as usize).sum();
 
         let mut nodes = vec![Node::default()];
@@ -80,7 +132,7 @@ impl CompactDomainSet {
         let mut interned: HashMap<&[u8], u32> = HashMap::new();
         let mut pending = VecDeque::from([PendingNode {
             node: 0, start: 0, end: u32::try_from(paths.len())
-                .expect("domain path count exceeds 32-bit indices"), depth: 0,
+                .map_err(|_| "domain path count exceeds 32-bit indices")?, depth: 0,
         }]);
         while let Some(PendingNode { node, start, end, depth }) = pending.pop_front() {
             let node = node as usize;
@@ -91,7 +143,7 @@ impl CompactDomainSet {
                 nodes[node].add_flags(paths[start].flags);
                 start += 1;
             }
-            let first_child = node_index(nodes.len());
+            let first_child = try_node_index(nodes.len())?;
             nodes[node].child_flags |= first_child;
             while start < end {
                 let label = prepared.label(start, depth);
@@ -100,14 +152,14 @@ impl CompactDomainSet {
                 while start < end && prepared.label(start, depth) == label {
                     start += 1;
                 }
-                let child = node_index(nodes.len());
+                let child = try_node_index(nodes.len())?;
                 nodes.push(Node::default());
                 pending.push_back(PendingNode {
                     node: child, start: group_start as u32, end: start as u32,
                     // A child exists only when the path has another label;
                     // path lengths and arena offsets are checked as u32.
                     depth: u32::try_from(depth + 1)
-                        .expect("domain depth exceeds 32-bit indices"),
+                        .map_err(|_| "domain depth exceeds 32-bit indices")?,
                 });
                 // Wildcards sort first, so their child index is implicit.
                 // Ordinary siblings retain byte order for binary search.
@@ -115,29 +167,16 @@ impl CompactDomainSet {
                     nodes[node].add_flags(WILDCARD);
                     WILDCARD_LABEL
                 } else {
-                    *interned.entry(label).or_insert_with(|| {
-                        let offset = u32::try_from(labels.len())
-                            .expect("domain label pool exceeds 32-bit offsets");
-                        let end = labels.len().checked_add(label.len())
-                            .and_then(|end| end.checked_add(1))
-                            .expect("domain label pool size overflow");
-                        assert!(end <= HASH_LABEL_BIT as usize,
-                            "domain label pool exceeds 31-bit offsets");
-                        labels.extend_from_slice(label);
-                        labels.push(b'.');
-                        offset
-                    })
+                    intern_label(&mut interned, &mut labels, label)?
                 };
                 nodes[child as usize].label = offset;
             }
         }
-        let end = node_index(nodes.len());
+        let end = try_node_index(nodes.len())?;
         nodes.push(Node { label: 0, child_flags: end });
         drop(interned);
         drop(prepared);
-        let index = WideIndex::build(&mut nodes, &labels);
-        Self { nodes: nodes.into_boxed_slice(),
-            labels: labels.into_boxed_slice(), keys: key_count, index }
+        Ok(Some((nodes, labels, key_count)))
     }
 
     pub(super) fn len(&self) -> usize { self.keys }
@@ -153,9 +192,9 @@ impl CompactDomainSet {
     fn compare_label(&self, node: &Node, query: &[u8]) -> Ordering {
         let offset = self.index.label_offset(node.label);
         let stored = &self.labels[offset as usize..];
-        for (i, &byte) in query.iter().enumerate() {
-            if stored[i] == b'.' { return Ordering::Less; }
-            match stored[i].cmp(&byte) {
+        for (&stored_byte, &query_byte) in stored.iter().zip(query) {
+            if stored_byte == b'.' { return Ordering::Less; }
+            match stored_byte.cmp(&query_byte) {
                 Ordering::Equal => {}
                 order => return order,
             }
@@ -193,7 +232,7 @@ impl CompactDomainSet {
     /// The caller provides a nonempty set and validated, ASCII-normalized domain.
     /// Label slices borrow the query; normal lookups and up to eight alternatives
     /// allocate nothing, independently of a node's fan-out.
-    pub(super) fn has(&self, key: &str) -> bool {
+    pub(super) fn has(&self, key: &[u8]) -> bool {
         let mut cursor = Cursor { node: 0, index: key.len() };
         let mut pending = CursorStack::default();
         loop {
@@ -203,10 +242,10 @@ impl CompactDomainSet {
             } else {
                 if node.flags() & SUFFIX != 0 { return true; }
                 let rest = &key[..cursor.index];
-                let split = rest.rfind('.');
+                let split = rest.iter().rposition(|&byte| byte == b'.');
                 let start = split.map_or(0, |i| i + 1);
                 let next_index = split.unwrap_or(0);
-                let exact = self.child(cursor.node, &rest.as_bytes()[start..]);
+                let exact = self.child(cursor.node, &rest[start..]);
                 if let Some(child) = exact {
                     if node.flags() & WILDCARD != 0 {
                         pending.push(Cursor {

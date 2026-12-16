@@ -5,6 +5,11 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use super::*;
 use crate::session::Session;
 
+fn domains(patterns: &[&str]) -> Arc<DomainMatcher> {
+    let patterns = patterns.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    DomainMatcher::try_new("test", &patterns).unwrap()
+}
+
 pub(crate) fn build_tls_client_hello(server_name: &str) -> Vec<u8> {
     let name_bytes = server_name.as_bytes();
     let sni_ext_len = 2 + 1 + 2 + name_bytes.len();
@@ -172,7 +177,7 @@ async fn test_sniffer_stream_http_with_override() {
 async fn test_sniffer_skip_domain() {
     let config = SnifferConfig {
         enable: true,
-        skip_domains: vec!["+.apple.com".to_string()],
+        skip_domains: domains(&["+.apple.com"]),
         tls: Some(SniffProtocolConfig {
             ports: PortMatcher::new(vec![PortRange::Single(443)]),
             override_destination: None,
@@ -202,8 +207,8 @@ async fn test_sniffer_skip_domain() {
 fn test_domain_matcher() {
     let config = SnifferConfig {
         enable: true,
-        skip_domains: vec!["+.apple.com".to_string(), "Mijia Cloud".to_string()],
-        force_domains: vec!["+.google.com".to_string()],
+        skip_domains: domains(&["+.apple.com", "Mijia Cloud"]),
+        force_domains: domains(&["+.google.com"]),
         ..Default::default()
     };
     let sniffer = Sniffer::new(config);
@@ -463,7 +468,7 @@ async fn test_sniffer_tcp_negative_cache() {
     };
     // Force sniffing ignores negative cache
     let mut config_with_force = config.clone();
-    config_with_force.force_domains = vec!["recovered.org".to_string()];
+    config_with_force.force_domains = domains(&["recovered.org"]);
     let sniffer_force = Sniffer::new(config_with_force);
     let (domain, _, _) = sniffer_force
         .sniff_stream(&force_sess, AnyStream::new(client))
@@ -638,7 +643,7 @@ async fn exhausted_read_budget_does_not_starve_deadline() {
 async fn skipped_domains_do_not_suppress_other_hosts_on_same_target() {
     let sniffer = Sniffer::new(SnifferConfig {
         enable: true,
-        skip_domains: vec!["skip.example".to_string()],
+        skip_domains: domains(&["skip.example"]),
         ..Default::default()
     });
     for port in [80, 443] {

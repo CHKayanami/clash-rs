@@ -4,11 +4,16 @@
 mod compact;
 mod mrs;
 
-use std::{borrow::Cow, cell::OnceCell};
-
-use compact::{CompactDomainSet, DomainKey, EXACT, SUFFIX};
+use compact::{
+    CompactDomainSet, EXACT, KeyArena, SUFFIX,
+};
 use mrs::MrsDomainTrie;
-use super::{domain::has_valid_domain_labels, trie::StringTrie};
+use super::domain::has_valid_domain_labels;
+#[cfg(test)]
+use super::trie::StringTrie;
+
+pub(crate) const MRS_MEMORY_LIMIT: usize = 512 * 1024 * 1024;
+const STACK_LOWER_LIMIT: usize = 256;
 
 #[derive(Default)]
 pub struct DomainSet {
@@ -17,16 +22,28 @@ pub struct DomainSet {
 
 impl DomainSet {
     pub fn has(&self, key: &str) -> bool {
-        if self.is_empty() { return false; }
-        self.matches_query(&DomainSetQuery::new(key))
+        !self.is_empty() && self.has_checked(key).unwrap_or(false)
+    }
+
+    /// Invalid domains must stay unmatched even when a group negates its result.
+    pub(crate) fn has_checked(&self, key: &str) -> Option<bool> {
+        if self.is_empty() {
+            return has_valid_domain_labels(key).then_some(false);
+        }
+        Some(if inspect_domain(key)? {
+            with_lowercased(key.as_bytes(), |lower| self.storage.has(lower))
+        } else {
+            self.storage.has(key.as_bytes())
+        })
+    }
+
+    pub(crate) fn has_normalized(&self, key: &str) -> bool {
+        !self.is_empty() && DomainSetQuery::from_normalized(key)
+            .is_some_and(|query| self.storage.has(query.0))
     }
 
     pub(crate) fn has_query(&self, query: &DomainSetQuery<'_>) -> bool {
-        !self.is_empty() && self.matches_query(query)
-    }
-
-    fn matches_query(&self, query: &DomainSetQuery<'_>) -> bool {
-        !query.is_empty() && self.storage.has(query.normalized())
+        !self.is_empty() && self.storage.has(query.0)
     }
 
     pub fn len(&self) -> usize { self.storage.len() }
@@ -36,8 +53,10 @@ impl DomainSet {
     pub(crate) fn from_mrs_parts(
         leaves: Vec<u64>, bitmap: Vec<u64>, labels: Vec<u8>,
     ) -> Result<Self, &'static str> {
-        let set = MrsDomainTrie::from_mrs_parts(leaves, bitmap, labels)?;
-        Ok(Self { storage: CompactDomainSet::from_mrs(set)? })
+        let trie = MrsDomainTrie::from_mrs_parts(leaves, bitmap, labels)?;
+        Ok(Self {
+            storage: CompactDomainSet::from_mrs(trie, MRS_MEMORY_LIMIT)?,
+        })
     }
 
     #[cfg(test)]
@@ -46,36 +65,33 @@ impl DomainSet {
     }
 }
 
+#[cfg(test)]
 impl<T> From<StringTrie<T>> for DomainSet {
     fn from(value: StringTrie<T>) -> Self {
-        let mut keys = Vec::new();
+        let mut arena = KeyArena::default();
         value.traverse_parts(|parts, _| {
             let suffix = parts.last() == Some(&"");
             let parts = if suffix { &parts[..parts.len() - 1] } else { parts };
-            let capacity = parts.iter().map(|part| part.len()).sum::<usize>()
-                + parts.len().saturating_sub(1);
-            let mut domain = String::with_capacity(capacity);
-            for part in parts.iter().rev() {
-                if !domain.is_empty() { domain.push('.'); }
-                domain.push_str(part);
-            }
-            domain.make_ascii_lowercase();
-            keys.push(DomainKey { domain, flags: if suffix { SUFFIX } else { EXACT } });
+            arena.push_parts(parts, if suffix { SUFFIX } else { EXACT });
             true
         });
         drop(value);
-        Self { storage: CompactDomainSet::from_keys(keys) }
+        Self { storage: CompactDomainSet::try_from_arena(arena).unwrap() }
     }
 }
 
 /// Build text patterns without an intermediate HashMap-based StringTrie.
 #[derive(Default)]
 pub struct DomainSetBuilder {
-    keys: Vec<DomainKey>,
+    arena: KeyArena,
 }
 
 impl DomainSetBuilder {
     pub fn new() -> Self { Self::default() }
+
+    pub(crate) fn with_capacity(paths: usize) -> Self {
+        Self { arena: KeyArena::with_capacity(paths) }
+    }
 
     /// Follow StringTrie pattern validation and '+' base expansion.
     pub fn insert(&mut self, key: &str) -> bool {
@@ -90,37 +106,57 @@ impl DomainSetBuilder {
         } else {
             (key, EXACT)
         };
-        self.keys.push(DomainKey { domain: domain.to_ascii_lowercase(), flags });
+        self.arena.push(domain, flags);
         true
     }
 
-    pub fn build(self) -> DomainSet {
-        DomainSet { storage: CompactDomainSet::from_keys(self.keys) }
+    pub fn try_build(self) -> Result<DomainSet, &'static str> {
+        Ok(DomainSet { storage: CompactDomainSet::try_from_arena(self.arena)? })
     }
 }
 
-/// Share lazy normalization across domain sets for one query.
-pub(crate) struct DomainSetQuery<'a> {
-    key: &'a str,
-    normalized: OnceCell<Cow<'a, str>>,
+/// Validate labels and detect ASCII uppercase in a single pass.
+fn inspect_domain(domain: &str) -> Option<bool> {
+    let bytes = domain.as_bytes();
+    if bytes.is_empty() || bytes[0] == b'.' || bytes[bytes.len() - 1] == b'.' {
+        return None;
+    }
+    let mut invalid = false;
+    let mut prev_dot = false;
+    let mut has_upper = false;
+    for &byte in bytes {
+        let dot = byte == b'.';
+        invalid |= dot & prev_dot;
+        prev_dot = dot;
+        has_upper |= byte.is_ascii_uppercase();
+    }
+    (!invalid).then_some(has_upper)
 }
+
+fn lowercase_bytes(bytes: &[u8]) -> Box<[u8]> {
+    bytes.iter().map(u8::to_ascii_lowercase).collect()
+}
+
+fn with_lowercased<R>(bytes: &[u8], f: impl FnOnce(&[u8]) -> R) -> R {
+    if bytes.len() <= STACK_LOWER_LIMIT {
+        let mut buf = [0u8; STACK_LOWER_LIMIT];
+        for (dst, &src) in buf[..bytes.len()].iter_mut().zip(bytes) {
+            *dst = src.to_ascii_lowercase();
+        }
+        f(&buf[..bytes.len()])
+    } else {
+        let lower = lowercase_bytes(bytes);
+        f(&lower)
+    }
+}
+
+/// A validated, ASCII-lowercased domain shared across DNS rule sets.
+pub(crate) struct DomainSetQuery<'a>(&'a [u8]);
 
 impl<'a> DomainSetQuery<'a> {
-    pub(crate) fn new(key: &'a str) -> Self {
-        Self {
-            key: if has_valid_domain_labels(key) { key } else { "" },
-            normalized: OnceCell::new(),
-        }
-    }
-
-    fn is_empty(&self) -> bool { self.key.is_empty() }
-
-    fn normalized(&self) -> &str {
-        self.normalized.get_or_init(|| {
-            if self.key.bytes().any(|byte| byte.is_ascii_uppercase()) {
-                Cow::Owned(self.key.to_ascii_lowercase())
-            } else { Cow::Borrowed(self.key) }
-        })
+    pub(crate) fn from_normalized(key: &'a str) -> Option<Self> {
+        debug_assert!(!key.bytes().any(|byte| byte.is_ascii_uppercase()));
+        has_valid_domain_labels(key).then_some(Self(key.as_bytes()))
     }
 }
 

@@ -37,12 +37,17 @@ impl MrsDomainTrie {
         self.starts.get(node).is_some_and(|start| start & DEAD == 0)
     }
 
+    // The topology bitmap is released before conversion in production.
+    pub(super) fn storage_bytes(&self) -> usize {
+        self.labels.len() + self.starts.len() * 4 + self.leaves.len() * 8
+    }
+
     pub(super) fn capacities(&self) -> (usize, usize) {
         (self.node_capacity, self.source_capacity)
     }
 
     pub(super) fn terminal(&self, node: usize) -> bool {
-        get_bit(&self.leaves, node as isize)
+        get_bit(&self.leaves, node)
     }
 
     /// Validate topology and child order while constructing direct edge ranges.
@@ -60,19 +65,19 @@ impl MrsDomainTrie {
         }
         if leaves.len() > nodes.div_ceil(64) { return Err("invalid leaves length"); }
         for bit in bits..label_bit_map.len() * 64 {
-            if get_bit(&label_bit_map, bit as isize) {
+            if get_bit(&label_bit_map, bit) {
                 return Err("nonzero label bitmap padding");
             }
         }
         for bit in nodes..leaves.len() * 64 {
-            if get_bit(&leaves, bit as isize) { return Err("leaf outside tree"); }
+            if get_bit(&leaves, bit) { return Err("leaf outside tree"); }
         }
         let mut starts = Vec::with_capacity(nodes + 1);
         starts.push(0);
         let mut edges = 0;
         let mut previous = None;
         for bit in 0..bits {
-            if get_bit(&label_bit_map, bit as isize) {
+            if get_bit(&label_bit_map, bit) {
                 let node = starts.len();
                 if node < nodes && edges < node { return Err("unreachable node"); }
                 starts.push(edges as u32);
@@ -87,7 +92,7 @@ impl MrsDomainTrie {
             }
         }
         if starts.len() != nodes + 1 || edges != labels.len()
-            || !get_bit(&label_bit_map, (bits - 1) as isize)
+            || !get_bit(&label_bit_map, bits - 1)
         { return Err("invalid tree topology"); }
         let (node_capacity, source_capacity) = mark_live_nodes(&leaves, &labels, &mut starts);
         Ok(Self {
@@ -114,7 +119,7 @@ fn mark_live_nodes(leaves: &[u64], labels: &[u8], starts: &mut [u32]) -> (usize,
     for node in (0..nodes).rev() {
         let start = (starts[node] & !DEAD) as usize;
         let end = (starts[node + 1] & !DEAD) as usize;
-        let terminal = get_bit(&leaves, node as isize);
+        let terminal = get_bit(&leaves, node);
         let mut live = terminal;
         let mut dot = false;
         for edge in start..end {
@@ -124,7 +129,7 @@ fn mark_live_nodes(leaves: &[u64], labels: &[u8], starts: &mut [u32]) -> (usize,
             dot |= labels[edge] == b'.';
             // A terminal single '+' segment is a flag on its parent,
             // unless it also has ordinary rules below another dot.
-            if labels[edge] == b'+' && get_bit(&leaves, child as isize)
+            if labels[edge] == b'+' && get_bit(&leaves, child)
                 && (node == 0 || labels[node - 1] == b'.')
             {
                 let first = (starts[child] & !DEAD) as usize;
@@ -216,13 +221,10 @@ impl<T> From<StringTrie<T>> for MrsDomainTrie {
 }
 
 #[inline(always)]
-fn get_bit(bm: &[u64], i: isize) -> bool {
-    if i < 0 {
-        return false;
-    }
-    let word_idx = (i >> 6) as usize;
+fn get_bit(bm: &[u64], i: usize) -> bool {
+    let word_idx = i >> 6;
     if let Some(&word) = bm.get(word_idx) {
-        (word & (1u64 << ((i as usize) & 63))) != 0
+        (word & (1u64 << (i & 63))) != 0
     } else {
         false
     }

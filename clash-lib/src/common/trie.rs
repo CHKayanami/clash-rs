@@ -45,6 +45,7 @@ impl<T> Node<T> {
         self.children.insert(s.to_string(), child);
     }
 
+    #[cfg(test)]
     pub fn get_children(&self) -> &HashMap<String, Node<T>> {
         &self.children
     }
@@ -122,6 +123,7 @@ impl<T> StringTrie<T> {
 
     /// Borrow labels in root-to-leaf order. Unlike the rendered string, this
     /// distinguishes an empty suffix marker from a literal '+' label.
+    #[cfg(test)]
     pub(crate) fn traverse_parts<F>(&self, mut f: F)
     where
         F: FnMut(&[&str], &T) -> bool,

@@ -11,7 +11,7 @@ use crate::{
     app::remote_content_manager::providers::rule_provider::{
         RuleSetBehavior, cidr_trie::CidrTrie, provider::RuleContent,
     },
-    common::domainset::DomainSet,
+    common::domainset::{DomainSet, MRS_MEMORY_LIMIT},
 };
 
 // MRS Magic bytes for version 1
@@ -123,32 +123,32 @@ fn parse_domain_payload<R: Read>(reader: &mut R) -> Result<RuleContent> {
         );
     }
 
-    let mut budget = 512 * 1024 * 1024;
+    // Each edge needs a byte and a u32 offset, plus two sentinel offsets.
+    // Bound both bitmaps before reading them, even on truncated input.
+    const MAX_EDGES: usize = (MRS_MEMORY_LIMIT - 8) / 5;
     let leaves_len = read_u64_length(reader, "Leaves")?;
-    consume_domain_budget(&mut budget, leaves_len, 8)?;
+    if leaves_len > (MAX_EDGES + 1).div_ceil(64) {
+        bail!("MRS Leaves length exceeds domain limit");
+    }
     let leaves = read_u64_vec(reader, leaves_len, "Leaves")?;
 
-    let label_bitmap_len = read_u64_length(reader, "LabelBitmap")?;
-    // Include rank and select indexes in the memory budget.
-    consume_domain_budget(&mut budget, label_bitmap_len, 16)?;
-    let label_bitmap = read_u64_vec(reader, label_bitmap_len, "LabelBitmap")?;
+    let bitmap_len = read_u64_length(reader, "LabelBitmap")?;
+    if bitmap_len > (2 * MAX_EDGES + 1).div_ceil(64) {
+        bail!("MRS LabelBitmap length exceeds domain limit");
+    }
+    let bitmap = read_u64_vec(reader, bitmap_len, "LabelBitmap")?;
 
     let labels_len = read_u64_length(reader, "Labels")?;
-    consume_domain_budget(&mut budget, labels_len, 1)?;
+    if labels_len > MAX_EDGES
+        || (leaves_len + bitmap_len) * 8 + labels_len * 5 + 8 > MRS_MEMORY_LIMIT
+    {
+        bail!("MRS domain exceeds 512 MiB decode limit");
+    }
     let labels = read_byte_vec(reader, labels_len, "Labels")?;
-
-    let domain_set = DomainSet::from_mrs_parts(leaves, label_bitmap, labels)
+    let domain_set = DomainSet::from_mrs_parts(leaves, bitmap, labels)
         .map_err(AnyhowError::msg)
         .context("Invalid MRS domain tree")?;
     Ok(RuleContent::Domain(domain_set))
-}
-
-fn consume_domain_budget(budget: &mut usize, count: usize, width: usize) -> Result<()> {
-    let bytes = count.checked_mul(width)
-        .context("MRS domain size overflow")?;
-    *budget = budget.checked_sub(bytes)
-        .context("MRS domain exceeds 512 MiB budget")?;
-    Ok(())
 }
 
 // --- IPCIDR Payload Parsing ---
@@ -227,11 +227,7 @@ fn read_u64_vec<R: Read>(
     field_name: &str,
 ) -> Result<Vec<u64>> {
     const CHUNK_SIZE: usize = 1024;
-    const MAX_WORDS: usize = 512 * 1024 * 1024 / 8;
-    if count > MAX_WORDS {
-        bail!("{field_name} length exceeds maximum allowed size");
-    }
-    let mut vec = Vec::new();
+    let mut vec = Vec::with_capacity(count);
     let mut buf = [0u8; CHUNK_SIZE * 8];
     let mut remaining = count;
     let mut idx = 0;
@@ -258,16 +254,7 @@ fn read_byte_vec<R: Read>(
     len: usize,
     field_name: &str,
 ) -> Result<Vec<u8>> {
-    const MAX_BYTE_VEC_LEN: usize = 512 * 1024 * 1024; // 512 MiB limit
-    if len > MAX_BYTE_VEC_LEN {
-        bail!(
-            "{} data length ({}) exceeds maximum allowed size ({})",
-            field_name,
-            len,
-            MAX_BYTE_VEC_LEN
-        );
-    }
-    let mut vec = Vec::new();
+    let mut vec = Vec::with_capacity(len);
     reader
         .take(len as u64)
         .read_to_end(&mut vec)
@@ -456,10 +443,13 @@ mod tests {
         let mut oversized = domain_payload(&[], &[1], &[]);
         oversized[1..9].copy_from_slice(&i64::MAX.to_be_bytes());
         assert!(parse_domain_payload(&mut Cursor::new(oversized)).is_err());
-        let mut budget = 16;
-        consume_domain_budget(&mut budget, 1, 8).unwrap();
-        assert!(consume_domain_budget(&mut budget, 2, 8).is_err());
-        assert!(consume_domain_budget(&mut budget, usize::MAX, 8).is_err());
+        let mut oversized = domain_payload(&[], &[], &[]);
+        oversized[9..17].copy_from_slice(&10_000_000i64.to_be_bytes());
+        let err = parse_domain_payload(&mut Cursor::new(oversized)).err().unwrap();
+        assert!(err.to_string().contains("LabelBitmap length"));
+        let mut oversized = domain_payload(&[], &[], &[]);
+        oversized[17..25].copy_from_slice(&i64::MAX.to_be_bytes());
+        assert!(parse_domain_payload(&mut Cursor::new(oversized)).is_err());
     }
 
     #[test]

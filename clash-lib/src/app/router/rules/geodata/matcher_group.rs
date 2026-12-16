@@ -16,7 +16,7 @@ pub struct SuccinctMatcherGroup {
 
 impl SuccinctMatcherGroup {
     pub fn try_new(domains: Vec<Domain>, not: bool) -> Result<Self, Error> {
-        let mut builder = DomainSetBuilder::new();
+        let mut builder = DomainSetBuilder::with_capacity(domains.len());
         let mut other_matchers = Vec::new();
         for domain in domains {
             let t = Type::try_from(domain.r#type).map_err(|error| {
@@ -54,17 +54,19 @@ impl SuccinctMatcherGroup {
             }
         }
         Ok(Self {
-            set: builder.build(),
+            set: builder.try_build().map_err(|err| {
+                Error::InvalidConfig(format!("invalid geosite domain set: {err}"))
+            })?,
             other_matchers,
             not,
         })
     }
 
     pub fn apply(&self, domain: &str) -> bool {
-        if !has_valid_domain_labels(domain) {
+        let Some(matched) = self.set.has_checked(domain) else {
             return false;
-        }
-        let matched = self.set.has(domain)
+        };
+        let matched = matched
             || self.other_matchers.iter().any(|matcher| matcher.matches(domain));
         if self.not { !matched } else { matched }
     }
