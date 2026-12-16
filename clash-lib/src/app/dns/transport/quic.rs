@@ -6,6 +6,8 @@ use std::time::Duration;
 
 use arc_swap::ArcSwapOption;
 use parking_lot::Mutex;
+use quinn::{ClientConfig, Connection, Endpoint, EndpointConfig, TokioRuntime, TransportConfig};
+use tokio::time::{Instant, timeout as wait_for, timeout_at};
 use tokio::sync::Mutex as AsyncMutex;
 
 use super::{
@@ -19,18 +21,18 @@ use crate::app::{
     net::OutboundInterface,
 };
 
-pub async fn dns_quic_config(alpn: &[&[u8]]) -> anyhow::Result<quinn::ClientConfig> {
-    let mut transport = quinn::TransportConfig::default();
+pub(super) fn dns_quic_config(alpn: &[u8]) -> anyhow::Result<ClientConfig> {
+    let mut transport = TransportConfig::default();
     transport.max_idle_timeout(Some(Duration::from_secs(30).try_into().unwrap()));
     transport.keep_alive_interval(Some(Duration::from_secs(15)));
     Ok(QuicTlsOptions {
-        alpn: alpn.iter().map(|&x| x.to_vec()).collect(),
+        alpn: vec![alpn.to_vec()],
         ..Default::default()
     }.build(transport)?)
 }
 
 struct CachedEndpoint {
-    endpoint: quinn::Endpoint,
+    endpoint: Endpoint,
     proxy_socket: Option<Arc<ProxyQuicSocket>>,
 }
 
@@ -63,7 +65,7 @@ struct RetiredEndpoint {
     finished: Arc<AtomicBool>,
 }
 
-pub struct SharedQuicEndpoint {
+pub(super) struct SharedQuicEndpoint {
     endpoints: Mutex<HashMap<(bool, Option<SocketAddr>), Arc<EndpointSlot>>>,
     retired: Mutex<Vec<RetiredEndpoint>>,
     admission: AdmissionGate,
@@ -74,38 +76,22 @@ pub struct SharedQuicEndpoint {
 }
 
 impl SharedQuicEndpoint {
-    pub fn new() -> Self {
-        Self::with_options(None, None)
-    }
-
-    pub fn with_options(
-        iface: Option<Arc<OutboundInterface>>,
-        so_mark: Option<u32>,
+    pub(super) fn with_dial(
+        dial: DialContext,
+        active_tasks: Arc<AtomicUsize>,
     ) -> Self {
         Self {
             endpoints: Mutex::new(HashMap::new()),
             retired: Mutex::new(Vec::new()),
             admission: AdmissionGate::new(),
-            iface,
-            so_mark,
-            dial: None,
-            active_tasks: Arc::new(AtomicUsize::new(0)),
+            iface: dial.iface.clone(),
+            so_mark: dial.so_mark,
+            dial: dial.outbound.is_some().then_some(dial),
+            active_tasks,
         }
     }
 
-    pub fn with_dial(
-        dial: DialContext,
-        active_tasks: Arc<AtomicUsize>,
-    ) -> Self {
-        let mut endpoint = Self::with_options(dial.iface.clone(), dial.so_mark);
-        if dial.outbound.is_some() {
-            endpoint.dial = Some(dial);
-        }
-        endpoint.active_tasks = active_tasks;
-        endpoint
-    }
-
-    async fn get(&self, address: SocketAddr) -> anyhow::Result<quinn::Endpoint> {
+    async fn get(&self, address: SocketAddr) -> anyhow::Result<Endpoint> {
         let _permit = self.admission.admit()
             .ok_or_else(|| anyhow::anyhow!("QUIC endpoint is closed"))?;
         let key = (address.is_ipv6(), self.dial.as_ref().map(|_| address));
@@ -152,11 +138,11 @@ impl SharedQuicEndpoint {
                 address,
                 Arc::clone(&self.active_tasks),
             );
-            let endpoint = match quinn::Endpoint::new_with_abstract_socket(
-                quinn::EndpointConfig::default(),
+            let endpoint = match Endpoint::new_with_abstract_socket(
+                EndpointConfig::default(),
                 None,
                 socket.clone(),
-                Arc::new(quinn::TokioRuntime),
+                Arc::new(TokioRuntime),
             ) {
                 Ok(endpoint) => endpoint,
                 Err(error) => {
@@ -174,11 +160,11 @@ impl SharedQuicEndpoint {
                 self.iface.as_deref(),
                 self.so_mark,
             )?;
-            let endpoint = quinn::Endpoint::new(
-                quinn::EndpointConfig::default(),
+            let endpoint = Endpoint::new(
+                EndpointConfig::default(),
                 None,
                 socket,
-                Arc::new(quinn::TokioRuntime),
+                Arc::new(TokioRuntime),
             )?;
             CachedEndpoint {
                 endpoint,
@@ -255,7 +241,7 @@ impl SharedQuicEndpoint {
         }
     }
 
-    pub async fn close(&self, timeout: Duration) {
+    pub(super) async fn close(&self, timeout: Duration) {
         let Some(close) = self.admission.acquire_close().await else {
             return;
         };
@@ -274,7 +260,7 @@ impl SharedQuicEndpoint {
                 continue;
             };
             cached.endpoint.close(0_u32.into(), b"shutdown");
-            let _ = tokio::time::timeout(timeout, cached.endpoint.wait_idle()).await;
+            let _ = wait_for(timeout, cached.endpoint.wait_idle()).await;
             if let Some(socket) = &cached.proxy_socket {
                 socket.close().await;
             }
@@ -285,11 +271,11 @@ impl SharedQuicEndpoint {
 
 async fn quic_connect(
     endpoint: &SharedQuicEndpoint,
-    config: &quinn::ClientConfig,
-    addr: std::net::SocketAddr,
+    config: &ClientConfig,
+    addr: SocketAddr,
     sni: &str,
     label: &str,
-) -> anyhow::Result<quinn::Connection> {
+) -> anyhow::Result<Connection> {
     let ep = endpoint.get(addr).await?;
     let connecting = ep
         .connect_with(config.clone(), addr, sni)
@@ -299,14 +285,14 @@ async fn quic_connect(
         .map_err(|e| anyhow::anyhow!("{label} handshake: {e}"))
 }
 
-pub async fn quic_connect_endpoint(
+pub(super) async fn quic_connect_endpoint(
     endpoint: &SharedQuicEndpoint,
-    config: &quinn::ClientConfig,
+    config: &ClientConfig,
     target: &DnsEndpoint,
-    deadline: tokio::time::Instant,
+    deadline: Instant,
     label: &str,
-) -> anyhow::Result<quinn::Connection> {
-    let addresses = tokio::time::timeout_at(deadline, target.resolve_addrs())
+) -> anyhow::Result<Connection> {
+    let addresses = timeout_at(deadline, target.resolve_addrs())
         .await
         .map_err(|_| anyhow::anyhow!("{label} address resolution timed out"))??;
     endpoint.prune(&addresses).await;

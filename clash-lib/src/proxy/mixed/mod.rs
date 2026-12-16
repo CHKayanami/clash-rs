@@ -3,17 +3,18 @@ use crate::proxy::AnyStream;
 use crate::{
     Dispatcher,
     common::auth::ThreadSafeAuthenticator,
-    proxy::utils::try_create_dualstack_tcplistener,
     session::{Network, Session},
 };
 
 use super::{
     http,
-    inbound::{InboundHandlerTrait, accept_tcp},
+    inbound::{InboundHandlerTrait, serve_tcp},
     socks,
 };
 use crate::common::errors::new_io_error;
 use async_trait::async_trait;
+use tokio::{net::TcpStream, time::timeout};
+use std::io;
 use hyper_util::rt::TokioIo;
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tracing::{debug, warn};
@@ -64,38 +65,16 @@ impl InboundHandlerTrait for MixedInbound {
         false
     }
 
-    async fn listen_tcp(&self, ready: ListenerReady) -> std::io::Result<()> {
-        let listener = try_create_dualstack_tcplistener(self.addr)?;
-
-        ready.notify();
-
-        loop {
-            let (socket, peer_addr) = match listener.accept().await {
-                Ok(s) => s,
-                Err(e) => {
-                    warn!("failed to accept socket on {}: {:?}", self.addr, e);
-                    continue;
-                }
-            };
-
-            let Some(src_addr) =
-                accept_tcp(&socket, peer_addr, self.allow_lan, "mixed inbound")
-            else {
-                continue;
-            };
-
+    async fn listen_tcp(&self, ready: ListenerReady) -> io::Result<()> {
+        let handle = |socket: TcpStream, src_addr| {
             let dispatcher = self.dispatcher.clone();
             let authenticator = self.authenticator.clone();
             let fw_mark = self.fw_mark;
             let listen_addr = self.addr;
 
-            // The protocol sniff reads from the client, so it must happen in the
-            // spawned task. Peeking here would let one connection that never
-            // sends a byte stall the whole accept loop.
-            tokio::spawn(async move {
+            async move {
                 let mut p = [0; 1];
-                let n = match tokio::time::timeout(PEEK_TIMEOUT, socket.peek(&mut p))
-                    .await
+                let n = match timeout(PEEK_TIMEOUT, socket.peek(&mut p)).await
                 {
                     Ok(Ok(n)) => n,
                     Ok(Err(e)) => {
@@ -147,11 +126,12 @@ impl InboundHandlerTrait for MixedInbound {
                         .await;
                     }
                 }
-            });
-        }
+            }
+        };
+        serve_tcp(self.addr, self.allow_lan, "mixed inbound", ready, handle).await
     }
 
-    async fn listen_udp(&self, _ready: ListenerReady) -> std::io::Result<()> {
+    async fn listen_udp(&self, _ready: ListenerReady) -> io::Result<()> {
         Err(new_io_error("UDP is not supported"))
     }
 }

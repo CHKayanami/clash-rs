@@ -2,10 +2,19 @@ use std::sync::Arc;
 
 use crate::{
     config::internal::proxy::OutboundProxyProtocol,
-    proxy::{OutboundNode, converters},
+    proxy::{OutboundNode, OutboundType, converters},
 };
 
 fn handler(protocol: &str, enabled: bool, only_tcp: bool) -> OutboundNode {
+    build_handler(protocol, enabled, only_tcp, "udp: false")
+}
+
+fn build_handler(
+    protocol: &str,
+    enabled: bool,
+    only_tcp: bool,
+    options: &str,
+) -> OutboundNode {
     let yaml = format!("type: {protocol}
 name: mux-udp-test
 server: 127.0.0.1
@@ -14,7 +23,7 @@ uuid: 00000000-0000-0000-0000-000000000000
 password: test-only-password
 cipher: aes-128-gcm
 alterId: 0
-udp: false
+{options}
 smux:
   enabled: {enabled}
   only-tcp: {only_tcp}
@@ -52,5 +61,32 @@ async fn outbound_handlers_forward_keep_idle_without_error() {
         node.set_keep_idle(false);
         node.close_idle_connections();
         node.set_keep_idle(true);
+    }
+}
+
+#[cfg(feature = "shadowsocks")]
+#[tokio::test]
+async fn shadowsocks_uot_preserves_udp_with_tcp_only_mux() {
+    crate::tests::initialize();
+    for enabled in [false, true] {
+        let node = build_handler("ss", enabled, true, "udp: false\nudp-over-tcp: true");
+        assert!(node.support_udp().await);
+    }
+}
+
+#[tokio::test]
+async fn native_udp_and_protocol_metadata_survive_mux_configuration() {
+    crate::tests::initialize();
+    for (protocol, expected) in [
+        ("vless", OutboundType::Vless),
+        ("vmess", OutboundType::Vmess),
+        ("trojan", OutboundType::Trojan),
+        #[cfg(feature = "shadowsocks")]
+        ("ss", OutboundType::Shadowsocks),
+    ] {
+        let node = build_handler(protocol, true, true, "udp: true");
+        assert_eq!(node.name(), "mux-udp-test");
+        assert_eq!(node.proto(), expected);
+        assert!(node.support_udp().await);
     }
 }

@@ -10,14 +10,14 @@ use crate::app::dns::{ClashResolver, ResolverKind, parse_ip_literal};
 use crate::app::router::Router;
 use crate::Error;
 
-pub struct SystemResolver {
+pub(crate) struct SystemResolver {
     ipv6: AtomicBool,
 }
 
 /// SystemResolver is a resolver that uses libc getaddrinfo to resolve
 /// hostnames.
 impl SystemResolver {
-    pub fn new(ipv6: bool) -> anyhow::Result<Self> {
+    pub(crate) fn new(ipv6: bool) -> anyhow::Result<Self> {
         debug!("creating system resolver with ipv6={}", ipv6);
         Ok(Self {
             ipv6: AtomicBool::new(ipv6),

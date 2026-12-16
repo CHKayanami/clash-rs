@@ -3,11 +3,22 @@ use crate::{
     common::tls::GLOBAL_ROOT_STORE,
     config::internal::proxy::PROXY_DIRECT,
     proxy::{OutboundNode, direct, utils::OutboundNodeRegistry},
-    session::Session,
+    session::{Network, Session, SocksAddr, Type},
 };
-use futures::FutureExt;
+use http::{Request, Response, header::HOST, uri::Scheme};
+use rustls::{ClientConfig, KeyLogFile, pki_types::ServerName};
+use std::{env, error::Error as StdError, time::Duration};
+use tokio::spawn;
+use tokio_rustls::TlsConnector;
+use hyper::{
+    body::{Body, Incoming},
+    client::conn::http1::handshake,
+};
 use hyper_util::rt::TokioIo;
+use std::io::{self, Error, ErrorKind};
 use std::sync::Arc;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::time::timeout;
 use tracing::{trace, warn};
 
 #[derive(Clone, Debug)]
@@ -18,26 +29,59 @@ pub(crate) struct ClashHTTPClientExt {
 /// A simple HTTP client that can be used to make HTTP requests.
 /// Not performant for lack of connection pooling, but useful for simple tasks.
 #[derive(Clone)]
-pub struct HttpClient {
+pub(crate) struct HttpClient {
     dns_resolver: ThreadSafeDNSResolver,
     outbounds: Option<OutboundNodeRegistry>,
-    tls_config: Arc<rustls::ClientConfig>,
-    timeout: tokio::time::Duration,
+    tls_config: Arc<ClientConfig>,
+    timeout: Duration,
 }
 
-pub const DEFAULT_HTTP_TIMEOUT: tokio::time::Duration = tokio::time::Duration::from_secs(30);
+const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn request_target<T>(
+    req: &mut Request<T>,
+) -> io::Result<(SocksAddr, Option<ServerName<'static>>)> {
+    let uri = req.uri();
+    let host = uri.host().ok_or_else(|| {
+        Error::new(ErrorKind::InvalidInput, format!("uri must have a host: {uri}"))
+    })?;
+    let tls = match uri.scheme() {
+        Some(scheme) if scheme == &Scheme::HTTPS => true,
+        Some(scheme) if scheme == &Scheme::HTTP => false,
+        _ => return Err(Error::new(ErrorKind::InvalidInput, "unsupported scheme")),
+    };
+    let port = uri.port_u16().unwrap_or(if tls { 443 } else { 80 });
+    // IPv6 brackets belong in the HTTP authority only.
+    let bare = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+    let destination = SocksAddr::try_from((bare, port))?;
+    let name = if tls {
+        Some(ServerName::try_from(bare)
+            .map_err(|e| Error::new(ErrorKind::InvalidInput, e))?
+            .to_owned())
+    } else {
+        None
+    };
+    if !req.headers().contains_key(HOST) {
+        let header = match uri.port() {
+            Some(port) => format!("{host}:{port}").parse(),
+            None => host.parse(),
+        }.map_err(|e| Error::new(ErrorKind::InvalidInput, e))?;
+        req.headers_mut().insert(HOST, header);
+    }
+    Ok((destination, name))
+}
 
 impl HttpClient {
-    pub fn new(
+    pub(crate) fn new(
         dns_resolver: ThreadSafeDNSResolver,
         bootstrap_outbounds: Option<OutboundNodeRegistry>,
-        timeout: Option<tokio::time::Duration>,
-    ) -> std::io::Result<HttpClient> {
-        let mut tls_config = rustls::ClientConfig::builder()
+        timeout: Option<Duration>,
+    ) -> io::Result<HttpClient> {
+        let mut tls_config = ClientConfig::builder()
             .with_root_certificates(GLOBAL_ROOT_STORE.clone())
             .with_no_client_auth();
-        if std::env::var("SSLKEYLOGFILE").is_ok() {
-            tls_config.key_log = Arc::new(rustls::KeyLogFile::new());
+        if env::var("SSLKEYLOGFILE").is_ok() {
+            tls_config.key_log = Arc::new(KeyLogFile::new());
         }
 
         Ok(HttpClient {
@@ -48,55 +92,20 @@ impl HttpClient {
         })
     }
 
-    pub fn timeout(&self) -> tokio::time::Duration {
+    pub(crate) fn timeout(&self) -> Duration {
         self.timeout
     }
 
-    pub async fn request<T>(
+    pub(crate) async fn request<T>(
         &self,
-        mut req: http::Request<T>,
-    ) -> Result<http::Response<hyper::body::Incoming>, std::io::Error>
+        mut req: Request<T>,
+    ) -> io::Result<Response<Incoming>>
     where
-        T: hyper::body::Body + Send + 'static,
-        <T as hyper::body::Body>::Data: Send,
-        <T as hyper::body::Body>::Error: std::error::Error + Send + Sync,
+        T: Body + Send + 'static,
+        T::Data: Send,
+        T::Error: StdError + Send + Sync,
     {
-        let uri = req.uri().clone();
-
-        let host = uri
-            .host()
-            .ok_or(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("uri must have a host: {uri}"),
-            ))?
-            .to_owned();
-        let port = uri.port_u16().unwrap_or(match uri.scheme_str() {
-            None => 80,
-            Some(s) => match s {
-                "http" => 80,
-                "https" => 443,
-                _ => {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        format!("unsupported scheme: {s}"),
-                    ));
-                }
-            },
-        });
-
-        if req.headers_mut().get(http::header::HOST).is_none() {
-            req.headers_mut().insert(
-                http::header::HOST,
-                uri.host()
-                    .ok_or(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "uri must have a host",
-                    ))?
-                    .parse()
-                    .expect("must parse host header"),
-            );
-        }
-
+        let (destination, server_name) = request_target(&mut req)?;
         let outbound_name = req
             .extensions()
             .get::<ClashHTTPClientExt>()
@@ -119,12 +128,12 @@ impl HttpClient {
 
         trace!(outbound = %outbound.name(), "using outbound");
         let sess = Session {
-            network: crate::session::Network::Tcp,
-            typ: crate::session::Type::Ignore,
-            destination: crate::session::SocksAddr::Domain(host.clone().into(), port),
+            network: Network::Tcp,
+            typ: Type::Ignore,
+            destination,
             ..Default::default()
         };
-        let stream = tokio::time::timeout(
+        let stream = timeout(
             self.timeout,
             outbound.connect_stream(&sess, self.dns_resolver.clone()),
         )
@@ -133,92 +142,50 @@ impl HttpClient {
             warn!(outbound = outbound.name(), err = ?e, "download via proxy");
         })?;
 
-        let resp = match uri.scheme() {
-            Some(scheme) if scheme == &http::uri::Scheme::HTTP => {
-                let io = TokioIo::new(stream);
-                let (mut sender, conn) = tokio::time::timeout(
-                    self.timeout,
-                    hyper::client::conn::http1::handshake(io),
-                )
-                .await
-                .map_err(|_| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "HTTP handshake timed out",
-                    )
-                })?
-                .map_err(std::io::Error::other)?;
+        if let Some(name) = server_name {
+            let connector = TlsConnector::from(self.tls_config.clone());
+            let stream = timeout(self.timeout, connector.connect(name, stream)).await??;
+            self.send_http1_request(stream, req).await
+        } else {
+            self.send_http1_request(stream, req).await
+        }
+    }
 
-                tokio::task::spawn(async move {
-                    if let Err(err) = conn.await {
-                        warn!("HTTP connection error: {}", err);
-                    }
-                });
-
-                sender.send_request(req).boxed()
-            }
-            Some(scheme) if scheme == &http::uri::Scheme::HTTPS => {
-                let connector =
-                    tokio_rustls::TlsConnector::from(self.tls_config.clone());
-
-                let stream = tokio::time::timeout(
-                    self.timeout,
-                    connector.connect(
-                        host.try_into().expect("must be valid SNI"),
-                        stream,
-                    ),
-                )
-                .await??;
-
-                let io = TokioIo::new(stream);
-
-                let (mut sender, conn) = tokio::time::timeout(
-                    self.timeout,
-                    hyper::client::conn::http1::handshake(io),
-                )
-                .await
-                .map_err(|_| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "HTTP handshake timed out",
-                    )
-                })?
-                .map_err(std::io::Error::other)?;
-
-                tokio::task::spawn(async move {
-                    if let Err(err) = conn.await {
-                        warn!("HTTP connection error: {}", err);
-                    }
-                });
-
-                sender.send_request(req).boxed()
-            }
-            _ => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("invalid url: {uri}: unsupported scheme"),
-                ));
-            }
-        };
-
-        tokio::time::timeout(self.timeout, resp)
+    async fn send_http1_request<S, T>(
+        &self,
+        stream: S,
+        req: Request<T>,
+    ) -> io::Result<Response<Incoming>>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        T: Body + Send + 'static,
+        T::Data: Send,
+        T::Error: StdError + Send + Sync,
+    {
+        let (mut sender, conn) = timeout(self.timeout, handshake(TokioIo::new(stream)))
             .await
-            .map_err(|_| {
-                std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "HTTP response timed out",
-                )
-            })?
-            .map_err(|e| std::io::Error::other(format!("HTTP request failed: {e}")))
+            .map_err(|_| Error::new(ErrorKind::TimedOut, "HTTP handshake timed out"))?
+            .map_err(Error::other)?;
+
+        spawn(async move {
+            if let Err(err) = conn.await {
+                warn!("HTTP connection error: {}", err);
+            }
+        });
+
+        timeout(self.timeout, sender.send_request(req))
+            .await
+            .map_err(|_| Error::new(ErrorKind::TimedOut, "HTTP response timed out"))?
+            .map_err(|e| Error::other(format!("HTTP request failed: {e}")))
     }
 }
 
 /// Creates a new HTTP client with the given DNS resolver and optional bootstrap
 /// outbounds, that is used by clash to send outgoing HTTP requests.
-pub fn new_http_client(
+pub(crate) fn new_http_client(
     dns_resolver: ThreadSafeDNSResolver,
     bootstrap_outbounds: Option<OutboundNodeRegistry>,
-) -> std::io::Result<HttpClient> {
+) -> io::Result<HttpClient> {
     HttpClient::new(dns_resolver, bootstrap_outbounds, None)
 }
 
@@ -226,16 +193,55 @@ pub fn new_http_client(
 mod tests {
     use super::*;
     use crate::app::dns::{EnhancedResolver, ThreadSafeDNSResolver};
+    use crate::tests::initialize;
+    use bytes::Bytes;
+    use http_body_util::Empty;
     use httpmock::{Method::GET, MockServer};
-    use hyper::Uri;
+
+    #[test]
+    fn request_target_accepts_mixed_case_http_schemes() {
+        for (url, port, tls) in [
+            ("HTTPS://example.test/", 443, true),
+            ("HtTp://example.test/", 80, false),
+            ("hTtPs://example.test:8443/", 8443, true),
+            ("HTTP://example.test:8080/", 8080, false),
+        ] {
+            let mut req = Request::get(url).body(()).unwrap();
+            let (destination, name) = request_target(&mut req).unwrap();
+            assert_eq!(destination.port(), port, "{url}");
+            assert_eq!(name.is_some(), tls, "{url}");
+        }
+    }
+
+    #[test]
+    fn request_target_rejects_unsupported_scheme_with_explicit_port() {
+        let mut req = Request::get("ftp://example.test:443/").body(()).unwrap();
+        let err = request_target(&mut req).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn ipv6_authority_is_separate_from_tls_identity() {
+        let mut req = Request::get("https://[::1]:8443/test").body(()).unwrap();
+        let (destination, name) = request_target(&mut req).unwrap();
+        assert_eq!(destination, SocksAddr::Ip("[::1]:8443".parse().unwrap()));
+        assert_eq!(name.unwrap(), ServerName::try_from("::1").unwrap());
+        assert_eq!(req.headers()[HOST], "[::1]:8443");
+    }
+
+    #[test]
+    fn invalid_tls_identity_fails_before_dialing() {
+        let mut req = Request::get("https://bad..example/").body(()).unwrap();
+        assert_eq!(request_target(&mut req).unwrap_err().kind(), ErrorKind::InvalidInput);
+    }
 
     #[tokio::test]
     async fn test_http_client_response_timeout() {
-        crate::tests::initialize();
+        initialize();
         let server = MockServer::start();
         let _mock = server.mock(|when, then| {
             when.method(GET).path("/slow");
-            then.delay(std::time::Duration::from_millis(500))
+            then.delay(Duration::from_millis(500))
                 .status(200)
                 .body("slow response");
         });
@@ -244,20 +250,17 @@ mod tests {
         let client = HttpClient::new(
             resolver,
             None,
-            Some(tokio::time::Duration::from_millis(50)),
+            Some(Duration::from_millis(50)),
         )
         .unwrap();
 
-        let uri = server.url("/slow").parse::<Uri>().unwrap();
-        let req = http::Request::builder()
-            .method(http::Method::GET)
-            .uri(uri)
-            .body(http_body_util::Empty::<bytes::Bytes>::new())
+        let req = Request::get(server.url("/slow"))
+            .body(Empty::<Bytes>::new())
             .unwrap();
 
         let res = client.request(req).await;
         assert!(res.is_err());
         let err = res.unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(err.kind(), ErrorKind::TimedOut);
     }
 }

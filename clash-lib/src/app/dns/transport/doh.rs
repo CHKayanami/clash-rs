@@ -1,20 +1,31 @@
 //! DNS over HTTPS (RFC 8484) over HTTP/2.
 
-use crate::{app::dns::query::QueryContext, proxy::transport::h2_common::{ConnectionState, drive_connection, release_receive_capacity, send_bytes}};
-use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
-use std::time::Duration;
+use std::sync::{Arc, atomic::AtomicUsize};
 
+use anyhow::Context;
 use bytes::Bytes;
-use h2::client::{SendRequest, handshake};
+use h2::{
+    Error as H2Error,
+    client::{SendRequest, handshake},
+};
 use parking_lot::Mutex;
+use tokio::time::{Instant, timeout_at};
+use tokio_rustls::TlsConnector;
 
+use crate::{
+    app::dns::query::QueryContext,
+    proxy::transport::h2_common::{
+        ConnectionState, drive_connection, release_receive_capacity, send_bytes,
+    },
+};
 use super::body::{DnsMessageBody, doh_content_length};
 use super::dial::DialContext;
+use super::tls::dns_tls_connector;
 use super::doh_message::{build_doh_request, finish_doh_response};
 use super::lifecycle::LifecycleSlot;
 use super::owned_task::OwnedTask;
-use super::retry::exchange_with_retry;
+use super::retry::exchange_with_budget;
+use super::session::{CloseReason, ReusableSession};
 
 type H2Sender = SendRequest<Bytes>;
 
@@ -24,65 +35,70 @@ struct H2Session {
     state: Arc<ConnectionState>,
 }
 
+impl H2Session {
+    fn sender(&self) -> anyhow::Result<H2Sender> {
+        self.sender.lock().clone().context("DoH H2 sender closed")
+    }
+}
+
+impl ReusableSession for H2Session {
+    fn is_closed(&self) -> bool {
+        self.state.closed()
+    }
+
+    fn connection_failed(&self, error: &anyhow::Error) -> bool {
+        self.is_closed() || error.chain().any(|cause| {
+            cause.downcast_ref::<H2Error>()
+                .is_some_and(|error| error.is_io() || error.is_go_away())
+        })
+    }
+
+    async fn retire(&self, reason: CloseReason) {
+        self.state.close();
+        self.sender.lock().take();
+        self.driver.shutdown(reason.grace()).await;
+    }
+}
+
 /// Shared DoH (HTTP/2) client for one upstream.
-pub struct DohClient {
+pub(in crate::app::dns) struct DohClient {
     dial: DialContext,
-    connector: tokio_rustls::TlsConnector,
+    connector: TlsConnector,
     session: LifecycleSlot<H2Session>,
     active_tasks: Arc<AtomicUsize>,
 }
 
 impl DohClient {
-    pub fn new(dial: DialContext) -> anyhow::Result<Arc<Self>> {
-        Self::new_tracked(dial, Arc::new(AtomicUsize::new(0)))
-    }
-
-    pub fn new_tracked(
+    pub(in crate::app::dns) fn new_tracked(
         dial: DialContext,
         active_tasks: Arc<AtomicUsize>,
     ) -> anyhow::Result<Arc<Self>> {
-        let mut config = crate::common::tls::build_tls_client_config(
-            Arc::new(crate::common::tls::DefaultTlsVerifier::new(None, false)),
-            None,
-            None,
-        )?;
-        config.alpn_protocols = vec![b"h2".to_vec()];
-        let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
         Ok(Arc::new(Self {
             dial,
-            connector,
+            connector: dns_tls_connector(b"h2")?,
             session: LifecycleSlot::new(),
             active_tasks,
         }))
     }
 
-    pub async fn exchange(
+    pub(in crate::app::dns) async fn exchange(
         self: &Arc<Self>,
         query: &QueryContext,
     ) -> anyhow::Result<Vec<u8>> {
-        let timeout = self.dial.query_timeout + self.dial.dial_timeout;
-        tokio::time::timeout(
-            timeout,
-            exchange_with_retry("DoH", || self.exchange_once(query)),
+        exchange_with_budget(
+            "DoH",
+            self.dial.query_timeout,
+            self.dial.dial_timeout,
+            || self.exchange_once(query),
         )
         .await
-        .map_err(|_| {
-            anyhow::anyhow!("DoH query budget exhausted after {timeout:?}")
-        })?
     }
 
     async fn exchange_once(&self, query: &QueryContext) -> anyhow::Result<Vec<u8>> {
-        let session = self.get_session().await?;
-        let sender = session
-            .sender
-            .lock()
-            .as_ref()
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("DoH H2 sender closed"))?;
-        let result = tokio::time::timeout(self.dial.query_timeout, async {
-            let mut sender = sender.ready().await.map_err(|e| {
-                anyhow::Error::new(e).context("DoH H2 sender ready error")
-            })?;
+        let session = self.session.acquire_live(|| self.dial_session()).await?;
+        let exchange = async {
+            let sender = session.sender()?;
+            let mut sender = sender.ready().await.context("DoH H2 sender ready error")?;
 
             let orig_id = query.txid().get();
             let wire = query.canonical_wire_arc();
@@ -92,93 +108,42 @@ impl DohClient {
 
             let (response_fut, mut send_stream) = sender
                 .send_request(req, false)
-                .map_err(|e| anyhow::Error::new(e).context("DoH send_request"))?;
+                .context("DoH send_request")?;
 
             send_bytes(&mut send_stream, Bytes::from_owner(wire), true).await
-                .map_err(|e| anyhow::Error::new(e).context("DoH send_data"))?;
+                .context("DoH send_data")?;
 
-            let response = response_fut
-                .await
-                .map_err(|e| anyhow::Error::new(e).context("DoH response error"))?;
+            let response = response_fut.await.context("DoH response error")?;
 
             let status = response.status();
             let content_length = doh_content_length("DoH", response.headers())?;
             let mut body = response.into_body();
             let mut buf = DnsMessageBody::new("DoH", content_length)?;
             while let Some(chunk) = body.data().await {
-                let chunk = chunk
-                    .map_err(|e| anyhow::Error::new(e).context("DoH body read"))?;
+                let chunk = chunk.context("DoH body read")?;
                 buf.push(&chunk)?;
-                release_receive_capacity(&mut body, chunk.len()).map_err(
-                    |error| anyhow::Error::new(error).context("DoH flow control"),
-                )?;
+                release_receive_capacity(&mut body, chunk.len())
+                    .context("DoH flow control")?;
             }
 
             finish_doh_response("DoH", status, buf.into_bytes(), orig_id)
-        })
-        .await
-        .map_err(|_| {
-            anyhow::anyhow!(
-                "DoH query timed out after {:?}",
-                self.dial.query_timeout
-            )
-        })?;
-        let connection_failed = session.state.closed()
-            || result.as_ref().err().is_some_and(|error| {
-                error.chain().any(|cause| {
-                    cause
-                        .downcast_ref::<h2::Error>()
-                        .is_some_and(|error| error.is_io() || error.is_go_away())
-                })
-            });
-        if result.is_err() && connection_failed {
-            self.session
-                .close_if(&session, |session| async move {
-                    session.sender.lock().take();
-                    session.driver.shutdown(Duration::ZERO).await;
-                })
-                .await;
-            return result
-                .map_err(|error| super::retry::ConnectionFailure(error).into());
-        }
-        result
-    }
-
-    async fn get_session(&self) -> anyhow::Result<Arc<H2Session>> {
-        let session = self.session.acquire(|| self.dial_session()).await?;
-        if session.state.closed() {
-            self.session
-                .close_if(&session, |session| async move {
-                    session.sender.lock().take();
-                    session.driver.shutdown(Duration::ZERO).await;
-                })
-                .await;
-            return self.session.acquire(|| self.dial_session()).await;
-        }
-        Ok(session)
+        };
+        self.session
+            .exchange_on(&session, "DoH query", self.dial.query_timeout, exchange)
+            .await
     }
 
     async fn dial_session(&self) -> anyhow::Result<H2Session> {
-        let deadline = tokio::time::Instant::now() + self.dial.dial_timeout;
-        let tcp = self.dial.dial_tcp_until(deadline).await?;
-        let server_name =
-            rustls::pki_types::ServerName::try_from(self.dial.endpoint.sni.clone())
-                .map_err(|e| {
-                    anyhow::anyhow!("invalid SNI {}: {e}", self.dial.endpoint.sni)
-                })?;
-
-        let tls_stream = tokio::time::timeout_at(
-            deadline,
-            self.connector.connect(server_name, tcp),
-        )
-        .await
-        .map_err(|_| anyhow::anyhow!("DoH TLS handshake timed out"))??;
+        let deadline = Instant::now() + self.dial.dial_timeout;
+        let tls_stream = self.dial
+            .dial_tls_until(&self.connector, deadline, "DoH")
+            .await?;
 
         let (sender, connection) =
-            tokio::time::timeout_at(deadline, handshake(tls_stream))
+            timeout_at(deadline, handshake(tls_stream))
                 .await
                 .map_err(|_| anyhow::anyhow!("DoH H2 handshake timed out"))?
-                .map_err(|e| anyhow::anyhow!("DoH H2 handshake error: {e}"))?;
+                .context("DoH H2 handshake error")?;
 
         let state = Arc::new(ConnectionState::default());
         let driver_state = Arc::clone(&state);
@@ -194,17 +159,8 @@ impl DohClient {
         })
     }
 
-    async fn close_session(&self) {
-        self.session
-            .close(|session| async move {
-                let _ = session.sender.lock().take();
-                session.driver.shutdown(Duration::from_millis(100)).await;
-            })
-            .await;
-    }
-
-    pub async fn close(&self) {
-        self.close_session().await;
+    pub(in crate::app::dns) async fn close(&self) {
+        self.session.close_session().await;
     }
 }
 
@@ -213,7 +169,30 @@ mod tests {
     use bytes::Bytes;
     use crate::app::dns::query::{IngressProfile, QueryContext};
     use super::*;
+    use std::time::Duration;
     use crate::app::dns::endpoint::{DnsEndpoint, DnsProtocol, DnsStrategy};
+
+    #[tokio::test]
+    async fn sender_retired_after_acquire_is_retryable() {
+        use super::super::retry::ConnectionFailure;
+        use std::future::pending;
+
+        let slot = LifecycleSlot::new();
+        let session = slot.acquire_live(|| async {
+            Ok(H2Session {
+                sender: Mutex::new(None),
+                state: Arc::new(ConnectionState::default()),
+                driver: OwnedTask::spawn(pending(), Arc::new(AtomicUsize::new(0))),
+            })
+        }).await.unwrap();
+        slot.close_session().await;
+        assert!(session.is_closed());
+        let error = slot.exchange_on(&session, "test", Duration::from_secs(1), async {
+            session.sender()?;
+            Ok(Vec::new())
+        }).await.unwrap_err();
+        assert!(error.is::<ConnectionFailure>());
+    }
 
     #[tokio::test]
     async fn http_error_keeps_shared_h2_connection() {
@@ -260,7 +239,7 @@ mod tests {
             so_mark: None,
             resolver: None,
         };
-        let client = DohClient::new(dial).unwrap();
+        let client = DohClient::new_tracked(dial, Arc::new(AtomicUsize::new(0))).unwrap();
         let state = Arc::new(ConnectionState::default());
         let flag = state.clone();
         let driver = OwnedTask::spawn(

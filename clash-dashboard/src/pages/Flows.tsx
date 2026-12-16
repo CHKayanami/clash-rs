@@ -4,6 +4,7 @@ import { Activity, ArrowUp, ArrowDown, GitBranch, ChevronUp, ChevronDown, Search
 import { useFlows } from '../hooks/useFlows';
 import type { FlowRecord } from '../hooks/useFlows';
 import type { DefaultLink, DefaultNode, SankeyLinkDatum, SankeyNodeDatum } from '@nivo/sankey';
+import { formatCompactBytes } from '../lib/utils';
 import { useI18n } from '../hooks/useI18n';
 import type { TranslateFn } from '../i18n/translate';
 
@@ -12,13 +13,6 @@ const UNKNOWN_SRC_NODE_ID = 'src:__unknown__';
 const UNKNOWN_GEO_KEY = '__unknown__';
 
 // ─── Formatting ────────────────────────────────────────────────────────────────
-
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes}B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)}KB`;
-  if (bytes < 1024 * 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(2)}MB`;
-  return `${(bytes / 1024 / 1024 / 1024).toFixed(2)}GB`;
-}
 
 function formatRelative(iso: string, t: TranslateFn): string {
   const diffMs = Date.now() - new Date(iso).getTime();
@@ -176,8 +170,8 @@ function LinkTooltip({ link }: { link: SankeyLinkDatum<FlowNode, FlowLink> }) {
         {formatFlowNodeLabel(link.source.id, t)} → {formatFlowNodeLabel(link.target.id, t)}
       </div>
       <div className="flex gap-3" style={{ color: 'var(--color-text-secondary)' }}>
-        <span>↑ {formatBytes(link.uploadTotal)}</span>
-        <span>↓ {formatBytes(link.downloadTotal)}</span>
+        <span>↑ {formatCompactBytes(link.uploadTotal)}</span>
+        <span>↓ {formatCompactBytes(link.downloadTotal)}</span>
       </div>
       <div className="flex gap-3" style={{ color: 'var(--color-text-secondary)' }}>
         <span>{t('flows.tooltip.conns', { count: link.connCount })}</span>
@@ -379,7 +373,7 @@ export function Flows() {
             icon: <ArrowUp size={14} className="text-white" />,
             bg: '#ff9500',
             label: t('flows.totalBytes'),
-            value: formatBytes(totalBytes),
+            value: formatCompactBytes(totalBytes),
           },
         ].map((row, idx, arr) => (
           <div
@@ -537,13 +531,13 @@ export function Flows() {
                     </div>
                   </td>
                   <td className="px-4 py-3 text-right text-[13px] font-mono" style={{ color: '#0071e3' }}>
-                    {formatBytes(flow.uploadTotal)}
+                    {formatCompactBytes(flow.uploadTotal)}
                   </td>
                   <td className="px-4 py-3 text-right text-[13px] font-mono" style={{ color: '#34c759' }}>
-                    {formatBytes(flow.downloadTotal)}
+                    {formatCompactBytes(flow.downloadTotal)}
                   </td>
                   <td className="px-4 py-3 text-right text-[13px] font-mono font-semibold" style={{ color: '#ff9500' }}>
-                    {formatBytes(flow.bytesTotal)}
+                    {formatCompactBytes(flow.bytesTotal)}
                   </td>
                   <td className="px-4 py-3 text-[12px]" style={{ color: 'var(--color-text-tertiary)' }}>
                     {formatRelative(flow.lastSeen, t)}
@@ -598,7 +592,7 @@ export function Flows() {
                     />
                   </div>
                   <div className="w-20 text-right text-[12px] font-mono flex-shrink-0" style={{ color: 'var(--color-text-secondary)' }}>
-                    {formatBytes(bytes)}
+                    {formatCompactBytes(bytes)}
                   </div>
                 </div>
               );

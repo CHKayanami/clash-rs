@@ -43,7 +43,7 @@ impl TransportPool {
     }
 }
 
-pub enum PooledTransport {
+pub(super) enum PooledTransport {
     Tcp(Arc<TcpPool>),
     Dot(Arc<DotPool>),
     Doh(Arc<DohClient>),
@@ -74,7 +74,7 @@ impl PooledTransport {
 }
 
 impl UpstreamPool {
-    pub fn dial_context(
+    pub(super) fn dial_context(
         &self,
         entry: &UpstreamEntry,
         outbound: Option<OutboundNode>,
@@ -90,40 +90,26 @@ impl UpstreamPool {
         }
     }
 
-    pub async fn build_transport(
+    fn build_transport(
         &self,
         entry: &UpstreamEntry,
         outbound: Option<OutboundNode>,
     ) -> anyhow::Result<PooledTransport> {
         let dial = self.dial_context(entry, outbound);
+        let active = Arc::clone(&self.active_transport_tasks);
         Ok(match entry.protocol {
             DnsProtocol::Udp => anyhow::bail!("UDP upstream uses its UDP state"),
-            DnsProtocol::Tcp => PooledTransport::Tcp(TcpPool::new_tracked(
-                dial,
-                Arc::clone(&self.active_transport_tasks),
-            )),
-            DnsProtocol::Tls => PooledTransport::Dot(DotPool::new_tracked(
-                dial,
-                Arc::clone(&self.active_transport_tasks),
-            )?),
-            DnsProtocol::Https => PooledTransport::Doh(DohClient::new_tracked(
-                dial,
-                Arc::clone(&self.active_transport_tasks),
-            )?),
-            DnsProtocol::Quic => PooledTransport::Doq(
-                DoqClient::new_with_dial_tracked(
-                    dial,
-                    Arc::clone(&self.active_transport_tasks),
-                )
-                .await?,
-            ),
-            DnsProtocol::H3 => PooledTransport::Doh3(
-                Doh3Client::new_with_dial(
-                    dial,
-                    Arc::clone(&self.active_transport_tasks),
-                )
-                .await?,
-            ),
+            DnsProtocol::Tcp => PooledTransport::Tcp(TcpPool::new_tracked(dial, active)),
+            DnsProtocol::Tls => PooledTransport::Dot(DotPool::new_tracked(dial, active)?),
+            DnsProtocol::Https => {
+                PooledTransport::Doh(DohClient::new_tracked(dial, active)?)
+            }
+            DnsProtocol::Quic => {
+                PooledTransport::Doq(DoqClient::new_tracked(dial, active)?)
+            }
+            DnsProtocol::H3 => {
+                PooledTransport::Doh3(Doh3Client::new_tracked(dial, active)?)
+            }
         })
     }
 
@@ -168,7 +154,7 @@ impl UpstreamPool {
         let UpstreamState::Transport(pool) = entry.state.as_ref() else {
             anyhow::bail!("upstream '{}' uses UDP connection state", entry.name);
         };
-        pool.acquire(outbound, || {
+        pool.acquire(outbound, || async {
             self.build_transport(entry, outbound.handler().cloned())
         })
         .await

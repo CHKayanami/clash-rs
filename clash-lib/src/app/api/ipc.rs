@@ -253,6 +253,14 @@ mod tests {
     use axum::{Json, Router, routing::get};
     use serde::{Deserialize, Serialize};
     use tracing_test::traced_test;
+    #[cfg(unix)]
+    use tempfile::tempdir;
+    #[cfg(windows)]
+    use std::io;
+    #[cfg(windows)]
+    use uuid::Uuid;
+    #[cfg(windows)]
+    use tokio::net::windows::named_pipe::NamedPipeClient;
 
     fn test_router() -> Router {
         Router::new().route(
@@ -298,16 +306,7 @@ mod tests {
             }
         }
 
-        Router::new()
-            .route(
-                "/test",
-                get(|| async {
-                    Json(TestResponse {
-                        message: "Hello, World!".to_string(),
-                    })
-                }),
-            )
-            .route("/ws", get(ws_handler))
+        test_router().route("/ws", get(ws_handler))
     }
 
     #[derive(Serialize, Deserialize, Debug)]
@@ -325,400 +324,154 @@ mod tests {
         assert!(logs_contain("IPC only get supported on Unix and Windows"));
     }
 
-    #[tokio::test]
-    #[traced_test]
-    #[cfg(windows)]
-    async fn test_serve_ipc_windows_with_client() -> anyhow::Result<()> {
-        use hyper::client::conn;
-        use hyper_util::rt::TokioIo;
-        use tokio::{
-            net::windows::named_pipe::ClientOptions,
-            time::{Duration, timeout},
-        };
+    #[cfg(any(unix, windows))]
+    async fn run_server(
+        router: Router,
+        path: String,
+        clients: impl Future<Output = anyhow::Result<()>>,
+    ) -> anyhow::Result<()> {
+        use crate::runner::prepare_service;
+        use tokio::time::{Duration, timeout};
 
-        let router = test_router();
-        let path = r"\\.\pipe\test_named_pipe_win_client";
-
-        let server_handle = tokio::spawn({
-            let router = router.clone();
-            async move {
-                let _ = serve_ipc(router, path, ListenerReady::default()).await;
+        timeout(Duration::from_secs(5), async {
+            let server = prepare_service(|ready| async move {
+                serve_ipc(router, &path, ready).await
+            })
+            .await?;
+            tokio::select! {
+                result = server => anyhow::bail!("IPC server exited early: {result:?}"),
+                result = clients => result,
             }
-        });
-
-        tokio::time::sleep(Duration::from_millis(100)).await;
-
-        let client_result = timeout(Duration::from_secs(5), async {
-            use anyhow::Context;
-            use bytes::Bytes;
-            use futures::StreamExt;
-            use http_body_util::{BodyExt, Empty};
-
-            let client = ClientOptions::new()
-                .open(path)
-                .context("Failed to connect to named pipe")?;
-
-            let io = TokioIo::new(client);
-            let (mut request_sender, connection) = conn::http1::handshake(io)
-                .await
-                .context("Failed to handshake")?;
-
-            tokio::spawn(async move {
-                if let Err(e) = connection.await {
-                    eprintln!("Connection error: {}", e);
-                }
-            });
-
-            let request = hyper::Request::builder()
-                .uri("http://localhost/test")
-                .header("Host", "localhost")
-                .body(Empty::<Bytes>::new())
-                .context("Failed to build request")?;
-
-            let response = request_sender
-                .send_request(request)
-                .await
-                .context("Failed to send request")?;
-
-            let body = response
-                .into_body()
-                .into_data_stream()
-                .next()
-                .await
-                .context("Failed to read response body")??;
-
-            let response: TestResponse = serde_json::from_slice(&body)
-                .context("Failed to parse response JSON")?;
-
-            assert_eq!(response.message, "Hello, World!");
-            anyhow::Ok(())
         })
-        .await;
+        .await?
+    }
 
-        server_handle.abort();
-        let _ = server_handle.await;
+    #[cfg(windows)]
+    async fn open_pipe(path: &str) -> io::Result<NamedPipeClient> {
+        use tokio::net::windows::named_pipe::ClientOptions;
+        use tokio::time::{Duration, sleep};
+        use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY};
 
-        assert!(client_result.is_ok(), "Client test timed out or failed");
+        // The server may be between instances. run_server bounds all retries.
+        loop {
+            match ClientOptions::new().open(path) {
+                Ok(stream) => return Ok(stream),
+                Err(e) if e.raw_os_error().is_some_and(|code| {
+                    code == ERROR_PIPE_BUSY.0 as i32 || code == ERROR_FILE_NOT_FOUND.0 as i32
+                }) => sleep(Duration::from_millis(10)).await,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    async fn check_client(path: &str) -> anyhow::Result<()> {
+        use anyhow::Context;
+        use bytes::Bytes;
+        use http_body_util::{BodyExt, Empty};
+        use hyper::{Request, client::conn::http1::handshake};
+        use hyper_util::rt::TokioIo;
+        use serde_json::from_slice;
+
+        #[cfg(unix)]
+        let (stream, uri) = {
+            use hyperlocal::Uri;
+            use tokio::net::UnixStream;
+
+            (UnixStream::connect(path).await?, Uri::new(path, "/test"))
+        };
+        #[cfg(windows)]
+        let (stream, uri) = (open_pipe(path).await?, "http://localhost/test");
+
+        let (mut sender, connection) = handshake(TokioIo::new(stream)).await?;
+        let request = Request::builder()
+            .uri(uri)
+            .header("Host", "localhost")
+            .body(Empty::<Bytes>::new())?;
+        let response = async move {
+            let response = sender.send_request(request).await?;
+            assert!(response.status().is_success());
+            let body = response.into_body().collect().await?.to_bytes();
+            let reply: TestResponse = from_slice(&body)?;
+            assert_eq!(reply.message, "Hello, World!");
+            drop(sender);
+            anyhow::Ok(())
+        };
+        tokio::try_join!(
+            async { connection.await.context("IPC HTTP connection failed") },
+            response
+        )?;
         Ok(())
+    }
+
+    #[cfg(any(unix, windows))]
+    async fn check_clients(count: usize) -> anyhow::Result<()> {
+        use futures::future::try_join_all;
+
+        #[cfg(unix)]
+        let dir = tempdir()?;
+        #[cfg(unix)]
+        let path = dir.path().join("ipc.sock").to_str().unwrap().to_owned();
+        #[cfg(windows)]
+        let path = format!(r"\\.\pipe\clash-test-{}", Uuid::new_v4());
+
+        run_server(test_router(), path.clone(), async {
+            try_join_all((0..count).map(|_| check_client(&path))).await?;
+            Ok(())
+        })
+        .await
     }
 
     #[tokio::test]
     #[traced_test]
     #[cfg(unix)]
     async fn test_serve_ipc_unix_with_client() -> anyhow::Result<()> {
-        use hyper::client::conn;
-        use hyperlocal::Uri;
-        use tokio::{
-            net::UnixStream,
-            time::{Duration, timeout},
-        };
-
-        let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
-        let socket_path = temp_dir.path().join("test_socket_unix_client");
-        let router = test_router();
-
-        let server_handle = tokio::spawn({
-            let socket_path = socket_path.clone();
-            async move {
-                let _ = serve_ipc(router, socket_path.to_str().unwrap(), ListenerReady::default()).await;
-            }
-        });
-
-        tokio::time::sleep(Duration::from_millis(100)).await;
-
-        let client_result = timeout(Duration::from_secs(5), async {
-            use anyhow::Context as _;
-            use bytes::Bytes;
-            use futures::StreamExt;
-            use http_body_util::{BodyExt, Empty};
-            use hyper_util::rt::TokioIo;
-
-            let stream = UnixStream::connect(&socket_path)
-                .await
-                .expect("Failed to connect to Unix socket");
-
-            let io = TokioIo::new(stream);
-            let (mut request_sender, connection) = conn::http1::handshake(io)
-                .await
-                .expect("Failed to handshake");
-
-            tokio::spawn(async move {
-                if let Err(e) = connection.await {
-                    eprintln!("Connection error: {}", e);
-                }
-            });
-
-            let url = Uri::new(&socket_path, "/test");
-
-            let request = hyper::Request::builder()
-                .uri(url)
-                .header("Host", "localhost")
-                .body(Empty::<Bytes>::new())
-                .context("Failed to build request")?;
-
-            let response_body = request_sender
-                .send_request(request)
-                .await
-                .context("Failed to send request")?
-                .into_body()
-                .into_data_stream()
-                .next()
-                .await
-                .context("Failed to read response body")??;
-
-            let response: TestResponse = serde_json::from_slice(&response_body)
-                .context("Failed to parse response JSON")?;
-
-            assert_eq!(response.message, "Hello, World!");
-            anyhow::Ok(())
-        })
-        .await;
-
-        server_handle.abort();
-        let _ = server_handle.await;
-
-        assert!(client_result.is_ok(), "Client test timed out or failed");
-        Ok(())
+        check_clients(1).await
     }
 
     #[tokio::test]
     #[traced_test]
     #[cfg(unix)]
-    async fn test_serve_ipc_unix_multiple_clients() {
-        use hyper::client::conn;
-        use hyperlocal::Uri;
-        use tokio::{
-            net::UnixStream,
-            time::{Duration, timeout},
-        };
+    async fn test_serve_ipc_unix_multiple_clients() -> anyhow::Result<()> {
+        check_clients(3).await
+    }
 
-        let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
-        let socket_path = temp_dir.path().join("test_socket_multi_clients");
-        let router = test_router();
-
-        let server_handle = tokio::spawn({
-            let socket_path = socket_path.clone();
-            async move {
-                let _ = serve_ipc(router, socket_path.to_str().unwrap(), ListenerReady::default()).await;
-            }
-        });
-
-        tokio::time::sleep(Duration::from_millis(100)).await;
-
-        let mut handles = vec![];
-        for i in 0..3 {
-            let socket_path = socket_path.clone();
-            handles.push(tokio::spawn(async move {
-                timeout(Duration::from_secs(5), async {
-                    use anyhow::Context;
-                    use bytes::Bytes;
-                    use futures::StreamExt;
-                    use http_body_util::{BodyExt, Empty};
-                    use hyper_util::rt::TokioIo;
-
-                    let stream = UnixStream::connect(&socket_path)
-                        .await
-                        .expect("Failed to connect to Unix socket");
-
-                    let io = TokioIo::new(stream);
-                    let (mut request_sender, connection) =
-                        conn::http1::handshake(io)
-                            .await
-                            .expect("Failed to handshake");
-
-                    tokio::spawn(async move {
-                        if let Err(e) = connection.await {
-                            eprintln!("Connection error: {}", e);
-                        }
-                    });
-
-                    let url = Uri::new(&socket_path, "/test");
-
-                    let request = hyper::Request::builder()
-                        .uri(url)
-                        .header("Host", "localhost")
-                        .body(Empty::<Bytes>::new())
-                        .context("Failed to build request")?;
-
-                    let response_body = request_sender
-                        .send_request(request)
-                        .await
-                        .context("Failed to send request")?
-                        .into_body()
-                        .into_data_stream()
-                        .next()
-                        .await
-                        .context("Failed to read response body")??;
-
-                    let response: TestResponse =
-                        serde_json::from_slice(&response_body)
-                            .context("Failed to parse response JSON")?;
-
-                    assert_eq!(response.message, "Hello, World!");
-                    println!("Client {} received response: {}", i, response.message);
-                    anyhow::Ok(())
-                })
-                .await
-                .expect("Client test timed out")
-            }));
-        }
-
-        for handle in handles {
-            let _ = handle.await;
-        }
-
-        server_handle.abort();
-        let _ = server_handle.await;
+    #[tokio::test]
+    #[traced_test]
+    #[cfg(windows)]
+    async fn test_serve_ipc_windows_with_client() -> anyhow::Result<()> {
+        check_clients(1).await
     }
 
     #[tokio::test]
     #[traced_test]
     #[cfg(windows)]
     async fn test_serve_ipc_windows_multiple_clients() -> anyhow::Result<()> {
-        use hyper::client::conn;
-        use hyper_util::rt::TokioIo;
-        use tokio::{
-            net::windows::named_pipe::ClientOptions,
-            time::{Duration, timeout},
-        };
-
-        let router = test_router();
-        let path = r"\\.\pipe\test_named_pipe_win_multi_client";
-
-        let server_handle = tokio::spawn({
-            let router = router.clone();
-            async move {
-                let _ = serve_ipc(router, path, ListenerReady::default()).await;
-            }
-        });
-
-        tokio::time::sleep(Duration::from_millis(100)).await;
-
-        let mut handles = vec![];
-        for i in 0..3 {
-            handles.push(tokio::spawn(async move {
-                timeout(Duration::from_secs(5), async {
-                    use anyhow::Context;
-                    use bytes::Bytes;
-                    use futures::StreamExt;
-                    use http_body_util::{BodyExt, Empty};
-                    tokio::time::sleep(Duration::from_millis(100 * i)).await;
-                    let client = ClientOptions::new()
-                        .open(path)
-                        .context("Failed to connect to named pipe")?;
-
-                    let io = TokioIo::new(client);
-                    let (mut request_sender, connection) =
-                        conn::http1::handshake(io)
-                            .await
-                            .context("Failed to handshake")?;
-
-                    tokio::spawn(async move {
-                        if let Err(e) = connection.await {
-                            eprintln!("Connection error: {}", e);
-                        }
-                    });
-
-                    let request = hyper::Request::builder()
-                        .uri("http://localhost/test")
-                        .header("Host", "localhost")
-                        .body(Empty::<Bytes>::new())
-                        .context("Failed to build request")?;
-
-                    let response = request_sender
-                        .send_request(request)
-                        .await
-                        .context("Failed to send request")?;
-
-                    let body = response
-                        .into_body()
-                        .into_data_stream()
-                        .next()
-                        .await
-                        .context("Failed to read response body")??;
-
-                    let response: TestResponse = serde_json::from_slice(&body)
-                        .context("Failed to parse response JSON")?;
-
-                    assert_eq!(response.message, "Hello, World!");
-                    println!("Client {} received response: {}", i, response.message);
-                    anyhow::Ok(())
-                })
-                .await
-                .expect("Client test timed out")
-            }));
-        }
-
-        for handle in handles {
-            let result = handle.await.unwrap();
-            assert!(result.is_ok());
-        }
-
-        server_handle.abort();
-        let _ = server_handle.await;
-        Ok(())
+        check_clients(3).await
     }
 
     #[tokio::test]
     #[traced_test]
     #[cfg(windows)]
     async fn test_serve_ipc_windows_websocket() -> anyhow::Result<()> {
-        use futures::SinkExt;
-        use tokio::{net::windows::named_pipe::ClientOptions, time::Duration};
+        use futures::{SinkExt, StreamExt};
+        use tokio_tungstenite::client_async;
         use tokio_tungstenite::tungstenite::{
             client::IntoClientRequest, protocol::Message,
         };
 
-        let router = test_router_with_websocket();
-        let path = r"\\.\pipe\test_named_pipe_ws";
-
-        let server_handle = tokio::spawn({
-            let router = router.clone();
-            async move {
-                serve_ipc(router, path, ListenerReady::default()).await.unwrap();
-            }
-        });
-
-        tokio::time::sleep(Duration::from_millis(200)).await;
-
-        // Try to connect, skip test if pipe creation failed
-        let client = match ClientOptions::new().open(path) {
-            Ok(client) => client,
-            Err(e) => {
-                eprintln!("Skipping test: Failed to connect to named pipe: {}", e);
-                server_handle.abort();
-                let _ = server_handle.await;
-                return Ok(());
-            }
-        };
-
-        let mut request = "ws://localhost/ws".into_client_request()?;
-        request
-            .headers_mut()
-            .insert("Host", "localhost".parse().unwrap());
-
-        let (mut ws_stream, _) =
-            tokio_tungstenite::client_async(request, client).await?;
-
-        ws_stream
-            .send(Message::Text("Hello WebSocket".into()))
-            .await?;
-
-        use futures::StreamExt;
-        if let Some(msg) = ws_stream.next().await {
-            let msg = msg.expect("Failed to receive message");
-            if let Message::Text(text) = msg {
-                assert_eq!(text, "Echo: Hello WebSocket");
-                println!("Received: {}", text);
-            } else {
-                panic!("Expected text message");
-            }
-        }
-
-        ws_stream.send(Message::Close(None)).await?;
-
-        server_handle.abort();
-        let _ = server_handle.await;
-        Ok(())
+        let path = format!(r"\\.\pipe\clash-ws-test-{}", Uuid::new_v4());
+        run_server(test_router_with_websocket(), path.clone(), async {
+            let client = open_pipe(&path).await?;
+            let mut request = "ws://localhost/ws".into_client_request()?;
+            request.headers_mut().insert("Host", "localhost".parse()?);
+            let (mut stream, _) = client_async(request, client).await?;
+            stream.send(Message::Text("Hello WebSocket".into())).await?;
+            let reply = stream.next().await.expect("missing WebSocket reply")?;
+            assert_eq!(reply, Message::Text("Echo: Hello WebSocket".into()));
+            stream.send(Message::Close(None)).await?;
+            Ok(())
+        })
+        .await
     }
 }

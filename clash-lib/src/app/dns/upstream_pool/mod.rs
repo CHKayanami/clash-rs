@@ -20,7 +20,7 @@ use std::time::Duration;
 pub use admission::{AdmissionGate, AdmissionPermit, ClosePermit};
 pub use entries::{UpstreamEntry, UpstreamState};
 pub use routes::TransportKey;
-pub use transports::{PooledTransport, TransportPool};
+pub use transports::TransportPool;
 pub use udp::UdpUpstream;
 
 use crate::app::net::{OutboundInterface, get_default_outbound_interface};

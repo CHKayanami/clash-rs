@@ -42,8 +42,12 @@ mod guards {
             self.slot.active.store(None);
             {
                 let mut inner = self.slot.inner.lock();
-                if let SlotState::Closing { owner, .. } = &mut inner.state {
-                    *owner = false;
+                match &mut inner.state {
+                    // Eviction owns no resumable cleanup. Let queries rebuild.
+                    SlotState::Evicting => inner.state = SlotState::Closed,
+                    // Shutdown retains the resource for the next close caller.
+                    SlotState::Closing { owner, .. } => *owner = false,
+                    _ => unreachable!("close guard lost ownership"),
                 }
             }
             self.slot.changed.notify_waiters();
@@ -120,6 +124,7 @@ struct BuildFailure {
 enum SlotState<T> {
     Building { generation: u64 },
     Ready(Arc<T>),
+    Evicting,
     Closing { value: Arc<T>, owner: bool },
     Closed,
 }
@@ -200,7 +205,7 @@ impl<T> LifecycleSlot<T> {
                         waited_generation = Some(*generation);
                         None
                     }
-                    SlotState::Closing { .. } => None,
+                    SlotState::Evicting | SlotState::Closing { .. } => None,
                     SlotState::Closed => {
                         inner.generation = inner.generation.wrapping_add(1);
                         let generation = inner.generation;
@@ -244,10 +249,7 @@ impl<T> LifecycleSlot<T> {
             match &inner.state {
                 SlotState::Ready(value) if Arc::ptr_eq(value, expected) => {
                     let value = Arc::clone(value);
-                    inner.state = SlotState::Closing {
-                        value: Arc::clone(&value),
-                        owner: true,
-                    };
+                    inner.state = SlotState::Evicting;
                     self.active.store(None);
                     value
                 }
@@ -286,7 +288,7 @@ impl<T> LifecycleSlot<T> {
                         Some(Arc::clone(value))
                     }
                     SlotState::Building { .. } | SlotState::Closed => return,
-                    SlotState::Closing { .. } => None,
+                    SlotState::Evicting | SlotState::Closing { .. } => None,
                 }
             };
             let Some(resource) = resource else {
@@ -313,6 +315,23 @@ mod tests {
     use std::time::Duration;
 
     use super::LifecycleSlot;
+
+    #[tokio::test]
+    async fn cancelled_shutdown_can_be_resumed() {
+        use futures::poll;
+        use std::future::pending;
+
+        let slot = LifecycleSlot::new();
+        let first = slot.acquire(|| async { Ok(1) }).await.unwrap();
+        let mut closing = Box::pin(slot.close(|_| pending()));
+        assert!(poll!(&mut closing).is_pending());
+        drop(closing);
+        let mut waiting = Box::pin(slot.acquire(|| async { Ok(2) }));
+        assert!(poll!(&mut waiting).is_pending());
+        slot.close(|old| async move { assert_eq!(*old, 1) }).await;
+        assert_eq!(*waiting.await.unwrap(), 2);
+        assert_eq!(Arc::strong_count(&first), 1);
+    }
 
     #[tokio::test]
     async fn test_lifecycle_slot_fast_path_and_deduplication() {

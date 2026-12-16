@@ -7,16 +7,13 @@ mod proxy;
 use crate::{
     Dispatcher,
     common::{auth::ThreadSafeAuthenticator, errors::new_io_error},
-    proxy::{
-        inbound::{InboundHandlerTrait, accept_tcp},
-        utils::try_create_dualstack_tcplistener,
-    },
+    proxy::inbound::{InboundHandlerTrait, serve_tcp},
 };
 use async_trait::async_trait;
 use hyper_util::rt::TokioIo;
 pub use proxy::handle as handle_http;
 use std::{net::SocketAddr, sync::Arc};
-use tracing::{debug, warn};
+use tracing::debug;
 
 #[derive(Clone)]
 pub struct HttpInbound {
@@ -62,28 +59,11 @@ impl InboundHandlerTrait for HttpInbound {
     }
 
     async fn listen_tcp(&self, ready: ListenerReady) -> std::io::Result<()> {
-        let listener = try_create_dualstack_tcplistener(self.addr)?;
-
-        ready.notify();
-
-        loop {
-            let (socket, peer_addr) = match listener.accept().await {
-                Ok(s) => s,
-                Err(e) => {
-                    warn!("http inbound accept error: {e}");
-                    continue;
-                }
-            };
-            let Some(src_addr) =
-                accept_tcp(&socket, peer_addr, self.allow_lan, "http inbound")
-            else {
-                continue;
-            };
-
+        let handle = |socket, src_addr| {
             let dispatcher = self.dispatcher.clone();
             let author = self.authenticator.clone();
             let fw_mark = self.fw_mark;
-            tokio::spawn(async move {
+            async move {
                 proxy::handle(
                     TokioIo::new(AnyStream::Tcp(socket)),
                     src_addr,
@@ -92,8 +72,9 @@ impl InboundHandlerTrait for HttpInbound {
                     fw_mark,
                 )
                 .await
-            });
-        }
+            }
+        };
+        serve_tcp(self.addr, self.allow_lan, "http inbound", ready, handle).await
     }
 
     async fn listen_udp(&self, _ready: ListenerReady) -> std::io::Result<()> {

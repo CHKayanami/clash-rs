@@ -1,18 +1,13 @@
 import { useEffect, useRef } from 'react';
 import uPlot from 'uplot';
 import 'uplot/dist/uPlot.min.css';
+import { formatSpeed } from '../lib/utils';
 import { useI18n } from '../hooks/useI18n';
 
 interface TrafficChartProps {
   timestamps: number[];
   up: number[];
   down: number[];
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B/s`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB/s`;
-  return `${(bytes / 1024 / 1024).toFixed(2)} MB/s`;
 }
 
 function makeGradient(u: uPlot, color: string, alpha: string): CanvasGradient {
@@ -49,14 +44,14 @@ export function TrafficChart({ timestamps, up, down }: TrafficChartProps) {
             stroke: '#60a5fa',
             fill: (u: uPlot) => makeGradient(u, '#60a5fa', '20'),
             width: 2,
-            value: (_u: uPlot, v: number | null) => formatBytes(v ?? 0),
+            value: (_u: uPlot, v: number | null) => formatSpeed(v ?? 0),
           },
           {
             label: downloadLabel,
             stroke: '#34d399',
             fill: (u: uPlot) => makeGradient(u, '#34d399', '20'),
             width: 2,
-            value: (_u: uPlot, v: number | null) => formatBytes(v ?? 0),
+            value: (_u: uPlot, v: number | null) => formatSpeed(v ?? 0),
           },
         ],
         axes: [
@@ -69,7 +64,7 @@ export function TrafficChart({ timestamps, up, down }: TrafficChartProps) {
             stroke: 'rgba(255,255,255,0.4)',
             ticks: { show: false },
             grid: { stroke: 'rgba(255,255,255,0.08)', width: 1 },
-            values: (_u: uPlot, vals: (number | null)[]) => vals.map((v) => formatBytes(v ?? 0)),
+            values: (_u: uPlot, vals: (number | null)[]) => vals.map((v) => formatSpeed(v ?? 0)),
             size: 80,
           },
         ],

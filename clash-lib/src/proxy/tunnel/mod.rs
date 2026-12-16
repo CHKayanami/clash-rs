@@ -4,7 +4,6 @@ use crate::proxy::AnyStream;
 use crate::{
     app::dispatcher::Dispatcher,
     common::errors::new_io_error,
-    proxy::utils::try_create_dualstack_tcplistener,
     session::{Network, Session, SocksAddr, Type},
 };
 use async_trait::async_trait;
@@ -19,11 +18,11 @@ use std::{
     task::{Context, Poll},
 };
 use tokio::{io::ReadBuf, net::UdpSocket};
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
 use super::{
     datagram::UdpPacket,
-    inbound::{InboundHandlerTrait, accept_tcp},
+    inbound::{InboundHandlerTrait, serve_tcp},
 };
 
 #[derive(Clone)]
@@ -77,25 +76,7 @@ impl InboundHandlerTrait for TunnelInbound {
             "[Tunnel-TCP] listening on {}, remote: {}",
             self.listen, self.target
         );
-        let listener = try_create_dualstack_tcplistener(self.listen)?;
-
-        ready.notify();
-
-        loop {
-            let (socket, peer_addr) = match listener.accept().await {
-                Ok(s) => s,
-                Err(e) => {
-                    warn!("[Tunnel-TCP] accept error: {e}");
-                    continue;
-                }
-            };
-
-            let Some(src_addr) =
-                accept_tcp(&socket, peer_addr, self.allow_lan, "[Tunnel-TCP]")
-            else {
-                continue;
-            };
-
+        let handle = |socket, src_addr| {
             let dispatcher = self.dispatcher.clone();
             let sess = Session {
                 network: Network::Tcp,
@@ -106,12 +87,13 @@ impl InboundHandlerTrait for TunnelInbound {
                 ..Default::default()
             };
 
-            tokio::spawn(async move {
+            async move {
                 dispatcher
                     .dispatch_stream(sess, AnyStream::Tcp(socket))
                     .await;
-            });
-        }
+            }
+        };
+        serve_tcp(self.listen, self.allow_lan, "[Tunnel-TCP]", ready, handle).await
     }
 
     async fn listen_udp(&self, ready: ListenerReady) -> std::io::Result<()> {

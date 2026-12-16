@@ -110,22 +110,33 @@ pub type ThreadSafeInboundProvider = Arc<InboundSetProvider>;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::remote_content_manager::providers::{
-        MockProviderVehicle, ProviderVehicleType,
-    };
-    use std::sync::Arc;
-    use tokio::sync::Mutex;
+    use crate::app::remote_content_manager::providers::file_vehicle::Vehicle;
+    use std::io::Write;
+    use std::sync::mpsc::channel;
+    use tempfile::NamedTempFile;
 
-    fn make_vehicle(content: &'static [u8]) -> Arc<MockProviderVehicle> {
-        let tmp = std::env::temp_dir()
-            .join(format!("inbound_provider_test_{}", uuid::Uuid::new_v4()));
-        std::fs::write(&tmp, content).unwrap();
-        let mut mock = MockProviderVehicle::new();
-        mock.expect_path()
-            .return_const(tmp.to_str().unwrap().to_owned());
-        mock.expect_read().returning(move || Ok(content.to_vec()));
-        mock.expect_typ().return_const(ProviderVehicleType::File);
-        Arc::new(mock)
+    async fn initialize(
+        yaml: &[u8],
+    ) -> (anyhow::Result<Vec<InboundOpts>>, Option<Vec<InboundOpts>>) {
+        let mut file = NamedTempFile::new().unwrap();
+        file.write_all(yaml).unwrap();
+        let vehicle = Arc::new(Vehicle::new(file.path().to_str().unwrap()));
+        let (tx, rx) = channel();
+        let provider = InboundSetProvider::new(
+            "test".to_owned(),
+            Duration::ZERO,
+            vehicle,
+            move |opts| {
+                tx.send(opts).unwrap();
+                Box::pin(async { Ok(()) })
+            },
+        )
+        .unwrap();
+        let initial = provider.initialize().await;
+        provider.stop().await;
+        let update = rx.try_recv().ok();
+        assert!(rx.try_recv().is_err(), "unexpected second update");
+        (initial, update)
     }
 
     #[tokio::test]
@@ -138,28 +149,9 @@ listeners:
     port: 1080
     udp: true
 ";
-        let vehicle = make_vehicle(yaml);
-        let received: Arc<Mutex<Vec<InboundOpts>>> = Arc::new(Mutex::new(vec![]));
-        let received_clone = received.clone();
-
-        let provider = InboundSetProvider::new(
-            "test".to_owned(),
-            Duration::ZERO,
-            vehicle,
-            move |opts| {
-                let received = received_clone.clone();
-                Box::pin(async move {
-                    received.lock().await.extend(opts);
-                    Ok(())
-                })
-            },
-        )
-        .unwrap();
-
-        let initial = provider.initialize().await.unwrap();
-        assert_eq!(initial.len(), 1);
-
-        let called = received.lock().await;
+        let (initial, update) = initialize(yaml).await;
+        assert_eq!(initial.unwrap().len(), 1);
+        let called = update.unwrap();
         assert_eq!(called.len(), 1);
         assert_eq!(called[0].common_opts().name, "socks-test");
         assert_eq!(called[0].common_opts().port, 1080);
@@ -179,54 +171,17 @@ listeners:
     listen: 0.0.0.0
     port: 9999
 ";
-        let vehicle = make_vehicle(yaml);
-        let received: Arc<Mutex<Vec<InboundOpts>>> = Arc::new(Mutex::new(vec![]));
-        let received_clone = received.clone();
-
-        let provider = InboundSetProvider::new(
-            "test".to_owned(),
-            Duration::ZERO,
-            vehicle,
-            move |opts| {
-                let received = received_clone.clone();
-                Box::pin(async move {
-                    received.lock().await.extend(opts);
-                    Ok(())
-                })
-            },
-        )
-        .unwrap();
-
-        // Any unknown type in the provider file now fails the whole load at parse
-        // time.
-        assert!(provider.initialize().await.is_err());
+        let (initial, update) = initialize(yaml).await;
+        assert!(initial.is_err());
+        assert!(update.is_none());
     }
 
     #[tokio::test]
     async fn test_empty_listeners_calls_on_update_with_empty_vec() {
         let yaml = b"listeners:\n";
-        let vehicle = make_vehicle(yaml);
-        let called = Arc::new(Mutex::new(false));
-        let called_clone = called.clone();
-
-        let provider = InboundSetProvider::new(
-            "test".to_owned(),
-            Duration::ZERO,
-            vehicle,
-            move |opts| {
-                let called = called_clone.clone();
-                Box::pin(async move {
-                    assert!(opts.is_empty());
-                    *called.lock().await = true;
-                    Ok(())
-                })
-            },
-        )
-        .unwrap();
-
-        let initial = provider.initialize().await.unwrap();
-        assert!(initial.is_empty());
-        assert!(*called.lock().await);
+        let (initial, update) = initialize(yaml).await;
+        assert!(initial.unwrap().is_empty());
+        assert!(update.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -242,26 +197,11 @@ listeners:
   - name: test-socks
     <<: *common
 "#;
-        let vehicle = make_vehicle(yaml);
-        let received: Arc<Mutex<Vec<InboundOpts>>> = Arc::new(Mutex::new(vec![]));
-        let received_clone = received.clone();
-
-        let provider = InboundSetProvider::new(
-            "test_anchor".to_owned(),
-            Duration::ZERO,
-            vehicle,
-            move |opts| {
-                let received = received_clone.clone();
-                Box::pin(async move {
-                    received.lock().await.extend(opts);
-                    Ok(())
-                })
-            },
-        )
-        .unwrap();
-
-        let initial = provider.initialize().await.unwrap();
-        assert_eq!(initial.len(), 1);
-        assert_eq!(initial[0].common_opts().name, "test-socks");
+        let (initial, update) = initialize(yaml).await;
+        for opts in [initial.unwrap(), update.unwrap()] {
+            assert_eq!(opts.len(), 1);
+            assert_eq!(opts[0].common_opts().name, "test-socks");
+            assert_eq!(opts[0].common_opts().port, 1080);
+        }
     }
 }

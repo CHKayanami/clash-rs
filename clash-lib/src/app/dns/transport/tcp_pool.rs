@@ -7,18 +7,14 @@ use crate::app::dns::response::is_truncated_response;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
-use std::time::Duration;
 
-use tokio::io::{AsyncWriteExt, WriteHalf};
+use tokio::io::AsyncWriteExt;
 use tokio::time::timeout;
 
 use super::dial::DialContext;
-use super::lifecycle::LifecycleSlot;
-use super::pipelined::{PipelinedSession, question_end, read_dns_frame};
-use super::retry::exchange_with_retry;
+use super::pipelined_pool::PipelinedPool;
+use super::pipelined::{question_end, read_dns_frame};
 use crate::proxy::AnyStream;
-
-type TcpSession = PipelinedSession<WriteHalf<AnyStream>>;
 
 pub(crate) async fn retry_udp_over_tcp(
     dial: &DialContext,
@@ -54,91 +50,100 @@ pub(crate) async fn retry_udp_over_tcp(
 }
 
 /// Pipelined plain-TCP DNS client for one upstream multiplexing concurrent queries over a single TCP connection.
-pub struct TcpPool {
+pub(in crate::app::dns) struct TcpPool {
     dial: DialContext,
-    session: LifecycleSlot<TcpSession>,
-    active_tasks: Arc<AtomicUsize>,
+    pool: PipelinedPool<AnyStream>,
 }
 
 impl TcpPool {
-    pub fn new(dial: DialContext) -> Arc<Self> {
-        Self::new_tracked(dial, Arc::new(AtomicUsize::new(0)))
-    }
-
-    pub fn new_tracked(
+    pub(in crate::app::dns) fn new_tracked(
         dial: DialContext,
         active_tasks: Arc<AtomicUsize>,
     ) -> Arc<Self> {
         Arc::new(Self {
             dial,
-            session: LifecycleSlot::new(),
-            active_tasks,
+            pool: PipelinedPool::new(active_tasks),
         })
     }
 
-    pub async fn exchange(
+    pub(in crate::app::dns) async fn exchange(
         self: &Arc<Self>,
         query: &QueryContext,
     ) -> anyhow::Result<Vec<u8>> {
-        let budget = self.dial.query_timeout + self.dial.dial_timeout;
-        timeout(
-            budget,
-            exchange_with_retry("TCP DNS", || self.exchange_once(query)),
+        self.pool
+            .exchange("TCP DNS", &self.dial, query, || self.dial.dial_tcp())
+            .await
+    }
+
+    pub(in crate::app::dns) async fn close(&self) {
+        self.pool.close().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::dns::{
+        endpoint::{DnsEndpoint, DnsProtocol, DnsStrategy},
+        query::{DnsName, IngressProfile, QType, build_dns_query_wire},
+    };
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn retries_after_eof_and_reuses_replacement_session() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = DnsEndpoint::parse(
+            &listener.local_addr().unwrap().to_string(),
+            DnsProtocol::Tcp,
+            None,
+            None,
+            DnsStrategy::PreferIpv4,
         )
+        .unwrap();
+        let dial = DialContext {
+            endpoint,
+            query_timeout: Duration::from_secs(1),
+            dial_timeout: Duration::from_secs(1),
+            outbound: None,
+            iface: None,
+            so_mark: None,
+            resolver: None,
+        };
+        let active = Arc::new(AtomicUsize::new(0));
+        let pool = TcpPool::new_tracked(dial, active.clone());
+        let name = DnsName::from_domain("reuse.test").unwrap();
+        let query = QueryContext::parse(
+            build_dns_query_wire(&name, QType::A).into(),
+            IngressProfile::Tcp,
+        )
+        .unwrap();
+        let server = async {
+            let (mut first, _) = listener.accept().await.unwrap();
+            read_dns_frame(&mut first).await.unwrap();
+            drop(first);
+
+            let (mut stream, _) = listener.accept().await.unwrap();
+            for _ in 0..2 {
+                let mut response = read_dns_frame(&mut stream).await.unwrap();
+                response[2] |= 0x80;
+                stream.write_u16(response.len() as u16).await.unwrap();
+                stream.write_all(&response).await.unwrap();
+            }
+        };
+        let client = async {
+            for _ in 0..2 {
+                let response = pool.exchange(&query).await.unwrap();
+                assert_eq!(response[..2], query.wire()[..2]);
+            }
+            pool.close().await;
+            assert_eq!(active.load(Ordering::SeqCst), 0);
+        };
+        timeout(Duration::from_secs(3), async {
+            tokio::join!(server, client)
+        })
         .await
-        .map_err(|_| {
-            anyhow::anyhow!("TCP DNS query budget exhausted after {budget:?}")
-        })?
-    }
-
-    async fn exchange_once(&self, query: &QueryContext) -> anyhow::Result<Vec<u8>> {
-        let session = self.get_session().await?;
-        let result = session.exchange(query, self.dial.query_timeout).await;
-        if result.is_err() && session.is_closed() {
-            self.session
-                .close_if(&session, |session| async move {
-                    session.shutdown(Duration::ZERO).await;
-                })
-                .await;
-            return result
-                .map_err(|error| super::retry::ConnectionFailure(error).into());
-        }
-        result
-    }
-
-    async fn get_session(&self) -> anyhow::Result<Arc<TcpSession>> {
-        let session = self.session.acquire(|| self.dial_session()).await?;
-        if session.is_closed() {
-            self.session
-                .close_if(&session, |session| async move {
-                    session.shutdown(Duration::ZERO).await;
-                })
-                .await;
-            return self.session.acquire(|| self.dial_session()).await;
-        }
-        Ok(session)
-    }
-
-    async fn dial_session(&self) -> anyhow::Result<TcpSession> {
-        let deadline = tokio::time::Instant::now() + self.dial.dial_timeout;
-        let tcp = self.dial.dial_tcp_until(deadline).await?;
-        let (reader, writer) = tokio::io::split(tcp);
-        Ok(PipelinedSession::new(
-            reader,
-            writer,
-            Arc::clone(&self.active_tasks),
-        ))
-    }
-
-    async fn close_session(&self) {
-        self.session
-            .close(|session| async move {
-                session.shutdown(Duration::from_millis(100)).await;
-            })
-            .await;
-    }
-
-    pub async fn close(&self) {
-        self.close_session().await;
+        .unwrap();
     }
 }

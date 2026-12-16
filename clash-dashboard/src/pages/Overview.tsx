@@ -5,6 +5,7 @@ import { performRestart, type RestartErrorCode } from '../lib/restart';
 import { useTraffic } from '../hooks/useTraffic';
 import { TrafficChart } from '../components/TrafficChart';
 import { ProxyGroups } from '../components/ProxyGroups';
+import { formatBytesTotal, formatSpeed } from '../lib/utils';
 import { useI18n } from '../hooks/useI18n';
 import type { TranslationKey } from '../i18n/translate';
 import {
@@ -13,19 +14,6 @@ import {
   RefreshCw, Check, ChevronDown, ChevronUp,
 } from 'lucide-react';
 import type { PatchableConfig, ClashConfig } from '../lib/api';
-
-function formatSpeed(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B/s`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB/s`;
-  return `${(bytes / 1024 / 1024).toFixed(2)} MB/s`;
-}
-
-function formatBytesTotal(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  if (bytes < 1024 * 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
-  return `${(bytes / 1024 / 1024 / 1024).toFixed(2)} GB`;
-}
 
 function formatMB(bytes: number): string {
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`;

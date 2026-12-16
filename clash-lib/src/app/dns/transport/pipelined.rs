@@ -31,7 +31,7 @@ struct State {
     retired_ids: [u64; ID_BITMAP_WORDS],
 }
 
-pub struct PipelinedSession<W> {
+pub(super) struct PipelinedSession<W> {
     writer: tokio::sync::Mutex<W>,
     state: Arc<Mutex<State>>,
     driver: Mutex<Option<OwnedTask>>,
@@ -81,7 +81,11 @@ impl<W: AsyncWrite + Send + Unpin + 'static> Drop for PendingGuard<'_, W> {
 }
 
 impl<W: AsyncWrite + Send + Unpin + 'static> PipelinedSession<W> {
-    pub fn new<R>(mut reader: R, writer: W, active_tasks: Arc<AtomicUsize>) -> Self
+    pub(super) fn new<R>(
+        mut reader: R,
+        writer: W,
+        active_tasks: Arc<AtomicUsize>,
+    ) -> Self
     where
         R: AsyncRead + Send + Unpin + 'static,
     {
@@ -107,11 +111,11 @@ impl<W: AsyncWrite + Send + Unpin + 'static> PipelinedSession<W> {
         }
     }
 
-    pub fn is_closed(&self) -> bool {
+    pub(super) fn is_closed(&self) -> bool {
         self.state.lock().closed
     }
 
-    pub async fn exchange(
+    pub(super) async fn exchange(
         &self,
         context: &QueryContext,
         timeout: Duration,
@@ -186,7 +190,7 @@ impl<W: AsyncWrite + Send + Unpin + 'static> PipelinedSession<W> {
         })?
     }
 
-    pub async fn shutdown(&self, timeout: Duration) {
+    pub(super) async fn shutdown(&self, timeout: Duration) {
         self.mark_closed();
         let task = self.driver.lock().take();
         if let Some(task) = task {

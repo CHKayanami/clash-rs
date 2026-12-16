@@ -5,17 +5,14 @@ mod stream;
 use crate::{
     Dispatcher,
     common::auth::ThreadSafeAuthenticator,
-    proxy::{
-        inbound::{InboundHandlerTrait, accept_tcp},
-        utils::try_create_dualstack_tcplistener,
-    },
+    proxy::inbound::{InboundHandlerTrait, serve_tcp},
     session::{Network, Session, Type},
 };
 
 use async_trait::async_trait;
 use std::{net::SocketAddr, sync::Arc};
 pub use stream::handle_tcp;
-use tracing::{debug, warn};
+use tracing::debug;
 
 use crate::common::errors::new_io_error;
 pub(crate) use datagram::Socks5UDPCodec;
@@ -65,40 +62,23 @@ impl InboundHandlerTrait for SocksInbound {
     }
 
     async fn listen_tcp(&self, ready: ListenerReady) -> std::io::Result<()> {
-        let listener = try_create_dualstack_tcplistener(self.addr)?;
-
-        ready.notify();
-
-        loop {
-            let (socket, peer_addr) = match listener.accept().await {
-                Ok(s) => s,
-                Err(e) => {
-                    warn!("socks inbound accept error: {e}");
-                    continue;
-                }
-            };
-            let Some(src_addr) =
-                accept_tcp(&socket, peer_addr, self.allow_lan, "socks inbound")
-            else {
-                continue;
-            };
-
+        let handle = |socket, src_addr| {
             let mut sess = Session {
                 network: Network::Tcp,
                 typ: Type::Socks5,
                 source: src_addr,
                 so_mark: self.fw_mark,
-
                 ..Default::default()
             };
 
             let dispatcher = self.dispatcher.clone();
             let authenticator = self.authenticator.clone();
 
-            tokio::spawn(async move {
+            async move {
                 handle_tcp(&mut sess, socket, dispatcher, authenticator).await
-            });
-        }
+            }
+        };
+        serve_tcp(self.addr, self.allow_lan, "socks inbound", ready, handle).await
     }
 
     async fn listen_udp(&self, _ready: ListenerReady) -> std::io::Result<()> {

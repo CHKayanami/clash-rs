@@ -1,154 +1,133 @@
 //! DNS over HTTP/3 (DoH3).
 
-use crate::app::dns::query::QueryContext;
-use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
-use std::time::Duration;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
 
+use anyhow::Context;
 use bytes::{Buf, Bytes};
-use h3::client::SendRequest;
-use h3_quinn::Connection as H3QuinnConnection;
-use quinn::ClientConfig;
+use h3::{
+    client::{SendRequest, new as new_h3_client},
+    error::{Code, ConnectionError, StreamError},
+};
+use h3_quinn::{Connection as H3QuinnConnection, OpenStreams};
 use parking_lot::Mutex;
+use quinn::{Connection, VarInt};
+use tokio::time::{Instant, timeout_at};
+use tracing::debug;
 
+use crate::app::dns::query::QueryContext;
 use super::body::{DnsMessageBody, doh_content_length};
 use super::doh_message::{build_doh_request, finish_doh_response};
+use super::dial::DialContext;
 use super::lifecycle::LifecycleSlot;
 use super::owned_task::OwnedTask;
-use super::quic::{SharedQuicEndpoint, dns_quic_config, quic_connect_endpoint};
-use super::retry::exchange_with_retry;
-use crate::app::dns::endpoint::DnsEndpoint;
+use super::quic_dialer::QuicDialer;
+use super::retry::exchange_with_budget;
+use super::session::{CloseReason, ReusableSession};
 
-type H3Sender = SendRequest<h3_quinn::OpenStreams, Bytes>;
+type H3Sender = SendRequest<OpenStreams, Bytes>;
 
 struct H3Session {
     sender: Mutex<Option<H3Sender>>,
-    connection: quinn::Connection,
+    connection: Connection,
+    driver_closed: Arc<AtomicBool>,
     driver: OwnedTask,
 }
 
-pub struct Doh3Client {
-    endpoint: DnsEndpoint,
-    query_timeout: Duration,
-    dial_timeout: Duration,
-    quic_config: ClientConfig,
-    quic_ep: SharedQuicEndpoint,
+fn is_connection_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.is::<ConnectionError>() || matches!(
+            cause.downcast_ref::<StreamError>(),
+            Some(StreamError::RemoteClosing { .. } | StreamError::ConnectionError { .. })
+        )
+    })
+}
+
+fn close_h3(connection: &Connection) {
+    let code = VarInt::from_u32(Code::H3_NO_ERROR.value() as u32);
+    connection.close(code, b"closed");
+}
+
+impl ReusableSession for H3Session {
+    fn is_closed(&self) -> bool {
+        self.driver_closed.load(Ordering::Acquire) || self.connection.is_closed()
+    }
+
+    fn connection_failed(&self, error: &anyhow::Error) -> bool {
+        self.is_closed() || is_connection_error(error)
+    }
+
+    async fn retire(&self, reason: CloseReason) {
+        self.driver_closed.store(true, Ordering::Release);
+        close_h3(&self.connection);
+        self.sender.lock().take();
+        self.driver.shutdown(reason.grace()).await;
+    }
+}
+
+pub(in crate::app::dns) struct Doh3Client {
+    quic: QuicDialer,
     session: LifecycleSlot<H3Session>,
     active_tasks: Arc<AtomicUsize>,
 }
 
 impl Doh3Client {
-    pub async fn new(
-        endpoint: DnsEndpoint,
-        query_timeout: Duration,
-        dial_timeout: Duration,
-    ) -> anyhow::Result<Arc<Self>> {
-        Self::new_tracked(
-            endpoint,
-            query_timeout,
-            dial_timeout,
-            Arc::new(AtomicUsize::new(0)),
-        )
-        .await
-    }
-
-    pub async fn new_tracked(
-        endpoint: DnsEndpoint,
-        query_timeout: Duration,
-        dial_timeout: Duration,
+    pub(in crate::app::dns) fn new_tracked(
+        dial: DialContext,
         active_tasks: Arc<AtomicUsize>,
     ) -> anyhow::Result<Arc<Self>> {
-        Self::new_with_options(
-            endpoint,
-            query_timeout,
-            dial_timeout,
-            active_tasks,
-            SharedQuicEndpoint::new(),
-        )
-        .await
-    }
-
-    pub async fn new_with_dial(
-        dial: super::dial::DialContext,
-        active_tasks: Arc<AtomicUsize>,
-    ) -> anyhow::Result<Arc<Self>> {
-        Self::new_with_options(
-            dial.endpoint.clone(),
-            dial.query_timeout,
-            dial.dial_timeout,
-            Arc::clone(&active_tasks),
-            SharedQuicEndpoint::with_dial(dial, active_tasks),
-        )
-        .await
-    }
-
-    async fn new_with_options(
-        endpoint: DnsEndpoint,
-        query_timeout: Duration,
-        dial_timeout: Duration,
-        active_tasks: Arc<AtomicUsize>,
-        quic_ep: SharedQuicEndpoint,
-    ) -> anyhow::Result<Arc<Self>> {
-        let quic_config = dns_quic_config(&[b"h3"]).await?;
         Ok(Arc::new(Self {
-            endpoint,
-            query_timeout,
-            dial_timeout,
-            quic_config,
-            quic_ep,
+            quic: QuicDialer::new(dial, active_tasks.clone(), b"h3")?,
             session: LifecycleSlot::new(),
             active_tasks,
         }))
     }
 
-    pub async fn exchange(
+    pub(in crate::app::dns) async fn exchange(
         self: &Arc<Self>,
         query: &QueryContext,
     ) -> anyhow::Result<Vec<u8>> {
-        let timeout = self.query_timeout + self.dial_timeout;
-        tokio::time::timeout(
-            timeout,
-            exchange_with_retry("DoH3", || self.exchange_once(query)),
+        exchange_with_budget(
+            "DoH3",
+            self.quic.query_timeout,
+            self.quic.dial_timeout,
+            || self.exchange_once(query),
         )
         .await
-        .map_err(|_| {
-            anyhow::anyhow!("DoH3 query budget exhausted after {timeout:?}")
-        })?
     }
 
     async fn exchange_once(&self, query: &QueryContext) -> anyhow::Result<Vec<u8>> {
-        let session = self.get_session().await?;
-        let mut sender = session
-            .sender
-            .lock()
-            .as_ref()
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("DoH3 sender closed"))?;
-        let result = tokio::time::timeout(self.query_timeout, async {
+        let session = self.session.acquire_live(|| self.dial_session()).await?;
+        let exchange = async {
+            let mut sender = session
+                .sender
+                .lock()
+                .as_ref()
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("DoH3 sender closed"))?;
             let orig_id = query.txid().get();
             let wire = query.canonical_wire_arc();
 
-            let req = build_doh_request(&self.endpoint, None, "DoH3")?;
+            let req = build_doh_request(&self.quic.endpoint, None, "DoH3")?;
 
             let mut stream = sender
                 .send_request(req)
                 .await
-                .map_err(|e| anyhow::anyhow!("DoH3 send_request: {e}"))?;
+                .context("DoH3 send_request")?;
 
             stream
                 .send_data(Bytes::from_owner(wire))
                 .await
-                .map_err(|e| anyhow::anyhow!("DoH3 send_data: {e}"))?;
+                .context("DoH3 send_data")?;
 
-            stream
-                .finish()
-                .await
-                .map_err(|e| anyhow::anyhow!("DoH3 finish: {e}"))?;
+            stream.finish().await.context("DoH3 finish")?;
 
             let response = stream
                 .recv_response()
                 .await
-                .map_err(|e| anyhow::anyhow!("DoH3 recv_response: {e}"))?;
+                .context("DoH3 recv_response")?;
 
             let status = response.status();
             let content_length = doh_content_length("DoH3", response.headers())?;
@@ -156,7 +135,7 @@ impl Doh3Client {
             while let Some(mut chunk) = stream
                 .recv_data()
                 .await
-                .map_err(|e| anyhow::anyhow!("DoH3 recv_data: {e}"))?
+                .context("DoH3 recv_data")?
             {
                 while chunk.has_remaining() {
                     let slice = chunk.chunk();
@@ -167,61 +146,33 @@ impl Doh3Client {
             }
 
             finish_doh_response("DoH3", status, buf.into_bytes(), orig_id)
-        })
-        .await
-        .map_err(|_| {
-            anyhow::anyhow!("DoH3 query timed out after {:?}", self.query_timeout)
-        })?;
-        if result.is_err() && session.connection.close_reason().is_some() {
-            self.session
-                .close_if(&session, |session| async move {
-                    session.connection.close(0_u32.into(), b"failed");
-                    session.driver.shutdown(Duration::ZERO).await;
-                })
-                .await;
-            return result
-                .map_err(|error| super::retry::ConnectionFailure(error).into());
-        }
-        result
-    }
-
-    async fn get_session(&self) -> anyhow::Result<Arc<H3Session>> {
-        let session = self.session.acquire(|| self.dial_session()).await?;
-        if session.connection.close_reason().is_some() {
-            self.session
-                .close_if(&session, |session| async move {
-                    session.connection.close(0_u32.into(), b"closed");
-                    session.driver.shutdown(Duration::ZERO).await;
-                })
-                .await;
-            return self.session.acquire(|| self.dial_session()).await;
-        }
-        Ok(session)
+        };
+        self.session
+            .exchange_on(&session, "DoH3 query", self.quic.query_timeout, exchange)
+            .await
     }
 
     async fn dial_session(&self) -> anyhow::Result<H3Session> {
-        let deadline = tokio::time::Instant::now() + self.dial_timeout;
-        let connection = quic_connect_endpoint(
-            &self.quic_ep,
-            &self.quic_config,
-            &self.endpoint,
-            deadline,
-            "DoH3",
-        )
-        .await?;
+        let deadline = Instant::now() + self.quic.dial_timeout;
+        let connection = self.quic.connect(deadline, "DoH3").await?;
 
         let h3_conn = H3QuinnConnection::new(connection.clone());
         let (driver, sender) =
-            tokio::time::timeout_at(deadline, h3::client::new(h3_conn))
+            timeout_at(deadline, new_h3_client(h3_conn))
                 .await
                 .map_err(|_| anyhow::anyhow!("DoH3 client setup timed out"))?
-                .map_err(|e| anyhow::anyhow!("DoH3 client setup: {e}"))?;
+                .context("DoH3 client setup")?;
 
+        let driver_closed = Arc::new(AtomicBool::new(false));
+        let closed = driver_closed.clone();
+        let driver_connection = connection.clone();
         let driver_task = OwnedTask::spawn(
             async move {
                 let mut driver = driver;
-                let err = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
-                tracing::debug!("DoH3 driver closed: {err:?}");
+                let err = driver.wait_idle().await;
+                closed.store(true, Ordering::Release);
+                close_h3(&driver_connection);
+                debug!("DoH3 driver closed: {err:?}");
             },
             Arc::clone(&self.active_tasks),
         );
@@ -230,22 +181,13 @@ impl Doh3Client {
             sender: Mutex::new(Some(sender)),
             connection,
             driver: driver_task,
+            driver_closed,
         })
     }
 
-    async fn close_session(&self) {
-        self.session
-            .close(|session| async move {
-                let _ = session.sender.lock().take();
-                session.connection.close(0_u32.into(), b"closed");
-                session.driver.shutdown(Duration::from_millis(100)).await;
-            })
-            .await;
-    }
-
-    pub async fn close(&self) {
-        self.close_session().await;
-        self.quic_ep.close(Duration::from_millis(100)).await;
+    pub(in crate::app::dns) async fn close(&self) {
+        self.session.close_session().await;
+        self.quic.close().await;
     }
 }
 
@@ -255,9 +197,40 @@ mod tests {
     use crate::app::dns::query::{IngressProfile, QueryContext};
     use super::super::quic_test_support::{self, SocksProxy};
     use super::*;
+    use std::time::Duration;
     use crate::app::dns::endpoint::DnsProtocol;
     use crate::app::dns::query::{DnsName, QType, build_dns_query_wire_with_id};
-    use std::sync::atomic::Ordering;
+
+    #[tokio::test]
+    async fn h3_closing_error_survives_context_while_quic_is_open() {
+        use http::Request;
+        use quinn::Endpoint;
+        use tokio::time::timeout;
+
+        let (server, config) = quic_test_support::server(b"h3");
+        let endpoint = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        let connecting = endpoint
+            .connect_with(config, server.local_addr().unwrap(), "localhost")
+            .unwrap();
+        timeout(Duration::from_secs(3), async {
+            let (connection, _peer) = tokio::join!(connecting, async {
+                server.accept().await.unwrap().await.unwrap()
+            });
+            let connection = connection.unwrap();
+            let (mut driver, mut sender) =
+                new_h3_client(H3QuinnConnection::new(connection.clone()))
+                    .await.unwrap();
+            // shutdown sets the same H3 closing state as a received GOAWAY.
+            driver.shutdown(0).await.unwrap();
+            let req = Request::get("https://localhost/").body(()).unwrap();
+            let error = sender.send_request(req).await
+                .context("DoH3 send_request").err().unwrap();
+            assert!(!connection.is_closed());
+            assert!(is_connection_error(&error));
+            assert!(!is_connection_error(&anyhow::anyhow!("HTTP status 500")));
+        })
+        .await.unwrap();
+    }
 
     #[tokio::test]
     async fn doh3_queries_use_socks5_udp_and_reuse_connection() {
@@ -308,13 +281,12 @@ mod tests {
             count
         });
         let active = Arc::new(AtomicUsize::new(0));
-        let mut client = Doh3Client::new_with_dial(
+        let mut client = Doh3Client::new_tracked(
             proxy.dial(server.local_addr().unwrap(), DnsProtocol::H3),
             active.clone(),
         )
-        .await
         .unwrap();
-        Arc::get_mut(&mut client).unwrap().quic_config = client_config;
+        Arc::get_mut(&mut client).unwrap().quic.config = client_config;
         for id in [0x1234, 0x5678] {
             let query = build_dns_query_wire_with_id(
                 id,

@@ -649,6 +649,43 @@ mod route_offload_tests {
         Arc::new(provider)
     }
 
+    async fn test_dispatcher(
+        handlers: HashMap<String, OutboundNode>,
+        rules: Vec<RuleType>,
+        cached_for: impl Fn(IpAddr) -> Option<String> + Send + 'static,
+    ) -> Dispatcher {
+        let mut resolver = MockClashResolver::new();
+        resolver.expect_fake_ip_enabled().returning(|| false);
+        resolver.expect_is_fake_ip().returning(|_| false);
+        resolver.expect_cached_for().returning(cached_for);
+        resolver.expect_resolve().returning(|_, _| Ok(None));
+        let resolver: ThreadSafeDNSResolver = Arc::new(resolver);
+
+        let router = Router::new(
+            rules,
+            HashMap::new(),
+            resolver.clone(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            temp_dir().to_str().unwrap().to_string(),
+        )
+        .await
+        .unwrap();
+        Dispatcher::new(
+            Arc::new(OutboundManager::new_for_test(handlers)),
+            Arc::new(router),
+            resolver,
+            RunMode::Rule,
+            Manager::new(),
+            None,
+            None,
+            true,
+        )
+    }
+
     #[tokio::test]
     async fn nested_selector_expands_effective_type_and_evaluates_dns_offload() {
         let direct = OutboundNode::protocol(Arc::new(DirectHandler::new("DIRECT")));
@@ -686,44 +723,15 @@ mod route_offload_tests {
         handlers.insert("DIRECT".to_string(), direct);
         handlers.insert("REJECT".to_string(), reject);
         handlers.insert("AUTO".to_string(), outer_node);
-        let outbound_manager = Arc::new(OutboundManager::new_for_test(handlers));
-
-        let mut mock_resolver = MockClashResolver::new();
-        mock_resolver.expect_fake_ip_enabled().returning(|| false);
-        mock_resolver.expect_is_fake_ip().returning(|_| false);
-        mock_resolver.expect_cached_for().returning(|_| None);
-        mock_resolver.expect_resolve().returning(|_, _| Ok(None));
-        let resolver: ThreadSafeDNSResolver = Arc::new(mock_resolver);
-
-        let router = Arc::new(
-            Router::new(
-                vec![RuleType::Domain {
-                    domain: "group.example".to_string(),
-                    target: "AUTO".to_string(),
-                }],
-                HashMap::new(),
-                resolver.clone(),
-                None,
-                None,
-                None,
-                None,
-                None,
-                temp_dir().to_str().unwrap().to_string(),
-            )
-            .await
-            .unwrap(),
-        );
-
-        let dispatcher = Dispatcher::new(
-            outbound_manager,
-            router,
-            resolver,
-            RunMode::Rule,
-            Manager::new(),
-            None,
-            None,
-            true,
-        );
+        let dispatcher = test_dispatcher(
+            handlers,
+            vec![RuleType::Domain {
+                domain: "group.example".to_string(),
+                target: "AUTO".to_string(),
+            }],
+            |_| None,
+        )
+        .await;
 
         assert!(dispatcher.route_offload.is_none());
 
@@ -792,61 +800,26 @@ mod route_offload_tests {
             "REJECT".to_string(),
             OutboundNode::protocol(Arc::new(RejectHandler::new("REJECT"))),
         );
-        let outbound_manager = Arc::new(OutboundManager::new_for_test(handlers));
-
-        let mut mock_resolver = MockClashResolver::new();
-        mock_resolver.expect_fake_ip_enabled().returning(|| false);
-        mock_resolver.expect_is_fake_ip().returning(|_| false);
-        mock_resolver.expect_cached_for().returning(move |ip| {
-            if ip == reject_ip {
-                Some("reject.example".to_string())
-            } else {
-                None
-            }
-        });
-        mock_resolver.expect_resolve().returning(|_, _| Ok(None));
-        let resolver: ThreadSafeDNSResolver = Arc::new(mock_resolver);
-
-        let router = Arc::new(
-            Router::new(
-                vec![
-                    RuleType::IpCidr {
-                        ipnet: format!("{}/32", live_addr.ip()).parse().unwrap(),
-                        target: "AUTO".to_string(),
-                        no_resolve: false,
-                    },
-                    RuleType::IpCidr {
-                        ipnet: format!("{empty_ip}/32").parse().unwrap(),
-                        target: "EMPTY".to_string(),
-                        no_resolve: false,
-                    },
-                    RuleType::Match {
-                        target: "REJECT".to_string(),
-                    },
-                ],
-                HashMap::new(),
-                resolver.clone(),
-                None,
-                None,
-                None,
-                None,
-                None,
-                temp_dir().to_str().unwrap().to_string(),
-            )
-            .await
-            .unwrap(),
-        );
-
-        let dispatcher = Dispatcher::new(
-            outbound_manager,
-            router,
-            resolver,
-            RunMode::Rule,
-            Manager::new(),
-            None,
-            None,
-            true,
-        );
+        let dispatcher = test_dispatcher(
+            handlers,
+            vec![
+                RuleType::IpCidr {
+                    ipnet: format!("{}/32", live_addr.ip()).parse().unwrap(),
+                    target: "AUTO".to_string(),
+                    no_resolve: false,
+                },
+                RuleType::IpCidr {
+                    ipnet: format!("{empty_ip}/32").parse().unwrap(),
+                    target: "EMPTY".to_string(),
+                    no_resolve: false,
+                },
+                RuleType::Match {
+                    target: "REJECT".to_string(),
+                },
+            ],
+            move |ip| (ip == reject_ip).then(|| "reject.example".to_string()),
+        )
+        .await;
         let dispatcher = dispatcher.with_route_offload();
         let observer = Arc::new(RecordingObserver::new());
         dispatcher.register_route_offload_observer(observer.clone());
@@ -1032,57 +1005,28 @@ mod route_offload_tests {
             "REJECT".to_string(),
             OutboundNode::protocol(Arc::new(RejectHandler::new("REJECT"))),
         );
-        let outbound_manager = Arc::new(OutboundManager::new_for_test(handlers));
-
-        let mut mock_resolver = MockClashResolver::new();
-        mock_resolver.expect_fake_ip_enabled().returning(|| false);
-        mock_resolver.expect_is_fake_ip().returning(|_| false);
-        mock_resolver.expect_cached_for().returning(|_| None);
-        mock_resolver.expect_resolve().returning(|_, _| Ok(None));
-        let resolver: ThreadSafeDNSResolver = Arc::new(mock_resolver);
-
-        let router = Arc::new(
-            Router::new(
-                vec![
-                    RuleType::Domain {
-                        domain: "direct.example".to_string(),
-                        target: "DIRECT".to_string(),
-                    },
-                    RuleType::DSTPort {
-                        port: 8443,
-                        target: "REJECT".to_string(),
-                    },
-                    RuleType::DSTPort {
-                        port: 8444,
-                        target: "DIRECT".to_string(),
-                    },
-                    RuleType::Match {
-                        target: "REJECT".to_string(),
-                    },
-                ],
-                HashMap::new(),
-                resolver.clone(),
-                None,
-                None,
-                None,
-                None,
-                None,
-                temp_dir().to_str().unwrap().to_string(),
-            )
-            .await
-            .unwrap(),
-        );
-
-        let dispatcher = Dispatcher::new(
-            outbound_manager,
-            router,
-            resolver,
-            RunMode::Rule,
-            Manager::new(),
-            None,
-            None,
-            true,
+        let dispatcher = test_dispatcher(
+            handlers,
+            vec![
+                RuleType::Domain {
+                    domain: "direct.example".to_string(),
+                    target: "DIRECT".to_string(),
+                },
+                RuleType::DSTPort {
+                    port: 8443,
+                    target: "REJECT".to_string(),
+                },
+                RuleType::DSTPort {
+                    port: 8444,
+                    target: "DIRECT".to_string(),
+                },
+                RuleType::Match {
+                    target: "REJECT".to_string(),
+                },
+            ],
+            |_| None,
         )
+        .await
         .with_route_offload();
         let observer = Arc::new(RecordingObserver::new());
         dispatcher.register_route_offload_observer(observer.clone());

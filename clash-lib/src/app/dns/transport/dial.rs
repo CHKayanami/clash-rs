@@ -64,12 +64,12 @@ impl DialContext {
         Ok(outbound.connect_datagram(&session, resolver).await?)
     }
 
-    pub async fn dial_tcp(&self) -> anyhow::Result<AnyStream> {
+    pub(super) async fn dial_tcp(&self) -> anyhow::Result<AnyStream> {
         let deadline = tokio::time::Instant::now() + self.dial_timeout;
         self.dial_tcp_until(deadline).await
     }
 
-    pub async fn dial_tcp_until(
+    pub(super) async fn dial_tcp_until(
         &self,
         deadline: tokio::time::Instant,
     ) -> anyhow::Result<AnyStream> {
@@ -122,7 +122,7 @@ impl DialContext {
 
 /// Try candidates in order, sharing the remaining aggregate time equally
 /// among the attempts that have not started yet.
-pub async fn dial_candidates<T, F, Fut>(
+pub(super) async fn dial_candidates<T, F, Fut>(
     addresses: Vec<SocketAddr>,
     deadline: tokio::time::Instant,
     label: &str,

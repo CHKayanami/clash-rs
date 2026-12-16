@@ -22,22 +22,61 @@ mod tcp;
 
 #[cfg(test)]
 mod tests {
-    use std::thread;
+    use std::{
+        fs::read_to_string,
+        net::{TcpStream, UdpSocket},
+        panic::{UnwindSafe, catch_unwind, resume_unwind},
+        thread,
+        time::Duration,
+    };
+    use serial_test::serial;
+    use tempfile::tempdir;
 
     use crate::{Config, Options, shutdown, start_scaffold};
 
-    fn wait_port_open(port: u16) {
-        let mut count = 0;
-        while count < 30 {
-            if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
-                break;
+    fn run_tun(conf: &str, exercise: impl FnOnce() + UnwindSafe) -> String {
+        let dir = tempdir().unwrap();
+        let options = Options {
+            config: Config::Str(conf.to_owned()),
+            cwd: Some(dir.path().to_str().unwrap().to_owned()),
+            rt: None,
+            log_file: Some("tun.log".to_owned()),
+            enable_restart: false,
+        };
+        let handle = thread::spawn(move || start_scaffold(options).unwrap());
+        let ready = (0..300).any(|_| {
+            if handle.is_finished() || TcpStream::connect(("127.0.0.1", 7891)).is_ok() {
+                return true;
             }
-            count += 1;
-            thread::sleep(std::time::Duration::from_secs(1));
+            thread::sleep(Duration::from_millis(100));
+            false
+        });
+        if handle.is_finished() {
+            handle.join().unwrap();
+            panic!("TUN exited before the SOCKS listener was ready");
         }
+
+        let result = catch_unwind(|| {
+            assert!(ready, "timed out waiting for the SOCKS listener");
+            exercise();
+        });
+        let stopped = shutdown();
+        let joined = stopped.then(|| handle.join());
+        if let Err(panic) = result {
+            resume_unwind(panic);
+        }
+        joined.expect("TUN shutdown was not available").unwrap();
+        read_to_string(dir.path().join("tun.log")).unwrap()
+    }
+
+    fn udp_socket(addr: &str) -> UdpSocket {
+        let socket = UdpSocket::bind(addr).unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        socket
     }
 
     #[test]
+    #[serial]
     #[ignore = "only run this test locally, to not deal with the tun device \
                 permission"]
     fn test_individual_routes() {
@@ -56,62 +95,19 @@ mod tests {
       so-mark: 3389
     "#;
 
-        let cwd = tempfile::tempdir()
-            .unwrap()
-            .path()
-            .to_str()
-            .unwrap()
-            .to_string();
-
-        let log_file = uuid::Uuid::new_v4().to_string() + ".log";
-
-        let cwd_clone = cwd.clone();
-        let log_file_clone = log_file.clone();
-
-        let handle = thread::spawn(|| {
-            start_scaffold(Options {
-                config: Config::Str(conf.to_string()),
-                cwd: Some(cwd_clone),
-                rt: None,
-                log_file: Some(log_file_clone),
-                enable_restart: false,
-            })
-            .unwrap()
+        let logs = run_tun(conf, || {
+            let socket = udp_socket("0.0.0.0:0");
+            let req = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x05\x62\x61\x69\x64\x75\x03\x63\x6f\x6d\x00\x00\x01\x00\x01";
+            socket.send_to(req, "1.1.1.1:53").unwrap();
+            let mut buf = [0u8; 1024];
+            socket.recv_from(&mut buf).unwrap();
+            assert_eq!(buf[0], req[0]);
         });
-
-        wait_port_open(7891);
-
-        let udp_socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
-        let req = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x05\x62\x61\x69\x64\x75\x03\x63\x6f\x6d\x00\x00\x01\x00\x01";
-        udp_socket
-            .send_to(req, "1.1.1.1:53")
-            .inspect_err(|x| {
-                panic!("failed to send udp packet: {x:?}");
-            })
-            .unwrap();
-
-        let mut buf = [0u8; 1024];
-        udp_socket.recv_from(&mut buf).unwrap();
-
-        assert_eq!(buf[0], req[0]);
-
-        assert!(shutdown());
-
-        thread::sleep(std::time::Duration::from_secs(1));
-
-        let today = chrono::Utc::now().format("%Y-%m-%d");
-
-        let log_path = cwd + "/" + &log_file + "." + &today.to_string();
-
-        let logs = std::fs::read_to_string(&log_path)
-            .unwrap_or_else(|_| panic!("failed to read log file: {}", log_path));
-
         assert!(logs.contains("1.1.1.1:53 to MATCH"));
-
-        handle.join().unwrap();
     }
 
     #[test]
+    #[serial]
     #[ignore = "it's hard to test as altering the routing table can cause ssh \
                 connection lost"]
     fn test_route_all() {
@@ -128,62 +124,18 @@ mod tests {
           so-mark: 3389
         "#;
 
-        let cwd = tempfile::tempdir()
-            .unwrap()
-            .path()
-            .to_str()
-            .unwrap()
-            .to_string();
-
-        let log_file = uuid::Uuid::new_v4().to_string() + ".log";
-
-        let cwd_clone = cwd.clone();
-        let log_file_clone = log_file.clone();
-
-        let handle = thread::spawn(|| {
-            start_scaffold(Options {
-                config: Config::Str(conf.to_string()),
-                cwd: Some(cwd_clone),
-                rt: None,
-                log_file: Some(log_file_clone),
-                enable_restart: false,
-            })
-            .unwrap()
-        });
-
-        wait_port_open(7891);
-
-        let echo_server = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let echo_addr = echo_server.local_addr().unwrap();
-        thread::spawn(move || {
+        let echo = udp_socket("127.0.0.1:0");
+        let echo_addr = echo.local_addr().unwrap();
+        let logs = run_tun(conf, || {
+            let client = udp_socket("127.0.0.1:0");
+            client.send_to(b"hello", echo_addr).unwrap();
             let mut buf = [0u8; 1024];
-            loop {
-                let (n, src) = echo_server.recv_from(&mut buf).unwrap();
-                echo_server.send_to(&buf[..n], src).unwrap();
-            }
+            let (n, src) = echo.recv_from(&mut buf).unwrap();
+            echo.send_to(&buf[..n], src).unwrap();
+            let (n, _) = client.recv_from(&mut buf).unwrap();
+            assert_eq!(b"hello", &buf[..n]);
         });
-
-        let udp_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        udp_socket.send_to(b"hello", echo_addr).unwrap();
-        let mut buf = [0u8; 1024];
-        udp_socket.recv_from(&mut buf).unwrap();
-
-        assert_eq!(b"hello", &buf[..5]);
-
-        assert!(shutdown());
-
-        thread::sleep(std::time::Duration::from_secs(1));
-
-        let today = chrono::Utc::now().format("%Y-%m-%d");
-
-        let log_path = cwd + "/" + &log_file + "." + &today.to_string();
-
-        let logs = std::fs::read_to_string(&log_path)
-            .unwrap_or_else(|_| panic!("failed to read log file: {}", log_path));
-
         assert!(logs.contains("route_all is enabled"));
-        assert!(logs.contains(format!("{} to MATCH", echo_addr).as_str()));
-
-        handle.join().unwrap();
+        assert!(logs.contains(&format!("{echo_addr} to MATCH")));
     }
 }
