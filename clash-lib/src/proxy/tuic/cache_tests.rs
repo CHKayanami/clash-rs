@@ -494,7 +494,7 @@ async fn closed_connection_before_publish_is_not_cached_and_eviction_is_instance
     let resolver: ThreadSafeDNSResolver = Arc::new(NoopResolver);
     let session = Session::default();
 
-    // 1. Handshake completes and peer closes immediately BEFORE `publish_conn` runs,
+    // 1. Handshake completes and peer closes immediately before `publish` runs,
     // so `TuicConnection::init` executes its eviction while the cache is still empty.
     let quinn_config = Handler::build_client_config(&handler.opts).unwrap();
     let ep1 = handler

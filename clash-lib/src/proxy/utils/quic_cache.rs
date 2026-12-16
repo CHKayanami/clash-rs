@@ -182,7 +182,9 @@ impl<C: CachedConnection> ConnectionCache<C> {
             conn.retire();
             return;
         }
-        if let Some(old) = self.slot.swap(Some(conn.clone())) {
+        if let Some(old) = self.slot.swap(Some(conn.clone()))
+            && !Arc::ptr_eq(&old, conn)
+        {
             old.retire();
         }
         // A close notification or idle policy change can race publication.
@@ -267,6 +269,22 @@ mod tests {
         fn close_with_grace(self: &Arc<Self>) {
             assert_eq!(self.closes.fetch_add(1, Ordering::SeqCst), 0);
         }
+    }
+
+    #[test]
+    fn republishing_idle_or_leased_connection_keeps_it_reusable() {
+        let cache = ConnectionCache::new();
+        let conn = TestConnection::new(&cache);
+        cache.publish(&conn);
+        cache.publish(&conn);
+        let lease = cache.try_acquire().unwrap();
+        cache.publish(&conn);
+        drop(lease);
+        assert!(conn.is_alive());
+        assert!(Arc::ptr_eq(&cache.cached().unwrap(), &conn));
+        cache.close_idle();
+        assert!(!conn.is_alive());
+        assert!(cache.cached().is_none());
     }
 
     #[tokio::test]

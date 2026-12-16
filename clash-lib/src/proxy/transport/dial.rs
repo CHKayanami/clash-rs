@@ -128,7 +128,6 @@ impl TransportDialer<'_> {
         Ok((Self::wrap(stream, tls, transport).await?, route))
     }
 
-
     pub(crate) fn factory(&self) -> io::Result<ConnectionFactory> {
         self.endpoint_factory(self.server, self.port, TransportSecurity::from_layer(self.tls)?)
     }

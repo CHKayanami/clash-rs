@@ -9,7 +9,7 @@ use std::net::IpAddr;
 use std::sync::LazyLock;
 
 use anyhow::Context as _;
-use super::{certificate_pin, encode_alpn, load_cert_and_key};
+use super::{encode_alpn, load_cert_and_key};
 use boring::error::ErrorStack;
 use boring::hash::MessageDigest;
 use boring::pkey::PKey;
@@ -233,14 +233,12 @@ impl BoringTlsConnector {
     pub fn new(
         chrome: bool,
         skip_cert_verify: bool,
-        fingerprint: Option<&str>,
+        pin: Option<[u8; 32]>,
         alpn: Option<&[String]>,
         tls_cert: Option<&str>,
         tls_key: Option<&str>,
     ) -> anyhow::Result<Self> {
         let mut builder = build_client_context_builder()?;
-
-        let pin = certificate_pin(fingerprint)?;
 
         if skip_cert_verify || pin.is_some() {
             builder.set_verify(SslVerifyMode::NONE);
@@ -450,14 +448,13 @@ mod tests {
     #[tokio::test]
     async fn test_boring_pin_sha256_verification() {
         let (cert, key, pin) = generate_test_cert();
-        let pin_hex = pin.iter().map(|b| format!("{b:02x}")).collect::<String>();
 
         // 1. Success with correct pin
         let (port1, server1) = spawn_server(&cert, &key);
         let connector1 = BoringTlsConnector::new(
             true,
             false,
-            Some(&pin_hex),
+            Some(pin),
             None,
             None,
             None,
@@ -470,12 +467,11 @@ mod tests {
         assert_eq!(server1.join().unwrap(), b"pin ok");
 
         // 2. Failure with wrong pin
-        let wrong_pin_hex = "00".repeat(32);
         let (port2, _server2) = spawn_server(&cert, &key);
         let connector2 = BoringTlsConnector::new(
             true,
             false,
-            Some(&wrong_pin_hex),
+            Some([0; 32]),
             None,
             None,
             None,
@@ -502,8 +498,9 @@ mod tests {
         let c1 = BoringTlsConnector::new(false, false, None, None, None, None).unwrap();
         let c2 = BoringTlsConnector::new(true, false, None, None, None, None).unwrap();
         let skip = BoringTlsConnector::new(false, true, None, None, None, None).unwrap();
-        let pin = "11".repeat(32);
-        let pinned = BoringTlsConnector::new(true, false, Some(&pin), None, None, None).unwrap();
+        let pinned = BoringTlsConnector::new(
+            true, false, Some([0x11; 32]), None, None, None,
+        ).unwrap();
 
         unsafe {
             assert_eq!(

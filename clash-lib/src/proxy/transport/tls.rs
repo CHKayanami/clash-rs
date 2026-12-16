@@ -108,7 +108,7 @@ impl TryFrom<TLSOptions<'_>> for Client {
                 let boring_connector = BoringTlsConnector::new(
                     true,
                     skip_cert_verify,
-                    fingerprint,
+                    pin,
                     alpn.as_deref(),
                     tls_cert,
                     tls_key,
@@ -136,14 +136,13 @@ impl TryFrom<TLSOptions<'_>> for Client {
         }
 
         let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_config));
-        let fingerprint = fingerprint.map(ToOwned::to_owned);
         let tls_cert = tls_cert.map(ToOwned::to_owned);
         let tls_key = tls_key.map(ToOwned::to_owned);
         // LazyLock consumes the initializer after use, releasing the copied
         // PEM/config strings once the shared BoringSSL context exists.
         let spliced: SplicedConnector = LazyLock::new(Box::new(move || {
             BoringTlsConnector::new(
-                false, skip_cert_verify, fingerprint.as_deref(),
+                false, skip_cert_verify, pin,
                 alpn.as_deref(), tls_cert.as_deref(), tls_key.as_deref(),
             ).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))
         }));

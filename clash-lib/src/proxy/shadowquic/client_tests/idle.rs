@@ -272,7 +272,7 @@ async fn closed_connection_before_publish_is_not_cached_and_eviction_is_instance
         let resolver: ThreadSafeDNSResolver = Arc::new(NoopResolver);
         let session = Session::default();
 
-        // 1. Dial a connection and let the peer close it BEFORE `publish_conn`,
+        // 1. Dial a connection and let the peer close it before `publish`,
         // simulating the close-watcher running while the cache is still empty.
         let config = client_config(&opts).unwrap();
         let server_addr = server_ep.local_addr().unwrap();

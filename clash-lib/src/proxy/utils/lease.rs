@@ -88,11 +88,11 @@ impl LeaseState {
             if count == 0 {
                 return None;
             }
-            if count == 1 {
-                before_idle();
+            if state == 1 {
                 if !keep_idle {
                     return Some(CLOSING);
                 }
+                before_idle();
             }
             Some(state - 1)
         }).expect("release requires an active lease");
@@ -153,9 +153,12 @@ mod tests {
         let state = LeaseState::default();
         assert!(state.try_acquire());
         let action = state.release_with_idle_hook(
-            false,
+            true,
             || unreachable!(),
-            || assert!(!state.mark_closing()),
+            || {
+                assert_eq!(state.open_count(), Some(1));
+                assert!(!state.mark_closing());
+            },
         );
         assert_eq!(action, Release::Drained);
         assert_eq!(state.count(), 0);
@@ -180,7 +183,12 @@ mod tests {
 
         let state = LeaseState::default();
         assert!(state.try_acquire());
-        assert_eq!(state.release(false, || unreachable!()), Release::Close);
+        let result = state.release_with_idle_hook(
+            false,
+            || unreachable!(),
+            || unreachable!(),
+        );
+        assert_eq!(result, Release::Close);
         assert!(state.is_closing());
     }
 }
