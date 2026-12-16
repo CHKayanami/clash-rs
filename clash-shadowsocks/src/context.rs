@@ -32,7 +32,7 @@ impl Context {
     }
 
     /// Generate nonce (IV or SALT)
-    pub fn generate_nonce(&self, method: CipherKind, nonce: &mut [u8]) {
+    pub(crate) fn generate_nonce(&self, method: CipherKind, nonce: &mut [u8]) {
         if nonce.is_empty() {
             return;
         }
@@ -52,7 +52,7 @@ impl Context {
     }
 
     /// Check nonce replay (AEAD-2022)
-    pub fn check_nonce_replay(&self, method: CipherKind, nonce: &[u8]) -> io::Result<()> {
+    pub(crate) fn check_nonce_replay(&self, method: CipherKind, nonce: &[u8]) -> io::Result<()> {
         if nonce.is_empty() {
             return Ok(());
         }

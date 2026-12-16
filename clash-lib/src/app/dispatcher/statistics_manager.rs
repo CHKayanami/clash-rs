@@ -37,7 +37,6 @@ pub struct UserTraffic {
     pub download: u64,
 }
 
-pub use crate::session::ProxyChain;
 
 struct DisplayStr<T>(T);
 
@@ -153,6 +152,7 @@ impl TrafficTracker {
         }
     }
 
+    #[cfg(any(test, feature = "allocation-tests"))]
     pub fn noop() -> Self {
         Self::Noop
     }
@@ -557,13 +557,6 @@ impl Manager {
 
     pub fn push_downloaded(&self, n: usize) {
         self.download_total.0.fetch_add(n as u64, Ordering::Relaxed);
-    }
-
-    pub fn now(&self) -> (u64, u64) {
-        (
-            self.upload_blip.load(Ordering::Relaxed),
-            self.download_blip.load(Ordering::Relaxed),
-        )
     }
 
     pub fn traffic_summary(&self) -> (u64, u64, u64, u64, usize) {

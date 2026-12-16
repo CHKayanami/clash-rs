@@ -6,8 +6,10 @@ pub use self::proxy_stream::{ProxyClientStream, ProxyServerStream};
 mod aead;
 #[cfg(feature = "aead-cipher-2022")]
 mod aead_2022;
+#[cfg(feature = "aead-cipher-2022")]
+mod request_header;
 pub mod crypto_io;
-pub mod proxy_stream;
+mod proxy_stream;
 #[cfg(feature = "stream-cipher")]
 mod stream;
 

@@ -156,6 +156,7 @@ pub trait RuleProvider: Provider {
         false
     }
     /// Classify the matched child of a classical provider, when available.
+    #[cfg(any(test, all(target_os = "linux", feature = "ebpf")))]
     fn matched_classical_offload_kind(&self, _sess: &Session) -> Option<RuleOffloadKind> {
         None
     }
@@ -180,6 +181,7 @@ pub trait RuleProvider: Provider {
         vec![]
     }
     /// Returns all IP/CIDR subnets contained in this provider if it is an IPCIDR provider.
+    #[cfg(all(target_os = "linux", any(feature = "tun", feature = "ebpf")))]
     fn get_ip_cidrs(&self) -> Vec<ipnet::IpNet> {
         vec![]
     }
@@ -420,6 +422,7 @@ impl RuleProvider for RuleProviderImpl {
         )
     }
 
+    #[cfg(any(test, all(target_os = "linux", feature = "ebpf")))]
     fn matched_classical_offload_kind(&self, sess: &Session) -> Option<RuleOffloadKind> {
         let content = self.content.load();
         let RuleContent::Classical(classical) = &**content else {
@@ -458,6 +461,7 @@ impl RuleProvider for RuleProviderImpl {
         }
     }
 
+    #[cfg(all(target_os = "linux", any(feature = "tun", feature = "ebpf")))]
     fn get_ip_cidrs(&self) -> Vec<ipnet::IpNet> {
         let content = self.content.load();
         match &**content {

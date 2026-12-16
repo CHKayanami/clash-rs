@@ -31,7 +31,7 @@ pub struct EbpfListener {
 
 impl EbpfListener {
     /// Binds the transparent proxy TCP/UDP sockets inside the daens network namespace for IPv4 and IPv6.
-    pub fn bind(ns: &DaeNs, tproxy_port: u16) -> Result<Self, ListenerError> {
+    pub(crate) fn bind(ns: &DaeNs, tproxy_port: u16) -> Result<Self, ListenerError> {
         let ns_clone = Arc::new(ns.try_clone()?);
         ns.with_daens(|| -> std::io::Result<Self> {
             use socket2::{Domain, Protocol, Socket, Type};
@@ -329,25 +329,25 @@ impl EbpfListener {
     }
 
     /// Returns the raw file descriptor of the TCP IPv4 listener socket.
-    pub fn tcp_v4_raw_fd(&self) -> std::os::fd::RawFd {
+    pub(crate) fn tcp_v4_raw_fd(&self) -> std::os::fd::RawFd {
         use std::os::fd::AsRawFd;
         self.tcp_listener_v4.as_raw_fd()
     }
 
     /// Returns the raw file descriptor of the TCP IPv6 listener socket.
-    pub fn tcp_v6_raw_fd(&self) -> Option<std::os::fd::RawFd> {
+    pub(crate) fn tcp_v6_raw_fd(&self) -> Option<std::os::fd::RawFd> {
         use std::os::fd::AsRawFd;
         self.tcp_listener_v6.as_ref().map(|l| l.as_raw_fd())
     }
 
     /// Returns the raw file descriptor of the UDP IPv4 socket.
-    pub fn udp_v4_raw_fd(&self) -> std::os::fd::RawFd {
+    pub(crate) fn udp_v4_raw_fd(&self) -> std::os::fd::RawFd {
         use std::os::fd::AsRawFd;
         self.udp_socket_v4.as_raw_fd()
     }
 
     /// Returns the raw file descriptor of the UDP IPv6 socket.
-    pub fn udp_v6_raw_fd(&self) -> Option<std::os::fd::RawFd> {
+    pub(crate) fn udp_v6_raw_fd(&self) -> Option<std::os::fd::RawFd> {
         use std::os::fd::AsRawFd;
         self.udp_socket_v6.as_ref().map(|s| s.as_raw_fd())
     }
@@ -381,99 +381,6 @@ impl EbpfListener {
             src_addr, dst_addr
         );
         Ok((stream, session))
-    }
-
-    /// Receives a transparent UDP packet from a specific `sock` into `buf` using Tokio `async_io`.
-    pub async fn recv_from_socket(
-        sock: &UdpSocket,
-        buf: &mut [u8],
-    ) -> std::io::Result<(usize, SocketAddr, SocketAddr)> {
-        use std::os::fd::AsRawFd;
-        let fd = sock.as_raw_fd();
-        let local_addr = sock.local_addr().ok();
-
-        sock.async_io(tokio::io::Interest::READABLE, || {
-            let mut iov = libc::iovec {
-                iov_base: buf.as_mut_ptr() as *mut libc::c_void,
-                iov_len: buf.len(),
-            };
-            let mut src_storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
-            let mut control_buf = [0u8; 512];
-            let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-            msg.msg_name = &mut src_storage as *mut _ as *mut libc::c_void;
-            msg.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-            msg.msg_iov = &mut iov;
-            msg.msg_iovlen = 1;
-            msg.msg_control = control_buf.as_mut_ptr() as *mut libc::c_void;
-            msg.msg_controllen = control_buf.len() as _;
-
-            let n = unsafe { libc::recvmsg(fd, &mut msg, libc::MSG_DONTWAIT) };
-            if n < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-
-            let src_addr = match src_storage.ss_family as libc::c_int {
-                libc::AF_INET => {
-                    let sin = unsafe { &*(&src_storage as *const _ as *const libc::sockaddr_in) };
-                    let ip = std::net::Ipv4Addr::from(sin.sin_addr.s_addr.to_ne_bytes());
-                    let port = u16::from_be(sin.sin_port);
-                    SocketAddr::V4(SocketAddrV4::new(ip, port))
-                }
-                libc::AF_INET6 => {
-                    let sin6 = unsafe { &*(&src_storage as *const _ as *const libc::sockaddr_in6) };
-                    let ip = std::net::Ipv6Addr::from(sin6.sin6_addr.s6_addr);
-                    let port = u16::from_be(sin6.sin6_port);
-                    SocketAddr::V6(std::net::SocketAddrV6::new(ip, port, 0, 0))
-                }
-                _ => {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "unknown address family",
-                    ));
-                }
-            };
-
-            let mut dst_addr = None;
-            let mut cmsg = unsafe { libc::CMSG_FIRSTHDR(&msg) };
-            while !cmsg.is_null() {
-                let level = unsafe { (*cmsg).cmsg_level };
-                let type_ = unsafe { (*cmsg).cmsg_type };
-                if level == libc::SOL_IP
-                    && (type_ == libc::IP_ORIGDSTADDR || type_ == libc::IP_RECVORIGDSTADDR)
-                {
-                    let sin = unsafe { &*(libc::CMSG_DATA(cmsg) as *const libc::sockaddr_in) };
-                    let ip = std::net::Ipv4Addr::from(sin.sin_addr.s_addr.to_ne_bytes());
-                    let port = u16::from_be(sin.sin_port);
-                    dst_addr = Some(SocketAddr::V4(SocketAddrV4::new(ip, port)));
-                    break;
-                } else if level == libc::SOL_IPV6
-                    && (type_ == libc::IPV6_ORIGDSTADDR || type_ == libc::IPV6_RECVORIGDSTADDR)
-                {
-                    let sin6 = unsafe { &*(libc::CMSG_DATA(cmsg) as *const libc::sockaddr_in6) };
-                    let ip = std::net::Ipv6Addr::from(sin6.sin6_addr.s6_addr);
-                    let port = u16::from_be(sin6.sin6_port);
-                    dst_addr = Some(SocketAddr::V6(std::net::SocketAddrV6::new(ip, port, 0, 0)));
-                    break;
-                }
-                cmsg = unsafe { libc::CMSG_NXTHDR(&msg, cmsg) };
-            }
-
-            let dst_addr = dst_addr.or(local_addr).unwrap_or(src_addr);
-            Ok((n as usize, src_addr, dst_addr))
-        })
-        .await
-    }
-
-    /// Receives the next transparent UDP packet into `buf`, returning bytes read, source address and original destination.
-    pub async fn recv_udp(
-        &self,
-        buf: &mut [u8],
-    ) -> std::io::Result<(usize, SocketAddr, SocketAddr)> {
-        Self::recv_from_socket(&self.udp_socket_v4, buf).await
-    }
-
-    pub fn udp_socket(&self) -> Arc<UdpSocket> {
-        self.udp_socket_v4.clone()
     }
 
     pub fn udp_socket_v4(&self) -> Arc<UdpSocket> {

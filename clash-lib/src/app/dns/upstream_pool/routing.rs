@@ -1,8 +1,12 @@
 //! DNS operations run inside the common outbound group executor.
 use futures::future::BoxFuture;
-use std::{future::Future, io, net::SocketAddr, sync::Arc};
+use std::{future::Future, io};
+#[cfg(test)]
+use std::{net::SocketAddr, sync::Arc};
+#[cfg(test)]
+use crate::app::dns::transport::UdpPool;
 use crate::{
-    app::dns::{endpoint::DnsProtocol, query::QueryContext, transport::UdpPool},
+    app::dns::{endpoint::DnsProtocol, query::QueryContext},
     proxy::{OutboundNode, ProtocolOperation, ProtocolOutbound},
     session::{Network, Session, SocksAddr, Type},
 };
@@ -26,11 +30,13 @@ impl ProtocolOperation for QueryOperation<'_> {
     }
 }
 
+#[cfg(test)]
 struct UdpOperation<'a> {
     pool: &'a UpstreamPool,
     entry: &'a UpstreamEntry,
     address: SocketAddr,
 }
+#[cfg(test)]
 impl ProtocolOperation for UdpOperation<'_> {
     type Output = Arc<UdpPool>;
     fn execute<'a>(&'a self, handler: &'a ProtocolOutbound, _sess: &'a Session)
@@ -102,6 +108,7 @@ impl UpstreamPool {
         })
     }
 
+    #[cfg(test)]
     fn udp_pool_group<'a>(
         &'a self, entry: &'a UpstreamEntry, address: SocketAddr, node: &'a OutboundNode,
     ) -> BoxFuture<'a, anyhow::Result<Arc<UdpPool>>> {
@@ -112,6 +119,7 @@ impl UpstreamPool {
         })
     }
 
+    #[cfg(test)]
     pub async fn udp_pool(
         &self, entry: &UpstreamEntry, address: SocketAddr, outbound_name: Option<&str>,
     ) -> anyhow::Result<Arc<UdpPool>> {

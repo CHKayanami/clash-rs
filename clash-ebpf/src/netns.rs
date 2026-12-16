@@ -12,17 +12,12 @@ use std::fs::File;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 
 pub struct DaeNs {
-    host_ns: OwnedFd,
     dae_ns: OwnedFd,
 }
 
 impl DaeNs {
-    /// Creates a new network namespace for daens and captures the host namespace.
+    /// Creates a new network namespace for daens.
     pub fn new() -> Result<Self, NetNsError> {
-        // Open host netns
-        let host_file = File::open("/proc/thread-self/ns/net")?;
-        let host_ns = host_file.into();
-
         // Create new namespace in an isolated thread so worker threads remain in host ns
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -47,11 +42,7 @@ impl DaeNs {
             })?
             .map_err(NetNsError::Io)?;
 
-        Ok(Self { host_ns, dae_ns })
-    }
-
-    pub fn host_fd(&self) -> RawFd {
-        self.host_ns.as_raw_fd()
+        Ok(Self { dae_ns })
     }
 
     pub fn dae_fd(&self) -> RawFd {
@@ -59,9 +50,8 @@ impl DaeNs {
     }
 
     pub fn try_clone(&self) -> Result<Self, NetNsError> {
-        let host_ns = self.host_ns.try_clone().map_err(NetNsError::Io)?;
         let dae_ns = self.dae_ns.try_clone().map_err(NetNsError::Io)?;
-        Ok(Self { host_ns, dae_ns })
+        Ok(Self { dae_ns })
     }
 
     pub fn dae_file(&self) -> Result<File, NetNsError> {

@@ -25,10 +25,6 @@ impl RuleSetMatcher {
         }
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.names.is_empty()
-    }
-
     pub fn bind_providers(&self, map: &HashMap<String, ThreadSafeRuleProvider>) {
         let mut list = Vec::new();
         for name in &self.names {
@@ -79,10 +75,6 @@ impl QTypeMatcher {
         Self { types }
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.types.is_empty()
-    }
-
     pub fn matches(&self, qt: QType) -> bool {
         self.types.contains(&qt)
     }
@@ -96,10 +88,6 @@ pub struct IpNetMatcher {
 impl IpNetMatcher {
     pub fn new(nets: Vec<IpNet>) -> Self {
         Self { nets }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.nets.is_empty()
     }
 
     pub fn matches(&self, ip: &IpAddr) -> bool {

@@ -5,7 +5,7 @@
 pub use self::{
     config::{ServerAddr, ServerConfig},
     relay::{
-        tcprelay::proxy_stream::ProxyClientStream,
+        tcprelay::ProxyClientStream,
         udprelay::proxy_socket::ProxySocket,
     },
 };

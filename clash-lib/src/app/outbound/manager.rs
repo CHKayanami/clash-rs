@@ -308,6 +308,7 @@ impl OutboundManager {
         raw
     }
 
+    #[cfg(all(target_os = "linux", feature = "ebpf"))]
     pub fn collect_group_route_changes(&self) -> Vec<RouteChange> {
         let mut raw = Vec::new();
         for node in self.registry.load().values() {
@@ -1216,8 +1217,7 @@ mod tests {
     use super::*;
     use crate::app::remote_content_manager::ProxyManager;
     use crate::config::internal::proxy::{
-        CommonConfigOptions, OutboundGroupProtocol, OutboundProxyProtocol,
-        OutboundShadowsocks, OutboundGroupUrlTest,
+        OutboundGroupProtocol, OutboundGroupUrlTest, OutboundProxyProtocol,
     };
     use crate::proxy::utils::test_utils::noop::NoopResolver;
 
@@ -1341,6 +1341,8 @@ mod tests {
     #[test]
     #[cfg(feature = "shadowsocks")]
     fn test_load_plain_outbounds_accepts_forward_dialer_reference() {
+        use crate::config::internal::proxy::{CommonConfigOptions, OutboundShadowsocks};
+
         let ss1 = OutboundProxyProtocol::Ss(OutboundShadowsocks {
             common_opts: CommonConfigOptions {
                 name: "ss1".to_string(),

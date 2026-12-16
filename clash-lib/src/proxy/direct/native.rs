@@ -3,7 +3,9 @@ use std::{collections::VecDeque, io, net::{SocketAddr, SocketAddrV6}, pin::Pin,
 use futures::{Sink, Stream, ready};
 use tokio::net::UdpSocket;
 use tracing::{trace, warn};
-use crate::{proxy::{datagram::{UdpPacket, segments::DatagramSegments, batch::{DatagramBatch, PacketBatch, BatchResult, MAX_BATCH_PACKETS, MAX_DIRECT_BATCH_PACKETS}},
+#[cfg(any(test, feature = "tun", target_os = "linux"))]
+use crate::proxy::datagram::segments::DatagramSegments;
+use crate::{proxy::{datagram::{UdpPacket, batch::{DatagramBatch, PacketBatch, BatchResult, MAX_BATCH_PACKETS, MAX_DIRECT_BATCH_PACKETS}},
     utils::{poll_send_to_vectored, udp_batch::{self, DatagramSlice}}}, session::SocksAddr};
 
 #[cfg(feature = "tun")]
@@ -196,6 +198,7 @@ impl NativeDatagram {
         }
         if packets.len() > start { Poll::Ready(Some(())) } else { Poll::Pending }
     }
+    #[cfg(any(test, feature = "tun", target_os = "linux"))]
     pub(super) fn poll_recv_segments_with(&mut self, cx: &mut Context<'_>,
         mut source: impl FnMut(SocketAddr) -> SocksAddr, packets: &mut Vec<DatagramSegments>) -> Poll<Option<()>> {
         if !self.recv_queue.is_empty() {
@@ -311,10 +314,12 @@ impl Stream for NativeDatagram {
 mod tests;
 
 impl DatagramBatch for NativeDatagram {
+    #[cfg(any(feature = "tun", all(test, target_os = "linux")))]
     fn enable_udp_offload(&mut self) {
         #[cfg(target_os = "linux")]
         { self.gro = super::offload::enable_receive(&self.inner); self.gso = true; }
     }
+    #[cfg(any(test, feature = "tun", target_os = "linux"))]
     fn poll_recv_segments(&mut self, cx: &mut Context<'_>, packets: &mut Vec<DatagramSegments>) -> Poll<Option<()>> {
         self.poll_segments(cx, packets, #[cfg(target_os = "linux")] None)
     }
@@ -383,6 +388,7 @@ impl DatagramBatch for NativeDatagram {
 mod batch_tests;
 
 impl NativeDatagram {
+    #[cfg(any(test, feature = "tun", target_os = "linux"))]
     pub(crate) fn poll_segments(&mut self, cx: &mut Context<'_>, packets: &mut Vec<DatagramSegments>,
         #[cfg(target_os = "linux")] mut slots: Option<&mut super::recv::ReceiveSlots>) -> Poll<Option<()>> {
         if !self.recv_queue.is_empty() {

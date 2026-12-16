@@ -21,10 +21,7 @@ use crate::{
     crypto::CipherKind,
     relay::{
         socks5::Address,
-        tcprelay::{
-            crypto_io::{CryptoRead, CryptoStream, CryptoWrite, StreamType},
-            proxy_stream::protocol::StreamTcpRequestHeader,
-        },
+        tcprelay::crypto_io::{CryptoRead, CryptoStream, CryptoWrite, StreamType},
     },
 };
 
@@ -138,7 +135,7 @@ where
             return Ok(addr);
         }
 
-        Ok(StreamTcpRequestHeader::read_from(self).await?.addr)
+        Address::read_from(self).await.map_err(Into::into)
     }
 }
 

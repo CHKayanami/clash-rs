@@ -19,6 +19,7 @@ use crate::app::dns::query::QueryContext;
 use crate::app::dns::response::is_truncated_response;
 
 impl UpstreamPool {
+    #[cfg(test)]
     pub(super) async fn udp_pool_selected(
         &self,
         entry: &UpstreamEntry,

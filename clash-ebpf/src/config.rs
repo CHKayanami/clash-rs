@@ -24,7 +24,7 @@ pub struct EbpfLanConfig {
 }
 
 impl EbpfLanConfig {
-    pub fn validate(&self) -> Result<(), String> {
+    pub(crate) fn validate(&self) -> Result<(), String> {
         if self.proxy_src_macs.len() > 1024 {
             return Err(format!(
                 "proxy-src-macs entries count ({}) exceeds maximum allowed limit of 1024",
@@ -175,7 +175,7 @@ impl Default for EbpfConfig {
 }
 
 /// Parse, deduplicate, and aggregate a list of IP/CIDR strings.
-pub fn aggregate_ip_cidrs(entries: impl IntoIterator<Item = impl AsRef<str>>) -> Vec<String> {
+pub(crate) fn aggregate_ip_cidrs(entries: impl IntoIterator<Item = impl AsRef<str>>) -> Vec<String> {
     use std::str::FromStr;
 
     let mut v4_nets = Vec::new();
@@ -223,7 +223,7 @@ pub fn aggregate_ip_cidrs(entries: impl IntoIterator<Item = impl AsRef<str>>) ->
 
 /// Parse a MAC address string in either colon-separated (aa:bb:cc:dd:ee:ff) or
 /// hyphen-separated (aa-bb-cc-dd-ee-ff) format into a 6-byte array.
-pub fn parse_mac_addr(s: &str) -> Option<[u8; 6]> {
+pub(crate) fn parse_mac_addr(s: &str) -> Option<[u8; 6]> {
     let s = s.trim();
     let parts: Vec<&str> = if s.contains(':') {
         s.split(':').collect()

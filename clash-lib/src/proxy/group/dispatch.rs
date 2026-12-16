@@ -205,9 +205,6 @@ impl ProxyGroup {
             )
         )
     }
-    pub async fn get_proxies(&self) -> Vec<OutboundNode> {
-        dispatch!(self, h, GroupProxyAPIResponse::get_proxies(h.as_ref()).await)
-    }
     pub async fn get_active_proxy(&self) -> Option<OutboundNode> {
         dispatch!(self, h, GroupProxyAPIResponse::get_active_proxy(h.as_ref()).await)
     }

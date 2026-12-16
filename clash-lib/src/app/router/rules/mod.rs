@@ -78,10 +78,12 @@ pub trait RuleMatcher: Send + Sync + Unpin + Display {
         RuleOffloadKind::Destination
     }
 
+    #[cfg(any(test, all(target_os = "linux", feature = "ebpf")))]
     fn matched_offload_kind(&self, _sess: &Session) -> RuleOffloadKind {
         self.offload_kind()
     }
 
+    #[cfg(any(test, all(target_os = "linux", feature = "ebpf")))]
     fn has_domain_condition(&self) -> bool {
         false
     }

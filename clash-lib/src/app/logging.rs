@@ -44,7 +44,7 @@ pub struct LogEvent {
     pub msg: String,
 }
 
-pub struct TraceIdExtension(pub u64);
+struct TraceIdExtension(u64);
 
 struct TraceIdVisitor(Option<u64>);
 
@@ -75,7 +75,7 @@ impl tracing::field::Visit for TraceIdVisitor {
     }
 }
 
-pub struct TraceIdLayer;
+struct TraceIdLayer;
 
 impl<S> Layer<S> for TraceIdLayer
 where
@@ -112,7 +112,7 @@ where
     }
 }
 
-pub fn find_trace_id<S>(
+fn find_trace_id<S>(
     ctx: &tracing_subscriber::layer::Context<'_, S>,
     event: &tracing::Event<'_>,
 ) -> Option<u64>
@@ -133,12 +133,12 @@ use tracing_subscriber::fmt::{
 };
 
 #[derive(Default)]
-pub struct TraceIdEventFormatter<F = tracing_subscriber::fmt::format::Format> {
+struct TraceIdEventFormatter<F = tracing_subscriber::fmt::format::Format> {
     inner: F,
 }
 
 impl<F> TraceIdEventFormatter<F> {
-    pub fn new(inner: F) -> Self {
+    fn new(inner: F) -> Self {
         Self { inner }
     }
 }
@@ -332,7 +332,7 @@ pub fn setup_logging(
 
 impl LoggingGuard {
     /// Dropped queue lines for file and stdout, respectively.
-    pub fn dropped_lines(&self) -> (usize, usize) {
+    fn dropped_lines(&self) -> (usize, usize) {
         (
             self.file_errors.as_ref().map_or(0, |counter| counter.dropped_lines()),
             self.stdout_errors.dropped_lines(),

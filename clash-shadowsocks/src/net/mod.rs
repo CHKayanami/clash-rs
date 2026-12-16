@@ -2,4 +2,4 @@
 
 pub use self::udp::UdpSocket;
 
-pub mod udp;
+pub(crate) mod udp;

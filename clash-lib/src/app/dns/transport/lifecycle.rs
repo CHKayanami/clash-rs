@@ -164,10 +164,12 @@ impl<T> LifecycleSlot<T> {
         }
     }
 
+    #[cfg(test)]
     pub fn init_count(&self) -> usize {
         self.init_count.load(Ordering::SeqCst)
     }
 
+    #[cfg(test)]
     pub fn close_count(&self) -> usize {
         self.close_count.load(Ordering::SeqCst)
     }

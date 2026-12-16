@@ -26,12 +26,14 @@ pub mod wire;
 
 use crate::app::router::Router;
 use query::QueryContext;
-pub use config::{Config, EdnsClientSubnet};
+pub(crate) use config::Config;
 
 pub use filters::PendingMmdb;
-pub use resolver::{EnhancedResolver, new as new_resolver};
+#[cfg(test)]
+pub(crate) use resolver::EnhancedResolver;
+pub(crate) use resolver::new as new_resolver;
 pub(crate) use resolver::SystemResolver;
-pub use rule_dispatch::{PendingOutboundManager, PendingRouter, RuleDispatch};
+pub(crate) use rule_dispatch::RuleDispatch;
 
 pub use server::DnsRunner;
 #[cfg(any(feature = "tun", feature = "ebpf"))]
@@ -44,16 +46,17 @@ pub enum ResolverKind {
 
 pub type ThreadSafeDNSResolver = Arc<dyn ClashResolver>;
 
-#[derive(Clone)]
-pub struct DnsResolutionHookWrapper(
-    pub Arc<dyn Fn(&str, &[std::net::IpAddr], std::time::Duration) + Send + Sync>,
-);
+#[cfg(any(test, all(target_os = "linux", feature = "ebpf")))]
+pub struct DnsResolutionHookWrapper(pub DnsResolutionHook);
+#[cfg(any(test, all(target_os = "linux", feature = "ebpf")))]
 pub type DnsResolutionHook = Arc<dyn Fn(&str, &[std::net::IpAddr], std::time::Duration) + Send + Sync>;
 
 #[cfg_attr(test, automock)]
 #[async_trait]
 pub trait ClashResolver: Sync + Send {
+    #[cfg(any(test, all(target_os = "linux", feature = "ebpf")))]
     fn register_resolution_hook(&self, _hook: DnsResolutionHook) {}
+    #[cfg(any(test, all(target_os = "linux", feature = "ebpf")))]
     fn clear_resolution_hook(&self) {}
 
     async fn resolve(
@@ -116,15 +119,12 @@ pub trait ClashResolver: Sync + Send {
         0
     }
 
+    #[cfg(test)]
     fn search_cache(&self, _pattern: &str) -> DnsCacheReport {
         DnsCacheReport {
             upstreams: Vec::new(),
             total: 0,
         }
-    }
-
-    fn clear_cache<'a>(&self, _pattern: &str, _upstream: Option<&'a str>) -> usize {
-        0
     }
 }
 
@@ -157,6 +157,7 @@ pub struct DnsCacheUpstreamStat {
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[cfg(test)]
 pub struct DnsCacheReport {
     pub upstreams: Vec<DnsCacheUpstreamStat>,
     pub total: usize,

@@ -105,8 +105,6 @@ impl InboundSetProvider {
     }
 }
 
-pub type ThreadSafeInboundProvider = Arc<InboundSetProvider>;
-
 #[cfg(test)]
 mod tests {
     use super::*;

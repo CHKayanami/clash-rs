@@ -43,6 +43,7 @@ pub struct UpstreamEntry {
 }
 
 impl UpstreamEntry {
+    #[cfg(test)]
     pub(super) fn udp_state(&self) -> anyhow::Result<&UdpUpstream> {
         match self.state.as_ref() {
             UpstreamState::Udp(udp) => Ok(udp),
@@ -61,9 +62,6 @@ impl UpstreamEntry {
             crate::app::dns::config::DNSNetMode::Tcp => DnsProtocol::Tcp,
             crate::app::dns::config::DNSNetMode::Tls => DnsProtocol::Tls,
             crate::app::dns::config::DNSNetMode::Https => DnsProtocol::Https,
-            crate::app::dns::config::DNSNetMode::Dhcp => {
-                anyhow::bail!("DHCP DNS is not supported")
-            }
             crate::app::dns::config::DNSNetMode::Quic => DnsProtocol::Quic,
             crate::app::dns::config::DNSNetMode::H3 => DnsProtocol::H3,
         };

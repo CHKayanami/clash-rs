@@ -1,8 +1,7 @@
 //! eBPF program management and TC/cgroup attachment using Aya.
 
 use crate::EbpfListener;
-pub use clash_ebpf_common as common;
-pub use clash_ebpf_common::{DAE_BYPASS_MARK, DAE_TPROXY_MARK, DaeParam};
+use clash_ebpf_common::DaeParam;
 
 pub const EMBEDDED_BPF_OBJECT: &[u8] = include_bytes!(env!("CLASH_EBPF_OBJECT"));
 

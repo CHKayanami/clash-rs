@@ -8,7 +8,7 @@ use tikv_jemalloc_ctl::{Access, AsName, epoch, stats};
 // Serialize diagnostic refreshes; this does not lock application allocations.
 static SNAPSHOT_LOCK: Mutex<()> = Mutex::new(());
 
-pub fn register() -> Result<()> {
+pub(super) fn register() -> Result<()> {
     register_jemalloc_provider(collect).map_err(Error::msg)
 }
 

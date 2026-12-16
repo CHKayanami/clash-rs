@@ -15,10 +15,8 @@ pub const DEFAULT_DOH_PATH: &str = "/dns-query";
 pub enum DnsStrategy {
     #[default]
     PreferIpv4,
-    PreferIpv6,
-    Ipv4Only,
+    #[cfg(test)]
     Ipv6Only,
-    Both,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,19 +138,15 @@ impl DnsEndpoint {
     }
 
     fn select_addrs(&self, ips: &[IpAddr]) -> anyhow::Result<Vec<SocketAddr>> {
-        let (mut v4, mut v6): (Vec<_>, Vec<_>) = ips
+        let (mut v4, v6): (Vec<_>, Vec<_>) = ips
             .iter()
             .copied()
             .map(|ip| SocketAddr::new(ip, self.port))
             .partition(SocketAddr::is_ipv4);
         let addresses = match &self.strategy {
-            DnsStrategy::PreferIpv6 => {
-                v6.extend(v4);
-                v6
-            }
-            DnsStrategy::Ipv4Only => v4,
+            #[cfg(test)]
             DnsStrategy::Ipv6Only => v6,
-            DnsStrategy::PreferIpv4 | DnsStrategy::Both => {
+            DnsStrategy::PreferIpv4 => {
                 v4.extend(v6);
                 v4
             }

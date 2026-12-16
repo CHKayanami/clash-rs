@@ -220,7 +220,9 @@ impl OutboundNode {
             handler.set_keep_idle(keep);
         }
     }
-    pub fn close_idle_connections(&self) {
+    // Explicit idle eviction is exercised by the mux lifecycle tests.
+    #[cfg_attr(not(test), expect(dead_code))]
+    pub(crate) fn close_idle_connections(&self) {
         if let Self::Protocol(handler) = self {
             handler.close_idle_connections();
         }

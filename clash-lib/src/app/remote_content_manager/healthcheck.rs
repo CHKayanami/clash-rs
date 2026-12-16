@@ -209,13 +209,6 @@ impl HealthCheck {
         }
     }
 
-    pub fn stop(&self) {
-        self.cancellation_token.cancel();
-        if let Some(handle) = self.inner.write().task_handle.take() {
-            handle.abort();
-        }
-    }
-
     /// Atomically acquire the runner slot or, for forced/refresh checks,
     /// record a pending follow-up on the same state word as loop exit.
     fn try_enter_or_queue(state: &AtomicU8, force: bool) -> bool {

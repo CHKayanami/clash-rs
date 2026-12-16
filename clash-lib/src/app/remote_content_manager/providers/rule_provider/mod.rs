@@ -2,8 +2,9 @@ mod cidr_trie;
 mod mrs;
 mod provider;
 
-pub use cidr_trie::CidrTrie;
+#[cfg(all(target_os = "linux", feature = "ebpf"))]
+pub(crate) use cidr_trie::CidrTrie;
 pub use provider::{
-    RuleProviderImpl, RuleSetBehavior, RuleSetChangeCallback, RuleSetFormat,
+    RuleProviderImpl, RuleSetBehavior, RuleSetFormat,
     ThreadSafeRuleProvider, WeakRuleProvider,
 };

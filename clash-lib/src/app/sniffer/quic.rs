@@ -56,24 +56,6 @@ pub enum QuicSniffOutcome {
     Domain(String),
 }
 
-impl QuicSniffOutcome {
-    pub fn is_terminal(&self) -> bool {
-        matches!(self, Self::CompleteNoDomain | Self::Domain(_))
-    }
-
-    pub fn into_domain(self) -> Option<String> {
-        match self {
-            Self::Domain(domain) => Some(domain),
-            _ => None,
-        }
-    }
-}
-
-#[inline]
-pub fn is_grease_version(version: u32) -> bool {
-    (version & 0x0f0f_0f0f) == 0x0a0a_0a0a
-}
-
 /// Key identifying a UDP flow: (src_addr, dst_addr)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct UdpFlowKey {
@@ -154,10 +136,12 @@ impl PacketSnifferPool {
         }
     }
 
+    #[cfg(test)]
     pub fn sessions_len(&self) -> usize {
         self.sessions.len()
     }
 
+    #[cfg(test)]
     pub fn failed_dcids_len(&self) -> usize {
         self.failed_dcids.len()
     }

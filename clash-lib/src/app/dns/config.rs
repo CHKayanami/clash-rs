@@ -17,7 +17,6 @@ pub enum DNSNetMode {
     Tcp,
     Tls,
     Https,
-    Dhcp,
     Quic,
     H3,
 }
@@ -29,7 +28,6 @@ impl std::fmt::Display for DNSNetMode {
             Self::Tcp => write!(f, "tcp"),
             Self::Tls => write!(f, "tls"),
             Self::Https => write!(f, "https"),
-            Self::Dhcp => write!(f, "dhcp"),
             Self::Quic => write!(f, "quic"),
             Self::H3 => write!(f, "h3"),
         }
@@ -57,7 +55,7 @@ impl std::str::FromStr for DNSNetMode {
     }
 }
 use super::query::QType;
-use ipnet::{AddrParseError, Ipv4Net, Ipv6Net};
+use ipnet::{Ipv4Net, Ipv6Net};
 use std::{
     collections::{HashMap, HashSet},
     fmt::Display,
@@ -125,7 +123,6 @@ pub struct Config {
     pub fake_ip_ttl: u32,
     pub black_filter: Vec<String>,
     pub store_fake_ip: bool,
-    pub store_smart_stats: bool,
     pub hosts: Option<trie::StringTrie<IpAddr>>,
     pub nameserver_policy: HashMap<String, Vec<NameServer>>,
     pub edns_client_subnet: Option<EdnsClientSubnet>,
@@ -324,21 +321,6 @@ impl Config {
         Ok(policy)
     }
 
-    pub fn parse_fallback_ip_cidr(
-        ipcidr: &[String],
-    ) -> anyhow::Result<Vec<ipnet::IpNet>> {
-        let mut output = vec![];
-
-        for ip in ipcidr.iter() {
-            let net: ipnet::IpNet = ip.parse().map_err(|e: AddrParseError| {
-                Error::InvalidConfig(format!("invalid dns.fallback-filter.ipcidr entry '{ip}': {e}"))
-            })?;
-            output.push(net);
-        }
-
-        Ok(output)
-    }
-
     pub fn parse_hosts(
         hosts_mapping: &HashMap<String, String>,
     ) -> anyhow::Result<trie::StringTrie<IpAddr>> {
@@ -435,7 +417,6 @@ impl TryFrom<&crate::config::def::Config> for Config {
                 listen,
                 fw_mark: c.routing_mark,
                 store_fake_ip: c.profile.store_fake_ip,
-                store_smart_stats: c.profile.store_smart_stats,
                 dns2: Some(dns2),
                 ..Default::default()
             });
@@ -520,7 +501,6 @@ impl TryFrom<&crate::config::def::Config> for Config {
             fake_ip_ttl: dc.fake_ip_ttl,
             black_filter: dc.black_filter.clone(),
             store_fake_ip: c.profile.store_fake_ip,
-            store_smart_stats: c.profile.store_smart_stats,
             hosts: if dc.use_hosts && !c.hosts.is_empty() {
                 // Fail the config instead of silently discarding the whole
                 // hosts table because one entry has a malformed IP.

@@ -28,7 +28,6 @@ use crate::{
         },
     },
     config::{
-        InternalConfig,
         def::{self, LogLevel},
         internal::{listener::InboundProviderDef, proxy::OutboundProxy},
     },
@@ -69,10 +68,8 @@ pub use restart_signal::commit_process_restart;
 pub mod dispatch_measurement;
 
 use crate::common::{geodata, mmdb::MmdbLookup};
-pub use config::{
-    DNSListen as ClashDNSListen, RuntimeConfig as ClashRuntimeConfig,
-    def::{Config as ClashConfigDef, DNS as ClashDNSConfigDef},
-};
+pub use config::internal::InternalConfig as ClashRuntimeConfig;
+pub use config::def::{Config as ClashConfigDef, DNS as ClashDNSConfigDef};
 
 #[derive(Error, Debug)]
 pub enum Error {
@@ -95,7 +92,7 @@ pub enum Error {
     #[error(transparent)]
     Other(#[from] anyhow::Error),
 }
-pub type Result<T> = std::result::Result<T, Error>;
+pub(crate) type Result<T> = std::result::Result<T, Error>;
 
 type ArcRunner = ArcService;
 
@@ -123,13 +120,13 @@ pub enum TokioRuntime {
 #[allow(clippy::large_enum_variant)]
 pub enum Config {
     Def(ClashConfigDef),
-    Internal(InternalConfig),
+    Internal(ClashRuntimeConfig),
     File(String),
     Str(String),
 }
 
 impl Config {
-    pub fn try_parse(self) -> Result<InternalConfig> {
+    pub fn try_parse(self) -> Result<ClashRuntimeConfig> {
         match self {
             Config::Def(c) => c.try_into(),
             Config::Internal(c) => Ok(c),
@@ -148,7 +145,7 @@ impl Config {
     /// error when any unrecognised key is found.
     ///
     /// Enable this via the `--strict-config` CLI flag.
-    pub fn try_parse_strict(self) -> Result<InternalConfig> {
+    pub fn try_parse_strict(self) -> Result<ClashRuntimeConfig> {
         let (yaml, source) = match self {
             Config::File(file) => (
                 std::fs::read_to_string(&file).map_err(|e| {
@@ -172,7 +169,7 @@ impl Config {
     }
 }
 
-pub struct GlobalState {
+pub(crate) struct GlobalState {
     log_level: LogLevel,
 }
 
@@ -193,7 +190,7 @@ pub fn start_scaffold(opts: Options) -> Result<RunExit> {
             .enable_all()
             .build()?,
     };
-    let config: InternalConfig = config.try_parse()?;
+    let config: ClashRuntimeConfig = config.try_parse()?;
     let cwd = cwd.unwrap_or_else(|| ".".to_string());
     let (log_tx, _) = broadcast::channel(100);
 
@@ -252,7 +249,7 @@ pub fn start_scaffold_instance(
         enable_restart,
     } = opts;
 
-    let config: InternalConfig = config.try_parse()?;
+    let config: ClashRuntimeConfig = config.try_parse()?;
     let cwd = cwd.unwrap_or_else(|| ".".to_string());
     let rt_kind = rt.unwrap_or(TokioRuntime::MultiThread);
 
@@ -307,7 +304,7 @@ pub fn shutdown() -> bool {
 
 static CRYPTO_PROVIDER_LOCK: OnceLock<()> = OnceLock::new();
 
-pub fn setup_default_crypto_provider() {
+fn setup_default_crypto_provider() {
     CRYPTO_PROVIDER_LOCK.get_or_init(|| {
         #[cfg(feature = "aws-lc-rs")]
         {
@@ -389,7 +386,7 @@ where
 }
 
 pub async fn start(
-    config: InternalConfig,
+    config: ClashRuntimeConfig,
     cwd: String,
     enable_restart: bool,
     log_tx: broadcast::Sender<LogEvent>,
@@ -616,7 +613,7 @@ impl RuntimeComponents {
 
 async fn create_components(
     cwd: PathBuf,
-    config: InternalConfig,
+    config: ClashRuntimeConfig,
     cancellation_token: CancellationToken,
     fatal_tx: Option<mpsc::Sender<Error>>,
 ) -> Result<RuntimeComponents> {

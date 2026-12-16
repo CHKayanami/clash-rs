@@ -29,6 +29,7 @@ impl Context {
         self.any_ip || self.addresses.iter().any(|cidr| cidr.address() == address)
     }
 
+    #[cfg(test)]
     pub(crate) fn get_source_address(&self, destination: &IpAddress) -> Option<IpAddress> {
         self.addresses.iter().map(IpCidr::address)
             .find(|address| address.version() == destination.version())

@@ -50,11 +50,13 @@ impl core::error::Error for ListenError {}
 /// Error returned by [`Socket::connect`]
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 
+#[cfg(test)]
 pub enum ConnectError {
     InvalidState,
     Unaddressable,
 }
 
+#[cfg(test)]
 impl Display for ConnectError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match *self {
@@ -64,6 +66,7 @@ impl Display for ConnectError {
     }
 }
 
+#[cfg(test)]
 impl core::error::Error for ConnectError {}
 
 /// Error returned by [`Socket::send`]
@@ -163,6 +166,7 @@ const RTTE_MIN_RTO: u16 = 1000;
 const RTTE_MAX_RTO: u16 = 60_000;
 
 /// Convert a user-supplied RTO to milliseconds, clamped to a usable range.
+#[cfg(test)]
 fn rto_millis(duration: Duration) -> u16 {
     duration.total_millis().clamp(1, RTTE_MAX_RTO as u64) as u16
 }
@@ -479,8 +483,9 @@ impl Display for Tuple {
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 
 pub enum CongestionControl {
+    #[cfg(test)]
     None,
-
+    #[cfg(test)]
     Reno,
 
     Cubic,

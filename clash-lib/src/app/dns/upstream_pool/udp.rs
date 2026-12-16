@@ -181,7 +181,7 @@ impl UdpUpstream {
                     && fixed.strategy == endpoint.strategy
                     && outbound.is_direct()
                     && match endpoint.strategy {
-                        DnsStrategy::Ipv4Only => fixed.address.is_ipv4(),
+                        #[cfg(test)]
                         DnsStrategy::Ipv6Only => fixed.address.is_ipv6(),
                         _ => true,
                     }
@@ -239,6 +239,7 @@ impl UdpUpstream {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn for_address(
         &self,
         address: SocketAddr,

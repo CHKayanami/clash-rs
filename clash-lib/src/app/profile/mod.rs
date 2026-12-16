@@ -94,10 +94,6 @@ impl ThreadSafeCacheFile {
         })
     }
 
-    pub fn store_selected(&self) -> bool {
-        self.store_selected
-    }
-
     pub fn set_selected(&self, group: &str, server: &str) {
         if !self.store_selected {
             return;
@@ -123,6 +119,7 @@ impl ThreadSafeCacheFile {
         table.get(group).ok()?.map(|v| v.value().to_string())
     }
 
+    #[cfg(test)]
     pub fn get_selected_map(&self) -> HashMap<String, String> {
         let mut map = HashMap::new();
         if !self.store_selected {
@@ -143,6 +140,7 @@ impl ThreadSafeCacheFile {
         map
     }
 
+    #[cfg(test)]
     pub fn set_ip_to_host(&self, ip: &str, host: &str) {
         if let Ok(write_txn) = self.db.begin_write() {
             if let Ok(mut table) = write_txn.open_table(TABLE_IP_TO_HOST) {
@@ -152,6 +150,7 @@ impl ThreadSafeCacheFile {
         }
     }
 
+    #[cfg(test)]
     pub fn set_host_to_ip(&self, host: &str, ip: &str) {
         if let Ok(write_txn) = self.db.begin_write() {
             if let Ok(mut table) = write_txn.open_table(TABLE_HOST_TO_IP) {
@@ -161,6 +160,7 @@ impl ThreadSafeCacheFile {
         }
     }
 
+    #[cfg(test)]
     pub fn get_fake_ip(&self, ip_or_host: &str) -> Option<String> {
         let read_txn = self.db.begin_read().ok()?;
         if let Ok(table) = read_txn.open_table(TABLE_IP_TO_HOST) {
@@ -176,6 +176,7 @@ impl ThreadSafeCacheFile {
         None
     }
 
+    #[cfg(test)]
     pub fn delete_fake_ip_pair(&self, ip: &str, host: &str) {
         if let Ok(write_txn) = self.db.begin_write() {
             if let Ok(mut t1) = write_txn.open_table(TABLE_IP_TO_HOST) {

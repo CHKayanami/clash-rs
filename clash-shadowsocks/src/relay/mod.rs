@@ -2,7 +2,7 @@
 
 pub use self::socks5::{Address, AddressRef};
 
-pub mod socks5;
+pub(crate) mod socks5;
 pub mod tcprelay;
 pub mod udprelay;
 

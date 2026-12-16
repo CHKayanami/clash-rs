@@ -2,7 +2,6 @@ use std::{collections::HashMap, sync::Arc};
 
 pub trait Authenticator {
     fn authenticate(&self, username: &str, password: &str) -> bool;
-    fn users(&self) -> Vec<String>;
     fn enabled(&self) -> bool;
 }
 
@@ -55,10 +54,6 @@ impl Authenticator for PlainAuthenticator {
             Some(p) => constant_time_eq(p.as_bytes(), password.as_bytes()),
             None => false,
         }
-    }
-
-    fn users(&self) -> Vec<String> {
-        self.usernames.clone()
     }
 
     fn enabled(&self) -> bool {

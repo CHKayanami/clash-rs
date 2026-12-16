@@ -4,13 +4,14 @@ use futures::{Sink, SinkExt, Stream};
 use tokio::sync::mpsc::{Receiver, Sender};
 use tokio_util::sync::{CancellationToken, PollSender};
 
+#[cfg(any(test, feature = "tun", target_os = "linux"))]
+use crate::proxy::datagram::segments::DatagramSegments;
 use crate::{
     common::errors::new_io_error,
     proxy::datagram::{
         UdpPacket,
         batch::{BatchResult, DatagramBatch, PacketBatch, poll_send_channel, poll_send_single},
         receiver::DatagramReceiver,
-        segments::DatagramSegments,
     },
     session::SocksAddr,
 };
@@ -122,6 +123,7 @@ impl DatagramBatch for UdpSessionWrapper {
         self.poll_recv_into(cx, packets)
     }
 
+    #[cfg(any(test, feature = "tun", target_os = "linux"))]
     fn poll_recv_segments(
         &mut self, cx: &mut Context<'_>, packets: &mut Vec<DatagramSegments>,
     ) -> Poll<Option<()>> {

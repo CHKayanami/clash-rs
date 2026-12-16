@@ -197,6 +197,7 @@ impl RuleMatcher for CompositeRule {
         }
     }
 
+    #[cfg(any(test, all(target_os = "linux", feature = "ebpf")))]
     fn has_domain_condition(&self) -> bool {
         self.expression.any(Rule::has_domain_condition)
     }

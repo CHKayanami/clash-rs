@@ -1,3 +1,4 @@
+#[cfg(any(test, feature = "tun", target_os = "linux"))]
 use crate::proxy::datagram::segments::DatagramSegments;
 use crate::proxy::datagram::batch::{DatagramBatch, PacketBatch, BatchResult, poll_send_single};
 use crate::{app::dns::ThreadSafeDNSResolver, proxy::datagram::UdpPacket, session::SocksAddr};
@@ -519,7 +520,9 @@ mod tests {
 }
 
 impl DatagramBatch for OutboundDatagramImpl {
+    #[cfg(any(feature = "tun", all(test, target_os = "linux")))]
     fn enable_udp_offload(&mut self) { self.native.enable_udp_offload(); }
+    #[cfg(any(test, feature = "tun", target_os = "linux"))]
     fn poll_recv_segments(&mut self, cx: &mut Context<'_>, packets: &mut Vec<DatagramSegments>) -> Poll<Option<()>> {
         let Self { native, ip_to_logical, .. } = self;
         native.poll_recv_segments_with(cx, |peer| ip_to_logical.get(&peer)

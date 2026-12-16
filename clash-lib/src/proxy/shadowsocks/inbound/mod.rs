@@ -21,7 +21,7 @@ use shadowsocks::{
     ProxySocket,
     config::ServerConfig,
     context::Context,
-    relay::{Address, tcprelay::proxy_stream::server::ProxyServerStream},
+    relay::{Address, tcprelay::ProxyServerStream},
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 

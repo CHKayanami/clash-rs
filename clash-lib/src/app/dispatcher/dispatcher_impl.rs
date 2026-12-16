@@ -161,10 +161,12 @@ impl Dispatcher {
         self.allow_quic.load(Ordering::Relaxed)
     }
 
+    #[cfg(all(target_os = "linux", feature = "ebpf"))]
     pub fn router(&self) -> &ArcRouter {
         &self.router
     }
 
+    #[cfg(all(target_os = "linux", feature = "ebpf"))]
     pub fn outbound_manager(&self) -> &ThreadSafeOutboundManager {
         &self.outbound_manager
     }

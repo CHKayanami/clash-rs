@@ -135,6 +135,7 @@ impl<'a> Socket<'a> {
     /// by the amount of occupied space in the receive buffer; down to zero.
     ///
     /// See also [recv](#method.recv).
+    #[cfg(test)]
     pub fn recv_slice(&mut self, data: &mut [u8]) -> Result<usize, RecvError> {
         self.recv_impl(|rx_buffer| {
             let size = rx_buffer.dequeue_slice(data);
@@ -143,24 +144,10 @@ impl<'a> Socket<'a> {
     }
 
     /// Peek at a sequence of received octets without removing them from
-    /// the receive buffer, and return a pointer to it.
-    ///
-    /// This function otherwise behaves identically to [recv](#method.recv).
-    pub fn peek(&mut self, size: usize) -> Result<&[u8], RecvError> {
-        self.recv_error_check()?;
-
-        let buffer = self.rx_buffer.get_allocated(0, size);
-        if !buffer.is_empty() {
-            #[cfg(test)]
-            tcp_trace!("rx buffer: peeking at {} octets", buffer.len());
-        }
-        Ok(buffer)
-    }
-
-    /// Peek at a sequence of received octets without removing them from
     /// the receive buffer, and fill a slice from it.
     ///
     /// This function otherwise behaves identically to [recv_slice](#method.recv_slice).
+    #[cfg(test)]
     pub fn peek_slice(&mut self, data: &mut [u8]) -> Result<usize, RecvError> {
         Ok(self.rx_buffer.read_allocated(0, data))
     }

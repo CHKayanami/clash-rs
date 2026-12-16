@@ -1,7 +1,7 @@
 use std::{io, net::SocketAddr, pin::Pin, sync::{Arc, Mutex, OnceLock,
     atomic::{AtomicBool, Ordering}}, task::{Context, Poll}};
 use futures::{Stream, task::AtomicWaker};
-use clash_common::ring_buffer::LockFreeRingBuffer;
+use clash_common::LockFreeRingBuffer;
 use tokio::sync::mpsc;
 use super::{forward::ForwardRequest, ready::{Ready, ReadyQueue}, stream::TcpStream};
 

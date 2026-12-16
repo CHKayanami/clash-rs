@@ -103,6 +103,7 @@ impl<T> StringTrie<T> {
         None
     }
 
+    #[cfg(test)]
     pub fn traverse<F>(&self, mut f: F)
     where
         F: FnMut(&String, &T) -> bool,

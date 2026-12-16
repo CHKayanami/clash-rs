@@ -4,7 +4,9 @@ mod reverse_cache;
 #[cfg(test)]
 mod tests;
 
-pub use cache::{CacheLookup, DnsCache, DnsCacheEntryDetail, SERVE_STALE_WIRE_TTL};
+#[cfg(test)]
+pub(super) use cache::DnsCacheEntryDetail;
+pub use cache::{CacheLookup, DnsCache, SERVE_STALE_WIRE_TTL};
 pub use policy::NameServerPolicyContainer;
 pub use reverse_cache::ReverseLookupCache;
 
@@ -13,6 +15,7 @@ use std::net::{self, IpAddr};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+#[cfg(any(test, all(target_os = "linux", feature = "ebpf")))]
 use arc_swap::ArcSwapOption;
 
 use anyhow::anyhow;
@@ -33,9 +36,13 @@ use crate::app::dns::upstream_pool::{UpstreamEntry, UpstreamPool};
 use crate::app::dns::wire::{
     extract_ips_from_dns_response, extract_min_ttl_from_dns_response, rewrite_dns_response_ttl,
 };
+#[cfg(test)]
+use crate::app::dns::DnsCacheReport;
+#[cfg(any(test, all(target_os = "linux", feature = "ebpf")))]
+use crate::app::dns::{DnsResolutionHook, DnsResolutionHookWrapper};
 use crate::app::dns::{
-    ClashResolver, DnsCacheItem, DnsCacheReport, DnsCacheUpstreamStat, DnsResolutionHook,
-    DnsResolutionHookWrapper, DnsUpstreamInfo, ResolverKind, RuleDispatch,
+    ClashResolver, DnsCacheItem, DnsCacheUpstreamStat,
+    DnsUpstreamInfo, ResolverKind, RuleDispatch,
     parse_ip_literal,
 };
 use crate::app::profile::ThreadSafeCacheFile;
@@ -81,6 +88,7 @@ pub struct EnhancedResolverInner {
     optimistic_cache_ttl: u32,
     stale_cache_retention: Duration,
     fixed_domain_ttl: Option<trie::StringTrie<u32>>,
+    #[cfg(any(test, all(target_os = "linux", feature = "ebpf")))]
     resolution_hook: ArcSwapOption<DnsResolutionHookWrapper>,
     qtype_filter: HashSet<QType>,
     referenced_outbounds: HashSet<String>,
@@ -289,6 +297,7 @@ impl EnhancedResolver {
             optimistic_cache_ttl: cfg.optimistic_cache_ttl,
             stale_cache_retention: Duration::from_secs(cfg.stale_cache_retention as u64),
             fixed_domain_ttl,
+            #[cfg(any(test, all(target_os = "linux", feature = "ebpf")))]
             resolution_hook: ArcSwapOption::new(None),
             qtype_filter: cfg.qtype_filter,
             referenced_outbounds,
@@ -651,6 +660,7 @@ impl EnhancedResolver {
         }
 
         // 3. Trigger DNS resolution hook (e.g. for eBPF offloading)
+        #[cfg(any(test, all(target_os = "linux", feature = "ebpf")))]
         if let Some(hook) = self.resolution_hook.load().as_ref() {
             if !ips.is_empty() {
                 (hook.0)(host, &ips, Duration::from_secs(ttl as u64));
@@ -665,11 +675,13 @@ impl ClashResolver for EnhancedResolver {
         self.referenced_outbounds.clone()
     }
 
+    #[cfg(any(test, all(target_os = "linux", feature = "ebpf")))]
     fn register_resolution_hook(&self, hook: DnsResolutionHook) {
         self.resolution_hook
             .store(Some(Arc::new(DnsResolutionHookWrapper(hook))));
     }
 
+    #[cfg(any(test, all(target_os = "linux", feature = "ebpf")))]
     fn clear_resolution_hook(&self) {
         self.resolution_hook.store(None);
     }
@@ -875,6 +887,7 @@ impl ClashResolver for EnhancedResolver {
         }
     }
 
+    #[cfg(test)]
     fn search_cache(&self, pattern: &str) -> DnsCacheReport {
         let mut upstreams = Vec::new();
         if let Some(def_stat) = self.search_cache_by_upstream(pattern, "default") {
@@ -887,18 +900,6 @@ impl ClashResolver for EnhancedResolver {
         }
         let total = upstreams.iter().map(|u| u.count).sum();
         DnsCacheReport { upstreams, total }
-    }
-
-    fn clear_cache(&self, pattern: &str, upstream: Option<&str>) -> usize {
-        match upstream {
-            Some(u) => self.clear_cache_by_upstream(pattern, u),
-            None => {
-                let mut deleted = 0;
-                deleted += self.clear_cache_by_upstream(pattern, "default");
-                deleted += self.clear_cache_by_upstream(pattern, "fakeip");
-                deleted
-            }
-        }
     }
 }
 

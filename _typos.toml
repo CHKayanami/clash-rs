@@ -8,10 +8,8 @@ RTO = "RTO"
 
 [files]
 extend-exclude = [
-    "docs",
     "bench",
     "clash-bin/tests/data/config/public",
     "clash-bin/tests/data/config/*.cert",
-    "clash-dns/src/resources",
     "clash-netstack/examples/flamegraph.svg",
 ]

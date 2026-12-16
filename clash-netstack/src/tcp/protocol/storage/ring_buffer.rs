@@ -9,9 +9,8 @@
 use core::cmp;
 use managed::ManagedSlice;
 
-use crate::tcp::protocol::storage::Resettable;
-
-use super::{Empty, Full};
+#[cfg(test)]
+use smoltcp::storage::{Empty, Full};
 
 /// A ring buffer.
 ///
@@ -95,17 +94,6 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
         self.storage.len()
     }
 
-    /// Clear the ring buffer, and reset every element.
-    pub fn reset(&mut self)
-    where
-        T: Resettable,
-    {
-        self.clear();
-        for elem in self.storage.iter_mut() {
-            elem.reset();
-        }
-    }
-
     /// Return the current number of elements in the ring buffer.
     pub fn len(&self) -> usize {
         self.length
@@ -145,6 +133,7 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
 
     /// Shorthand for `(self.read + idx) % self.capacity()` with no
     /// additional checks to ensure the capacity is not zero.
+    #[cfg(test)]
     fn get_idx_unchecked(&self, idx: usize) -> usize {
         (self.read_at + idx) % self.capacity()
     }
@@ -155,6 +144,7 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
 impl<'a, T: 'a> RingBuffer<'a, T> {
     /// Call `f` with a single buffer element, and enqueue the element if `f`
     /// returns successfully, or return `Err(Full)` if the buffer is full.
+    #[cfg(test)]
     pub fn enqueue_one_with<'b, R, E, F>(&'b mut self, f: F) -> Result<Result<R, E>, Full>
     where
         F: FnOnce(&'b mut T) -> Result<R, E>,
@@ -175,12 +165,14 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
     /// or return `Err(Full)` if the buffer is full.
     ///
     /// This function is a shortcut for `ring_buf.enqueue_one_with(Ok)`.
+    #[cfg(test)]
     pub fn enqueue_one(&mut self) -> Result<&mut T, Full> {
         self.enqueue_one_with(Ok)?
     }
 
     /// Call `f` with a single buffer element, and dequeue the element if `f`
     /// returns successfully, or return `Err(Empty)` if the buffer is empty.
+    #[cfg(test)]
     pub fn dequeue_one_with<'b, R, E, F>(&'b mut self, f: F) -> Result<Result<R, E>, Empty>
     where
         F: FnOnce(&'b mut T) -> Result<R, E>,
@@ -203,6 +195,7 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
     /// or return `Err(Empty)` if the buffer is empty.
     ///
     /// This function is a shortcut for `ring_buf.dequeue_one_with(Ok)`.
+    #[cfg(test)]
     pub fn dequeue_one(&mut self) -> Result<&mut T, Empty> {
         self.dequeue_one_with(Ok)?
     }
@@ -237,6 +230,7 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
 
     /// Call `f` with up to two contiguous slices of unallocated buffer elements
     /// spanning a wraparound boundary, and enqueue the amount returned by `f`.
+    #[cfg(any(unix, test))]
     pub fn enqueue_many_two_with<'b, R, F>(&'b mut self, f: F) -> (usize, R)
     where
         F: FnOnce(&'b mut [T], &'b mut [T]) -> (usize, R),
@@ -264,6 +258,7 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
     /// This function may return a slice smaller than the given size
     /// if the free space in the buffer is not contiguous.
     #[must_use]
+    #[cfg(test)]
     pub fn enqueue_many(&mut self, size: usize) -> &mut [T] {
         self.enqueue_many_with(|buf| {
             let size = cmp::min(size, buf.len());
@@ -321,6 +316,7 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
     /// This function may return a slice smaller than the given size
     /// if the allocated space in the buffer is not contiguous.
     #[must_use]
+    #[cfg(test)]
     pub fn dequeue_many(&mut self, size: usize) -> &mut [T] {
         self.dequeue_many_with(|buf| {
             let size = cmp::min(size, buf.len());
@@ -332,6 +328,7 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
     /// Dequeue as many elements from the buffer into the given slice as possible,
     /// and return the amount of elements that could fit.
     #[must_use]
+    #[cfg(test)]
     pub fn dequeue_slice(&mut self, data: &mut [T]) -> usize
     where
         T: Copy,
@@ -455,6 +452,7 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
     /// starting at the given offset past the first allocated element, and return
     /// the amount read.
     #[must_use]
+    #[cfg(test)]
     pub fn read_allocated(&mut self, offset: usize, data: &mut [T]) -> usize
     where
         T: Copy,

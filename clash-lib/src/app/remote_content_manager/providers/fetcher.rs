@@ -264,6 +264,7 @@ where
         Ok(items)
     }
 
+    #[cfg(test)]
     pub async fn stop(&self) {
         self.cancellation_token.cancel();
         if let Some(handle) = self.inner.thread_handle.lock().take() {

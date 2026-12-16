@@ -42,8 +42,8 @@ pub struct DoTConfig {
     pub ca_key: DnsServerKey,
 }
 
-pub type DnsServerKey = Option<String>;
-pub type DnsServerCert = Option<String>;
+type DnsServerKey = Option<String>;
+type DnsServerCert = Option<String>;
 
 #[derive(Debug, Default, Clone)]
 pub struct DNSListenAddr {

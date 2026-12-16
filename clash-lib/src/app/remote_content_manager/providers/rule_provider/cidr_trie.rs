@@ -40,6 +40,7 @@ impl CidrTrie {
         }
     }
 
+    #[cfg(all(target_os = "linux", feature = "ebpf"))]
     pub fn insert(&mut self, cidr: &str) -> bool {
         if let Ok(net) = cidr.parse::<ipnet::IpNet>() {
             self.insert_net(net);
@@ -55,7 +56,8 @@ impl CidrTrie {
     }
 
     #[inline]
-    pub fn is_empty(&self) -> bool {
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
         self.v4.is_empty() && self.v6.is_empty()
     }
 

@@ -119,7 +119,6 @@ pub(super) fn convert(mut c: def::Config) -> Result<config::Config, Error> {
         profile: Profile {
 
             store_selected: c.profile.store_selected,
-            store_smart_stats: c.profile.store_smart_stats,
         },
         sniffer: sniffer::convert(c.sniffer.take())?,
         rules: c

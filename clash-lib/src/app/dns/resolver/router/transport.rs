@@ -1,6 +1,7 @@
 mod remote;
 pub use remote::RemoteEndpoint;
 
+#[cfg(any(test, all(target_os = "linux", feature = "ebpf")))]
 use arc_swap::ArcSwapOption;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -21,6 +22,7 @@ use crate::app::dns::singleflight::{
 };
 use crate::app::dns::upstream_pool::UpstreamPool;
 
+#[cfg(any(test, all(target_os = "linux", feature = "ebpf")))]
 use crate::app::dns::DnsResolutionHookWrapper;
 
 use super::config::UpstreamType;
@@ -68,17 +70,16 @@ impl DnsCachePolicy {
 #[derive(Clone)]
 pub struct DnsResolvedNotifier {
     reverse_lookup_cache: ReverseLookupCache,
-    resolution_hook: Arc<ArcSwapOption<DnsResolutionHookWrapper>>,
+    #[cfg(any(test, all(target_os = "linux", feature = "ebpf")))]
+    pub(super) resolution_hook: Arc<ArcSwapOption<DnsResolutionHookWrapper>>,
 }
 
 impl DnsResolvedNotifier {
-    pub fn new(
-        reverse_lookup_cache: ReverseLookupCache,
-        resolution_hook: Arc<ArcSwapOption<DnsResolutionHookWrapper>>,
-    ) -> Self {
+    pub fn new(reverse_lookup_cache: ReverseLookupCache) -> Self {
         Self {
             reverse_lookup_cache,
-            resolution_hook,
+            #[cfg(any(test, all(target_os = "linux", feature = "ebpf")))]
+            resolution_hook: Arc::default(),
         }
     }
 
@@ -94,6 +95,7 @@ impl DnsResolvedNotifier {
         }
 
         // 2. 触发 Resolution Hook (例如 eBPF offload)
+        #[cfg(any(test, all(target_os = "linux", feature = "ebpf")))]
         if let Some(hook) = self.resolution_hook.load().as_ref()
             && !ips.is_empty()
         {

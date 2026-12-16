@@ -144,14 +144,6 @@ impl ProxyProvider for FilteredProxyProvider {
         filtered_arc
     }
 
-    fn proxies_from_snapshots(
-        &self,
-        snapshots: &HashMap<usize, Arc<Vec<OutboundNode>>>,
-    ) -> Arc<Vec<OutboundNode>> {
-        let raw = self.raw_snapshot_from_snapshots(snapshots);
-        self.resolve_from_raw_snapshot(raw)
-    }
-
     fn is_snapshot_current(&self, snapshot: &Arc<Vec<OutboundNode>>) -> bool {
         self.cache.load().as_deref().is_some_and(|cached| {
             Arc::ptr_eq(&cached.filtered_snapshot, snapshot)

@@ -1,8 +1,8 @@
+#[cfg(any(test, all(target_os = "linux", feature = "ebpf")))]
+use crate::app::remote_content_manager::providers::rule_provider::RuleSetBehavior;
 use crate::{
     app::{
-        remote_content_manager::providers::rule_provider::{
-            RuleSetBehavior, ThreadSafeRuleProvider,
-        },
+        remote_content_manager::providers::rule_provider::ThreadSafeRuleProvider,
         router::rules::{RuleMatcher, RuleOffloadKind},
     },
     session::Session,
@@ -79,6 +79,7 @@ impl RuleMatcher for RuleSet {
         }
     }
 
+    #[cfg(any(test, all(target_os = "linux", feature = "ebpf")))]
     fn matched_offload_kind(&self, sess: &Session) -> RuleOffloadKind {
         if !matches!(self.rule_provider.behavior(), RuleSetBehavior::Classical) {
             return RuleOffloadKind::Destination;
@@ -88,6 +89,7 @@ impl RuleMatcher for RuleSet {
             .unwrap_or_else(|| self.offload_kind())
     }
 
+    #[cfg(any(test, all(target_os = "linux", feature = "ebpf")))]
     fn has_domain_condition(&self) -> bool {
         matches!(
             self.rule_provider.behavior(),

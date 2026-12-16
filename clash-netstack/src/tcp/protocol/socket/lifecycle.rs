@@ -42,29 +42,12 @@ impl<'a> Socket<'a> {
 
     /// Connect to a given endpoint.
     ///
-    /// The local port must be provided explicitly. Assuming `fn get_ephemeral_port() -> u16`
-    /// allocates a port between 49152 and 65535, a connection may be established as follows:
-    ///
-    /// ```no_run
-    /// use clash_netstack::tcp::protocol::{Context, Socket, SocketBuffer};
-    /// use smoltcp::wire::IpAddress;
-    /// let mut context = Context::new(1500);
-    /// let mut socket = Socket::new(
-    ///     SocketBuffer::new(vec![0; 16384]),
-    ///     SocketBuffer::new(vec![0; 16384]),
-    /// );
-    /// socket.connect(
-    ///     &mut context,
-    ///     (IpAddress::v4(10, 0, 0, 1), 80),
-    ///     (IpAddress::v4(10, 0, 0, 2), 49152),
-    /// ).unwrap();
-    /// ```
-    ///
-    /// The local address may optionally be provided.
+    /// Tests supply a local port and may omit the local address.
     ///
     /// This function returns an error if the socket was open; see [is_open](#method.is_open).
     /// It also returns an error if the local or remote port is zero, or if the remote address
     /// is unspecified.
+    #[cfg(test)]
     pub fn connect<T, U>(
         &mut self,
         cx: &mut Context,
@@ -172,17 +155,6 @@ impl<'a> Socket<'a> {
     /// the `CLOSED` state.
     pub fn abort(&mut self) {
         self.set_state(State::Closed);
-    }
-
-    /// Return whether the socket is passively listening for incoming connections.
-    ///
-    /// In terms of the TCP state machine, the socket must be in the `LISTEN` state.
-    #[inline]
-    pub fn is_listening(&self) -> bool {
-        match self.state {
-            State::Listen => true,
-            _ => false,
-        }
     }
 
     /// Return whether the socket is open.

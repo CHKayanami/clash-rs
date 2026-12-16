@@ -70,11 +70,13 @@ impl<'a> Socket<'a> {
     }
 
     /// Enable or disable TCP Timestamp.
+    #[cfg(test)]
     pub fn set_tsval_generator(&mut self, generator: Option<TcpTimestampGenerator>) {
         self.tsval_generator = generator;
     }
 
     /// Return whether TCP Timestamp is enabled.
+    #[cfg(test)]
     pub fn timestamp_enabled(&self) -> bool {
         self.tsval_generator.is_some()
     }
@@ -101,8 +103,10 @@ impl<'a> Socket<'a> {
         use congestion::*;
 
         self.congestion_controller = match congestion_control {
+            #[cfg(test)]
             CongestionControl::None => AnyController::None(no_control::NoControl),
 
+            #[cfg(test)]
             CongestionControl::Reno => AnyController::Reno(reno::Reno::new()),
 
             CongestionControl::Cubic => AnyController::Cubic(cubic::Cubic::new()),
@@ -117,6 +121,7 @@ impl<'a> Socket<'a> {
     }
 
     /// Return the current congestion control algorithm.
+    #[cfg(test)]
     pub fn congestion_control(&self) -> CongestionControl {
         use congestion::*;
 
@@ -164,23 +169,10 @@ impl<'a> Socket<'a> {
         self.tx_waker.register(waker)
     }
 
-    /// Return the timeout duration.
-    ///
-    /// See also the [set_timeout](#method.set_timeout) method.
-    pub fn timeout(&self) -> Option<Duration> {
-        self.timeout
-    }
-
-    /// Return the ACK delay duration.
-    ///
-    /// See also the [set_ack_delay](#method.set_ack_delay) method.
-    pub fn ack_delay(&self) -> Option<Duration> {
-        self.ack_delay
-    }
-
     /// Return the minimum retransmission timeout.
     ///
     /// See also the [set_min_rto](#method.set_min_rto) method.
+    #[cfg(test)]
     pub fn min_rto(&self) -> Duration {
         Duration::from_millis(self.rtte.min_rto as u64)
     }
@@ -188,15 +180,9 @@ impl<'a> Socket<'a> {
     /// Return the retransmission timeout used before the first RTT measurement.
     ///
     /// See also the [set_initial_rto](#method.set_initial_rto) method.
+    #[cfg(test)]
     pub fn initial_rto(&self) -> Duration {
         Duration::from_millis(self.rtte.initial_rto as u64)
-    }
-
-    /// Return whether Nagle's Algorithm is enabled.
-    ///
-    /// See also the [set_nagle_enabled](#method.set_nagle_enabled) method.
-    pub fn nagle_enabled(&self) -> bool {
-        self.nagle
     }
 
     /// Pause sending of SYN|ACK packets.
@@ -333,6 +319,7 @@ impl<'a> Socket<'a> {
     /// The value is clamped to 1ms..=60s, and is preserved across [listen](#method.listen) and
     /// [connect](#method.connect). Raising it takes effect immediately.
     /// Lowering it takes effect at the next RTT measurement.
+    #[cfg(test)]
     pub fn set_min_rto(&mut self, duration: Duration) {
         self.rtte.min_rto = rto_millis(duration);
         self.rtte.rto = self.rtte.rto.max(self.rtte.min_rto);
@@ -347,6 +334,7 @@ impl<'a> Socket<'a> {
     /// [connect](#method.connect), so the usual place to call it is right after [new](#method.new).
     /// On a connected socket it takes effect only while no RTT measurement has been made and the
     /// retransmit timer has not backed off.
+    #[cfg(test)]
     pub fn set_initial_rto(&mut self, duration: Duration) {
         let initial_rto = rto_millis(duration);
         if !self.rtte.have_measurement && self.rtte.rto == self.rtte.initial_rto {
@@ -369,13 +357,6 @@ impl<'a> Socket<'a> {
     /// has ACK delay enabled.
     pub fn set_nagle_enabled(&mut self, enabled: bool) {
         self.nagle = enabled
-    }
-
-    /// Return the keep-alive interval.
-    ///
-    /// See also the [set_keep_alive](#method.set_keep_alive) method.
-    pub fn keep_alive(&self) -> Option<Duration> {
-        self.keep_alive
     }
 
     /// Set the keep-alive interval.
@@ -402,6 +383,7 @@ impl<'a> Socket<'a> {
     /// Return the time-to-live (IPv4) or hop limit (IPv6) value used in outgoing packets.
     ///
     /// See also the [set_hop_limit](#method.set_hop_limit) method
+    #[cfg(test)]
     pub fn hop_limit(&self) -> Option<u8> {
         self.hop_limit
     }
@@ -417,6 +399,7 @@ impl<'a> Socket<'a> {
     ///
     /// [IANA recommended]: https://www.iana.org/assignments/ip-parameters/ip-parameters.xhtml
     /// [RFC 1122 § 3.2.1.7]: https://tools.ietf.org/html/rfc1122#section-3.2.1.7
+    #[cfg(test)]
     pub fn set_hop_limit(&mut self, hop_limit: Option<u8>) {
         // A host MUST NOT send a datagram with a hop limit value of 0
         if let Some(0) = hop_limit {
@@ -424,18 +407,6 @@ impl<'a> Socket<'a> {
         }
 
         self.hop_limit = hop_limit
-    }
-
-    /// Return the listen endpoint
-    #[inline]
-    pub fn listen_endpoint(&self) -> IpListenEndpoint {
-        self.listen_endpoint
-    }
-
-    /// Return the local endpoint, or None if not connected.
-    #[inline]
-    pub fn local_endpoint(&self) -> Option<IpEndpoint> {
-        Some(self.tuple?.local)
     }
 
     /// Set the receive growth limit before listening or connecting.

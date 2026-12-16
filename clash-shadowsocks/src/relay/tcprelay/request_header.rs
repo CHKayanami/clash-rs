@@ -2,15 +2,16 @@
 
 use std::io::{self, Cursor};
 
-use bytes::{Buf, BufMut};
+use bytes::Buf;
+#[cfg(test)]
+use bytes::BufMut;
 
-use crate::relay::{Address, write_aead_2022_padding};
-
-/// Maximum padding length
-pub const MAX_PADDING_SIZE: usize = 900;
+use crate::relay::{Address, AEAD2022_MAX_PADDING_SIZE as MAX_PADDING_SIZE};
+#[cfg(test)]
+use crate::relay::write_aead_2022_padding;
 
 /// Stream (Client & Server) timestamp max differences (ABS)
-pub const SERVER_STREAM_TIMESTAMP_MAX_DIFF: u64 = 30;
+pub(super) const SERVER_STREAM_TIMESTAMP_MAX_DIFF: u64 = 30;
 
 /// TCP Request Header
 ///
@@ -20,13 +21,14 @@ pub const SERVER_STREAM_TIMESTAMP_MAX_DIFF: u64 = 30;
 /// | PADDING SIZE  | PADDING (Variable ...)
 /// +-------+-------+-------+-------+-------+-------+-------+-------+-------+
 #[derive(Debug, Clone)]
-pub struct Aead2022TcpRequestHeader {
-    pub addr: Address,
-    pub padding_size: u16,
+pub(super) struct Aead2022TcpRequestHeader {
+    pub(super) addr: Address,
+    #[cfg(test)]
+    padding_size: u16,
 }
 
 impl Aead2022TcpRequestHeader {
-    pub(crate) fn read_chunk(chunk: &[u8]) -> io::Result<(Self, usize)> {
+    pub(super) fn read_chunk(chunk: &[u8]) -> io::Result<(Self, usize)> {
         let mut cursor = Cursor::new(chunk);
         let addr = Address::read_cursor(&mut cursor)?;
         if cursor.remaining() < 2 {
@@ -42,7 +44,12 @@ impl Aead2022TcpRequestHeader {
         if remaining == 0 {
             return Err(io::Error::other("no payload in first data chunk, and padding is 0"));
         }
-        Ok((Self { addr, padding_size }, cursor.position() as usize + padding))
+        let header = Self {
+            addr,
+            #[cfg(test)]
+            padding_size,
+        };
+        Ok((header, cursor.position() as usize + padding))
     }
 
     fn check_padding_size(padding_size: u16) -> io::Result<()> {
@@ -51,32 +58,11 @@ impl Aead2022TcpRequestHeader {
         }
         Ok(())
     }
-
-    pub fn write_to_buf<B: BufMut>(&self, buf: &mut B) {
-        Aead2022TcpRequestHeaderRef {
-            addr: &self.addr,
-            padding_size: self.padding_size,
-        }
-        .write_to_buf(buf)
-    }
-
-    pub fn serialized_len(&self) -> usize {
-        Aead2022TcpRequestHeaderRef {
-            addr: &self.addr,
-            padding_size: self.padding_size,
-        }
-        .serialized_len()
-    }
 }
 
-#[derive(Debug)]
-pub struct Aead2022TcpRequestHeaderRef<'a> {
-    pub addr: &'a Address,
-    pub padding_size: u16,
-}
-
-impl Aead2022TcpRequestHeaderRef<'_> {
-    pub fn write_to_buf<B: BufMut>(&self, buf: &mut B) {
+#[cfg(test)]
+impl Aead2022TcpRequestHeader {
+    fn write_to_buf<B: BufMut>(&self, buf: &mut B) {
         assert!(
             self.padding_size as usize <= MAX_PADDING_SIZE,
             "padding length must be in [0, {MAX_PADDING_SIZE}]"
@@ -87,7 +73,7 @@ impl Aead2022TcpRequestHeaderRef<'_> {
         write_aead_2022_padding(buf, self.padding_size as usize);
     }
 
-    pub fn serialized_len(&self) -> usize {
+    fn serialized_len(&self) -> usize {
         self.addr.serialized_len() + 2 + self.padding_size as usize
     }
 }

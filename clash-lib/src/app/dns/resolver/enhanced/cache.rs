@@ -1,5 +1,6 @@
 #[cfg(test)]
 use crate::app::dns::query::IngressProfile;
+#[cfg(test)]
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
@@ -230,6 +231,7 @@ impl DnsCache {
     }
 
     /// Scan once, retaining a bounded sample and an exact count for each scope.
+    #[cfg(test)]
     pub fn search_grouped_limited(
         &self,
         pattern: &str,

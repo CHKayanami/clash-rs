@@ -1,9 +1,13 @@
 //! Linux UDP offload remains opt-in on an association-owned socket.
-use std::{io, mem::size_of, num::NonZeroU16, os::fd::AsRawFd, ptr::read_unaligned};
+use std::{io, mem::size_of, num::NonZeroU16, ptr::read_unaligned};
+#[cfg(any(test, feature = "tun"))]
+use std::os::fd::AsRawFd;
+#[cfg(any(test, feature = "tun"))]
 use tokio::net::UdpSocket;
 #[cfg(test)]
 use std::{mem::zeroed, ptr::copy_nonoverlapping};
 
+#[cfg(any(test, feature = "tun"))]
 pub(super) fn enable_receive(socket: &UdpSocket) -> bool {
     let enabled: libc::c_int = 1;
     // SAFETY: the live socket and correctly sized integer are borrowed only for

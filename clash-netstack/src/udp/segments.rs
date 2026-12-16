@@ -98,7 +98,8 @@ pub struct UdpPayloadSegments {
     data: Bytes, offset: usize, size: usize, backing: usize,
     source: SocketAddr, destination: SocketAddr,
 }
-pub fn udp_payload_segments(packet: Packet) -> io::Result<UdpPayloadSegments> {
+#[cfg(test)]
+fn udp_payload_segments(packet: Packet) -> io::Result<UdpPayloadSegments> {
     let parsed = parse_udp_packet(&packet)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid UDP aggregate"))?;
     UdpPayloadSegments::from_parsed(packet, parsed)

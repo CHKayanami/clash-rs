@@ -14,28 +14,19 @@ default = []
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
-async-trait = "0.1"
-futures = "0.3"
 socket2 = { version = "0.6", features = ["all"] }
 libc = "0.2"
 ipnet = "2"
-bytes = "1"
 serde = { version = "1", features = ["derive"] }
 network-interface = "2"
 clash-ebpf-common = { path = "../clash-ebpf-common", features = ["user"] }
 clash-common = { path = "../clash-common" }
-rtnetlink = "0.24"
-netlink-packet-route = "0.34"
 nix = { version = "0.32", default-features = false, features = ["net", "socket", "fs"] }
 aya = { version = "0.16", default-features = false }
 arc-swap = "1"
 
-
-
 [dev-dependencies]
 aya-obj = "0.6"
-tokio-test = "0.4.5"
-anyhow = "1"
 yaml_serde = "0.10"
 
 [lints]

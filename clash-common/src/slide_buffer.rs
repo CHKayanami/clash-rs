@@ -197,7 +197,8 @@ impl SlideBuffer {
 
     /// Compact only if we've consumed more than the threshold.
     #[inline]
-    pub fn maybe_compact(&mut self, threshold: usize) {
+    #[cfg(test)]
+    fn maybe_compact(&mut self, threshold: usize) {
         if self.start > threshold {
             self.compact();
         }
@@ -205,7 +206,8 @@ impl SlideBuffer {
 
     /// Returns a two-byte value at the given offset as big-endian u16.
     #[inline]
-    pub fn get_u16_be(&self, offset: usize) -> Option<u16> {
+    #[cfg(test)]
+    fn get_u16_be(&self, offset: usize) -> Option<u16> {
         if offset + 2 <= self.len() {
             let idx = self.start + offset;
             Some(u16::from_be_bytes([self.data[idx], self.data[idx + 1]]))
@@ -216,7 +218,8 @@ impl SlideBuffer {
 
     /// Get a mutable slice of the readable data for in-place modification.
     #[inline]
-    pub fn slice_mut(&mut self, range: std::ops::Range<usize>) -> &mut [u8] {
+    #[cfg(test)]
+    fn slice_mut(&mut self, range: std::ops::Range<usize>) -> &mut [u8] {
         &mut self.data[self.start + range.start..self.start + range.end]
     }
 }

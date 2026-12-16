@@ -11,12 +11,13 @@ use std::{
 use futures::{Sink, Stream};
 use tokio::sync::mpsc;
 
+#[cfg(any(test, feature = "tun", target_os = "linux"))]
+use crate::proxy::datagram::segments::DatagramSegments;
 use crate::{
     proxy::datagram::{
         UdpPacket,
         batch::{BatchResult, DatagramBatch, PacketBatch, poll_send_ready},
         receiver::DatagramReceiver,
-        segments::DatagramSegments,
     },
     session::SocksAddr,
 };
@@ -156,6 +157,7 @@ impl DatagramBatch for HysteriaDatagramOutbound {
         self.poll_recv_into(cx, packets)
     }
 
+    #[cfg(any(test, feature = "tun", target_os = "linux"))]
     fn poll_recv_segments(
         &mut self, cx: &mut Context<'_>, packets: &mut Vec<DatagramSegments>,
     ) -> Poll<Option<()>> {

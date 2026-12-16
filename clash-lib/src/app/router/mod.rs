@@ -18,15 +18,17 @@ use crate::{
     },
     print_and_exit,
     proxy::utils::OutboundNodeRegistry,
-    session::{Session, SocksAddr, Type},
+    session::Session,
 };
 
 use std::{
-    collections::{HashMap, HashSet}, io, net::{IpAddr, SocketAddr}, path::PathBuf, sync::Arc,
+    collections::{HashMap, HashSet}, io, net::IpAddr, path::PathBuf, sync::Arc,
     time::Duration,
 };
 #[cfg(any(test, all(target_os = "linux", feature = "ebpf")))]
 use std::sync::OnceLock;
+#[cfg(any(test, all(target_os = "linux", feature = "ebpf")))]
+use crate::session::{SocksAddr, Type};
 
 use futures::future::join_all;
 use hyper::Uri;
@@ -61,11 +63,6 @@ pub struct Router {
 }
 
 pub type ArcRouter = Arc<Router>;
-
-#[deprecated(
-    note = "ThreadSafeRouter has been renamed to ArcRouter; use ArcRouter instead"
-)]
-pub type ThreadSafeRouter = ArcRouter;
 
 const MATCH: &str = "MATCH";
 
@@ -159,17 +156,7 @@ impl Router {
         self.geo.geosite.as_ref()
     }
 
-    /// Quick check if a domain routes to DIRECT.
-    pub async fn is_domain_direct(&self, domain: &str) -> bool {
-        self.is_domain_direct_with_ips(domain, &[]).await
-    }
-
-    /// Quick check if a domain routes to DIRECT, utilizing pre-resolved IPs to avoid redundant DNS lookups.
-    pub async fn is_domain_direct_with_ips(&self, domain: &str, ips: &[IpAddr]) -> bool {
-        let (_, outbound, _) = self.match_domain_probe(domain, ips).await;
-        outbound.eq_ignore_ascii_case("DIRECT")
-    }
-
+    #[cfg(any(test, all(target_os = "linux", feature = "ebpf")))]
     pub(crate) async fn match_domain_probe(
         &self,
         domain: &str,
@@ -205,18 +192,6 @@ impl Router {
                 })
             }
         }
-    }
-
-    /// Quick check if an IP address routes to DIRECT.
-    pub async fn is_ip_direct(&self, ip: IpAddr) -> bool {
-        let mut sess = Session {
-            id: 0,
-            typ: Type::RouteProbe,
-            destination: SocksAddr::Ip(SocketAddr::new(ip, 80)),
-            ..Default::default()
-        };
-        let (outbound, _) = self.match_route(&mut sess).await;
-        outbound.eq_ignore_ascii_case("DIRECT")
     }
 
     /// this mutates the session, attaching resolved IP and ASN

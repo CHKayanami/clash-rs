@@ -501,10 +501,6 @@ pub fn build_dns_nodata(query: &[u8]) -> Vec<u8> {
     build_dns_error_response(query, 0)
 }
 
-pub fn build_dns_servfail(query: &[u8]) -> Vec<u8> {
-    build_dns_error_response(query, 2)
-}
-
 pub fn build_dns_refused(query: &[u8]) -> Vec<u8> {
     build_dns_error_response(query, 5)
 }

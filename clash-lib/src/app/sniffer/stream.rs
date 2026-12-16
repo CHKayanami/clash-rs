@@ -19,7 +19,8 @@ impl<S> PrefixedStream<S> {
         }
     }
 
-    pub fn into_inner(self) -> S {
+    #[cfg(test)]
+    pub(crate) fn into_inner(self) -> S {
         self.inner
     }
 

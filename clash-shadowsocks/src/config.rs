@@ -48,18 +48,6 @@ pub enum ServerType {
     Server,
 }
 
-impl ServerType {
-    /// Check if it is `Local`
-    pub fn is_local(self) -> bool {
-        self == Self::Local
-    }
-
-    /// Check if it is `Server`
-    pub fn is_server(self) -> bool {
-        self == Self::Server
-    }
-}
-
 /// Server's user
 #[derive(Clone)]
 pub struct ServerUser {
@@ -145,7 +133,7 @@ impl ServerUser {
     /// User's identity hash
     ///
     /// <https://github.com/Shadowsocks-NET/shadowsocks-specs/blob/main/2022-2-shadowsocks-2022-extensible-identity-headers.md>
-    pub fn clone_identity_hash(&self) -> Bytes {
+    fn clone_identity_hash(&self) -> Bytes {
         self.identity_hash.clone()
     }
 }
@@ -176,12 +164,14 @@ impl ServerUserManager {
     }
 
     /// Get user by hash key
-    pub fn get_user_by_hash(&self, user_hash: &[u8]) -> Option<&ServerUser> {
+    #[cfg(feature = "aead-cipher-2022")]
+    pub(crate) fn get_user_by_hash(&self, user_hash: &[u8]) -> Option<&ServerUser> {
         self.users.get(user_hash).map(AsRef::as_ref)
     }
 
     /// Get user by hash key cloned
-    pub fn clone_user_by_hash(&self, user_hash: &[u8]) -> Option<Arc<ServerUser>> {
+    #[cfg(feature = "aead-cipher-2022")]
+    pub(crate) fn clone_user_by_hash(&self, user_hash: &[u8]) -> Option<Arc<ServerUser>> {
         self.users.get(user_hash).cloned()
     }
 
@@ -216,8 +206,6 @@ pub enum ServerConfigError {
 pub struct ServerConfig {
     /// Server address
     addr: ServerAddr,
-    /// Encryption password (key)
-    password: String,
     /// Encryption type (method)
     method: CipherKind,
     /// Encryption key
@@ -278,7 +266,7 @@ fn make_derived_key(method: CipherKind, password: &str, enc_key: &mut [u8]) -> R
 /// <https://github.com/Shadowsocks-NET/shadowsocks-specs/blob/main/2022-2-shadowsocks-2022-extensible-identity-headers.md>
 #[cfg(feature = "aead-cipher-2022")]
 #[inline]
-pub fn method_support_eih(method: CipherKind) -> bool {
+pub(crate) fn method_support_eih(method: CipherKind) -> bool {
     matches!(
         method,
         CipherKind::AEAD2022_BLAKE3_AES_128_GCM | CipherKind::AEAD2022_BLAKE3_AES_256_GCM
@@ -286,7 +274,7 @@ pub fn method_support_eih(method: CipherKind) -> bool {
 }
 
 #[allow(clippy::type_complexity)]
-fn password_to_keys<P>(method: CipherKind, password: P) -> Result<(String, Box<[u8]>, Vec<Bytes>), ServerConfigError>
+fn password_to_keys<P>(method: CipherKind, password: P) -> Result<(Box<[u8]>, Vec<Bytes>), ServerConfigError>
 where
     P: Into<String>,
 {
@@ -304,13 +292,13 @@ where
                 );
             }
 
-            return Ok((password, Vec::new().into_boxed_slice(), Vec::new()));
+            return Ok((Box::default(), Vec::new()));
         }
 
         #[cfg(feature = "stream-cipher")]
         CipherKind::SS_TABLE => {
-            let enc_key = password.clone().into_bytes().into_boxed_slice();
-            return Ok((password, enc_key, Vec::new()));
+            let enc_key = password.into_bytes().into_boxed_slice();
+            return Ok((enc_key, Vec::new()));
         }
 
         #[allow(unreachable_patterns)]
@@ -360,13 +348,13 @@ where
 
         identity_keys.reverse();
 
-        return Ok((upsk.to_owned(), enc_key, identity_keys));
+        return Ok((enc_key, identity_keys));
     }
 
     let mut enc_key = vec![0u8; method.key_len()].into_boxed_slice();
     make_derived_key(method, &password, &mut enc_key)?;
 
-    Ok((password, enc_key, Vec::new()))
+    Ok((enc_key, Vec::new()))
 }
 
 impl ServerConfig {
@@ -376,11 +364,10 @@ impl ServerConfig {
         A: Into<ServerAddr>,
         P: Into<String>,
     {
-        let (password, enc_key, identity_keys) = password_to_keys(method, password)?;
+        let (enc_key, identity_keys) = password_to_keys(method, password)?;
 
         Ok(Self {
             addr: addr.into(),
-            password,
             method,
             enc_key,
             identity_keys: Arc::new(identity_keys),
@@ -400,18 +387,13 @@ impl ServerConfig {
         self.enc_key.as_ref()
     }
 
-    /// Get password (uPSK only; does not include identity keys)
-    pub fn password(&self) -> &str {
-        self.password.as_str()
-    }
-
     /// Get identity keys (Client)
-    pub fn identity_keys(&self) -> &[Bytes] {
+    pub(crate) fn identity_keys(&self) -> &[Bytes] {
         &self.identity_keys
     }
 
     /// Clone identity keys (Client)
-    pub fn clone_identity_keys(&self) -> Arc<Vec<Bytes>> {
+    pub(crate) fn clone_identity_keys(&self) -> Arc<Vec<Bytes>> {
         self.identity_keys.clone()
     }
 
@@ -420,13 +402,8 @@ impl ServerConfig {
         self.user_manager = Some(Arc::new(user_manager));
     }
 
-    /// Get user manager (Server)
-    pub fn user_manager(&self) -> Option<&ServerUserManager> {
-        self.user_manager.as_deref()
-    }
-
     /// Clone user manager (Server)
-    pub fn clone_user_manager(&self) -> Option<Arc<ServerUserManager>> {
+    pub(crate) fn clone_user_manager(&self) -> Option<Arc<ServerUserManager>> {
         self.user_manager.clone()
     }
 
@@ -454,24 +431,6 @@ pub enum ServerAddr {
     SocketAddr(SocketAddr),
     /// Domain name address, eg. example.com:8080
     DomainName(String, u16),
-}
-
-impl ServerAddr {
-    /// Get string representation of domain
-    pub fn host(&self) -> String {
-        match *self {
-            Self::SocketAddr(ref s) => s.ip().to_string(),
-            Self::DomainName(ref dm, _) => dm.clone(),
-        }
-    }
-
-    /// Get port
-    pub fn port(&self) -> u16 {
-        match *self {
-            Self::SocketAddr(ref s) => s.port(),
-            Self::DomainName(_, p) => p,
-        }
-    }
 }
 
 impl Display for ServerAddr {

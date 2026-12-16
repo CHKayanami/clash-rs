@@ -61,6 +61,7 @@ impl HostsSnapshot {
         }
     }
 
+    #[cfg(test)]
     pub fn lookup(&self, domain: &str, ipv6: bool) -> Option<Vec<IpAddr>> {
         let domain_normalized = domain.trim().trim_end_matches('.').to_ascii_lowercase();
         let ips = self.trie.search(&domain_normalized)?.get_data()?;

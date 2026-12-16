@@ -1,5 +1,5 @@
-pub mod ring_buffer;
-pub mod slide_buffer;
+mod ring_buffer;
+mod slide_buffer;
 #[cfg(target_os = "linux")]
 pub mod udp;
 
@@ -12,7 +12,7 @@ pub use slide_buffer::SlideBuffer;
 /// The caller must ensure that elements are properly initialized before being read.
 #[inline]
 #[allow(clippy::uninit_vec)]
-pub fn allocate_vec<T>(len: usize) -> Vec<T> {
+fn allocate_vec<T>(len: usize) -> Vec<T> {
     let mut ret = Vec::with_capacity(len);
     unsafe {
         ret.set_len(len);

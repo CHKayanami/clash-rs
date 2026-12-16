@@ -5,7 +5,7 @@ use network_interface::{
 };
 use std::{
     fmt::Display,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -31,7 +31,7 @@ pub(crate) fn subscribe_network_changes() -> watch::Receiver<u64> {
 #[cfg(feature = "tun")]
 pub(crate) fn network_generation() -> u64 { *NETWORK_CHANGES.borrow() }
 
-#[cfg(feature = "tun")]
+#[cfg(all(feature = "tun", any(test, not(target_os = "android"))))]
 pub(crate) fn notify_network_change() {
     NETWORK_CHANGES.send_modify(|generation| *generation = generation.wrapping_add(1));
 }
@@ -61,6 +61,7 @@ struct WriteState {
 static TUN_SOMARK_RAW: AtomicU64 = AtomicU64::new(0);
 const SOMARK_VALID_MASK: u64 = 1 << 32;
 
+#[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
 pub fn get_tun_somark() -> Option<u32> {
     let raw = TUN_SOMARK_RAW.load(Ordering::Relaxed);
     if (raw & SOMARK_VALID_MASK) != 0 {
@@ -91,7 +92,8 @@ pub(crate) fn get_explicit_outbound_interface() -> Option<Arc<OutboundInterface>
 
 /// Atomically compare and update the default outbound interface if it has changed.
 /// Returns true if updated, false if unchanged or if an explicit interface is configured.
-pub fn update_default_outbound_interface_if_changed(
+#[cfg(all(feature = "tun", not(target_os = "android")))]
+pub(crate) fn update_default_outbound_interface_if_changed(
     new_iface: OutboundInterface,
 ) -> bool {
     let state = WRITE_MUTEX.lock().unwrap();
@@ -109,7 +111,6 @@ pub fn update_default_outbound_interface_if_changed(
     if changed {
         DEFAULT_OUTBOUND_INTERFACE.store(Some(Arc::new(new_iface)));
         drop(state);
-        #[cfg(feature = "tun")]
         notify_network_change();
         true
     } else {
@@ -396,20 +397,6 @@ impl Display for Interface {
 }
 
 impl Interface {
-    pub fn into_ip_addr(self) -> Option<IpAddr> {
-        match self {
-            Interface::IpAddr(ip) => Some(ip),
-            _ => None,
-        }
-    }
-
-    pub fn into_socket_addr(self) -> Option<SocketAddr> {
-        match self {
-            Interface::IpAddr(ip) => Some(SocketAddr::new(ip, 0)),
-            _ => None,
-        }
-    }
-
     pub fn into_iface_name(self) -> Option<String> {
         match self {
             Interface::IpAddr(_) => None,

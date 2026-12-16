@@ -35,6 +35,7 @@ impl RuleMatcher for DomainKeyword {
         "DomainKeyword"
     }
 
+    #[cfg(any(test, all(target_os = "linux", feature = "ebpf")))]
     fn has_domain_condition(&self) -> bool {
         true
     }

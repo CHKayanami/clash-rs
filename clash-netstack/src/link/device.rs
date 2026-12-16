@@ -1,5 +1,5 @@
 use crate::{Packet, link::output::{Output, Permit}};
-use clash_common::ring_buffer::acquire_vec;
+use clash_common::acquire_vec;
 use std::collections::VecDeque;
 use smoltcp::{
     phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken},

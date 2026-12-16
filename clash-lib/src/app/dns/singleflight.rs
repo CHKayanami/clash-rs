@@ -27,6 +27,7 @@ impl FlightKey {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg(test)]
 pub struct FlightCounters {
     pub leaders: u64,
     pub waiters: u64,
@@ -217,6 +218,7 @@ impl Singleflight {
         })
     }
 
+    #[cfg(test)]
     pub fn counters(&self) -> FlightCounters {
         FlightCounters {
             leaders: self.inner.counters.leaders.load(Ordering::Relaxed),
@@ -233,6 +235,7 @@ impl Singleflight {
         }
     }
 
+    #[cfg(test)]
     pub fn active_len(&self) -> usize {
         self.inner.active_count.load(Ordering::Relaxed)
     }

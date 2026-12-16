@@ -114,6 +114,7 @@ pub struct EbpfInspectHandle {
 }
 
 impl EbpfInspectHandle {
+    #[cfg(any(test, not(all(target_os = "linux", feature = "ebpf"))))]
     pub fn disabled() -> Self {
         Self::new(false, false)
     }

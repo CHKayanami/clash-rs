@@ -64,10 +64,12 @@ impl TcpSniffNegCache {
         Self::default()
     }
 
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -256,14 +258,6 @@ impl Sniffer {
             tcp_neg_cache: TcpSniffNegCache::new(),
             quic_pool: quic::PacketSnifferPool::new(),
         }
-    }
-
-    pub fn is_enabled(&self) -> bool {
-        self.config.enable
-    }
-
-    pub fn force_dns_mapping(&self) -> bool {
-        self.config.force_dns_mapping
     }
 
     pub fn parse_pure_ip(&self) -> bool {
@@ -470,20 +464,6 @@ impl Sniffer {
             quic::QuicSniffOutcome::Incomplete => SniffUdpOutcome::Incomplete,
             quic::QuicSniffOutcome::CompleteNoDomain => SniffUdpOutcome::CompleteNoDomain,
             quic::QuicSniffOutcome::NotQuic => SniffUdpOutcome::NotMatched,
-        }
-    }
-
-    /// Sniff a UDP packet (QUIC) with flow session and DCID negative cache.
-    /// Returns: `Option<(sniffed_domain, override_destination)>`
-    pub fn sniff_udp_datagram(
-        &self,
-        src: SocketAddr,
-        dst: SocketAddr,
-        data: &[u8],
-    ) -> Option<(String, bool)> {
-        match self.sniff_udp_datagram_full(src, dst, data) {
-            SniffUdpOutcome::Domain(domain, override_dest) => Some((domain, override_dest)),
-            _ => None,
         }
     }
 

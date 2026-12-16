@@ -27,15 +27,6 @@ pub enum OutboundProxy {
     ProxyGroup(OutboundGroupProtocol),
 }
 
-impl OutboundProxy {
-    pub fn name(&self) -> String {
-        match self {
-            OutboundProxy::ProxyServer(s) => s.name().to_string(),
-            OutboundProxy::ProxyGroup(g) => g.name().to_string(),
-        }
-    }
-}
-
 pub fn map_serde_error(
     name: String,
 ) -> impl FnOnce(YamlError) -> Error {
@@ -263,6 +254,7 @@ pub struct OutboundReject {
 
 #[derive(Clone, serde::Serialize, serde::Deserialize, Debug, Default)]
 #[serde(rename_all = "kebab-case")]
+#[cfg(feature = "shadowsocks")]
 pub struct OutboundShadowsocks {
     #[serde(flatten)]
     pub common_opts: CommonConfigOptions,
@@ -558,6 +550,7 @@ pub struct OutboundTor {
 
 #[derive(Clone, serde::Serialize, serde::Deserialize, Debug, Default)]
 #[serde(rename_all = "kebab-case")]
+#[cfg(feature = "tuic")]
 pub struct OutboundTuic {
     #[serde(flatten)]
     pub common_opts: CommonConfigOptions,

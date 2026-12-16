@@ -73,7 +73,7 @@ pub struct EbpfLanConfig {
 }
 
 impl EbpfLanConfig {
-    pub fn validate(&self) -> Result<(), String> {
+    pub(crate) fn validate(&self) -> Result<(), String> {
         if self.proxy_src_macs.len() > 1024 {
             return Err(format!(
                 "proxy-src-macs entries count ({}) exceeds maximum allowed limit of 1024",
@@ -91,7 +91,7 @@ impl EbpfLanConfig {
     }
 }
 
-pub fn parse_mac_addr(s: &str) -> Option<[u8; 6]> {
+pub(crate) fn parse_mac_addr(s: &str) -> Option<[u8; 6]> {
     let s = s.trim();
     let parts: Vec<&str> = if s.contains(':') {
         s.split(':').collect()
@@ -1011,14 +1011,7 @@ pub enum Dns2StringOrList {
 }
 
 impl Dns2StringOrList {
-    pub fn into_vec(self) -> Vec<String> {
-        match self {
-            Self::Single(s) => vec![s],
-            Self::List(l) => l,
-        }
-    }
-
-    pub fn as_slice(&self) -> &[String] {
+    pub(crate) fn as_slice(&self) -> &[String] {
         match self {
             Self::Single(s) => std::slice::from_ref(s),
             Self::List(l) => l.as_slice(),
@@ -1136,7 +1129,7 @@ pub enum NameServerPolicyValue {
 }
 
 impl NameServerPolicyValue {
-    pub fn as_slice(&self) -> &[String] {
+    pub(crate) fn as_slice(&self) -> &[String] {
         match self {
             NameServerPolicyValue::Single(s) => std::slice::from_ref(s),
             NameServerPolicyValue::List(list) => list.as_slice(),

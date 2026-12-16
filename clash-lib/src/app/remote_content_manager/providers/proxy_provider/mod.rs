@@ -51,15 +51,6 @@ pub trait ProxyProvider: Provider {
     ) -> Arc<Vec<OutboundNode>> {
         raw
     }
-    /// Resolve this provider's member list against a pre-captured snapshot
-    /// generation keyed by `provider_identity`, falling back to `proxies()`.
-    fn proxies_from_snapshots(
-        &self,
-        snapshots: &HashMap<usize, Arc<Vec<OutboundNode>>>,
-    ) -> Arc<Vec<OutboundNode>> {
-        let raw = self.raw_snapshot_from_snapshots(snapshots);
-        self.resolve_from_raw_snapshot(raw)
-    }
     /// Returns whether `snapshot` is still this provider's current live
     /// snapshot without rebuilding or populating derived caches.
     fn is_snapshot_current(&self, snapshot: &Arc<Vec<OutboundNode>>) -> bool {

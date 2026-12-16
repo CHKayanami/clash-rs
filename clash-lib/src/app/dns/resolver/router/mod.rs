@@ -13,7 +13,6 @@ use std::collections::{HashMap, HashSet};
 use std::net;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
-use arc_swap::ArcSwapOption;
 
 use anyhow::anyhow;
 use async_trait::async_trait;
@@ -26,16 +25,20 @@ use crate::app::dns::config::{EdnsClientSubnet, NameServer};
 use crate::app::dns::fakeip::{FakeDns, Opts as FakeDnsOpts};
 use crate::app::dns::query::{DnsName, QType, QueryContext};
 use crate::app::dns::resolver::enhanced::{
-    BootstrapResolver, DnsCache, DnsCacheEntryDetail, ReverseLookupCache,
+    BootstrapResolver, DnsCache, ReverseLookupCache,
 };
 use crate::app::dns::response::{
     RenderedResponse, build_dns_nodata, build_dns_nxdomain, build_dns_refused,
 };
 use crate::app::dns::upstream_pool::{UpstreamEntry, UpstreamPool};
 
+#[cfg(test)]
+use crate::app::dns::{DnsCacheReport, resolver::enhanced::DnsCacheEntryDetail};
+#[cfg(any(test, all(target_os = "linux", feature = "ebpf")))]
+use crate::app::dns::{DnsResolutionHook, DnsResolutionHookWrapper};
 use crate::app::dns::{
-    ClashResolver, DnsCacheItem, DnsCacheReport, DnsCacheUpstreamStat, DnsResolutionHook,
-    DnsResolutionHookWrapper, DnsUpstreamInfo, ResolverKind,
+    ClashResolver, DnsCacheItem, DnsCacheUpstreamStat,
+    DnsUpstreamInfo, ResolverKind,
     parse_ip_literal,
 };
 use crate::app::profile::ThreadSafeCacheFile;
@@ -69,7 +72,6 @@ pub struct RouterResolver {
     #[allow(dead_code)]
     cache: DnsCache,
     ipv6: AtomicBool,
-    resolution_hook: Arc<ArcSwapOption<DnsResolutionHookWrapper>>,
     proxy_server_dns: Option<ProxyServerDns>,
     notifier: DnsResolvedNotifier,
     real_transport: Option<Transport>,
@@ -153,11 +155,7 @@ impl RouterResolver {
         let reverse_lookup_cache = ReverseLookupCache::new(
             capacity.saturating_mul(4), cache_policy.stale_cache_retention,
         );
-        let resolution_hook = Arc::new(ArcSwapOption::new(None));
-        let notifier = DnsResolvedNotifier::new(
-            reverse_lookup_cache.clone(),
-            Arc::clone(&resolution_hook),
-        );
+        let notifier = DnsResolvedNotifier::new(reverse_lookup_cache.clone());
         let cache = DnsCache::new(capacity);
         let router = Arc::new(DnsRouter::new(&cfg));
 
@@ -309,7 +307,6 @@ impl RouterResolver {
             router,
             reverse_lookup_cache,
             cache,
-            resolution_hook,
             proxy_server_dns,
             notifier,
             real_transport,
@@ -516,13 +513,15 @@ impl ClashResolver for RouterResolver {
         self.cfg.referenced_outbounds()
     }
 
+    #[cfg(any(test, all(target_os = "linux", feature = "ebpf")))]
     fn register_resolution_hook(&self, hook: DnsResolutionHook) {
-        self.resolution_hook
+        self.notifier.resolution_hook
             .store(Some(Arc::new(DnsResolutionHookWrapper(hook))));
     }
 
+    #[cfg(any(test, all(target_os = "linux", feature = "ebpf")))]
     fn clear_resolution_hook(&self) {
-        self.resolution_hook.store(None);
+        self.notifier.resolution_hook.store(None);
     }
 
     async fn resolve(
@@ -801,6 +800,7 @@ impl ClashResolver for RouterResolver {
         }
     }
 
+    #[cfg(test)]
     fn search_cache(&self, pattern: &str) -> DnsCacheReport {
         const MAX_RETURN_ITEMS: usize = 50;
         let mut groups = self.cache.search_grouped_limited(pattern, MAX_RETURN_ITEMS, Instant::now());
@@ -843,23 +843,5 @@ impl ClashResolver for RouterResolver {
         }
         let total = upstreams.iter().map(|upstream| upstream.count).sum();
         DnsCacheReport { upstreams, total }
-    }
-
-    fn clear_cache(&self, pattern: &str, upstream: Option<&str>) -> usize {
-        match upstream {
-            Some(u) => self.clear_cache_by_upstream(pattern, u),
-            None => {
-                let mut deleted = 0;
-                if let Some(fake) = &self.fake_dns {
-                    deleted += fake.delete_cache(pattern);
-                }
-                let regular_deleted = self.cache.delete_scoped(pattern, None);
-                if regular_deleted > 0 {
-                    self.reverse_lookup_cache.invalidate_matching(pattern);
-                }
-                deleted += regular_deleted;
-                deleted
-            }
-        }
     }
 }

@@ -114,18 +114,8 @@ impl Assembler {
         }
     }
 
-    pub fn clear(&mut self) {
-        self.contigs.fill(Contig::empty());
-    }
-
     fn front(&self) -> Contig {
         self.contigs[0]
-    }
-
-    /// Return length of the front contiguous range without removing it from the assembler
-    pub fn peek_front(&self) -> usize {
-        let front = self.front();
-        if front.has_hole() { 0 } else { front.data_size }
     }
 
     fn back(&self) -> Contig {

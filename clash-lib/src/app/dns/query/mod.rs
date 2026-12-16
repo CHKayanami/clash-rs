@@ -155,6 +155,7 @@ impl DnsName {
 }
 
 /// Pre-allocates and builds a standard DNS query wire packet with randomized TxID.
+#[cfg(any(test, feature = "wireguard"))]
 pub fn build_dns_query_wire(name: &DnsName, qtype: QType) -> Vec<u8> {
     build_dns_query_wire_with_id(rand::random::<u16>(), name, qtype)
 }

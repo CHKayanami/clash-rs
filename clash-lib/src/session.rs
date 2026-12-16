@@ -457,9 +457,11 @@ pub enum Type {
     #[cfg(all(target_os = "linux", feature = "redir"))]
     Redir,
     Tunnel,
+    #[cfg(feature = "shadowsocks")]
     Shadowsocks,
     Anytls,
     Ignore,
+    #[cfg(any(test, all(target_os = "linux", feature = "ebpf")))]
     RouteProbe,
 }
 
@@ -541,6 +543,7 @@ impl ProxyChain {
         Self::default()
     }
 
+    #[cfg(any(test, feature = "allocation-tests"))]
     pub fn push(&self, s: String) {
         self.push_name(s.into());
     }
@@ -553,6 +556,7 @@ impl ProxyChain {
         self.0.read().len()
     }
 
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.0.read().is_empty()
     }

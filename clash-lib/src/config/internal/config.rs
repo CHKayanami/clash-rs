@@ -31,27 +31,27 @@ use super::{
 #[derive(Clone)]
 pub struct Config {
     pub general: General,
-    pub dns: dns::Config,
-    pub tun: TunConfig,
-    pub ebpf: Option<def::EbpfConfig>,
-    pub experimental: Option<def::Experimental>,
+    pub(crate) dns: dns::Config,
+    pub(crate) tun: TunConfig,
+    pub(crate) ebpf: Option<def::EbpfConfig>,
+    pub(crate) experimental: Option<def::Experimental>,
 
-    pub profile: Profile,
-    pub sniffer: Option<crate::app::sniffer::SnifferConfig>,
-    pub rules: Vec<RuleType>,
-    pub rule_providers: HashMap<String, RuleProviderDef>,
-    pub users: Vec<auth::User>,
+    pub(crate) profile: Profile,
+    pub(crate) sniffer: Option<crate::app::sniffer::SnifferConfig>,
+    pub(crate) rules: Vec<RuleType>,
+    pub(crate) rule_providers: HashMap<String, RuleProviderDef>,
+    pub(crate) users: Vec<auth::User>,
     /// a list maintaining the order from the config file
-    pub proxy_names: Vec<String>,
-    pub proxies: HashMap<String, OutboundProxy>,
-    pub proxy_groups: HashMap<String, OutboundProxy>,
-    pub proxy_providers: HashMap<String, OutboundProxyProviderDef>,
-    pub listeners: HashSet<InboundOpts>,
-    pub inbound_providers: HashMap<String, InboundProviderDef>,
+    pub(crate) proxy_names: Vec<String>,
+    pub(crate) proxies: HashMap<String, OutboundProxy>,
+    pub(crate) proxy_groups: HashMap<String, OutboundProxy>,
+    pub(crate) proxy_providers: HashMap<String, OutboundProxyProviderDef>,
+    pub(crate) listeners: HashSet<InboundOpts>,
+    pub(crate) inbound_providers: HashMap<String, InboundProviderDef>,
 }
 
 impl Config {
-    pub fn validate(self) -> Result<Self, crate::Error> {
+    pub(crate) fn validate(self) -> Result<Self, crate::Error> {
         if self.tun.enable && self.ebpf.as_ref().is_some_and(|e| e.enable) {
             return Err(Error::InvalidConfig(
                 "TUN and eBPF cannot be enabled at the same time".to_string(),
@@ -117,29 +117,25 @@ impl Config {
 
 #[derive(Clone)]
 pub struct General {
-    pub tcp_keepalive: def::TcpKeepaliveConfig,
-    pub authentication: Vec<String>,
-    pub bind_address: BindAddress,
+    pub(crate) tcp_keepalive: def::TcpKeepaliveConfig,
     pub controller: Controller,
-    pub mode: RunMode,
+    pub(crate) mode: RunMode,
     pub log_level: LogLevel,
-    pub ipv6: bool,
-    pub quic: bool,
-    pub interface: Option<Interface>,
-    pub routing_mask: Option<u32>,
+    pub(crate) quic: bool,
+    pub(crate) interface: Option<Interface>,
+    pub(crate) routing_mask: Option<u32>,
     pub mmdb: Option<String>,
-    pub mmdb_download_url: Option<String>,
-    pub asn_mmdb: Option<String>,
-    pub asn_mmdb_download_url: Option<String>,
+    pub(crate) mmdb_download_url: Option<String>,
+    pub(crate) asn_mmdb: Option<String>,
+    pub(crate) asn_mmdb_download_url: Option<String>,
 
     pub geosite: Option<String>,
-    pub geosite_download_url: Option<String>,
+    pub(crate) geosite_download_url: Option<String>,
 }
 
 #[derive(Clone)]
 pub struct Profile {
-    pub store_selected: bool,
-    pub store_smart_stats: bool,
+    pub(crate) store_selected: bool,
     // this is read to dns config directly
     // store_fake_ip: bool,
 }
@@ -234,11 +230,12 @@ impl DnsHijack {
         }
     }
 
-    pub fn is_enabled(&self) -> bool {
+    pub(crate) fn is_enabled(&self) -> bool {
         !matches!(self, Self::Disabled)
     }
 
-    pub fn is_hijacked(
+    #[cfg(any(test, feature = "tun"))]
+    pub(crate) fn is_hijacked(
         &self,
         network: crate::session::Network,
         dst: &std::net::SocketAddr,
@@ -265,38 +262,39 @@ impl DnsHijack {
 }
 
 #[derive(Clone, Debug)]
-pub struct TunConfig {
-    pub enable: bool,
-    pub enable_tcp: bool,
-    pub device_id: String,
-    pub stack: Option<String>,
-    pub route_all: bool,
-    pub auto_redirect: bool,
-    pub auto_redirect_dns_address: (Option<Ipv4Addr>, Option<Ipv6Addr>),
-    pub route_address_set: Vec<String>,
-    pub route_exclude_address_set: Vec<String>,
-    pub routes: Vec<IpNet>,
-    pub route_exclude_address: Vec<IpNet>,
-    pub auto_detect_interface: bool,
-    pub gateway: Ipv4Net,
-    pub gateway_v6: Option<Ipv6Net>,
-    pub mtu: Option<u16>,
-    pub gso: Option<bool>,
-    pub so_mark: Option<u32>,
-    pub route_table: u32,
-    pub iproute2_rule_index: Option<u32>,
-    pub strict_route: bool,
-    pub endpoint_independent_nat: bool,
-    pub udp_timeout: Option<u64>,
-    pub file_descriptor: Option<i32>,
-    pub include_interface: Vec<String>,
-    pub exclude_interface: Vec<String>,
-    pub include_uid: Vec<u32>,
-    pub exclude_uid: Vec<u32>,
-    pub include_android_user: Vec<i32>,
-    pub include_package: Vec<String>,
-    pub exclude_package: Vec<String>,
-    pub dns_hijack: DnsHijack,
+#[allow(dead_code, reason = "TUN configuration is parsed on all platforms, with platform-specific consumers")]
+pub(crate) struct TunConfig {
+    pub(crate) enable: bool,
+    pub(crate) enable_tcp: bool,
+    pub(crate) device_id: String,
+    pub(crate) stack: Option<String>,
+    pub(crate) route_all: bool,
+    pub(crate) auto_redirect: bool,
+    pub(crate) auto_redirect_dns_address: (Option<Ipv4Addr>, Option<Ipv6Addr>),
+    pub(crate) route_address_set: Vec<String>,
+    pub(crate) route_exclude_address_set: Vec<String>,
+    pub(crate) routes: Vec<IpNet>,
+    pub(crate) route_exclude_address: Vec<IpNet>,
+    pub(crate) auto_detect_interface: bool,
+    pub(crate) gateway: Ipv4Net,
+    pub(crate) gateway_v6: Option<Ipv6Net>,
+    pub(crate) mtu: Option<u16>,
+    pub(crate) gso: Option<bool>,
+    pub(crate) so_mark: Option<u32>,
+    pub(crate) route_table: u32,
+    pub(crate) iproute2_rule_index: Option<u32>,
+    pub(crate) strict_route: bool,
+    pub(crate) endpoint_independent_nat: bool,
+    pub(crate) udp_timeout: Option<u64>,
+    pub(crate) file_descriptor: Option<i32>,
+    pub(crate) include_interface: Vec<String>,
+    pub(crate) exclude_interface: Vec<String>,
+    pub(crate) include_uid: Vec<u32>,
+    pub(crate) exclude_uid: Vec<u32>,
+    pub(crate) include_android_user: Vec<i32>,
+    pub(crate) include_package: Vec<String>,
+    pub(crate) exclude_package: Vec<String>,
+    pub(crate) dns_hijack: DnsHijack,
 }
 
 impl Default for TunConfig {
@@ -341,19 +339,15 @@ impl Default for TunConfig {
 #[serde(transparent)]
 pub struct BindAddress(pub IpAddr);
 impl BindAddress {
-    pub fn all_v4() -> Self {
+    pub(crate) fn all_v4() -> Self {
         Self(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
     }
 
-    pub fn dual_stack() -> Self {
+    pub(crate) fn dual_stack() -> Self {
         Self(IpAddr::V6(Ipv6Addr::UNSPECIFIED))
     }
 
-    pub fn local() -> Self {
-        Self(IpAddr::V4(Ipv4Addr::LOCALHOST))
-    }
-
-    pub fn is_localhost(&self) -> bool {
+    pub(crate) fn is_localhost(&self) -> bool {
         match self.0 {
             IpAddr::V4(ip) => ip.is_loopback(),
             IpAddr::V6(ip) => ip.is_loopback(),
@@ -410,12 +404,12 @@ impl FromStr for BindAddress {
 
 #[derive(Serialize, Deserialize, Default, Clone)]
 pub struct Controller {
-    pub external_controller: Option<String>,
+    pub(crate) external_controller: Option<String>,
     pub external_controller_ipc: Option<String>,
-    pub external_ui: Option<String>,
-    pub external_ui_download_url: Option<String>,
-    pub secret: Option<String>,
-    pub cors_allow_origins: Option<Vec<String>>,
+    pub(crate) external_ui: Option<String>,
+    pub(crate) external_ui_download_url: Option<String>,
+    pub(crate) secret: Option<String>,
+    pub(crate) cors_allow_origins: Option<Vec<String>>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -429,38 +423,38 @@ pub enum RuleProviderDef {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct HttpRuleProvider {
-    pub url: String,
-    pub interval: u64,
-    pub behavior: RuleSetBehavior,
-    pub path: String,
-    pub format: Option<RuleSetFormat>,
+    pub(crate) url: String,
+    pub(crate) interval: u64,
+    pub(crate) behavior: RuleSetBehavior,
+    pub(crate) path: String,
+    pub(crate) format: Option<RuleSetFormat>,
     #[serde(alias = "payload")]
-    pub inline_rules: Option<Vec<String>>,
-    pub proxy: Option<String>,
+    pub(crate) inline_rules: Option<Vec<String>>,
+    pub(crate) proxy: Option<String>,
     #[serde(
         default,
         alias = "headers",
         deserialize_with = "deserialize_map_string_or_seq"
     )]
-    pub header: Option<HashMap<String, Vec<String>>>,
+    pub(crate) header: Option<HashMap<String, Vec<String>>>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct FileRuleProvider {
-    pub path: String,
-    pub interval: Option<u64>,
-    pub behavior: RuleSetBehavior,
-    pub format: Option<RuleSetFormat>,
+    pub(crate) path: String,
+    pub(crate) interval: Option<u64>,
+    pub(crate) behavior: RuleSetBehavior,
+    pub(crate) format: Option<RuleSetFormat>,
     #[serde(alias = "payload")]
-    pub inline_rules: Option<Vec<String>>,
+    pub(crate) inline_rules: Option<Vec<String>>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct InlineRuleProvider {
-    pub path: String,
-    pub behavior: RuleSetBehavior,
+    pub(crate) path: String,
+    pub(crate) behavior: RuleSetBehavior,
     #[serde(alias = "payload")]
-    pub inline_rules: Vec<String>,
+    pub(crate) inline_rules: Vec<String>,
 }
 
 #[cfg(test)]

@@ -42,6 +42,7 @@ impl<C> CacheEntry<C> {
         }
     }
 
+    #[cfg(test)]
     pub fn detached() -> Self {
         Self::new(Weak::new(), Arc::new(AtomicBool::new(true)))
     }

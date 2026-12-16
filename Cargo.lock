@@ -1413,26 +1413,19 @@ dependencies = [
 name = "clash-ebpf"
 version = "0.20.28-alpha"
 dependencies = [
- "anyhow",
  "arc-swap",
- "async-trait",
  "aya",
  "aya-obj",
- "bytes",
  "clash-common",
  "clash-ebpf-common",
- "futures",
  "ipnet",
  "libc",
- "netlink-packet-route 0.34.0",
  "network-interface",
  "nix 0.32.0",
- "rtnetlink 0.24.0",
  "serde",
  "socket2",
  "thiserror 2.0.21",
  "tokio",
- "tokio-test",
  "tracing",
  "yaml_serde",
 ]

@@ -705,6 +705,7 @@ impl ProxyManager {
             .unwrap_or(true)
     }
 
+    #[cfg(test)]
     pub(crate) fn alive_and_last_delay(
         &self,
         node: &OutboundNode,
@@ -713,6 +714,7 @@ impl ProxyManager {
             .map_or((true, None), |state| Self::read_alive_and_last_delay(&state))
     }
 
+    #[cfg(test)]
     pub async fn report_alive(
         &self,
         node: &OutboundNode,
@@ -792,16 +794,19 @@ impl ProxyManager {
         (state.alive.load(Ordering::Relaxed), history.iter().cloned().collect())
     }
 
+    #[cfg(test)]
     pub fn delay_history(&self, node: &OutboundNode) -> Vec<DelayHistory> {
         self.health_snapshot(node).1
     }
 
+    #[cfg(test)]
     pub fn last_delay(&self, node: &OutboundNode) -> Option<Duration> {
         let (alive, delay) = self.alive_and_last_delay(node);
         if alive { delay } else { None }
     }
 
     /// Packet loss fraction and average RTT in milliseconds from one snapshot.
+    #[cfg(test)]
     pub fn delay_metrics(&self, node: &OutboundNode) -> Option<(f64, f64)> {
         let state = self.node_state(node)?;
         let history = state.delay_history.read();
@@ -1296,6 +1301,7 @@ impl ProxyManager {
     #[instrument(skip(self))]
     /// returns (actual_http_round_trip_time,
     /// overall_round_trip_time_including_tls_handshake)
+    #[cfg(test)]
     pub async fn url_test(
         &self,
         outbound: OutboundNode,

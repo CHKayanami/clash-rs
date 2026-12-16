@@ -17,11 +17,12 @@ use selection::SelectionCache;
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
-pub use admission::{AdmissionGate, AdmissionPermit, ClosePermit};
-pub use entries::{UpstreamEntry, UpstreamState};
-pub use routes::TransportKey;
-pub use transports::TransportPool;
-pub use udp::UdpUpstream;
+pub(super) use admission::AdmissionGate;
+pub(crate) use entries::UpstreamEntry;
+#[cfg(test)]
+use entries::UpstreamState;
+#[cfg(test)]
+use udp::UdpUpstream;
 
 use crate::app::net::{OutboundInterface, get_default_outbound_interface};
 use crate::app::dns::ClashResolver;
@@ -84,7 +85,9 @@ impl UpstreamPool {
         self.query_entry(entry, query, outbound).await
     }
 
-    pub async fn close(&self) {
+    // The runtime currently drops its resolver. Keep explicit draining for pool owners.
+    #[cfg_attr(not(test), expect(dead_code))]
+    pub(crate) async fn close(&self) {
         if let Some(close_permit) = self.admission.acquire_close().await {
             self.admission.wait_for_idle().await;
             drop(self.selections.take());

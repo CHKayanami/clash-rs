@@ -61,7 +61,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use super::{
     crypto_io::StreamType,
-    proxy_stream::protocol::v2::{Aead2022TcpRequestHeader, SERVER_STREAM_TIMESTAMP_MAX_DIFF},
+    request_header::{Aead2022TcpRequestHeader, SERVER_STREAM_TIMESTAMP_MAX_DIFF},
 };
 use super::write::{PendingWrite, Plaintext};
 use crate::{

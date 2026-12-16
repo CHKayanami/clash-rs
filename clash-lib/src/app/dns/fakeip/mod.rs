@@ -263,6 +263,7 @@ impl FakeDns {
         self.store.search_by_wildcard_limited(pattern.trim(), limit)
     }
 
+    #[cfg(test)]
     pub fn search_cache(&self, pattern: &str) -> Vec<(net::IpAddr, String)> {
         self.search_cache_limited(pattern, usize::MAX).1
     }

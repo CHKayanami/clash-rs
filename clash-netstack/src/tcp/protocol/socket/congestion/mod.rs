@@ -6,10 +6,12 @@ use smoltcp::time::Instant;
 
 use super::RttEstimator;
 
+#[cfg(test)]
 pub(super) mod no_control;
 
 pub(super) mod cubic;
 
+#[cfg(test)]
 pub(super) mod reno;
 
 #[allow(unused_variables)]
@@ -42,8 +44,10 @@ pub(super) trait Controller {
 #[derive(Debug)]
 
 pub(super) enum AnyController {
+    #[cfg(test)]
     None(no_control::NoControl),
 
+    #[cfg(test)]
     Reno(reno::Reno),
 
     Cubic(cubic::Cubic),
@@ -59,8 +63,10 @@ impl AnyController {
     #[inline]
     pub fn inner_mut(&mut self) -> &mut dyn Controller {
         match self {
+            #[cfg(test)]
             AnyController::None(n) => n,
 
+            #[cfg(test)]
             AnyController::Reno(r) => r,
 
             AnyController::Cubic(c) => c,
@@ -70,8 +76,10 @@ impl AnyController {
     #[inline]
     pub fn inner(&self) -> &dyn Controller {
         match self {
+            #[cfg(test)]
             AnyController::None(n) => n,
 
+            #[cfg(test)]
             AnyController::Reno(r) => r,
 
             AnyController::Cubic(c) => c,

@@ -645,6 +645,7 @@ impl CachedConnection for HysteriaConnection {
 }
 
 impl HysteriaConnection {
+    #[cfg(test)]
     pub fn new_with_task_loop(
         conn: Arc<Connection>,
         udp_mtu: Option<u32>,

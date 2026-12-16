@@ -1,9 +1,9 @@
 #![no_std]
 #![cfg_attr(target_arch = "bpf", feature(asm_experimental_arch))]
 
-pub mod conn;
-pub mod dae_ip;
-pub mod event;
+mod conn;
+mod dae_ip;
+mod event;
 
 pub use conn::{ParseTransportCtx, Tuples, TuplesKey};
 pub use dae_ip::In6Addr;

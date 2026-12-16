@@ -1,30 +1,17 @@
 //! Shared DNS stream framing helpers (RFC 7766 length-prefix).
 
-use std::{future::Future, io, time::Duration};
+#[cfg(test)]
+use std::time::Duration;
+#[cfg(any(test, feature = "tun"))]
+use std::io;
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+#[cfg(any(test, feature = "tun"))]
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncWrite, AsyncWriteExt};
+#[cfg(test)]
 use tokio::time::timeout;
 
-/// Write a length-prefixed DNS message and read the response from `stream`.
-pub async fn exchange_length_prefixed<S>(
-    stream: &mut S,
-    raw_query: &[u8],
-    query_timeout: Duration,
-) -> anyhow::Result<Vec<u8>>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    timeout(query_timeout, async {
-        write_length_prefixed(stream, raw_query).await?;
-        let mut response = Vec::new();
-        read_length_prefixed_into(stream, &mut response, None).await?;
-        Ok::<_, anyhow::Error>(response)
-    })
-    .await
-    .map_err(|_| anyhow::anyhow!("DNS stream exchange timed out after {query_timeout:?}"))?
-}
-
-pub async fn write_length_prefixed<S>(stream: &mut S, raw_query: &[u8]) -> anyhow::Result<()>
+pub(crate) async fn write_length_prefixed<S>(stream: &mut S, raw_query: &[u8]) -> anyhow::Result<()>
 where
     S: AsyncWrite + Unpin,
 {
@@ -36,46 +23,28 @@ where
     Ok(())
 }
 
-pub async fn read_length_prefixed<S>(
+#[cfg(test)]
+pub(crate) async fn read_length_prefixed<S>(
     stream: &mut S,
     query_timeout: Duration,
 ) -> anyhow::Result<Vec<u8>>
 where
     S: AsyncRead + Unpin,
 {
-    let mut buffer = Vec::new();
-    read_length_prefixed_into(stream, &mut buffer, Some(query_timeout)).await?;
+    let len = timeout(query_timeout, read_message_length(stream))
+        .await
+        .map_err(|_| anyhow::anyhow!("DNS stream read length timed out"))??;
+    if len == 0 {
+        anyhow::bail!("invalid DNS stream message length {len}");
+    }
+    let mut buffer = vec![0; len];
+    timeout(query_timeout, stream.read_exact(&mut buffer))
+        .await
+        .map_err(|_| anyhow::anyhow!("DNS stream read body timed out"))??;
     Ok(buffer)
 }
 
-/// Read one RFC 7766 frame into reusable storage.
-pub async fn read_length_prefixed_into<S>(
-    stream: &mut S,
-    buffer: &mut Vec<u8>,
-    query_timeout: Option<Duration>,
-) -> anyhow::Result<()>
-where
-    S: AsyncRead + Unpin,
-{
-    let message_len = read_stage(
-        read_message_length(stream),
-        query_timeout,
-        "DNS stream read length timed out",
-    )
-    .await?;
-    if message_len == 0 {
-        anyhow::bail!("invalid DNS stream message length {message_len}");
-    }
-    buffer.resize(message_len, 0);
-    read_stage(
-        stream.read_exact(buffer),
-        query_timeout,
-        "DNS stream read body timed out",
-    )
-    .await?;
-    Ok(())
-}
-
+#[cfg(any(test, feature = "tun"))]
 pub(crate) async fn read_message_length<S>(stream: &mut S) -> io::Result<usize>
 where
     S: AsyncRead + Unpin,
@@ -83,19 +52,4 @@ where
     let mut length = [0u8; 2];
     stream.read_exact(&mut length).await?;
     Ok(usize::from(u16::from_be_bytes(length)))
-}
-
-async fn read_stage<T>(
-    read: impl Future<Output = io::Result<T>>,
-    stage_timeout: Option<Duration>,
-    timeout_message: &'static str,
-) -> anyhow::Result<T> {
-    let result = if let Some(duration) = stage_timeout {
-        timeout(duration, read)
-            .await
-            .map_err(|_| anyhow::anyhow!(timeout_message))?
-    } else {
-        read.await
-    };
-    Ok(result?)
 }

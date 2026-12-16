@@ -2,6 +2,7 @@
 //! one connection API; dispatch belongs here, not in every outbound handler.
 #[cfg(feature = "tun")]
 use crate::proxy::datagram::segments::SegmentSendResult;
+#[cfg(any(test, feature = "tun", target_os = "linux"))]
 use super::datagram::segments::DatagramSegments;
 use super::datagram::batch::{DatagramBatch, PacketBatch, BatchResult};
 
@@ -67,7 +68,7 @@ use super::{
 #[cfg(feature = "shadowsocks")]
 use shadowsocks::{
     net::UdpSocket as ShadowsocksUdpSocket,
-    relay::tcprelay::proxy_stream::server::ProxyServerStream,
+    relay::tcprelay::ProxyServerStream,
 };
 #[cfg(feature = "tailscale")]
 use tailscale::netstack::TcpStream as TailscaleTcpStream;
@@ -104,7 +105,8 @@ macro_rules! define_transport {
             pub fn new<T: Into<Self>>(value: T) -> Self { value.into() }
 
             /// Explicit fallback for extensions and test transports.
-            pub fn dynamic<T: $($constraints)+ + 'static>(value: T) -> Self {
+            #[allow(dead_code, reason = "the datagram fallback is used by test transports")]
+            pub(crate) fn dynamic<T: $($constraints)+ + 'static>(value: T) -> Self {
                 Self::Dynamic(Box::new(value))
             }
         }
@@ -173,10 +175,6 @@ define_transport!($, AnyStream, DynamicStream, [ProxyStream + Sync], dispatch_st
 ]);
 
 impl AnyStream {
-    pub fn from_boxed(stream: Box<dyn ProxyStream + Sync>) -> Self {
-        Self::Dynamic(stream)
-    }
-
     /// Only transparent prefix wrappers may be removed for a stack handoff.
     #[cfg(feature = "tun")]
     pub(crate) fn into_tun(self) -> Result<(TunTcpStream, Vec<u8>), Self> {
@@ -440,7 +438,9 @@ impl Sink<UdpPacket> for AnyOutboundDatagram {
 }
 
 impl DatagramBatch for AnyOutboundDatagram {
+    #[cfg(any(feature = "tun", all(test, target_os = "linux")))]
     fn enable_udp_offload(&mut self) { dispatch_datagram!(self, |inner| inner.enable_udp_offload()) }
+    #[cfg(any(test, feature = "tun", target_os = "linux"))]
     fn poll_recv_segments(&mut self, cx: &mut Context<'_>, packets: &mut Vec<DatagramSegments>) -> Poll<Option<()>> {
         dispatch_datagram!(self, |inner| inner.poll_recv_segments(cx, packets))
     }
