@@ -5,30 +5,8 @@ version = { workspace = true }
 edition = { workspace = true }
 
 [features]
-default = ["zero_copy", "aws-lc-rs", "dashboard"]
-standard = ["zero_copy", "aws-lc-rs"]
-
-aws-lc-rs = [
-    "dep:aws-lc-rs",
-    "rustls/aws-lc-rs",
-    "quinn-proto/rustls-aws-lc-rs",
-    "quinn/rustls-aws-lc-rs",
-    "russh?/aws-lc-rs",
-    "boringtun?/aws-lc-rs",
-    "clash-dns/aws-lc-rs",
-    "rcgen/aws_lc_rs",
-    "quinn-jls?/rustls-aws-lc-rs",
-]
-ring = [
-    "rustls/ring",
-    "quinn-proto/ring",
-    "quinn/rustls-ring",
-    "russh?/ring",
-    "boringtun?/ring",
-    "clash-dns/ring",
-    "rcgen/ring",
-    "quinn-jls?/rustls-ring",
-]
+default = ["zero_copy", "dashboard"]
+standard = ["zero_copy"]
 
 # Protos
 shadowsocks = ["dep:shadowsocks"]
@@ -80,9 +58,9 @@ tokio-tungstenite = "0.30"
 
 # TLS
 tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "tls12"] }
-rustls = { version = "0.23", default-features = false }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs"] }
 rustls-pemfile = "2"
-rcgen = { version = "0.14", default-features = false, features = ["pem"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 webpki-roots = "1.0"
 webpki-root-certs = "1"
 boring = { version = "5.2", features = ["mlkem"] }
@@ -161,7 +139,7 @@ clash-netstack = { path = "../clash-netstack", optional = true }
 smoltcp = { version = "0.14", default-features = false, features = ["std", "log", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-icmp"], optional = true }
 
 # WireGuard
-boringtun = { version = "0.1.0", git = "https://github.com/Watfaq/boring-noise.git", rev = "9ddf1b5", package = "boring-noise", optional = true, default-features = false }
+boringtun = { version = "0.1.0", git = "https://github.com/Watfaq/boring-noise.git", rev = "9ddf1b5", package = "boring-noise", optional = true, default-features = false, features = ["aws-lc-rs"] }
 
 serde = { version = "1", features = ["derive", "rc"] }
 yaml_serde = "0.10"
@@ -189,12 +167,12 @@ arti-client = { version = "0.49", optional = true, default-features = false, fea
 tor-rtcompat = { version = "0.49", optional = true, default-features = false, features = ["tokio", "rustls"] }
 
 
-quinn = { version = "0.11", default-features = false, features = ["futures-io", "runtime-tokio"] }
+quinn = { version = "0.11", default-features = false, features = ["futures-io", "runtime-tokio", "rustls-aws-lc-rs"] }
 
 # hysteria2
 h3 = "0.0.9"
 h3-quinn = "0.0.12"
-quinn-proto = { version = "0.11", default-features = false }
+quinn-proto = { version = "0.11", default-features = false, features = ["rustls-aws-lc-rs"] }
 blake2 = "0.11"
 digest = "0.11.3"
 
@@ -203,6 +181,7 @@ memory-stats = "1.0.0"
 
 # ssh
 russh = { version = "0.66.2", default-features = false, optional = true, features = [
+    "aws-lc-rs",
     "cipher-aes-cbc", "cipher-aes-ctr", "cipher-aes-gcm",
     "kex-dh", "kex-ecdh", "hash-sha1",
     "key-ecdsa", "key-rsa", "key-encryption",
@@ -211,14 +190,14 @@ dirs = { version = "7.0", optional = true }
 totp-rs = { version = "6.0", features = ["serde"], optional = true }
 
 # shadowquic
-quinn-jls = { version = "0.4.0", optional = true, default-features = false, features = ["runtime-tokio"] }
+quinn-jls = { version = "0.4.0", optional = true, default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
 quinn-proto-jls = { version = "0.4.0", optional = true, default-features = false }
 brutal-core = { version = "0.1", optional = true }
 
 # experimental
 tailscale = { version = "0.7", optional = true }
 
-aws-lc-rs = { version = "1.18.2", default-features = false, optional = true }
+aws-lc-rs = { version = "1.18.2", default-features = false }
 
 # tproxy
 tempfile = "3.27"

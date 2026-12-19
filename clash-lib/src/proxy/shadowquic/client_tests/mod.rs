@@ -5,14 +5,10 @@ use quinn_jls::{
     Connection, Endpoint, ServerConfig, TransportConfig,
     crypto::rustls::QuicServerConfig,
     rustls::{
-        ServerConfig as TlsServerConfig, jls::JlsServerConfig,
-        pki_types::PrivatePkcs8KeyDer, version::TLS13,
+        ServerConfig as TlsServerConfig, crypto::aws_lc_rs as crypto_provider,
+        jls::JlsServerConfig, pki_types::PrivatePkcs8KeyDer, version::TLS13,
     },
 };
-#[cfg(feature = "aws-lc-rs")]
-use quinn_jls::rustls::crypto::aws_lc_rs as crypto_provider;
-#[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
-use quinn_jls::rustls::crypto::ring as crypto_provider;
 use rcgen::{CertifiedKey, generate_simple_self_signed};
 use tokio::{io::{AsyncReadExt, AsyncWriteExt}, time::timeout};
 

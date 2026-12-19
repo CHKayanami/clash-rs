@@ -10,12 +10,11 @@ use quinn_jls::{
     MtuDiscoveryConfig, TokioRuntime, TransportConfig,
     congestion::{BbrConfig, CubicConfig, NewRenoConfig},
     crypto::rustls::QuicClientConfig,
-    rustls::{ClientConfig as TlsClientConfig, RootCertStore, jls::JlsClientConfig, version::TLS13},
+    rustls::{
+        ClientConfig as TlsClientConfig, RootCertStore,
+        crypto::aws_lc_rs as crypto_provider, jls::JlsClientConfig, version::TLS13,
+    },
 };
-#[cfg(feature = "aws-lc-rs")]
-use quinn_jls::rustls::crypto::aws_lc_rs as crypto_provider;
-#[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
-use quinn_jls::rustls::crypto::ring as crypto_provider;
 
 use tokio::time::timeout;
 

@@ -6,15 +6,15 @@ edition = { workspace = true }
 authors = { workspace = true }
 
 [features]
-default = ["dashboard","aws-lc-rs","clash-lib/zero_copy","tproxy", "redir","tun"]
+default = ["dashboard", "clash-lib/zero_copy", "tproxy", "redir", "tun"]
 standard = ["minimal", "ssh", "shadowquic", "wireguard", "tailscale"]
 minimal = ["shadowsocks", "tuic"]
 
 plus = ["standard", "onion"]
 perf = ["plus", "jemallocator"]
 
-android = ["shadowsocks", "tuic", "aws-lc-rs", "wireguard", "clash-lib/zero_copy", "tproxy"] # Android build failed with libc
-bsd = ["shadowsocks", "tuic", "ring", "clash-lib/zero_copy"] # BSD build failed with aws-lc-rs, and cross compile also fail with missing headers for tun->route_manager
+android = ["shadowsocks", "tuic", "wireguard", "clash-lib/zero_copy", "tproxy"] # Android build failed with libc
+bsd = ["shadowsocks", "tuic", "clash-lib/zero_copy"] # Cross compile fails with missing headers for tun->route_manager
 
 shadowsocks = ["clash-lib/shadowsocks"]
 ssh = ["clash-lib/ssh"]
@@ -37,9 +37,6 @@ jemalloc-prof = ["jemallocator", "tikv-jemallocator/profiling"]
 jemallocator-prof = ["jemalloc-prof", "dep:tikv-jemalloc-ctl"]
 mimalloc = ["dep:mimalloc"]
 
-aws-lc-rs = ["dep:aws-lc-rs", "clash-lib/aws-lc-rs"]
-ring = ["clash-lib/ring"]
-
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 anyhow = "1"
@@ -53,8 +50,6 @@ mimalloc = { version = "0.1", optional = true }
 
 sentry = { version = "0.49", default-features = false, features = ["backtrace", "contexts", "panic", "reqwest", "rustls"] }
 human-panic = "2.0"
-
-aws-lc-rs = { version = "1.16", optional = true, default-features = false }
 
 [lints]
 workspace = true

@@ -3,6 +3,7 @@
 #![feature(duration_millis_float)]
 
 use arc_swap::ArcSwap;
+use rustls::crypto::aws_lc_rs;
 
 #[cfg(feature = "tun")]
 use crate::proxy::tun;
@@ -306,15 +307,7 @@ static CRYPTO_PROVIDER_LOCK: OnceLock<()> = OnceLock::new();
 
 fn setup_default_crypto_provider() {
     CRYPTO_PROVIDER_LOCK.get_or_init(|| {
-        #[cfg(feature = "aws-lc-rs")]
-        {
-            _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        }
-        #[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
-        {
-            #[expect(deprecated, reason = "explicit ring builds lack post-quantum support")]
-            let _ = rustls::crypto::ring::default_provider().install_default();
-        }
+        let _ = aws_lc_rs::default_provider().install_default();
     });
 }
 

@@ -1,16 +1,12 @@
 use std::{fs, io, sync::Arc};
-use rustls::{ServerConfig, crypto::CryptoProvider, pki_types::{CertificateDer, PrivateKeyDer}};
+use rustls::{ServerConfig, crypto::{CryptoProvider, aws_lc_rs}, pki_types::{CertificateDer, PrivateKeyDer}};
 use crate::DNSError;
 
 pub(super) fn crypto_provider() -> Arc<CryptoProvider> {
     if let Some(provider) = CryptoProvider::get_default() {
         return provider.clone();
     }
-    #[cfg(feature = "aws-lc-rs")]
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    #[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
-    #[expect(deprecated, reason = "explicit ring builds lack post-quantum support")]
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = aws_lc_rs::default_provider().install_default();
     CryptoProvider::get_default().expect("DNS requires a TLS provider").clone()
 }
 
