@@ -8,6 +8,9 @@ use std::sync::{
 use std::time::Duration;
 
 use super::session::AnyTlsClientSession;
+use dial::DialCoordinator;
+
+mod dial;
 
 #[derive(Debug, Clone)]
 pub struct SessionPoolConfig {
@@ -49,6 +52,7 @@ pub(super) struct SessionPoolInner {
     sessions: RwLock<Vec<Arc<AnyTlsClientSession>>>,
     keep_idle: AtomicBool,
     cleanup_running: AtomicBool,
+    dials: DialCoordinator,
 }
 
 impl Drop for SessionPoolInner {
@@ -70,44 +74,56 @@ impl SessionPoolInner {
         self.keep_idle.load(Ordering::SeqCst)
     }
 
-    /// Prune closed sessions and idle sessions exceeding idle_timeout when pool
-    /// size > effective min_connections (0 when `keep_idle` is false).
-    fn prune_sessions(&self) {
+    pub(super) fn slot_released(&self) {
+        self.dials.wake_waiter();
+    }
+
+    fn prune_sessions_locked(
+        &self,
+        sessions: &mut Vec<Arc<AnyTlsClientSession>>,
+        to_close: &mut Vec<Arc<AnyTlsClientSession>>,
+    ) {
         let keep_idle = self.keep_idle();
         let min_connections = if keep_idle {
             self.config.min_connections
         } else {
             0
         };
+        let mut current_count = sessions.iter().filter(|s| {
+            s.route.current() && s.available_stream_count().is_some()
+        }).count();
+        let mut i = 0;
+        while i < sessions.len() {
+            let session = &sessions[i];
+            let unavailable = session.available_stream_count().is_none();
+            let current = session.route.current();
+            let should_prune_idle = if !keep_idle || !current {
+                session.total_streams_count() == 0
+            } else {
+                current_count > min_connections
+                    && session.idle_duration().is_some_and(|idle| {
+                        idle >= self.config.idle_timeout
+                    })
+            };
+
+            if unavailable {
+                sessions.swap_remove(i);
+            } else if should_prune_idle && session.try_claim_idle_close() {
+                if current { current_count = current_count.saturating_sub(1); }
+                to_close.push(sessions.swap_remove(i));
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// Prune closed sessions and idle sessions exceeding idle_timeout when pool
+    /// size > effective min_connections (0 when `keep_idle` is false).
+    fn prune_sessions(&self) {
         let mut to_close = Vec::new();
         {
             let mut sessions = self.sessions.write();
-            let mut current_count = sessions.iter().filter(|s| {
-                s.route.current() && s.available_stream_count().is_some()
-            }).count();
-            let mut i = 0;
-            while i < sessions.len() {
-                let session = &sessions[i];
-                let unavailable = session.available_stream_count().is_none();
-                let current = session.route.current();
-                let should_prune_idle = if !keep_idle || !current {
-                    session.total_streams_count() == 0
-                } else {
-                    current_count > min_connections
-                        && session.idle_duration().is_some_and(|idle| {
-                            idle >= self.config.idle_timeout
-                        })
-                };
-
-                if unavailable {
-                    sessions.swap_remove(i);
-                } else if should_prune_idle && session.try_claim_idle_close() {
-                    if current { current_count = current_count.saturating_sub(1); }
-                    to_close.push(sessions.swap_remove(i));
-                } else {
-                    i += 1;
-                }
-            }
+            self.prune_sessions_locked(&mut sessions, &mut to_close);
         }
         for session in to_close {
             session.begin_graceful_close();
@@ -152,6 +168,7 @@ impl SessionPool {
             sessions: RwLock::new(Vec::new()),
             keep_idle: AtomicBool::new(true),
             cleanup_running: AtomicBool::new(false),
+            dials: DialCoordinator::default(),
         });
 
         Self { inner }
@@ -202,7 +219,6 @@ impl SessionPool {
         self.inner.close_idle_sessions();
     }
 
-    #[allow(dead_code)]
     pub fn config(&self) -> &SessionPoolConfig {
         &self.inner.config
     }
@@ -214,6 +230,14 @@ impl SessionPool {
     }
 
     pub(super) fn reserve(&self) -> Option<Arc<AnyTlsClientSession>> {
+        self.reserve_or_live_count().ok()
+    }
+
+    /// Reserve the least loaded current session, or return the number of live
+    /// current sessions observed under the same read lock when none is available.
+    fn reserve_or_live_count(
+        &self,
+    ) -> Result<Arc<AnyTlsClientSession>, usize> {
         let sessions = self.inner.sessions.read();
         let mut live = 0;
         let mut best = None;
@@ -235,37 +259,76 @@ impl SessionPool {
             self.inner.config.max_streams_per_connection
         };
         if minimum >= limit {
-            return None;
+            return Err(live);
         }
-        let session = best?;
+        let Some(session) = best else {
+            return Err(live);
+        };
         if session.try_reserve_stream(limit) {
-            return Some(session.clone());
+            return Ok(session.clone());
         }
         // Concurrent reservations can fill the chosen session under the read lock.
-        sessions.iter().find(|s| s.route.current() && s.try_reserve_stream(limit)).cloned()
+        sessions
+            .iter()
+            .find(|s| s.route.current() && s.try_reserve_stream(limit))
+            .cloned()
+            .ok_or(live)
     }
 
-    /// Add a newly created session to the pool
-    pub async fn add_session(&self, session: Arc<AnyTlsClientSession>) {
-        self.inner.prune_sessions();
+    #[cfg(test)]
+    pub(super) fn session_stream_counts(&self) -> Vec<usize> {
+        self.inner
+            .sessions
+            .read()
+            .iter()
+            .map(|s| s.total_streams_count())
+            .collect()
+    }
+
+    // Caller holds the dial coordination lock during publication. Defer
+    // draining and task creation until both locks have been released.
+    fn insert_session(
+        &self,
+        session: &Arc<AnyTlsClientSession>,
+        to_close: &mut Vec<Arc<AnyTlsClientSession>>,
+    ) -> Option<usize> {
+        let mut sessions = self.inner.sessions.write();
+        self.inner.prune_sessions_locked(&mut sessions, to_close);
+        let live = sessions.iter().filter(|s| s.route.current()).count();
+        // A route can change or the transport can close while the dial
+        // is completing. Never count that carrier as usable capacity.
+        if live >= self.inner.config.max_connections
+            || !session.route.current()
+            || session.available_stream_count().is_none()
         {
-            let mut guard = self.inner.sessions.write();
-            // Backstop for the cap. `reserve` enforces it on the read
-            // path, but nothing stopped concurrent creators from pushing past it.
-            if guard.iter().filter(|s| s.route.current()).count() >= self.inner.config.max_connections {
-                tracing::debug!(
-                    "anytls session pool at capacity ({}), retiring the extra \
-                     session when idle",
-                    self.inner.config.max_connections
-                );
-                drop(guard);
-                session.retire_when_idle();
-                return;
-            }
-            session.attach_pool(Arc::downgrade(&self.inner));
-            guard.push(session);
+            return None;
         }
-        self.ensure_cleanup_task();
+        session.attach_pool(Arc::downgrade(&self.inner));
+        sessions.push(Arc::clone(session));
+        Some(live + 1)
+    }
+
+    fn finish_publication(
+        &self,
+        session: &AnyTlsClientSession,
+        accepted: bool,
+        to_close: Vec<Arc<AnyTlsClientSession>>,
+    ) {
+        for closed in to_close {
+            closed.begin_graceful_close();
+        }
+        if accepted {
+            self.ensure_cleanup_task();
+        } else {
+            session.retire_when_idle();
+        }
+    }
+
+    #[cfg(test)]
+    pub async fn add_session(&self, session: Arc<AnyTlsClientSession>) {
+        let mut to_close = Vec::new();
+        let accepted = self.insert_session(&session, &mut to_close).is_some();
+        self.finish_publication(&session, accepted, to_close);
     }
 }
 

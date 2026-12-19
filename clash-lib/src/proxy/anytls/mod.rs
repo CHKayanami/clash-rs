@@ -1,7 +1,7 @@
 use erased_serde::Serialize as ErasedSerialize;
+use sha2::{Digest, Sha256};
 use std::{collections::HashMap, io, sync::{Arc, OnceLock}};
 
-use tokio::sync::Mutex;
 use tracing::debug;
 
 use crate::{
@@ -16,6 +16,7 @@ use crate::{
     session::{Session, SocksAddr},
 };
 
+mod driver;
 pub mod inbound;
 pub mod padding;
 pub mod pool;
@@ -49,9 +50,9 @@ pub struct HandlerOptions {
 
 pub struct Handler {
     opts: HandlerOptions,
+    password_hash: [u8; 32],
     padding: SharedPaddingFactory,
     session_pool: SessionPool,
-    session_create_lock: Mutex<()>,
     connector: Option<Arc<RemoteConnector>>,
 }
 
@@ -78,18 +79,19 @@ impl Handler {
         opts: HandlerOptions,
         connector: Option<Arc<RemoteConnector>>,
     ) -> Self {
+        let password_hash: [u8; 32] = Sha256::digest(opts.password.as_bytes()).into();
         let pool = SessionPool::new(opts.pool_config.clone());
 
         Self {
             opts,
+            password_hash,
             padding: PaddingFactory::default_shared(),
             session_pool: pool,
-            session_create_lock: Mutex::new(()),
             connector,
         }
     }
 
-    /// Create a fresh session and add it to the pool
+    /// Authenticate a new carrier. The pool reserves and publishes it.
     async fn create_fresh_session(
         &self,
         resolver: ThreadSafeDNSResolver,
@@ -107,41 +109,28 @@ impl Handler {
         };
         let (stream, route) = dialer.dial_pooled(self.opts.transport.as_ref()).await?;
 
-        let session = AnyTlsClientSession::with_route(
+        AnyTlsClientSession::with_route_and_hash(
             stream,
-            &self.opts.password,
+            self.password_hash,
             Arc::clone(&self.padding),
             route,
         )
-        .await?;
-        let session_arc = Arc::clone(&session);
-        // 预先为即将创建的首个流预占 1 个槽位，防止并发调用从池中选走该会话导致超限
-        if !session.try_reserve_stream(1) {
-            return Err(io::Error::new(
-                io::ErrorKind::NotConnected, "AnyTLS closed during setup",
-            ));
-        }
-        self.session_pool.add_session(session).await;
-        Ok(session_arc)
+        .await
     }
 
-    /// Get or create an active multiplexed AnyTLS session using the connection pool
+    /// Get or create an active multiplexed AnyTLS session using the connection pool.
+    ///
+    /// Allows concurrent dials when waiting callers exceed the estimated capacity
+    /// of in-flight dials, while still coalescing callers that fit into one session.
     async fn get_or_create_session(
         &self,
-        resolver: ThreadSafeDNSResolver,
+        resolver: &ThreadSafeDNSResolver,
         connector: &RemoteConnector,
         sess: &Session,
     ) -> io::Result<Arc<AnyTlsClientSession>> {
-        if let Some(session) = self.session_pool.reserve() {
-            return Ok(session);
-        }
-
-        // Another caller may have added a session while we waited to dial.
-        let _creating = self.session_create_lock.lock().await;
-        if let Some(session) = self.session_pool.reserve() {
-            return Ok(session);
-        }
-        self.create_fresh_session(resolver, connector, sess).await
+        self.session_pool.reserve_or_dial(|| {
+            self.create_fresh_session(Arc::clone(resolver), connector, sess)
+        }).await
     }
 
     /// Open a multiplexed AnyTLS stream with auto-retry on stale/broken pooled sessions
@@ -166,7 +155,7 @@ impl Handler {
         initial_data: &[u8],
     ) -> io::Result<AnyTlsStream> {
         let session = self
-            .get_or_create_session(resolver.clone(), connector, sess)
+            .get_or_create_session(&resolver, connector, sess)
             .await?;
 
         match session.open_stream_with_initial_data(dest, initial_data).await {
@@ -180,7 +169,7 @@ impl Handler {
                 self.session_pool.prune_sessions();
 
                 let fresh_session =
-                    self.get_or_create_session(resolver, connector, sess).await?;
+                    self.get_or_create_session(&resolver, connector, sess).await?;
                 let result = fresh_session.open_stream_with_initial_data(dest, initial_data).await;
                 fresh_session.route.finish(result)
             }
@@ -358,6 +347,20 @@ pub(crate) mod tests {
         with_tls: bool,
         connector: Option<Arc<RemoteConnector>>,
     ) -> Handler {
+        make_handler_with_pool_config(
+            udp,
+            with_tls,
+            connector,
+            SessionPoolConfig::default(),
+        )
+    }
+
+    fn make_handler_with_pool_config(
+        udp: bool,
+        with_tls: bool,
+        connector: Option<Arc<RemoteConnector>>,
+        pool_config: SessionPoolConfig,
+    ) -> Handler {
         use crate::proxy::transport::{TlsClient, TransportLayer};
         Handler::new(
             HandlerOptions {
@@ -367,7 +370,7 @@ pub(crate) mod tests {
                 port: 10002,
                 password: "secret".to_owned(),
                 udp,
-                pool_config: Default::default(),
+                pool_config,
                 tls: if with_tls {
                     Some(TransportLayer::Tls(
                         TlsClient::new(

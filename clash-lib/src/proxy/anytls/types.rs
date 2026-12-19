@@ -211,6 +211,15 @@ impl StringMap {
 pub struct FrameCodec;
 
 impl FrameCodec {
+    #[inline]
+    pub(super) fn peek_frame_len(buf: &[u8]) -> Option<usize> {
+        if buf.len() < FRAME_HEADER_SIZE {
+            return None;
+        }
+        let data_len = u16::from_be_bytes([buf[5], buf[6]]) as usize;
+        Some(FRAME_HEADER_SIZE + data_len)
+    }
+
     /// Try to decode a frame from the buffer
     /// Returns None if not enough data available
     pub fn decode(buf: &mut BytesMut) -> io::Result<Option<Frame>> {
@@ -229,10 +238,13 @@ impl FrameCodec {
 
         buf.advance(FRAME_HEADER_SIZE);
 
-        let data = if data_len > 0 {
-            buf.split_to(data_len as usize).freeze()
-        } else {
+        let data = if data_len == 0 {
             Bytes::new()
+        } else if cmd == Command::Waste {
+            buf.advance(data_len as usize);
+            Bytes::new()
+        } else {
+            buf.split_to(data_len as usize).freeze()
         };
 
         Ok(Some(Frame {

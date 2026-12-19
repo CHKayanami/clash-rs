@@ -1,9 +1,14 @@
 //! Multiplexed server session. FIN closes one stream, not its TLS transport.
 
 use bytes::{Bytes, BytesMut};
-use std::{collections::HashMap, future::Future, io};
+use std::{
+    collections::HashMap,
+    future::Future,
+    io,
+    task::{Context, Poll, Waker},
+};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, split},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, split},
     sync::mpsc,
     task::{Id, JoinSet, spawn},
     time::{Duration, sleep, timeout},
@@ -15,7 +20,7 @@ use crate::{
     proxy::anytls::{
         stream::STREAM_CHANNEL_BUFFER,
         types::{Command, Frame, FrameCodec},
-        writer::{WriteBatch, write_vectored_slices},
+        writer::{WriteBatch, write_batch},
     },
     proxy::transport::uot::UDP_OVER_TCP_V2_MAGIC_HOST,
     session::SocksAddr,
@@ -74,17 +79,50 @@ async fn write_frames<W: AsyncWrite + Unpin>(
     mut outgoing: mpsc::Receiver<Bytes>,
 ) -> io::Result<()> {
     let mut batch = WriteBatch::new();
+    let mut staging = BytesMut::new();
+    let mut unflushed_bytes = 0usize;
     loop {
-        let Some(first) = (match batch.pending.take() {
-            Some(frame) => Some(frame),
-            None => outgoing.recv().await,
-        }) else {
-            break;
+        let first = if let Some(frame) = batch.pending.take() {
+            frame
+        } else if unflushed_bytes > 0 {
+            let polled = {
+                let mut cx = Context::from_waker(Waker::noop());
+                outgoing.poll_recv(&mut cx)
+            };
+            match polled {
+                Poll::Ready(Some(frame)) => frame,
+                Poll::Ready(None) => {
+                    writer.flush().await?;
+                    break;
+                }
+                Poll::Pending => {
+                    writer.flush().await?;
+                    unflushed_bytes = 0;
+                    let Some(frame) = outgoing.recv().await else {
+                        break;
+                    };
+                    frame
+                }
+            }
+        } else {
+            let Some(frame) = outgoing.recv().await else {
+                break;
+            };
+            frame
         };
-        batch.collect(first, &mut outgoing, |frame| frame, |_| false).await;
-        let result = write_vectored_slices(&mut writer, batch.frames()).await;
+        let end = batch.collect(
+            first,
+            &mut outgoing,
+            |frame| frame,
+            |frame| frame.first().copied() == Some(Command::Fin as u8),
+        );
+        unflushed_bytes += batch.byte_len();
+        let flush = end.should_flush(unflushed_bytes);
+        write_batch(&mut writer, &batch, &mut staging, flush).await?;
         batch.clear();
-        result?;
+        if flush {
+            unflushed_bytes = 0;
+        }
     }
     Ok(())
 }

@@ -395,6 +395,79 @@ async fn inbound_ready_frames_coalesce_into_single_tls_record() {
 }
 
 #[tokio::test]
+async fn inbound_fin_ends_batch_and_flushes_immediately() {
+    use std::{
+        pin::Pin,
+        sync::{Arc, atomic::{AtomicUsize, Ordering}},
+        task::{Context, Poll},
+    };
+    use tokio::io::{AsyncWrite, DuplexStream};
+
+    struct FlushCountingWriter {
+        inner: DuplexStream,
+        flushes: Arc<AtomicUsize>,
+    }
+
+    impl AsyncWrite for FlushCountingWriter {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            self.flushes.fetch_add(1, Ordering::Relaxed);
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    let (server, mut client) = duplex(256 * 1024);
+    let flushes = Arc::new(AtomicUsize::new(0));
+    let wrapped = FlushCountingWriter {
+        inner: server,
+        flushes: Arc::clone(&flushes),
+    };
+    let (sender, receiver) = mpsc::channel(8);
+    // Large PSH + FIN + trailing large PSH (overflows batch bytes if FIN didn't act as barrier).
+    sender
+        .try_send(Frame::data(1, Bytes::from(vec![b'a'; 16 * 1024])).encode())
+        .unwrap();
+    sender
+        .try_send(Frame::control(Command::Fin, 1).encode())
+        .unwrap();
+    sender
+        .try_send(Frame::data(2, Bytes::from(vec![b'b'; 60 * 1024])).encode())
+        .unwrap();
+    drop(sender);
+
+    let writer = spawn(write_frames(wrapped, receiver));
+    let mut reader = FrameReader::new(&mut client);
+    let f1 = reader.read().await.unwrap().unwrap();
+    let f2 = reader.read().await.unwrap().unwrap();
+    let f3 = reader.read().await.unwrap().unwrap();
+    assert_eq!((f1.cmd, f1.stream_id), (Command::Psh, 1));
+    assert_eq!((f2.cmd, f2.stream_id), (Command::Fin, 1));
+    assert_eq!((f3.cmd, f3.stream_id), (Command::Psh, 2));
+    writer.await.unwrap().unwrap();
+    assert!(
+        flushes.load(Ordering::Relaxed) >= 2,
+        "expected FIN barrier flush plus trailing drain flush"
+    );
+}
+
+#[tokio::test]
 async fn consecutive_payloads_and_fin_drain_before_cancellation() {
     let (mut client, server) = duplex(4096);
     let (tx, mut rx) = mpsc::channel(1);

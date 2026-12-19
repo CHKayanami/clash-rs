@@ -1,4 +1,4 @@
-use super::{make_handler, make_handler_with_connector, read_frame_raw};
+use super::{make_handler, make_handler_with_connector, make_handler_with_pool_config, read_frame_raw};
 use bytes::{Bytes, BytesMut};
 use crate::{
     app::{dns::{MockClashResolver, ThreadSafeDNSResolver}, net::OutboundInterface},
@@ -6,7 +6,8 @@ use crate::{
         AnyOutboundDatagram, AnyStream, OutboundHandler,
         datagram::UdpPacket,
         anytls::{
-            padding::PaddingFactory, session::AnyTlsClientSession,
+            padding::PaddingFactory, pool::SessionPoolConfig,
+            session::AnyTlsClientSession,
             types::{Command, Frame},
         },
         transport::uot::{encode_uot_packet_request, UDP_OVER_TCP_V2_MAGIC_HOST},
@@ -14,10 +15,11 @@ use crate::{
     },
     session::{Session, SocksAddr},
 };
-use futures::{SinkExt, StreamExt, future::join_all};
+use futures::{SinkExt, StreamExt, future::join_all, poll};
 use std::{
     io::{self, IoSlice},
     net::SocketAddr,
+    pin::pin,
     sync::{Arc, atomic::{AtomicUsize, Ordering}},
 };
 use tokio::{
@@ -30,6 +32,19 @@ use tokio::{
 #[derive(Debug, Default)]
 pub struct CountingConnector {
     dials: AtomicUsize,
+    active_dials: AtomicUsize,
+    peak_active_dials: AtomicUsize,
+    dial_barrier: Option<Arc<Barrier>>,
+}
+
+struct ActiveDialGuard<'a> {
+    active: &'a AtomicUsize,
+}
+
+impl Drop for ActiveDialGuard<'_> {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 async fn consume_auth(stream: &mut (impl AsyncReadExt + Unpin)) {
@@ -51,8 +66,15 @@ impl CountingConnector {
         #[cfg(target_os = "linux")] _packet_mark: Option<u32>,
     ) -> io::Result<AnyStream> {
         self.dials.fetch_add(1, Ordering::Relaxed);
-        // Keep the dial pending while the other broken-stream retries arrive.
-        sleep(Duration::from_millis(20)).await;
+        let active = self.active_dials.fetch_add(1, Ordering::AcqRel) + 1;
+        self.peak_active_dials.fetch_max(active, Ordering::AcqRel);
+        let _guard = ActiveDialGuard { active: &self.active_dials };
+        if let Some(barrier) = &self.dial_barrier {
+            barrier.wait().await;
+        } else {
+            // Keep the dial pending while the other broken-stream retries arrive.
+            sleep(Duration::from_millis(20)).await;
+        }
         let (client, mut server) = duplex(65536);
         spawn(async move {
             consume_auth(&mut server).await;
@@ -449,5 +471,145 @@ async fn dialer_switch_replaces_carrier_and_preserves_open_streams() {
     }
     for stream in &mut streams {
         stream.write_all(b"still open").await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn burst_above_single_session_capacity_dials_concurrently() {
+    timeout(Duration::from_secs(5), async {
+        let pool_config = SessionPoolConfig {
+            max_connections: 4,
+            max_streams_per_connection: 4,
+            ..SessionPoolConfig::default()
+        };
+        let handler = Arc::new(make_handler_with_pool_config(
+            false,
+            false,
+            None,
+            pool_config,
+        ));
+        let resolver: ThreadSafeDNSResolver = Arc::new(MockClashResolver::new());
+        let connector = Arc::new(CountingConnector {
+            dial_barrier: Some(Arc::new(Barrier::new(3))),
+            ..CountingConnector::default()
+        });
+        let start = Arc::new(Barrier::new(12));
+        let mut requests = Vec::new();
+        for _ in 0..12 {
+            let handler = handler.clone();
+            let resolver = resolver.clone();
+            let connector = connector.clone();
+            let start = start.clone();
+            requests.push(spawn(async move {
+                let sess = Session {
+                    destination: SocksAddr::domain_name("example.test", 80),
+                    ..Default::default()
+                };
+                start.wait().await;
+                handler
+                    .open_stream_with_retry(
+                        resolver,
+                        &RemoteConnector::Counting(connector),
+                        &sess,
+                        &sess.destination,
+                    )
+                    .await
+                    .unwrap()
+            }));
+        }
+        let streams: Vec<_> = join_all(requests)
+            .await
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(streams.len(), 12);
+        assert_eq!(connector.dials.load(Ordering::Relaxed), 3);
+        assert_eq!(connector.peak_active_dials.load(Ordering::Acquire), 3);
+        let counts = handler.session_pool.session_stream_counts();
+        assert_eq!(counts.len(), 3);
+        assert!(
+            counts.iter().all(|&c| c == 4),
+            "expected balanced 4 streams per session, got {counts:?}"
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn released_slot_wakes_waiter_during_slow_dial() {
+    use std::task::Poll;
+
+    let handler = make_handler_with_pool_config(false, false, None, SessionPoolConfig {
+        max_connections: 2,
+        max_streams_per_connection: 2,
+        ..Default::default()
+    });
+    let (client, _server) = duplex(65536);
+    let pooled = AnyTlsClientSession::new(
+        AnyStream::new(client), "secret", PaddingFactory::default_factory(),
+    ).await.unwrap();
+    handler.session_pool.add_session(pooled.clone()).await;
+    let resolver: ThreadSafeDNSResolver = Arc::new(MockClashResolver::new());
+    let counter = Arc::new(CountingConnector {
+        dial_barrier: Some(Arc::new(Barrier::new(2))),
+        ..Default::default()
+    });
+    let connector = RemoteConnector::Counting(counter.clone());
+    let sess = Session::default();
+    let request = || handler.get_or_create_session(&resolver, &connector, &sess);
+    let first = request().await.unwrap();
+    let dest = SocksAddr::domain_name("example.test", 80);
+    let stream = first.open_stream(&dest).await.unwrap();
+    let second = request().await.unwrap();
+    let mut dial = pin!(request());
+    assert!(poll!(&mut dial).is_pending());
+    let mut waiting = pin!(request());
+    assert!(poll!(&mut waiting).is_pending());
+
+    drop(stream);
+    let Poll::Ready(Ok(reused)) = poll!(&mut waiting) else {
+        panic!("a free slot must not wait for the dial");
+    };
+    assert!(Arc::ptr_eq(&reused, &pooled));
+    assert_eq!(counter.dials.load(Ordering::Relaxed), 1);
+    let mut next = pin!(request());
+    assert!(poll!(&mut next).is_pending());
+    second.release_reserved_stream();
+    let Poll::Ready(Ok(again)) = poll!(&mut next) else {
+        panic!("releasing a reservation must also wake a waiter");
+    };
+    assert!(Arc::ptr_eq(&again, &pooled));
+    reused.release_reserved_stream();
+    again.release_reserved_stream();
+}
+
+#[tokio::test(start_paused = true)]
+async fn cold_bursts_share_dials_and_reuse_sessions_at_the_cap() {
+    for requests in [1usize, 8, 9, 32, 128, 256] {
+        let handler = make_handler(false, false);
+        let resolver: ThreadSafeDNSResolver = Arc::new(MockClashResolver::new());
+        let counter = Arc::new(CountingConnector::default());
+        let connector = RemoteConnector::Counting(counter.clone());
+        let sess = Session::default();
+        let sessions = join_all((0..requests).map(|_| {
+            handler.get_or_create_session(&resolver, &connector, &sess)
+        })).await;
+        let expected = requests.div_ceil(8).min(16);
+        assert_eq!(counter.dials.load(Ordering::Relaxed), expected);
+        assert_eq!(counter.peak_active_dials.load(Ordering::Relaxed), expected);
+        let counts = handler.session_pool.session_stream_counts();
+        assert_eq!(counts.len(), expected);
+        assert_eq!(counts.iter().sum::<usize>(), requests);
+        if requests == 256 {
+            assert!(counts.iter().all(|&count| count == 16));
+        }
+        for session in sessions {
+            session.unwrap().release_reserved_stream();
+        }
+        let warm = handler.get_or_create_session(&resolver, &connector, &sess)
+            .await.unwrap();
+        assert_eq!(counter.dials.load(Ordering::Relaxed), expected);
+        warm.release_reserved_stream();
     }
 }

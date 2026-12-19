@@ -4,12 +4,15 @@
 //! Based on the AnyTLS protocol specification.
 
 use arc_swap::ArcSwap;
+use bytes::Bytes;
 use md5::{Digest, Md5};
 use rand::RngExt;
 use std::{
     collections::HashMap,
     sync::{Arc, OnceLock},
 };
+
+use super::types::{Command, Frame, StringMap};
 
 /// Thread-safe shared padding factory handle that allows atomic runtime updates
 pub type SharedPaddingFactory = Arc<ArcSwap<PaddingFactory>>;
@@ -35,7 +38,7 @@ impl IntoSharedPadding for Arc<PaddingFactory> {
 pub const CHECK_MARK: i32 = -1;
 
 #[derive(Debug, Clone)]
-enum Step {
+pub(super) enum Step {
     Check,
     Range(i64, i64),
 }
@@ -52,7 +55,7 @@ impl Step {
         (start > 0 && end > 0).then(|| Self::Range(start.min(end), start.max(end)))
     }
 
-    fn sample(&self) -> i32 {
+    pub(super) fn sample(&self) -> i32 {
         let size = match *self {
             Self::Check => return CHECK_MARK,
             Self::Range(start, end) if start == end => start,
@@ -82,6 +85,8 @@ pub struct PaddingFactory {
     stop: u32,
     /// MD5 hash of the scheme
     md5: String,
+    /// Pre-encoded SETTINGS frame matching this scheme
+    settings_frame: Bytes,
 }
 
 impl PaddingFactory {
@@ -119,10 +124,25 @@ impl PaddingFactory {
             .map(|b| format!("{:02x}", b))
             .collect::<String>();
 
+        let mut settings = StringMap::new();
+        settings.insert("v", "2");
+        settings.insert(
+            "client",
+            format!("clash-rs/{}", env!("CLASH_VERSION_OVERRIDE")),
+        );
+        settings.insert("padding-md5", &md5);
+        let settings_frame = Frame::with_data(
+            Command::Settings,
+            0,
+            Bytes::from(settings.to_bytes()),
+        )
+        .encode();
+
         Ok(Self {
             scheme,
             stop,
             md5,
+            settings_frame,
         })
     }
 
@@ -147,6 +167,12 @@ impl PaddingFactory {
         &self.md5
     }
 
+    /// Return the pre-encoded SETTINGS frame for this scheme.
+    #[inline]
+    pub(super) fn settings_frame(&self) -> Bytes {
+        self.settings_frame.clone()
+    }
+
     /// Generate record payload sizes for a given packet number
     ///
     /// Iterates sizes, where CHECK_MARK (-1) indicates
@@ -157,8 +183,12 @@ impl PaddingFactory {
     pub fn generate_record_payload_sizes(
         &self, pkt: u32,
     ) -> impl Iterator<Item = i32> + '_ {
-        self.scheme.get(&pkt).map_or(&[][..], Box::as_ref)
-            .iter().map(Step::sample)
+        self.steps(pkt).iter().map(Step::sample)
+    }
+
+    #[inline]
+    pub(super) fn steps(&self, pkt: u32) -> &[Step] {
+        self.scheme.get(&pkt).map_or(&[], Box::as_ref)
     }
 }
 

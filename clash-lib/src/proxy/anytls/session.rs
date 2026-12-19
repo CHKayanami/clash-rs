@@ -3,28 +3,29 @@
 //! Provides AnyTLS client session management for multiplexed outbound connections.
 
 use bytes::{BufMut, Bytes, BytesMut};
+use hashbrown::HashMap;
 use parking_lot::{Mutex, RwLock};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::hash::{BuildHasher, Hasher};
 use std::io;
 use std::sync::{Arc, OnceLock, Weak};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::runtime::Handle;
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{Notify, mpsc::{self, error::TrySendError}, oneshot};
 use tokio::time::{Instant, timeout};
 use tracing::{debug, trace, warn};
 
 use crate::proxy::{AnyStream, utils::dial_trace::PooledRoute};
 use crate::session::SocksAddr;
 
+use super::driver;
 use super::padding::{IntoSharedPadding, PaddingFactory, SharedPaddingFactory};
 use super::pool::SessionPoolInner;
 use super::stream::{AnyTlsStream, STREAM_CHANNEL_BUFFER};
-use super::writer;
 use super::types::{
-    Command, FRAME_HEADER_SIZE, Frame, FrameCodec, MAX_FRAME_DATA_SIZE, StringMap,
+    Command, FRAME_HEADER_SIZE, Frame, MAX_FRAME_DATA_SIZE, StringMap,
 };
 
 const OUTGOING_CHANNEL_BUFFER: usize = STREAM_CHANNEL_BUFFER * 8;
@@ -65,12 +66,95 @@ pub(super) enum OutgoingMessage {
     Fin { stream_id: u32 },
 }
 
+pub(super) const STREAM_FLAG_PEER_CLOSED: u8 = 1 << 0;
+pub(super) const STREAM_FLAG_HAS_ERROR: u8 = 1 << 1;
+
+#[derive(Default)]
+struct StreamIdHasher(u64);
+
+impl Hasher for StreamIdHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(u64::from(b));
+        }
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = u64::from(i).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+}
+
+#[derive(Clone, Default)]
+struct StreamIdHasherBuilder;
+
+impl BuildHasher for StreamIdHasherBuilder {
+    type Hasher = StreamIdHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        StreamIdHasher::default()
+    }
+}
+
+/// Shared per-stream status flags and lazy remote rejection message.
+/// Replaces the separate `Arc<AtomicBool>` and `oneshot::channel`.
+pub(super) struct StreamShared {
+    flags: AtomicU8,
+    error: OnceLock<String>,
+}
+
+impl StreamShared {
+    #[inline]
+    pub(super) fn new() -> Self {
+        Self {
+            flags: AtomicU8::new(0),
+            error: OnceLock::new(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn set_peer_closed(&self) {
+        self.flags.fetch_or(STREAM_FLAG_PEER_CLOSED, Ordering::Release);
+    }
+
+    #[inline]
+    pub(super) fn set_error(&self, msg: String) {
+        let _ = self.error.set(msg);
+        self.flags.fetch_or(STREAM_FLAG_HAS_ERROR, Ordering::Release);
+    }
+
+    #[inline]
+    pub(super) fn flags(&self) -> u8 {
+        self.flags.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(super) fn error_message(&self) -> Option<&str> {
+        self.error.get().map(String::as_str)
+    }
+}
+
 /// Active stream entry maintained in the session
 pub(super) struct StreamEntry {
     pub(super) data_tx: mpsc::Sender<Bytes>,
     pub(super) ack_tx: Option<oneshot::Sender<Result<(), String>>>,
-    pub(super) err_tx: Option<oneshot::Sender<String>>,
-    pub(super) peer_closed: Arc<AtomicBool>,
+    pub(super) shared: Arc<StreamShared>,
+}
+
+impl StreamEntry {
+    fn try_deliver(&self, data: Bytes) -> Option<(mpsc::Sender<Bytes>, Bytes)> {
+        match self.data_tx.try_send(data) {
+            Err(TrySendError::Full(data)) => Some((self.data_tx.clone(), data)),
+            Ok(()) | Err(TrySendError::Closed(_)) => None,
+        }
+    }
 }
 
 enum PoolMembership {
@@ -82,7 +166,7 @@ enum PoolMembership {
 pub struct AnyTlsClientSession {
     pub(super) route: PooledRoute,
     /// Active streams mapping (stream_id -> StreamEntry)
-    streams: RwLock<HashMap<u32, StreamEntry>>,
+    streams: RwLock<HashMap<u32, StreamEntry, StreamIdHasherBuilder>>,
     /// Packed stream counters: high 32 bits for active streams, low 32 bits for reserved streams.
     /// Packed into a single AtomicU64 to guarantee atomic updates and prevent race conditions.
     stream_counts: AtomicU64,
@@ -113,10 +197,10 @@ pub struct AnyTlsClientSession {
     /// Notify handle to break loops on session drop or hard close
     close_notify: Arc<Notify>,
 
-    /// Graceful close state: writer drains queued messages and shuts down the
+    /// Graceful close state: driver drains queued messages and shuts down the
     /// transport before tearing down the session.
     drain_notify: Arc<Notify>,
-    writer_exited: AtomicBool,
+    driver_exited: AtomicBool,
     drain_keepalive: Mutex<Option<Arc<Self>>>,
     drain_timeout_ms: AtomicU64,
     runtime: Handle,
@@ -152,24 +236,33 @@ impl AnyTlsClientSession {
     }
 
     pub(super) async fn with_route<P: IntoSharedPadding>(
-        mut transport: AnyStream,
+        transport: AnyStream,
         password: &str,
+        padding: P,
+        route: PooledRoute,
+    ) -> io::Result<Arc<Self>> {
+        let password_hash: [u8; 32] = Sha256::digest(password.as_bytes()).into();
+        Self::with_route_and_hash(transport, password_hash, padding, route).await
+    }
+
+    pub(super) async fn with_route_and_hash<P: IntoSharedPadding>(
+        mut transport: AnyStream,
+        password_hash: [u8; 32],
         padding: P,
         route: PooledRoute,
     ) -> io::Result<Arc<Self>> {
         let shared_padding = padding.into_shared_padding();
         let session_padding = shared_padding.load_full();
-        let password_hash = Sha256::digest(password.as_bytes());
 
         // Send authentication packet (packet 0)
-        Self::send_auth(&mut transport, password_hash.as_slice(), &session_padding).await?;
+        Self::send_auth(&mut transport, &password_hash, &session_padding).await?;
 
         let (outgoing_tx, outgoing_rx) = mpsc::channel(OUTGOING_CHANNEL_BUFFER);
-        let initial_buffer = Self::create_initial_buffer(&session_padding);
+        let initial_settings = session_padding.settings_frame();
 
         let session = Arc::new(Self {
             route,
-            streams: RwLock::new(HashMap::new()),
+            streams: RwLock::new(HashMap::with_hasher(StreamIdHasherBuilder)),
             stream_counts: AtomicU64::new(0),
             stream_id_counter: AtomicU32::new(0),
             read_epoch: AtomicU64::new(0),
@@ -182,7 +275,7 @@ impl AnyTlsClientSession {
             idle_since: AtomicU64::new(0),
             close_notify: Arc::new(Notify::new()),
             drain_notify: Arc::new(Notify::new()),
-            writer_exited: AtomicBool::new(false),
+            driver_exited: AtomicBool::new(false),
             drain_keepalive: Mutex::new(None),
             drain_timeout_ms: AtomicU64::new(
                 GRACEFUL_CLOSE_DRAIN_TIMEOUT.as_millis() as u64,
@@ -193,9 +286,8 @@ impl AnyTlsClientSession {
         });
         let _ = session.self_weak.set(Arc::downgrade(&session));
 
-        let (read_half, write_half) = tokio::io::split(transport);
-        Self::spawn_tasks(
-            &session, read_half, write_half, outgoing_rx, initial_buffer, session_padding,
+        Self::spawn_driver(
+            &session, transport, outgoing_rx, initial_settings, session_padding,
         );
 
         Ok(session)
@@ -210,9 +302,20 @@ impl AnyTlsClientSession {
         self.is_closed.load(Ordering::Acquire)
     }
 
+    // Notify once even when a timeout or idle close already set CLOSED_BIT.
+    fn retire(&self) {
+        if !self.retiring.swap(true, Ordering::SeqCst)
+            && let Some(PoolMembership::Pooled(weak)) = self.pool_membership.get()
+            && let Some(pool) = weak.upgrade()
+        {
+            pool.slot_released();
+        }
+    }
+
     /// Explicitly mark session as closed and notify all listeners
     pub fn mark_closed(&self) {
         self.stream_counts.fetch_or(CLOSED_BIT, Ordering::AcqRel);
+        self.retire();
         self.is_closed.store(true, Ordering::Release);
         self.close_notify.notify_waiters();
         let mut streams = self.streams.write();
@@ -222,10 +325,11 @@ impl AnyTlsClientSession {
     }
 
     /// Mark the session as no longer accepting new streams (`CLOSED_BIT`) and
-    /// signal the writer task to flush all already-queued frames (data + FIN)
+    /// signal the driver to flush all already-queued frames (data + FIN)
     /// and shut down the transport before closing the session.
     pub(super) fn begin_graceful_close(&self) {
         self.stream_counts.fetch_or(CLOSED_BIT, Ordering::AcqRel);
+        self.retire();
         if self.is_closed.load(Ordering::Acquire) {
             return;
         }
@@ -233,9 +337,9 @@ impl AnyTlsClientSession {
             *self.drain_keepalive.lock() = Some(strong);
         }
         self.drain_notify.notify_one();
-        // If the writer already exited before we stored `drain_keepalive`,
+        // If the driver already exited before we stored `drain_keepalive`,
         // drop the self-reference immediately so the session cannot leak.
-        if self.writer_exited.load(Ordering::SeqCst) {
+        if self.driver_exited.load(Ordering::SeqCst) {
             self.drain_keepalive.lock().take();
             self.mark_closed();
         }
@@ -284,6 +388,7 @@ impl AnyTlsClientSession {
     ) {
         let (pool, close_on_idle) = self.should_close_on_idle();
 
+        let mut released = false;
         let mut closed_now = false;
         let mut became_zero = false;
         let _ = self.stream_counts.try_update(
@@ -292,6 +397,7 @@ impl AnyTlsClientSession {
             |val| {
                 let (closed, active, reserved) = unpack_stream_counts(val);
                 let (next_active, next_reserved) = decrement(active, reserved);
+                released = !closed && next_active + next_reserved < active + reserved;
                 let became_idle = !closed
                     && (active + reserved != 0)
                     && (next_active + next_reserved == 0);
@@ -310,6 +416,12 @@ impl AnyTlsClientSession {
             },
         );
 
+        // A pending dial may be much slower than reuse of this slot.
+        if released && !closed_now && let Some(pool) = &pool
+            && !self.retiring.load(Ordering::Acquire)
+        {
+            pool.slot_released();
+        }
         if closed_now {
             self.begin_graceful_close();
             if let Some(pool) = pool {
@@ -371,10 +483,10 @@ impl AnyTlsClientSession {
             return;
         }
         match self.outgoing_tx.try_send(OutgoingMessage::Fin { stream_id }) {
-            Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {
+            Ok(()) | Err(TrySendError::Closed(_)) => {
                 self.unregister_stream(stream_id);
             }
-            Err(mpsc::error::TrySendError::Full(msg)) => {
+            Err(TrySendError::Full(msg)) => {
                 let removed = {
                     let mut streams = self.streams.write();
                     streams.remove(&stream_id).is_some()
@@ -389,7 +501,7 @@ impl AnyTlsClientSession {
                             .await.is_err()
                         {
                             warn!("AnyTLS FIN enqueue timed out, retiring session");
-                            session.retiring.store(true, Ordering::SeqCst);
+                            session.retire();
                         }
                         session.decrement_active_streams();
                     });
@@ -456,6 +568,11 @@ impl AnyTlsClientSession {
         (!closed && !self.retiring.load(Ordering::Acquire)).then_some(active + reserved)
     }
 
+    #[inline]
+    pub(super) fn record_read_epoch(&self, epoch: u64) {
+        self.read_epoch.store(epoch, Ordering::Relaxed);
+    }
+
     #[cfg(test)]
     pub(super) fn outgoing_sender(&self) -> &mpsc::Sender<OutgoingMessage> {
         &self.outgoing_tx
@@ -480,24 +597,6 @@ impl AnyTlsClientSession {
     #[cfg(test)]
     pub(crate) fn peer_version(&self) -> u8 {
         self.peer_version.load(Ordering::Relaxed)
-    }
-
-    /// Pre-encode Settings frame into initial buffer
-    fn create_initial_buffer(padding: &PaddingFactory) -> BytesMut {
-        let mut settings = StringMap::new();
-        settings.insert("v", "2");
-        settings.insert(
-            "client",
-            format!("clash-rs/{}", env!("CLASH_VERSION_OVERRIDE")),
-        );
-        settings.insert("padding-md5", padding.md5());
-
-        let settings_frame =
-            Frame::with_data(Command::Settings, 0, Bytes::from(settings.to_bytes()));
-
-        let mut buffer = BytesMut::with_capacity(256);
-        settings_frame.encode_into(&mut buffer);
-        buffer
     }
 
     /// Send authentication packet (packet 0: password_hash + padding_len + padding)
@@ -526,167 +625,95 @@ impl AnyTlsClientSession {
         Ok(())
     }
 
-    /// Spawn background reader and writer tasks
-    fn spawn_tasks<R, W>(
+    /// Spawn the single lockless I/O driver task for both reading and writing.
+    fn spawn_driver(
         session: &Arc<Self>,
-        reader: R,
-        writer: W,
+        transport: AnyStream,
         outgoing_rx: mpsc::Receiver<OutgoingMessage>,
-        settings: BytesMut,
+        settings: Bytes,
         padding: Arc<PaddingFactory>,
-    ) where
-        R: AsyncRead + Send + Unpin + 'static,
-        W: AsyncWrite + Send + Unpin + 'static,
-    {
-        struct WriterExitGuard {
+    ) {
+        struct DriverExitGuard {
             session_weak: Weak<AnyTlsClientSession>,
         }
 
-        impl Drop for WriterExitGuard {
+        impl Drop for DriverExitGuard {
             fn drop(&mut self) {
                 if let Some(session) = self.session_weak.upgrade() {
-                    session.writer_exited.store(true, Ordering::SeqCst);
+                    session.driver_exited.store(true, Ordering::SeqCst);
                     let _keepalive = session.drain_keepalive.lock().take();
                     session.mark_closed();
                 }
             }
         }
 
-        struct ReaderExitGuard {
-            session_weak: Weak<AnyTlsClientSession>,
-        }
-
-        impl Drop for ReaderExitGuard {
-            fn drop(&mut self) {
-                if let Some(session) = self.session_weak.upgrade() {
-                    session.mark_closed();
-                }
-            }
-        }
-
-        let session_weak_w = Arc::downgrade(session);
-        let close_notify_w = Arc::clone(&session.close_notify);
-        let drain_notify_w = Arc::clone(&session.drain_notify);
-        // Construct guards synchronously before spawning so their Drop runs
+        let session_weak = Arc::downgrade(session);
+        let close_notify = Arc::clone(&session.close_notify);
+        let drain_notify = Arc::clone(&session.drain_notify);
+        // Construct guard synchronously before spawning so its Drop runs
         // even if the Tokio runtime shuts down while draining or before the
         // spawned task is ever polled.
-        let writer_exit_guard = WriterExitGuard {
-            session_weak: session_weak_w.clone(),
+        let driver_exit_guard = DriverExitGuard {
+            session_weak: session_weak.clone(),
         };
         tokio::spawn(async move {
-            let _writer_exit_guard = writer_exit_guard;
-            if let Err(e) = writer::run(
-                session_weak_w,
-                writer,
+            let _driver_exit_guard = driver_exit_guard;
+            if let Err(e) = driver::run(
+                session_weak,
+                transport,
                 outgoing_rx,
-                close_notify_w,
-                drain_notify_w,
+                close_notify,
+                drain_notify,
                 settings,
                 padding,
             )
             .await
             {
-                debug!("AnyTLS client writer ended: {}", e);
-            }
-        });
-
-        let session_weak_r = Arc::downgrade(session);
-        let close_notify_r = Arc::clone(&session.close_notify);
-        let reader_exit_guard = ReaderExitGuard {
-            session_weak: session_weak_r.clone(),
-        };
-        tokio::spawn(async move {
-            let _reader_exit_guard = reader_exit_guard;
-            if let Err(e) =
-                Self::reader_loop(session_weak_r, reader, close_notify_r).await
-            {
-                debug!("AnyTLS client reader ended: {}", e);
+                debug!("AnyTLS client I/O driver ended: {}", e);
             }
         });
     }
 
-    async fn reader_loop<R: AsyncRead + Unpin>(
-        session: Weak<Self>,
-        mut reader: R,
-        close_notify: Arc<Notify>,
-    ) -> io::Result<()> {
-        let closed = close_notify.notified();
-        if session.upgrade().is_none_or(|session| session.is_transport_closed()) {
-            return Ok(());
-        }
-        let read = async {
-            let mut buffer = BytesMut::with_capacity(8192);
-            let mut epoch = 0u64;
-            loop {
-                if !buffer.is_empty() {
-                    let Some(session) = session.upgrade() else { return Ok(()); };
-                    epoch = epoch.wrapping_add(1);
-                    session.read_epoch.store(epoch, Ordering::Relaxed);
-                    while let Some(frame) = FrameCodec::decode(&mut buffer)? {
-                        session.handle_frame(frame).await?;
-                    }
-                }
-                if reader.read_buf(&mut buffer).await? == 0 {
-                    return Ok(());
-                }
-            }
-        };
-        // Hard close must also interrupt delivery to a full stream queue.
-        tokio::select! {
-            biased;
-            _ = closed => Ok(()),
-            result = read => result,
-        }
-    }
-
-    /// Handle received frame
-    async fn handle_frame(&self, frame: Frame) -> io::Result<()> {
+    /// Handle a received frame synchronously.
+    ///
+    /// Returns `Some((tx, data))` only when a `Command::Psh` hits a full stream
+    /// receive queue so the single-task driver can park delivery without
+    /// blocking the outbound write direction.
+    pub(super) fn handle_frame_sync(
+        &self,
+        frame: Frame,
+    ) -> io::Result<Option<(mpsc::Sender<Bytes>, Bytes)>> {
         match frame.cmd {
             Command::Psh => {
                 if frame.data.is_empty() {
-                    return Ok(());
+                    return Ok(None);
                 }
 
-                // 收到流数据说明流已就绪（兼容不回发 SynAck 的情况），同时获取 data_tx
-                let (tx, ack_tx) = {
-                    let streams = self.streams.read();
-                    match streams.get(&frame.stream_id) {
-                        Some(entry) if entry.ack_tx.is_some() => {
-                            drop(streams);
-                            self.streams.write().get_mut(&frame.stream_id)
-                                .map_or((None, None), |entry| {
-                                    (Some(entry.data_tx.clone()), entry.ack_tx.take())
-                                })
-                        }
-                        Some(entry) => (Some(entry.data_tx.clone()), None),
-                        None => (None, None),
-                    }
-                };
-                if let Some(sender) = ack_tx {
-                    let _ = sender.send(Ok(()));
-                }
-
-                if let Some(tx) = tx {
-                    // Awaiting here blocks the reader loop, and therefore every
-                    // other stream on this session, while one consumer catches
-                    // up. That is deliberate: AnyTLS has no per-stream flow
-                    // control, so refusing to read the shared transport is the
-                    // only backpressure available. Dropping instead would
-                    // silently corrupt a reliable stream, and buffering instead
-                    // would be unbounded. Head-of-line blocking is the
-                    // protocol's cost, not a bug to code around here.
-                    if tx.send(frame.data).await.is_err() {
-                        trace!("Stream {} channel closed", frame.stream_id);
-                    }
-                } else {
+                let streams = self.streams.read();
+                let Some(entry) = streams.get(&frame.stream_id) else {
                     trace!("Data for unknown stream {}", frame.stream_id);
+                    return Ok(None);
+                };
+                if entry.ack_tx.is_none() {
+                    return Ok(entry.try_deliver(frame.data));
+                }
+                drop(streams);
+
+                // First payload can implicitly acknowledge an open. Recheck
+                // membership after upgrading, as cancellation may remove it.
+                let mut streams = self.streams.write();
+                if let Some(entry) = streams.get_mut(&frame.stream_id) {
+                    if let Some(sender) = entry.ack_tx.take() {
+                        let _ = sender.send(Ok(()));
+                    }
+                    return Ok(entry.try_deliver(frame.data));
                 }
             }
 
             Command::Fin => {
                 let entry = self.streams.write().remove(&frame.stream_id);
                 if let Some(entry) = entry {
-                    entry.peer_closed.store(true, Ordering::Release);
+                    entry.shared.set_peer_closed();
                     if let Some(sender) = entry.ack_tx {
                         let _ = sender.send(Err("peer closed stream before SynAck".into()));
                     }
@@ -709,10 +736,8 @@ impl AnyTlsClientSession {
 
                 if let Some(err_msg) = error {
                     let entry = self.streams.write().remove(&frame.stream_id);
-                    if let Some(StreamEntry { data_tx, ack_tx, err_tx, .. }) = entry {
-                        if let Some(sender) = err_tx {
-                            let _ = sender.send(err_msg.clone());
-                        }
+                    if let Some(StreamEntry { data_tx, ack_tx, shared }) = entry {
+                        shared.set_error(err_msg.clone());
                         self.decrement_active_streams();
                         if let Some(sender) = ack_tx {
                             let _ = sender.send(Err(err_msg));
@@ -800,7 +825,7 @@ impl AnyTlsClientSession {
 
             Command::Syn | Command::Settings => {}
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Open a new multiplexed stream to destination
@@ -836,8 +861,7 @@ impl AnyTlsClientSession {
         } else {
             (None, None)
         };
-        let (err_tx, err_rx) = oneshot::channel();
-        let peer_closed = Arc::new(AtomicBool::new(false));
+        let shared = Arc::new(StreamShared::new());
 
         {
             let mut streams = self.streams.write();
@@ -846,8 +870,7 @@ impl AnyTlsClientSession {
                 StreamEntry {
                     data_tx,
                     ack_tx,
-                    err_tx: Some(err_tx),
-                    peer_closed: Arc::clone(&peer_closed),
+                    shared: Arc::clone(&shared),
                 },
             );
             self.commit_reserved_stream();
@@ -906,7 +929,7 @@ impl AnyTlsClientSession {
 
         // UoT routing can read the first datagram before acknowledging the stream.
         // Return after setup so the caller can send it; remote rejection still
-        // reaches the stream through err_rx and is checked on reads and writes.
+        // reaches the stream through the shared status and is checked on reads and writes.
         if let Some(ack_rx) = ack_rx {
             // 确认是 v2 后，普通 TCP 流等待 SynAck
             match timeout(Duration::from_secs(10), ack_rx).await {
@@ -944,7 +967,7 @@ impl AnyTlsClientSession {
         }
 
         // 首流请求入队后即可返回；版本仍标为“未知”，不要因超时永久判定为 v1。
-        // 若随后收到 v2 设置和拒绝，错误已通过 err_tx 发送，后续读和写都能看到它。
+        // 若随后收到 v2 设置和拒绝，错误已写入 shared，后续读和写都能看到它。
         guard.committed = true;
 
         let stream = AnyTlsStream::new(
@@ -952,8 +975,7 @@ impl AnyTlsClientSession {
             data_rx,
             self.outgoing_tx.clone(),
             Arc::clone(self),
-            err_rx,
-            peer_closed,
+            shared,
         );
 
         Ok(stream)
