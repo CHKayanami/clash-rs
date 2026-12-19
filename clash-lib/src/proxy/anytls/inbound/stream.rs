@@ -107,8 +107,29 @@ impl Drop for InboundStream {
     }
 }
 
-impl ProxyStream for InboundStream {}
+impl ProxyStream for InboundStream {
+    fn preferred_write_chunk_size(&self) -> Option<usize> {
+        Some(WRITE_FRAME_SIZE)
+    }
+}
 
 pub(super) fn writer_closed<T>(_: T) -> io::Error {
     io::Error::new(io::ErrorKind::BrokenPipe, "AnyTLS writer closed")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn preferred_size_matches_inbound_write_limit() {
+        use tokio::io::AsyncWriteExt;
+
+        let (_, rx) = mpsc::channel(1);
+        let (tx, _out) = mpsc::channel(1);
+        let mut stream = InboundStream::new(1, rx, tx, CancellationToken::new());
+        let n = stream.write(&[0; 16 * 1024 + 1]).await.unwrap();
+        assert_eq!(n, 16 * 1024);
+        assert_eq!(stream.preferred_write_chunk_size(), Some(n));
+    }
 }

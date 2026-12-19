@@ -14,6 +14,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::PollSender;
 
+use crate::proxy::ProxyStream;
 use super::session::{AnyTlsClientSession, OutgoingMessage};
 use super::types::{Frame, MAX_FRAME_DATA_SIZE};
 
@@ -79,7 +80,11 @@ pub struct AnyTlsStream {
     peer_closed: Arc<AtomicBool>,
 }
 
-impl crate::proxy::ProxyStream for AnyTlsStream {}
+impl ProxyStream for AnyTlsStream {
+    fn preferred_write_chunk_size(&self) -> Option<usize> {
+        Some(MAX_FRAME_DATA_SIZE)
+    }
+}
 
 impl std::fmt::Debug for AnyTlsStream {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

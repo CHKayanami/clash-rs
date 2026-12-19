@@ -289,6 +289,32 @@ fn ready_stream(inner: tokio::io::DuplexStream, send_xor: Option<AesCtr>) -> Enc
 }
 
 #[tokio::test]
+async fn only_framed_vless_tcp_advertises_the_encryption_limit() {
+    use crate::{
+        proxy::vless::{VlessStream, stream::{VLESS_COMMAND_MUX, VLESS_COMMAND_TCP}},
+        session::SocksAddr,
+    };
+    use uuid::Uuid;
+
+    let dst = SocksAddr::domain_name("example.test", 443);
+    for (encrypted, command, vision, expected) in [
+        (true, VLESS_COMMAND_TCP, false, Some(8192)),
+        (false, VLESS_COMMAND_TCP, false, None),
+        (true, VLESS_COMMAND_MUX, false, None),
+        (true, VLESS_COMMAND_TCP, true, None),
+    ] {
+        let (io, _peer) = duplex(256);
+        let inner = if encrypted {
+            AnyStream::new(ready_stream(io, None))
+        } else {
+            AnyStream::new(io)
+        };
+        let stream = VlessStream::new(inner, Uuid::nil(), &dst, command, vision);
+        assert_eq!(AnyStream::new(stream).preferred_write_chunk_size(), expected);
+    }
+}
+
+#[tokio::test]
 async fn native_direct_write_passes_bytes_through_unframed() {
     let (client_io, mut server_io) = tokio::io::duplex(4096);
     let mut stream = ready_stream(client_io, None);
@@ -300,6 +326,7 @@ async fn native_direct_write_passes_bytes_through_unframed() {
     let mut received = Vec::new();
     server_io.read_to_end(&mut received).await.unwrap();
     assert_eq!(received, b"raw-inner-tls");
+    assert_eq!(stream.preferred_write_chunk_size(), None);
     assert_eq!(stream.write_wire.capacity(), 0);
 }
 
@@ -742,7 +769,10 @@ async fn direct_transition_releases_codec_buffers_and_ciphers() {
     let (client_io, mut server_io) = tokio::io::duplex(4096);
     let mut stream = ready_stream(client_io, None);
     let flags = VisionOptions::default();
+    assert_eq!(stream.preferred_write_chunk_size(), Some(MAX_FRAME_PLAINTEXT));
     stream.set_vision(flags.clone());
+    assert!(!stream.direct_write);
+    assert_eq!(stream.preferred_write_chunk_size(), None);
 
     // Populate write_wire via a normal framed write first.
     stream.write_all(b"framed").await.unwrap();

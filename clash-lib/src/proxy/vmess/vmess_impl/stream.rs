@@ -19,7 +19,7 @@ use crate::{
         errors::map_io_error,
         utils,
     },
-    proxy::vmess::vmess_impl::MAX_CHUNK_SIZE,
+    proxy::{ProxyStream, vmess::vmess_impl::MAX_CHUNK_SIZE},
     session::SocksAddr,
 };
 
@@ -55,7 +55,11 @@ pub struct VmessStream<S> {
     deferred_write_error: Option<io::Error>,
 }
 
-impl<S: crate::proxy::ProxyStream> crate::proxy::ProxyStream for VmessStream<S> {}
+impl<S: ProxyStream> ProxyStream for VmessStream<S> {
+    fn preferred_write_chunk_size(&self) -> Option<usize> {
+        (!self.is_udp).then(|| self.max_chunk_payload())
+    }
+}
 
 impl<S> Debug for VmessStream<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -270,12 +274,13 @@ where
         Ok(())
     }
 
+    fn max_chunk_payload(&self) -> usize {
+        CHUNK_SIZE - self.aead_write_cipher.as_ref().map_or(0, AeadCipher::overhead_len)
+    }
+
     fn encode_write_batch(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let overhead_len = self
-            .aead_write_cipher
-            .as_ref()
-            .map_or(0, |cipher| cipher.overhead_len());
-        let max_payload_size = CHUNK_SIZE - overhead_len;
+        let max_payload_size = self.max_chunk_payload();
+        let overhead_len = CHUNK_SIZE - max_payload_size;
 
         if self.is_udp && buf.len() > max_payload_size {
             return Err(io::Error::new(
@@ -1448,6 +1453,45 @@ pub(super) mod tests {
         assert_eq!(chunks[5].len(), 80);
         let reconstructed: Vec<u8> = chunks.into_iter().flatten().collect();
         assert_eq!(reconstructed, payload);
+    }
+
+    #[tokio::test]
+    async fn copy_aligns_tcp_to_two_full_vmess_chunks() {
+        use crate::{
+            app::dispatcher::TrafficTracker,
+            common::io::copy_bidirectional,
+            proxy::AnyStream,
+        };
+
+        for security in [SECURITY_AES_128_GCM, SECURITY_CHACHA20_POLY1305, SECURITY_NONE] {
+            let (stream, mut server, mut read, _, key, iv, version) =
+                setup_aead_client(security, MAX_WRITE_BATCH_BYTES, false).await;
+            let expected = if security == SECURITY_NONE { 16384 } else { 16368 };
+            let outbound = AnyStream::dynamic(stream);
+            assert_eq!(outbound.preferred_write_chunk_size(), Some(expected));
+
+            // Queue all plaintext before polling copy so short reads cannot
+            // obscure an extra tail record at the default 16 KiB boundary.
+            let (mut peer, inbound) = duplex(MAX_WRITE_BATCH_BYTES);
+            let payload = vec![0x5a; 2 * expected];
+            peer.write_all(&payload).await.unwrap();
+            peer.shutdown().await.unwrap();
+            send_aead_response_header(&mut server, &key, &iv, version).await;
+            server.shutdown().await.unwrap();
+            let (up, _) = copy_bidirectional(
+                AnyStream::new(inbound), outbound, 16 * 1024, TrafficTracker::noop(),
+            ).await.unwrap();
+            assert_eq!(up, payload.len() as u64);
+            let mut wire = Vec::new();
+            server.read_to_end(&mut wire).await.unwrap();
+            let chunks = decode_client_chunks(&wire, &mut read);
+            assert_eq!(chunks.len(), 2);
+            assert!(chunks.iter().all(|chunk| chunk.len() == expected));
+            assert_eq!(chunks.concat(), payload);
+        }
+
+        let (udp, ..) = setup_aead_client(SECURITY_AES_128_GCM, 4096, true).await;
+        assert_eq!(udp.preferred_write_chunk_size(), None);
     }
 
     #[tokio::test]

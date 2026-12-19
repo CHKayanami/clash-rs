@@ -23,6 +23,19 @@ fn validate_pool_config_and_forward_tfo() {
     assert!(Handler::try_from(&opts).is_err());
 }
 
+#[tokio::test]
+async fn outbound_prefers_the_data_frame_limit() {
+    use crate::proxy::ProxyStream;
+
+    let (client, _server) = duplex(4096);
+    let session = AnyTlsClientSession::new(
+        AnyStream::new(client), "secret", PaddingFactory::default_factory(),
+    ).await.unwrap();
+    let dst = SocksAddr::domain_name("example.test", 443);
+    let stream = AnyStream::new(session.open_stream(&dst).await.unwrap());
+    assert_eq!(stream.preferred_write_chunk_size(), Some(65535));
+}
+
 #[tokio::test(start_paused = true)]
 async fn blocked_fin_retires_session_after_last_sibling() {
     use crate::proxy::anytls::session::OutgoingMessage;

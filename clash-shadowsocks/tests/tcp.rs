@@ -96,11 +96,15 @@ mod tests {
         }
     }
 
-    async fn large_first_write(method: CipherKind, password: &str, max_size: usize) {
+    async fn large_first_write(method: CipherKind, password: &str, frame_limit: Option<usize>) {
         let addr: Address = ("example.test".to_owned(), 443).into();
-        let first_payload_limit = max_size - addr.serialized_len()
-            - if cfg!(feature = "aead-cipher-2022") && max_size == 65535 { 2 } else { 0 };
-        for size in [first_payload_limit, first_payload_limit + 1, max_size * 3] {
+        let header_len = addr.serialized_len();
+        #[cfg(feature = "aead-cipher-2022")]
+        let header_len = header_len + if method.is_aead_2022() { 2 } else { 0 };
+        // Unframed streams use the same test sizes as classic AEAD.
+        let test_size = frame_limit.unwrap_or(16383);
+        let boundary = test_size - header_len;
+        for size in [boundary, boundary + 1, test_size * 3] {
             let cfg = ServerConfig::new(("127.0.0.1", 8388), password.to_owned(), method).unwrap();
             // A tiny transport forces partial writes and Pending while the
             // peer reads, exercising the saved first-packet buffer as well.
@@ -111,10 +115,12 @@ mod tests {
             let mut server = ProxyServerStream::from_stream(
                 Context::new_shared(ServerType::Server), server_io, method, cfg.key(),
             );
+            assert_eq!(client.preferred_write_chunk_size(), frame_limit);
+            assert_eq!(server.preferred_write_chunk_size(), frame_limit);
             let payload: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
             let send = async {
                 let n = client.write(&payload).await?;
-                assert_eq!(n, if method == CipherKind::NONE { size } else { size.min(first_payload_limit) });
+                assert_eq!(n, frame_limit.map_or(size, |_| size.min(boundary)));
                 client.write_all(&payload[n..]).await?;
                 client.shutdown().await
             };
@@ -135,13 +141,19 @@ mod tests {
 
     #[tokio::test]
     async fn plain_large_first_write_preserves_payload() {
-        large_first_write(CipherKind::NONE, "", 16383).await;
+        large_first_write(CipherKind::NONE, "", None).await;
+    }
+
+    #[cfg(feature = "stream-cipher")]
+    #[tokio::test]
+    async fn stream_large_first_write_preserves_payload() {
+        large_first_write(CipherKind::AES_128_CTR, "test-password", None).await;
     }
 
     #[cfg(feature = "aead-cipher")]
     #[tokio::test]
     async fn aead_large_first_write_preserves_payload() {
-        large_first_write(CipherKind::AES_256_GCM, "test-password", 16383).await;
+        large_first_write(CipherKind::AES_256_GCM, "test-password", Some(16383)).await;
     }
 
     #[cfg(feature = "aead-cipher-2022")]
@@ -152,7 +164,7 @@ mod tests {
         large_first_write(
             CipherKind::AEAD2022_BLAKE3_AES_256_GCM,
             &STANDARD.encode([7_u8; 32]),
-            65535,
+            Some(65535),
         ).await;
     }
 

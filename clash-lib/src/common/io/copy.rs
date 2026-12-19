@@ -578,6 +578,17 @@ mod tests {
     }
 
     #[test]
+    fn align_copy_size_uses_whole_records_without_growing_small_buffers() {
+        assert_eq!(align_copy_size(16384, Some(16368)), 16368);
+        assert_eq!(align_copy_size(32768, Some(16368)), 32736);
+        assert_eq!(align_copy_size(16384, Some(65535)), 16384);
+        assert_eq!(align_copy_size(65536, Some(65535)), 65535);
+        assert_eq!(align_copy_size(131072, Some(65535)), 131070);
+        assert_eq!(align_copy_size(16384, Some(8192)), 16384);
+        assert_eq!(align_copy_size(16896, Some(8192)), 16384);
+    }
+
+    #[test]
     fn align_copy_size_preserves_non_aligned_custom_sizes() {
         const CHUNK: Option<usize> = Some(0x3FFF);
         assert_eq!(align_copy_size(16384, CHUNK), 16383);

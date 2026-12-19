@@ -46,6 +46,15 @@ pub struct VlessStream {
 }
 
 impl ProxyStream for VlessStream {
+    fn preferred_write_chunk_size(&self) -> Option<usize> {
+        match &self.inner {
+            AnyStream::VlessEncryption(stream) if self.command == VLESS_COMMAND_TCP && !self.vision => {
+                stream.preferred_write_chunk_size()
+            }
+            _ => None,
+        }
+    }
+
     fn needs_handshake(&self) -> bool {
         // This reports whether the header is still available for first-write
         // coalescing. Once started, poll_handshake must be driven to Ready.

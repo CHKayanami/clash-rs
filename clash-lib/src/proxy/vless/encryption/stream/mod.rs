@@ -14,7 +14,7 @@ use tokio::{
 };
 
 use crate::proxy::{AnyStream, ProxyStream, transport::VisionOptions};
-use super::{FRAME_HEADER_LEN, IV_LEN};
+use super::{FRAME_HEADER_LEN, IV_LEN, MAX_FRAME_PLAINTEXT};
 use super::client::TicketUse;
 use super::crypto::{AesCtr, StreamAead};
 use self::direct::HeaderXor;
@@ -118,7 +118,12 @@ pub struct EncryptionStream {
     vision: Option<VisionOptions>,
 }
 
-impl ProxyStream for EncryptionStream {}
+impl ProxyStream for EncryptionStream {
+    fn preferred_write_chunk_size(&self) -> Option<usize> {
+        // Vision can switch to unframed Direct writes after copy starts.
+        (self.vision.is_none() && !self.direct_write).then_some(MAX_FRAME_PLAINTEXT)
+    }
+}
 
 impl EncryptionStream {
     #[cfg(test)]

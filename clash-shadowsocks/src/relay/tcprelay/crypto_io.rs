@@ -28,9 +28,15 @@ use crate::{
 };
 
 #[cfg(feature = "aead-cipher")]
-use super::aead::{DecryptedReader as AeadDecryptedReader, EncryptedWriter as AeadEncryptedWriter};
+use super::aead::{
+    DecryptedReader as AeadDecryptedReader, EncryptedWriter as AeadEncryptedWriter,
+    MAX_PACKET_SIZE as AEAD_MAX_PACKET_SIZE,
+};
 #[cfg(feature = "aead-cipher-2022")]
-use super::aead_2022::{DecryptedReader as Aead2022DecryptedReader, EncryptedWriter as Aead2022EncryptedWriter};
+use super::aead_2022::{
+    DecryptedReader as Aead2022DecryptedReader, EncryptedWriter as Aead2022EncryptedWriter,
+    MAX_PACKET_SIZE as AEAD2022_MAX_PACKET_SIZE,
+};
 #[cfg(feature = "stream-cipher")]
 use super::stream::{DecryptedReader as StreamDecryptedReader, EncryptedWriter as StreamEncryptedWriter};
 
@@ -608,11 +614,15 @@ impl<S> CryptoStream<S> {
     }
 
     pub(super) fn preferred_write_chunk_size(&self) -> Option<usize> {
-        #[cfg(feature = "aead-cipher")]
-        if self.method.category() == CipherCategory::Aead {
-            return Some(super::aead::MAX_PACKET_SIZE);
+        match self.method.category() {
+            #[cfg(feature = "aead-cipher")]
+            CipherCategory::Aead => Some(AEAD_MAX_PACKET_SIZE),
+            #[cfg(feature = "aead-cipher-2022")]
+            CipherCategory::Aead2022 => Some(AEAD2022_MAX_PACKET_SIZE),
+            #[cfg(feature = "stream-cipher")]
+            CipherCategory::Stream => None,
+            CipherCategory::None => None,
         }
-        None
     }
 }
 
