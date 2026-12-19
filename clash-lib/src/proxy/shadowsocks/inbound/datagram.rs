@@ -2,8 +2,10 @@ use std::{
     collections::HashSet,
     fmt,
     io,
-    net::IpAddr,
+    net::{IpAddr, SocketAddr},
+    ops::Range,
     pin::Pin,
+    sync::Arc,
     task::{Context, Poll},
 };
 
@@ -13,16 +15,22 @@ use network_interface::{NetworkInterface, NetworkInterfaceConfig};
 use shadowsocks::{
     ProxySocket,
     net::UdpSocket as SsUdpSocket,
-    relay::AddressRef,
+    relay::{AddressRef, udprelay::proxy_socket::UdpPacketCodec},
 };
-use tokio::{io::ReadBuf, time::Instant};
-use tracing::{debug, error, trace};
+use tokio::{
+    io::ReadBuf,
+    net::UdpSocket as TokioUdpSocket,
+    time::Instant,
+};
+use tracing::debug;
 
 use crate::{
     common::errors::new_io_error,
     proxy::{
         datagram::UdpPacket,
-        shadowsocks::batch::{MAX_CONSECUTIVE_RECV_ERRORS, SpillQueue},
+        shadowsocks::batch::{
+            FreshEncode, MAX_EMPTY_RECV_BATCHES_PER_POLL, RecvErrorTracker, SpillQueue,
+        },
         utils::ToCanonical,
     },
     session::SocksAddr,
@@ -31,6 +39,78 @@ use crate::{
 use super::session::{PendingResponse, SessionTable};
 
 const MAX_UDP_DATAGRAM_SIZE: usize = 65535;
+
+pub(super) fn decode_inbound_packet(
+    codec: &mut UdpPacketCodec,
+    allowed_sources: Option<&HashSet<IpAddr>>,
+    sessions: &mut SessionTable,
+    mtu: Option<usize>,
+    now_secs: u64,
+    now: Instant,
+    data: &mut [u8],
+    raw_src: SocketAddr,
+) -> Option<(Range<usize>, SocksAddr, SocksAddr, Option<Arc<str>>)> {
+    if mtu.is_some_and(|mtu| data.len() > mtu) {
+        debug!(
+            "dropping oversized shadowsocks UDP packet ({} bytes)",
+            data.len()
+        );
+        return None;
+    }
+    let src = raw_src.to_canonical();
+    if allowed_sources.is_some_and(|ips| !ips.contains(&src.ip())) {
+        debug!("dropping non-local shadowsocks UDP source {}", src);
+        return None;
+    }
+    let (range, target, ctrl) = match codec.decode_packet_range_ref_at(data, now_secs) {
+        Ok(decoded) => decoded,
+        Err(error) => {
+            debug!("dropping invalid shadowsocks udp packet: {}", error);
+            return None;
+        }
+    };
+    let client = sessions.accept_packet(src, ctrl, now)?;
+    let dst_addr = SocksAddr::from(target);
+    let src_addr = client.logical_addr.into();
+    let inbound_user = client.inbound_user.clone();
+    Some((range, src_addr, dst_addr, inbound_user))
+}
+
+pub(super) fn encode_inbound_response(
+    sessions: &mut SessionTable,
+    codec: &mut UdpPacketCodec,
+    packet: &UdpPacket,
+    dst: &mut BytesMut,
+    now_secs: u64,
+) -> FreshEncode<PendingResponse> {
+    let SocksAddr::Ip(logical_addr) = packet.dst_addr else {
+        debug!(
+            "dropping Shadowsocks UDP response to non-IP destination {}",
+            packet.dst_addr
+        );
+        return FreshEncode::Skip;
+    };
+    let Some((session, client)) = sessions.resolve_by_logical_mut(logical_addr) else {
+        debug!("dropping Shadowsocks UDP response to expired session {logical_addr}");
+        return FreshEncode::Skip;
+    };
+    match codec.encode_next_packet_into_at(
+        AddressRef::from(&packet.src_addr),
+        &mut client.ctrl,
+        &packet.data,
+        dst,
+        now_secs,
+    ) {
+        Ok(()) => FreshEncode::Encoded {
+            dst_addr: client.client_addr,
+            meta: PendingResponse {
+                session,
+                server_session_id: client.ctrl.server_session_id,
+            },
+        },
+        Err(error) => FreshEncode::Error(error.into()),
+    }
+}
 
 pub(crate) struct InboundShadowsocksDatagram {
     pub(super) sessions: SessionTable,
@@ -47,7 +127,7 @@ pub(crate) struct InboundShadowsocksDatagram {
 
     // Lazily allocated only if the single-packet `Stream::poll_next` fallback is used.
     buf: BytesMut,
-    pub(super) consecutive_recv_errors: usize,
+    pub(super) recv_errors: RecvErrorTracker,
 }
 
 impl fmt::Debug for InboundShadowsocksDatagram {
@@ -88,7 +168,7 @@ impl InboundShadowsocksDatagram {
             pending_send: None,
             pending_queue: SpillQueue::default(),
             buf: BytesMut::new(),
-            consecutive_recv_errors: 0,
+            recv_errors: RecvErrorTracker::default(),
         })
     }
 }
@@ -107,63 +187,49 @@ impl futures::Stream for InboundShadowsocksDatagram {
             this.buf.reserve(MAX_UDP_DATAGRAM_SIZE - this.buf.len());
         }
 
-        loop {
+        let mut empty_reads = 0usize;
+        while empty_reads < MAX_EMPTY_RECV_BATCHES_PER_POLL {
             this.buf.resize(MAX_UDP_DATAGRAM_SIZE, 0);
             let mut read_buf = ReadBuf::new(&mut this.buf);
             let (io, codec) = this.socket.split_mut();
-            let src = match ready!(io.poll_recv_from(cx, &mut read_buf)) {
-                Ok(src) => src.to_canonical(),
-                Err(e) => {
-                    this.consecutive_recv_errors += 1;
-                    if this.consecutive_recv_errors >= MAX_CONSECUTIVE_RECV_ERRORS {
-                        error!(
-                            "shadowsocks inbound udp recv failed {} times in a \
-                             row, ending stream: {}",
-                            this.consecutive_recv_errors, e
-                        );
+            let mtu = io.mtu();
+            // Receive via the underlying socket so oversized datagrams are
+            // dropped consistently with the batch path instead of counting as
+            // consecutive socket errors.
+            let raw_src = match ready!(TokioUdpSocket::poll_recv_from(io, cx, &mut read_buf)) {
+                Ok(src) => src,
+                Err(error) => {
+                    if this.recv_errors.record("shadowsocks inbound udp recv", &error) {
                         return Poll::Ready(None);
                     }
-                    error!("failed to receive udp packet from socket: {}", e);
                     continue;
                 }
             };
-            this.consecutive_recv_errors = 0;
-            if this
-                .allowed_sources
-                .as_ref()
-                .is_some_and(|ips| !ips.contains(&src.ip()))
-            {
-                debug!("dropping non-local shadowsocks UDP source {}", src);
-                continue;
-            }
-            let now_secs = codec.current_timestamp();
+            this.recv_errors.reset();
             let filled = read_buf.filled().len();
-            let decoded =
-                codec.decode_packet_range_ref_at(&mut this.buf[..filled], now_secs);
-            trace!("recv udp packet from inbound: {:?}", decoded);
-            match decoded {
-                Ok((range, target, ctrl)) => {
-                    let Some(client) =
-                        this.sessions.accept_packet(src, ctrl, Instant::now())
-                    else {
-                        continue;
-                    };
-                    let dst_addr = SocksAddr::from(target);
-                    let src_addr = client.logical_addr.into();
-                    let inbound_user = client.inbound_user.clone();
-                    return Poll::Ready(Some(UdpPacket {
-                        data: Bytes::copy_from_slice(&this.buf[..filled][range]),
-                        src_addr,
-                        dst_addr,
-                        inbound_user,
-                    }));
-                }
-                Err(e) => {
-                    debug!("dropping invalid shadowsocks udp packet: {}", e);
-                    continue;
-                }
+            let now_secs = codec.current_timestamp();
+            let now = Instant::now();
+            if let Some((range, src_addr, dst_addr, inbound_user)) = decode_inbound_packet(
+                codec,
+                this.allowed_sources.as_ref(),
+                &mut this.sessions,
+                mtu,
+                now_secs,
+                now,
+                &mut this.buf[..filled],
+                raw_src,
+            ) {
+                return Poll::Ready(Some(UdpPacket {
+                    data: Bytes::copy_from_slice(&this.buf[..filled][range]),
+                    src_addr,
+                    dst_addr,
+                    inbound_user,
+                }));
             }
+            empty_reads += 1;
         }
+        cx.waker().wake_by_ref();
+        Poll::Pending
     }
 }
 
@@ -179,30 +245,23 @@ impl futures::Sink<UdpPacket> for InboundShadowsocksDatagram {
 
     fn start_send(self: Pin<&mut Self>, item: UdpPacket) -> Result<(), Self::Error> {
         let this = self.get_mut();
-        let SocksAddr::Ip(logical_addr) = item.dst_addr else {
-            debug!(
-                "dropping Shadowsocks UDP response to non-IP destination {}",
-                item.dst_addr
-            );
-            return Ok(());
-        };
-        let Some((session, client)) = this.sessions.resolve_by_logical_mut(logical_addr) else {
-            debug!("dropping Shadowsocks UDP response to expired session {logical_addr}");
-            return Ok(());
-        };
         let (_, codec) = this.socket.split_mut();
+        let now_secs = codec.current_timestamp();
         this.send_buf.clear();
-        codec.encode_next_packet_into(
-            AddressRef::from(&item.src_addr),
-            &mut client.ctrl,
-            &item.data,
+        match encode_inbound_response(
+            &mut this.sessions,
+            codec,
+            &item,
             &mut this.send_buf,
-        )?;
-        this.pending_send = Some(PendingResponse {
-            session,
-            server_session_id: client.ctrl.server_session_id,
-        });
-        Ok(())
+            now_secs,
+        ) {
+            FreshEncode::Encoded { meta, .. } => {
+                this.pending_send = Some(meta);
+                Ok(())
+            }
+            FreshEncode::Skip => Ok(()),
+            FreshEncode::Error(error) => Err(error),
+        }
     }
 
     fn poll_flush(

@@ -59,7 +59,7 @@ use log::{error, trace};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use super::{
-    crypto_io::{StreamType, advance_frame, poll_read_retry},
+    crypto_io::{StreamType, advance_frame, poll_read_buffered, poll_read_retry},
     request_header::{Aead2022TcpRequestHeader, SERVER_STREAM_TIMESTAMP_MAX_DIFF},
     write::{PendingWrite, Plaintext},
 };
@@ -507,7 +507,7 @@ impl DecryptedReader {
     {
         let length_len = 2 + self.method.tag_len();
 
-        let n = ready!(self.poll_read_buffered(cx, stream, length_len))?;
+        let n = ready!(poll_read_buffered(&mut self.buffer, stream, cx, length_len))?;
         if n == 0 {
             return Ok(None).into();
         }
@@ -527,7 +527,7 @@ impl DecryptedReader {
     {
         let data_len = size + self.method.tag_len();
 
-        let n = ready!(self.poll_read_buffered(cx, stream, data_len))?;
+        let n = ready!(poll_read_buffered(&mut self.buffer, stream, cx, data_len))?;
         if n == 0 {
             return Err(io::Error::from(ErrorKind::UnexpectedEof).into()).into();
         }
@@ -540,35 +540,6 @@ impl DecryptedReader {
         }
 
         Ok(data_len).into()
-    }
-
-    fn poll_read_buffered<S>(&mut self, cx: &mut task::Context<'_>, stream: &mut S, min_size: usize) -> Poll<io::Result<usize>>
-    where
-        S: AsyncRead + Unpin + ?Sized,
-    {
-        assert!(min_size != 0);
-
-        while self.buffer.len() < min_size {
-            self.buffer.reserve(min_size - self.buffer.len());
-            let mut read_buf = ReadBuf::uninit(self.buffer.spare_capacity_mut());
-            ready!(poll_read_retry(stream, cx, &mut read_buf))?;
-
-            let n = read_buf.filled().len();
-            if n == 0 {
-                if !self.buffer.is_empty() {
-                    return Err(ErrorKind::UnexpectedEof.into()).into();
-                } else {
-                    return Ok(0).into();
-                }
-            }
-
-            // SAFETY: `poll_read` initialized the first `n` bytes of `spare_capacity_mut()`.
-            unsafe {
-                self.buffer.advance_mut(n);
-            }
-        }
-
-        Ok(min_size).into()
     }
 
     fn decrypt_length(cipher: &mut TcpCipher, m: &mut [u8]) -> ProtocolResult<usize> {
@@ -754,7 +725,7 @@ impl EncryptedWriter {
         input.append(&mut self.buffer, len);
         self.encrypt_chunk(start);
 
-        self.pending.submit(cx, stream, &mut self.buffer)?;
+        self.pending.submit(cx, stream, &mut self.buffer);
         Poll::Ready(Ok(len))
     }
 }

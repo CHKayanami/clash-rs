@@ -13,7 +13,7 @@ use std::{
 use byte_string::ByteStr;
 use bytes::Bytes;
 #[cfg(any(feature = "aead-cipher", feature = "aead-cipher-2022"))]
-use bytes::{Buf, BytesMut};
+use bytes::{Buf, BufMut, BytesMut};
 use futures::ready;
 #[cfg(any(feature = "stream-cipher", feature = "aead-cipher", feature = "aead-cipher-2022"))]
 use log::trace;
@@ -107,6 +107,43 @@ pub(super) fn poll_read_retry<S: AsyncRead + Unpin + ?Sized>(
         }
         result => result,
     }
+}
+
+/// Read into `buffer` until it holds at least `min_size` bytes or EOF is reached.
+/// Returns `Ok(0)` only on clean EOF with an empty buffer; partial trailing bytes
+/// report `UnexpectedEof`.
+#[cfg(any(feature = "aead-cipher", feature = "aead-cipher-2022"))]
+pub(super) fn poll_read_buffered<S: AsyncRead + Unpin + ?Sized>(
+    buffer: &mut BytesMut,
+    stream: &mut S,
+    cx: &mut task::Context<'_>,
+    min_size: usize,
+) -> Poll<io::Result<usize>> {
+    assert!(min_size != 0);
+
+    while buffer.len() < min_size {
+        buffer.reserve(min_size - buffer.len());
+        let mut read_buf = ReadBuf::uninit(buffer.spare_capacity_mut());
+        ready!(poll_read_retry(stream, cx, &mut read_buf))?;
+
+        let n = read_buf.filled().len();
+        if n == 0 {
+            if !buffer.is_empty() {
+                return Err(io::ErrorKind::UnexpectedEof.into()).into();
+            } else {
+                return Ok(0).into();
+            }
+        }
+
+        // SAFETY: `poll_read_retry` delegates to `AsyncRead::poll_read`, which
+        // guarantees the first `n = read_buf.filled().len()` bytes of
+        // `buffer.spare_capacity_mut()` have been initialized.
+        unsafe {
+            buffer.advance_mut(n);
+        }
+    }
+
+    Ok(min_size).into()
 }
 
 /// Reader for reading encrypted data stream from shadowsocks' tunnel

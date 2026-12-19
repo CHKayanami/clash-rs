@@ -1,13 +1,12 @@
-use std::{array::from_fn, ops::Range};
-
-use bytes::Bytes;
+use std::ops::Range;
 
 use super::*;
 use crate::proxy::{
-    datagram::batch::MAX_BATCH_BYTES,
     direct::recv::recv_batch_map,
     shadowsocks::batch::{
-        FreshEncode, FreshSendOutcome, MAX_EMPTY_RECV_BATCHES_PER_POLL, PendingPacket, SpillTarget,
+        FreshEncode, FreshSendOutcome, MAX_EMPTY_RECV_BATCHES_PER_POLL, OutboundPacketBatch,
+        PacketQueue, SliceBuild, SpillQueue, collect_datagram_slices, empty_datagram_slices,
+        encode_outbound_batch_to_queue, mtu_exceeded_error,
         send_fresh_in_scratch as shared_send_fresh_in_scratch,
     },
     utils::udp_batch::{self, DatagramSlice},
@@ -56,74 +55,48 @@ fn poll_recv_decoded(
     }
 }
 
-struct OutboundSpill<'a> {
-    remote: SocketAddr,
-    encrypted: &'a mut PacketBatch,
-    deferred: &'a mut Option<UdpPacket>,
-    error: &'a mut Option<io::Error>,
+fn encode_outbound_packet(
+    codec: &mut UdpPacketCodec,
+    ss_control: &mut UdpSocketControlData,
+    now_secs: u64,
+    packet: &UdpPacket,
+    dst: &mut BytesMut,
+) -> io::Result<()> {
+    let address = AddressRef::from(&packet.dst_addr);
+    codec
+        .encode_next_packet_into_at(address, ss_control, &packet.data, dst, now_secs)
+        .map_err(Into::into)
 }
 
-impl OutboundSpill<'_> {
-    fn packet(&self, data: Bytes) -> UdpPacket {
-        UdpPacket { data, dst_addr: self.remote.into(), ..Default::default() }
-    }
-}
-
-impl SpillTarget<()> for OutboundSpill<'_> {
-    fn retain(&mut self, packet: PendingPacket<()>) {
-        self.encrypted.push(self.packet(packet.data))
-            .expect("suffix fits encrypted packet batch");
-    }
-
-    fn finish(&mut self, deferred: Option<PendingPacket<()>>, error: Option<io::Error>) {
-        *self.deferred = deferred.map(|p| self.packet(p.data));
-        *self.error = error;
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
 pub(in crate::proxy::shadowsocks::outbound) fn send_fresh_in_scratch(
     codec: &mut UdpPacketCodec,
     ss_control: &mut UdpSocketControlData,
-    remote_addr: SocketAddr,
     mtu: Option<usize>,
     max_packets: usize,
     batch: &PacketBatch,
-    encrypted: &mut PacketBatch,
-    deferred_encrypted: &mut Option<UdpPacket>,
-    preparation_error: &mut Option<io::Error>,
+    queue: &mut SpillQueue<(), OutboundPacketBatch>,
     try_send: impl FnOnce(&[DatagramSlice<'_>]) -> io::Result<BatchResult>,
-) -> io::Result<BatchResult> {
-    let mut queue = OutboundSpill {
-        remote: remote_addr,
-        encrypted,
-        deferred: deferred_encrypted,
-        error: preparation_error,
-    };
+) -> FreshSendOutcome {
+    let remote_addr = queue.packets.remote_addr;
     let now_secs = codec.current_timestamp();
-    let outcome = shared_send_fresh_in_scratch(
-        &mut (),
+    shared_send_fresh_in_scratch(
+        ss_control,
         batch,
         mtu,
         max_packets,
-        &mut queue,
-        |(), packet, scratch| {
-            let address = AddressRef::from(&packet.dst_addr);
-            match codec.encode_next_packet_into_at(address, ss_control, &packet.data, scratch, now_secs) {
+        queue,
+        |ss_control, packet, scratch| {
+            match encode_outbound_packet(codec, ss_control, now_secs, packet, scratch) {
                 Ok(()) => FreshEncode::Encoded {
                     dst_addr: remote_addr,
                     meta: (),
                 },
-                Err(error) => FreshEncode::Error(error.into()),
+                Err(error) => FreshEncode::Error(error),
             }
         },
         try_send,
-        |(), _| {},
-    );
-    match outcome {
-        FreshSendOutcome::Ready(result) => Ok(result),
-        FreshSendOutcome::WouldBlock => Err(io::Error::from(io::ErrorKind::WouldBlock)),
-    }
+        |_, _| {},
+    )
 }
 
 pub(crate) enum FreshSend {
@@ -134,17 +107,13 @@ pub(crate) enum FreshSend {
 
 pub(crate) trait EncryptedTransport: DatagramSend + DatagramReceive + Unpin {
     fn send_batch(&mut self, cx: &mut Context<'_>, batch: &mut PacketBatch) -> Poll<BatchResult>;
-    #[allow(clippy::too_many_arguments)]
     fn send_fresh_batch(
         &mut self,
         _cx: &mut Context<'_>,
         _codec: &mut UdpPacketCodec,
         _ss_control: &mut UdpSocketControlData,
-        _remote_addr: SocketAddr,
         _batch: &PacketBatch,
-        _encrypted: &mut PacketBatch,
-        _deferred_encrypted: &mut Option<UdpPacket>,
-        _preparation_error: &mut Option<io::Error>,
+        _queue: &mut SpillQueue<(), OutboundPacketBatch>,
     ) -> FreshSend {
         FreshSend::Unsupported
     }
@@ -209,32 +178,20 @@ impl EncryptedTransport for ShadowsocksUdpIo {
 
 impl EncryptedTransport for ShadowsocksUdpSocket {
     fn send_batch(&mut self, cx: &mut Context<'_>, batch: &mut PacketBatch) -> Poll<BatchResult> {
-        let mut slices = from_fn::<_, MAX_BATCH_PACKETS, _>(|_| DatagramSlice {
-            header: &[],
-            payload: &[],
-            destination: SocketAddr::from(([0, 0, 0, 0], 0)),
-        });
-        let mut count = 0;
-        for packet in batch.packets() {
-            if self.mtu().is_some_and(|mtu| packet.data.len() > mtu) {
-                if count == 0 {
-                    return Poll::Ready(BatchResult::failed(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "encrypted UDP packet exceeds MTU",
-                    )));
-                }
-                break;
-            }
-            let SocksAddr::Ip(destination) = packet.dst_addr else {
-                unreachable!("encrypted packet destination")
-            };
-            slices[count] = DatagramSlice {
-                header: &[],
-                payload: &packet.data,
-                destination,
-            };
-            count += 1;
-        }
+        let mut slices = empty_datagram_slices();
+        let count = match collect_datagram_slices(
+            &mut slices,
+            self.mtu(),
+            batch.packets().map(|packet| {
+                let SocksAddr::Ip(destination) = packet.dst_addr else {
+                    unreachable!("encrypted packet destination")
+                };
+                (packet.data.as_ref(), destination)
+            }),
+        ) {
+            SliceBuild::Ready(count) => count,
+            SliceBuild::Oversized => return Poll::Ready(BatchResult::failed(mtu_exceeded_error())),
+        };
         let ipv6 = match self.local_is_ipv6() {
             Ok(ipv6) => ipv6,
             Err(error) => return Poll::Ready(BatchResult::failed(error)),
@@ -247,11 +204,8 @@ impl EncryptedTransport for ShadowsocksUdpSocket {
         cx: &mut Context<'_>,
         codec: &mut UdpPacketCodec,
         ss_control: &mut UdpSocketControlData,
-        remote_addr: SocketAddr,
         batch: &PacketBatch,
-        encrypted: &mut PacketBatch,
-        deferred_encrypted: &mut Option<UdpPacket>,
-        preparation_error: &mut Option<io::Error>,
+        queue: &mut SpillQueue<(), OutboundPacketBatch>,
     ) -> FreshSend {
         match self.poll_send_ready(cx) {
             Poll::Pending => return FreshSend::Done(Poll::Pending),
@@ -265,13 +219,17 @@ impl EncryptedTransport for ShadowsocksUdpSocket {
             Err(error) => return FreshSend::Done(Poll::Ready(BatchResult::failed(error))),
         };
         match send_fresh_in_scratch(
-            codec, ss_control, remote_addr, self.mtu(), MAX_BATCH_PACKETS, batch,
-            encrypted, deferred_encrypted, preparation_error,
+            codec,
+            ss_control,
+            self.mtu(),
+            MAX_BATCH_PACKETS,
+            batch,
+            queue,
             |slices| udp_batch::try_send_batch(self, ipv6, slices),
         ) {
-            Ok(result) => FreshSend::Done(Poll::Ready(result)),
+            FreshSendOutcome::Ready(result) => FreshSend::Done(Poll::Ready(result)),
             // The suffix is already encoded. Re-poll to arm writable readiness.
-            Err(_) => FreshSend::Spilled,
+            FreshSendOutcome::WouldBlock => FreshSend::Spilled,
         }
     }
 
@@ -289,21 +247,18 @@ impl EncryptedTransport for ShadowsocksUdpSocket {
 
 impl<S: EncryptedTransport> DatagramBatch for OutboundDatagramShadowsocks<S> {
     fn poll_send_batch(&mut self, cx: &mut Context<'_>, batch: &mut PacketBatch) -> Poll<BatchResult> {
-        if self.encrypted.is_empty() && self.preparation_error.is_none() {
+        if self.pending_queue.packets.is_empty() && self.pending_queue.preparation_error.is_none() {
             if let Err(error) = ready!(Pin::new(&mut *self).poll_flush(cx)) {
                 return Poll::Ready(BatchResult::failed(error));
             }
-            let fresh = if self.deferred_encrypted.is_none() {
+            let fresh = if self.pending_queue.deferred.is_none() {
                 let (transport, codec) = self.inner.split_mut();
                 transport.send_fresh_batch(
                     cx,
                     codec,
                     &mut self.ss_control,
-                    self.remote_addr,
                     batch,
-                    &mut self.encrypted,
-                    &mut self.deferred_encrypted,
-                    &mut self.preparation_error,
+                    &mut self.pending_queue,
                 )
             } else {
                 FreshSend::Unsupported
@@ -312,95 +267,40 @@ impl<S: EncryptedTransport> DatagramBatch for OutboundDatagramShadowsocks<S> {
                 FreshSend::Done(poll) => return poll,
                 FreshSend::Spilled => {}
                 FreshSend::Unsupported => {
-                    let mut packets = batch.packets();
-                    let mut existing_bytes = 0usize;
-                    if let Some(packet) = self.deferred_encrypted.take() {
-                        existing_bytes = packet.data.len();
-                        self.encrypted.push(packet).unwrap();
-                        packets
-                            .next()
-                            .expect("deferred ciphertext belongs to the first pending packet");
-                    }
                     let (_, codec) = self.inner.split_mut();
                     let now_secs = codec.current_timestamp();
-                    let reserve_hint = batch
-                        .bytes()
-                        .saturating_add(batch.len() * 128)
-                        .min(MAX_BATCH_BYTES);
-                    let mut packed = BytesMut::with_capacity(reserve_hint);
-                    let mut ranges: [Range<usize>; MAX_BATCH_PACKETS] = from_fn(|_| 0..0);
-                    let mut packed_count = 0usize;
-                    for packet in packets {
-                        let address = AddressRef::from(&packet.dst_addr);
-                        let start = packed.len();
-                        // Reserve once, including for packets subsequently rejected by
-                        // the byte budget or the transport. Pending retains ciphertext.
-                        match codec.encode_next_packet_into_at(
-                            address,
-                            &mut self.ss_control,
-                            &packet.data,
-                            &mut packed,
-                            now_secs,
-                        ) {
-                            Ok(()) => {
-                                let end = packed.len();
-                                if (self.encrypted.len() + packed_count > 0
-                                    && existing_bytes + end > MAX_BATCH_BYTES)
-                                    || self.encrypted.len() + packed_count >= MAX_BATCH_PACKETS
-                                {
-                                    self.deferred_encrypted = Some(UdpPacket {
-                                        data: Bytes::copy_from_slice(&packed[start..end]),
-                                        dst_addr: self.remote_addr.into(),
-                                        ..Default::default()
-                                    });
-                                    packed.truncate(start);
-                                    break;
-                                }
-                                ranges[packed_count] = start..end;
-                                packed_count += 1;
-                            }
-                            Err(error) => {
-                                packed.truncate(start);
-                                self.preparation_error = Some(error.into());
-                                break;
-                            }
-                        }
-                    }
-                    if packed_count > 0 {
-                        let packed = packed.freeze();
-                        for range in &ranges[..packed_count] {
-                            let data = packed.slice(range.clone());
-                            self.encrypted
-                                .push(UdpPacket {
-                                    data,
-                                    dst_addr: self.remote_addr.into(),
-                                    ..Default::default()
-                                })
-                                .expect("packed ciphertext fits encrypted packet batch");
-                        }
-                    }
+                    encode_outbound_batch_to_queue(
+                        &mut self.ss_control,
+                        batch,
+                        MAX_BATCH_PACKETS,
+                        &mut self.pending_queue,
+                        |ss_control, packet, dst| {
+                            encode_outbound_packet(codec, ss_control, now_secs, packet, dst)
+                        },
+                    );
                 }
             }
         }
-        if self.encrypted.is_empty() {
+        if self.pending_queue.packets.is_empty() {
             return Poll::Ready(BatchResult::failed(
-                self.preparation_error.take().expect("preparation error"),
+                self.pending_queue
+                    .preparation_error
+                    .take()
+                    .expect("preparation error"),
             ));
         }
         let (transport, _) = self.inner.split_mut();
-        let result = ready!(transport.send_batch(cx, &mut self.encrypted));
+        let result = ready!(transport.send_batch(cx, &mut self.pending_queue.packets.batch));
         for _ in 0..result.sent {
-            self.encrypted.complete();
+            self.pending_queue.packets.batch.complete();
         }
         if result.error.is_some() {
-            self.encrypted.complete();
+            self.pending_queue.packets.batch.complete();
         }
         let error = if result.error.is_some() {
             result.error
-        } else if self.encrypted.is_empty() {
-            self.preparation_error.take()
         } else {
-            None
+            self.pending_queue.take_error_if_drained()
         };
         Poll::Ready(BatchResult {
             sent: result.sent,
@@ -433,11 +333,9 @@ impl<S: EncryptedTransport> DatagramBatch for OutboundDatagramShadowsocks<S> {
                 },
             ));
             match result {
-                Ok(()) => self.consecutive_recv_errors = 0,
+                Ok(()) => self.recv_errors.reset(),
                 Err(error) => {
-                    self.consecutive_recv_errors += 1;
-                    if self.consecutive_recv_errors >= MAX_CONSECUTIVE_RECV_ERRORS {
-                        debug!(%error, "shadowsocks batch receive failed");
+                    if self.recv_errors.record("shadowsocks batch receive", &error) {
                         return Poll::Ready(None);
                     }
                     continue;

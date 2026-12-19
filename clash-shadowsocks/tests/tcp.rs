@@ -392,4 +392,226 @@ mod tests {
         sent.unwrap();
         received.unwrap();
     }
+
+    #[tokio::test]
+    async fn plain_first_write_error_after_partial_progress_acknowledges_accepted_payload() {
+        use std::{
+            io::IoSlice,
+            pin::Pin,
+            task::{self, Poll},
+        };
+        use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+        struct FailAfterPartial {
+            vectored: bool,
+            first_write_limit: usize,
+            second_error: Option<io::ErrorKind>,
+            written: Vec<u8>,
+            calls: usize,
+        }
+
+        impl AsyncRead for FailAfterPartial {
+            fn poll_read(
+                self: Pin<&mut Self>, _: &mut task::Context<'_>, _: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Pending
+            }
+        }
+
+        impl AsyncWrite for FailAfterPartial {
+            fn poll_write(
+                mut self: Pin<&mut Self>, _: &mut task::Context<'_>, buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                self.calls += 1;
+                if self.calls == 1 {
+                    let n = buf.len().min(self.first_write_limit);
+                    self.written.extend_from_slice(&buf[..n]);
+                    return Poll::Ready(Ok(n));
+                }
+                match self.second_error {
+                    Some(kind) => Poll::Ready(Err(io::Error::new(kind, "follow-up write failed"))),
+                    None => Poll::Ready(Ok(0)),
+                }
+            }
+
+            fn is_write_vectored(&self) -> bool {
+                self.vectored
+            }
+
+            fn poll_write_vectored(
+                mut self: Pin<&mut Self>, _: &mut task::Context<'_>, bufs: &[IoSlice<'_>],
+            ) -> Poll<io::Result<usize>> {
+                self.calls += 1;
+                assert_eq!(self.calls, 1);
+                let mut remaining = self.first_write_limit;
+                let mut written = 0;
+                for slice in bufs {
+                    if remaining == 0 {
+                        break;
+                    }
+                    let n = slice.len().min(remaining);
+                    self.written.extend_from_slice(&slice[..n]);
+                    remaining -= n;
+                    written += n;
+                }
+                Poll::Ready(Ok(written))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _: &mut task::Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _: &mut task::Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let cfg = ServerConfig::new(("127.0.0.1", 8388), "".to_owned(), CipherKind::NONE).unwrap();
+        let addr: Address = ("example.test".to_owned(), 443).into();
+        let header_len = addr.serialized_len();
+        let payload = b"hello-world";
+
+        for vectored in [true, false] {
+            for (limit, err_kind, expected_kind) in [
+                (header_len - 1, Some(io::ErrorKind::BrokenPipe), io::ErrorKind::BrokenPipe),
+                (header_len + 3, Some(io::ErrorKind::ConnectionReset), io::ErrorKind::ConnectionReset),
+                (header_len + 3, None, io::ErrorKind::WriteZero),
+            ] {
+                let io = FailAfterPartial {
+                    vectored,
+                    first_write_limit: limit,
+                    second_error: err_kind,
+                    written: Vec::new(),
+                    calls: 0,
+                };
+                let mut client = ProxyClientStream::from_stream(
+                    Context::new_shared(ServerType::Local), io, &cfg, addr.clone(),
+                );
+                let n = client.write(payload).await.expect("consumed payload must be acknowledged");
+                assert_eq!(n, payload.len());
+                assert_eq!(client.get_ref().written.len(), limit);
+
+                let err = client.flush().await.unwrap_err();
+                assert_eq!(err.kind(), expected_kind);
+            }
+        }
+    }
+
+    async fn encrypted_first_write_error_after_partial_progress(method: CipherKind, password: &str) {
+        use std::{
+            pin::Pin,
+            task::{self, Poll},
+        };
+        use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+        struct FailOnceAfterPartial {
+            first_write_limit: usize,
+            second_error: Option<io::ErrorKind>,
+            written: Vec<u8>,
+            calls: usize,
+        }
+
+        impl AsyncRead for FailOnceAfterPartial {
+            fn poll_read(
+                self: Pin<&mut Self>, _: &mut task::Context<'_>, _: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Pending
+            }
+        }
+
+        impl AsyncWrite for FailOnceAfterPartial {
+            fn poll_write(
+                mut self: Pin<&mut Self>, _: &mut task::Context<'_>, buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                self.calls += 1;
+                if self.calls == 1 {
+                    let n = buf.len().min(self.first_write_limit);
+                    self.written.extend_from_slice(&buf[..n]);
+                    return Poll::Ready(Ok(n));
+                }
+                if self.calls == 2 {
+                    return match self.second_error {
+                        Some(kind) => Poll::Ready(Err(io::Error::new(kind, "follow-up write failed"))),
+                        None => Poll::Ready(Ok(0)),
+                    };
+                }
+                self.written.extend_from_slice(buf);
+                Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _: &mut task::Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _: &mut task::Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let cfg = ServerConfig::new(("127.0.0.1", 8388), password.to_owned(), method).unwrap();
+        let addr: Address = ("example.test".to_owned(), 443).into();
+        let payload = b"hello-world";
+        let tail = b"-continued";
+
+        for (err_kind, expected_kind) in [
+            (Some(io::ErrorKind::BrokenPipe), io::ErrorKind::BrokenPipe),
+            (Some(io::ErrorKind::ConnectionReset), io::ErrorKind::ConnectionReset),
+            (None, io::ErrorKind::WriteZero),
+        ] {
+            let io = FailOnceAfterPartial {
+                first_write_limit: 12,
+                second_error: err_kind,
+                written: Vec::new(),
+                calls: 0,
+            };
+            let mut client = ProxyClientStream::from_stream(
+                Context::new_shared(ServerType::Local), io, &cfg, addr.clone(),
+            );
+            let n = client.write(payload).await.expect("encrypted first payload must be acknowledged");
+            assert_eq!(n, payload.len());
+            assert!(!client.needs_handshake());
+            assert_eq!(client.get_ref().written.len(), 12);
+
+            let err = client.flush().await.unwrap_err();
+            assert_eq!(err.kind(), expected_kind);
+
+            // Subsequent writes must drain the remaining ciphertext without re-encoding the header.
+            client.write_all(tail).await.unwrap();
+            client.shutdown().await.unwrap();
+            let wire = client.into_inner().written;
+
+            let (mut tx, rx) = duplex(wire.len() + 64);
+            tx.write_all(&wire).await.unwrap();
+            tx.shutdown().await.unwrap();
+            let mut server = ProxyServerStream::from_stream(
+                Context::new_shared(ServerType::Server), rx, method, cfg.key(),
+            );
+            assert_eq!(server.handshake().await.unwrap(), addr);
+            let mut decoded = Vec::new();
+            server.read_to_end(&mut decoded).await.unwrap();
+            let mut expected = payload.to_vec();
+            expected.extend_from_slice(tail);
+            assert_eq!(decoded, expected);
+        }
+    }
+
+    #[cfg(feature = "aead-cipher")]
+    #[tokio::test]
+    async fn aead_first_write_error_after_partial_progress_defers_error_without_duplicate_header() {
+        encrypted_first_write_error_after_partial_progress(
+            CipherKind::AES_256_GCM,
+            "test-password",
+        ).await;
+    }
+
+    #[cfg(feature = "aead-cipher-2022")]
+    #[tokio::test]
+    async fn aead2022_first_write_error_after_partial_progress_defers_error_without_duplicate_header() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+
+        encrypted_first_write_error_after_partial_progress(
+            CipherKind::AEAD2022_BLAKE3_AES_256_GCM,
+            &STANDARD.encode([7_u8; 32]),
+        ).await;
+    }
 }

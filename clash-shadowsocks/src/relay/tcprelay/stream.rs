@@ -259,7 +259,7 @@ impl EncryptedWriter {
         input.append(&mut self.buffer, len);
         self.cipher.encrypt_packet(&mut self.buffer[n..]);
 
-        self.pending.submit(cx, stream, &mut self.buffer)?;
+        self.pending.submit(cx, stream, &mut self.buffer);
         Poll::Ready(Ok(len))
     }
 }

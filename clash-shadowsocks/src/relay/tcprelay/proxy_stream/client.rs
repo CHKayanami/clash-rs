@@ -11,11 +11,6 @@ use futures::ready;
 use pin_project::pin_project;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-#[cfg(feature = "aead-cipher")]
-use crate::relay::tcprelay::aead::MAX_PACKET_SIZE as AEAD_MAX_PACKET_SIZE;
-#[cfg(feature = "aead-cipher-2022")]
-use crate::relay::tcprelay::aead_2022::MAX_PACKET_SIZE as AEAD2022_MAX_PACKET_SIZE;
-
 #[cfg(feature = "aead-cipher-2022")]
 use crate::relay::{AEAD2022_MAX_PADDING_SIZE, get_aead_2022_padding_size, write_aead_2022_padding};
 
@@ -26,7 +21,7 @@ const MAX_FIRST_HEADER_LEN: usize = 1 + 1 + u8::MAX as usize + 2;
 use crate::{
     config::ServerConfig,
     context::SharedContext,
-    crypto::{CipherCategory, CipherKind},
+    crypto::CipherKind,
     relay::{
         socks5::Address,
         tcprelay::crypto_io::{CryptoRead, CryptoStream, CryptoWrite, StreamType},
@@ -36,7 +31,11 @@ use crate::{
 #[derive(Debug)]
 enum ProxyClientStreamWriteState {
     Connect(Address),
-    Connecting { buffer: BytesMut, written: usize },
+    Connecting {
+        buffer: BytesMut,
+        written: usize,
+        error: Option<io::Error>,
+    },
     Connected,
 }
 
@@ -118,16 +117,8 @@ where
 }
 
 #[inline]
-fn max_first_packet_size(method: CipherKind) -> usize {
-    match method.category() {
-        #[cfg(feature = "aead-cipher")]
-        CipherCategory::Aead => AEAD_MAX_PACKET_SIZE,
-        #[cfg(feature = "aead-cipher-2022")]
-        CipherCategory::Aead2022 => AEAD2022_MAX_PACKET_SIZE,
-        CipherCategory::None => usize::MAX,
-        #[cfg(feature = "stream-cipher")]
-        CipherCategory::Stream => usize::MAX,
-    }
+fn write_zero_error() -> io::Error {
+    io::Error::new(io::ErrorKind::WriteZero, "failed to write shadowsocks request")
 }
 
 #[inline]
@@ -145,17 +136,16 @@ fn write_first_header(method: CipherKind, addr: &Address, payload: &[u8], dst: &
 }
 
 #[inline]
-fn make_first_packet_buffer(method: CipherKind, addr: &Address, buf: &[u8]) -> (BytesMut, usize) {
-    // Target Address should be sent with the first packet together,
-    // which would prevent from being detected.
-    let mut header_storage = [0u8; MAX_FIRST_HEADER_LEN];
-    let mut cursor = &mut header_storage[..];
-    let header_len = write_first_header(method, addr, buf, &mut cursor);
-    let payload_len = buf.len().min(max_first_packet_size(method) - header_len);
-    let mut buffer = BytesMut::with_capacity(header_len + payload_len);
-    buffer.put_slice(&header_storage[..header_len]);
-    buffer.put_slice(&buf[..payload_len]);
-    (buffer, payload_len)
+fn save_first_packet_tail(header: &[u8], payload: &[u8], written: usize) -> BytesMut {
+    let total = header.len() + payload.len();
+    let mut buffer = BytesMut::with_capacity(total - written);
+    if written < header.len() {
+        buffer.put_slice(&header[written..]);
+        buffer.put_slice(payload);
+    } else {
+        buffer.put_slice(&payload[written - header.len()..]);
+    }
+    buffer
 }
 
 impl<S> ProxyClientStream<S>
@@ -186,68 +176,82 @@ where
         let mut accepted = 0;
         if let ProxyClientStreamWriteState::Connect(addr) = this.writer_state {
             let Some(payload) = payload else { return Poll::Ready(Ok(0)); };
-            if this.stream.is_write_vectored() {
-                let mut header_storage = [0u8; MAX_FIRST_HEADER_LEN];
-                let mut cursor = &mut header_storage[..];
-                let header_len = write_first_header(this.stream.method(), addr, payload, &mut cursor);
-                let header = &header_storage[..header_len];
-                let payload_len = payload.len().min(max_first_packet_size(this.stream.method()) - header_len);
-                let total = header_len + payload_len;
-                let slices = [IoSlice::new(header), IoSlice::new(&payload[..payload_len])];
-                match this.stream.as_mut().poll_write_vectored(cx, &slices) {
-                    Poll::Ready(Ok(n)) if n == total => {
-                        *this.writer_state = ProxyClientStreamWriteState::Connected;
-                        return Poll::Ready(Ok(payload_len));
-                    }
-                    Poll::Ready(Ok(0)) => {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::WriteZero, "failed to write shadowsocks request",
-                        )));
-                    }
-                    Poll::Ready(Ok(n)) => {
-                        let mut buffer = BytesMut::with_capacity(total - n);
-                        if n < header_len {
-                            buffer.put_slice(&header[n..]);
-                            buffer.put_slice(&payload[..payload_len]);
-                        } else {
-                            buffer.put_slice(&payload[n - header_len..payload_len]);
-                        }
-                        accepted = payload_len;
-                        *this.writer_state = ProxyClientStreamWriteState::Connecting { buffer, written: 0 };
-                    }
-                    Poll::Pending => {
-                        let mut buffer = BytesMut::with_capacity(total);
-                        buffer.put_slice(header);
-                        buffer.put_slice(&payload[..payload_len]);
-                        *this.writer_state = ProxyClientStreamWriteState::Connecting { buffer, written: 0 };
-                        return if payload_len > 0 {
-                            Poll::Ready(Ok(payload_len))
-                        } else {
-                            Poll::Pending
-                        };
-                    }
-                    Poll::Ready(Err(err)) => return Poll::Ready(Err(err.into())),
-                }
+            // Target Address should be sent with the first packet together,
+            // which would prevent from being detected.
+            let mut header_storage = [0u8; MAX_FIRST_HEADER_LEN];
+            let mut cursor = &mut header_storage[..];
+            let header_len = write_first_header(this.stream.method(), addr, payload, &mut cursor);
+            let header = &header_storage[..header_len];
+            let max_packet_size = this.stream.preferred_write_chunk_size().unwrap_or(usize::MAX);
+            let payload_len = payload.len().min(max_packet_size.saturating_sub(header_len));
+            let first_payload = &payload[..payload_len];
+            let total = header_len + payload_len;
+
+            let first_attempt = if this.stream.is_write_vectored() {
+                let slices = [IoSlice::new(header), IoSlice::new(first_payload)];
+                (None, this.stream.as_mut().poll_write_vectored(cx, &slices))
             } else {
-                let (buffer, payload_len) = make_first_packet_buffer(this.stream.method(), addr, payload);
-                accepted = payload_len;
-                *this.writer_state = ProxyClientStreamWriteState::Connecting { buffer, written: 0 };
+                let buffer = save_first_packet_tail(header, first_payload, 0);
+                let result = this.stream.as_mut().poll_write_encrypted(cx, &buffer);
+                (Some(buffer), result)
+            };
+            match first_attempt {
+                (_, Poll::Ready(Ok(n))) if n == total => {
+                    *this.writer_state = ProxyClientStreamWriteState::Connected;
+                    return Poll::Ready(Ok(payload_len));
+                }
+                (_, Poll::Ready(Ok(0))) => return Poll::Ready(Err(write_zero_error())),
+                (buffer, Poll::Ready(Ok(n))) => {
+                    debug_assert!(n <= total);
+                    let (buffer, written) = match buffer {
+                        Some(buffer) => (buffer, n),
+                        None => (save_first_packet_tail(header, first_payload, n), 0),
+                    };
+                    *this.writer_state = ProxyClientStreamWriteState::Connecting {
+                        buffer,
+                        written,
+                        error: None,
+                    };
+                    accepted = payload_len;
+                }
+                (buffer, Poll::Pending) => {
+                    let buffer = buffer
+                        .unwrap_or_else(|| save_first_packet_tail(header, first_payload, 0));
+                    *this.writer_state = ProxyClientStreamWriteState::Connecting {
+                        buffer,
+                        written: 0,
+                        error: None,
+                    };
+                    return if payload_len > 0 {
+                        Poll::Ready(Ok(payload_len))
+                    } else {
+                        Poll::Pending
+                    };
+                }
+                (_, Poll::Ready(Err(err))) => return Poll::Ready(Err(err.into())),
             }
         }
-        if let ProxyClientStreamWriteState::Connecting { buffer, written } = this.writer_state {
+        if let ProxyClientStreamWriteState::Connecting { buffer, written, error } = this.writer_state {
+            if let Some(err) = error.take() {
+                return Poll::Ready(Err(err));
+            }
             while *written < buffer.len() {
-                let n = match this.stream.as_mut().poll_write_encrypted(cx, &buffer[*written..]) {
-                    Poll::Ready(result) => result?,
+                let result = match this.stream.as_mut().poll_write_encrypted(cx, &buffer[*written..]) {
+                    Poll::Ready(Ok(0)) => Err(write_zero_error()),
+                    Poll::Ready(Ok(n)) => Ok(n),
+                    Poll::Ready(Err(err)) => Err(err.into()),
                     // Only the call that copied this payload can acknowledge it.
                     Poll::Pending if accepted > 0 => return Poll::Ready(Ok(accepted)),
                     Poll::Pending => return Poll::Pending,
                 };
-                if n == 0 {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::WriteZero, "failed to write shadowsocks request",
-                    )));
+                match result {
+                    Ok(n) => *written += n,
+                    Err(err) if accepted > 0 => {
+                        *error = Some(err);
+                        return Poll::Ready(Ok(accepted));
+                    }
+                    Err(err) => return Poll::Ready(Err(err)),
                 }
-                *written += n;
             }
             *this.writer_state = ProxyClientStreamWriteState::Connected;
         }

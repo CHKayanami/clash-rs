@@ -122,3 +122,65 @@ fn vectored_records_match_contiguous_input_across_limits() {
     #[cfg(feature = "stream-cipher")]
     compare!(StreamEncryptedWriter::new(CipherKind::AES_128_CTR, &[7; 16], &[9; 16]), payload.len());
 }
+
+#[test]
+fn partial_write_error_is_deferred_to_next_drain() {
+    struct FailSecondWrite {
+        calls: usize,
+        bytes: Vec<u8>,
+    }
+
+    impl AsyncWrite for FailSecondWrite {
+        fn poll_write(mut self: Pin<&mut Self>, _: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+            self.calls += 1;
+            if self.calls == 1 {
+                let n = buf.len().min(4);
+                self.bytes.extend_from_slice(&buf[..n]);
+                Poll::Ready(Ok(n))
+            } else if self.calls == 2 {
+                Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe")))
+            } else {
+                self.bytes.extend_from_slice(buf);
+                Poll::Ready(Ok(buf.len()))
+            }
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    let waker = noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    macro_rules! check {
+        ($writer:expr) => {{
+            let mut writer = $writer;
+            let mut output = FailSecondWrite { calls: 0, bytes: Vec::new() };
+            assert!(matches!(
+                writer.poll_write_encrypted(&mut cx, &mut output, b"payload"),
+                Poll::Ready(Ok(7))
+            ));
+            assert_eq!(output.bytes.len(), 4);
+            let err = match writer.poll_drain(&mut cx, &mut output) {
+                Poll::Ready(Err(err)) => err,
+                other => panic!("expected deferred error, got {other:?}"),
+            };
+            assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+            assert!(matches!(writer.poll_drain(&mut cx, &mut output), Poll::Ready(Ok(()))));
+            assert!(output.bytes.len() > 4);
+        }};
+    }
+    #[cfg(feature = "aead-cipher")]
+    check!(AeadEncryptedWriter::new(CipherKind::AES_256_GCM, &[7; 32], &[9; 32]));
+    #[cfg(feature = "aead-cipher-2022")]
+    check!(Aead2022EncryptedWriter::new(
+        StreamType::Client,
+        CipherKind::AEAD2022_BLAKE3_AES_128_GCM,
+        &[7; 16],
+        &[9; 16],
+    ));
+    #[cfg(feature = "stream-cipher")]
+    check!(StreamEncryptedWriter::new(CipherKind::AES_128_CTR, &[7; 16], &[9; 16]));
+}

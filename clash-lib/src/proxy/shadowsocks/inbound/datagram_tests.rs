@@ -382,7 +382,10 @@ async fn batch_send_spill_retains_packet_ids_across_drain() -> anyhow::Result<()
     )?;
     assert_eq!(client.ctrl.packet_id, 1);
     let pending = PendingResponse { session, server_session_id };
-    inbound.pending_queue.push(scratch.freeze(), pending);
+    inbound
+        .pending_queue
+        .packets
+        .push_back(PendingPacket { data: scratch.freeze(), meta: pending });
 
     let mut batch = PacketBatch::default();
     batch.push(UdpPacket {
@@ -445,17 +448,17 @@ async fn expired_spilled_prefix_reports_dropped_immediately_without_desync() -> 
     assert_eq!(client.ctrl.packet_id, 2);
 
     // Queue layout: packets = [expired_A, live_B], deferred = Some(live_C).
-    inbound.pending_queue.push(
-        Bytes::from_static(b"expired-a"),
-        PendingResponse {
+    inbound.pending_queue.packets.push_back(PendingPacket {
+        data: Bytes::from_static(b"expired-a"),
+        meta: PendingResponse {
             session: ClientSessionKey::Legacy("127.0.0.1:9999".parse()?),
             server_session_id: 1,
         },
-    );
-    inbound.pending_queue.push(
-        buf_b.freeze(),
-        PendingResponse { session, server_session_id },
-    );
+    });
+    inbound.pending_queue.packets.push_back(PendingPacket {
+        data: buf_b.freeze(),
+        meta: PendingResponse { session, server_session_id },
+    });
     inbound.pending_queue.deferred = Some(PendingPacket {
         data: buf_c.freeze(),
         meta: PendingResponse { session, server_session_id },
@@ -475,7 +478,7 @@ async fn expired_spilled_prefix_reports_dropped_immediately_without_desync() -> 
     let first = poll_fn(|cx| inbound.poll_send_batch(cx, &mut outer)).await;
     assert_eq!(first.sent, 1);
     assert!(first.error.is_none());
-    assert_eq!(inbound.pending_queue.len(), 1);
+    assert_eq!(inbound.pending_queue.packets.len(), 1);
     assert!(inbound.pending_queue.deferred.is_some());
     outer.complete();
 
@@ -530,5 +533,56 @@ async fn residual_preparation_error_is_returned_after_queue_empties() -> anyhow:
     assert_eq!(err.to_string(), "deferred encode error");
     assert_eq!(inbound.sessions.client_controls[&session].ctrl.packet_id, packet_id_before);
     assert!(!inbound.pending_queue.has_pending());
+    Ok(())
+}
+
+#[tokio::test]
+async fn single_recv_drops_oversized_mtu_and_yields_after_empty_budget() -> io::Result<()> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use futures::task::{ArcWake, waker_ref};
+    use crate::proxy::shadowsocks::batch::{
+        MAX_CONSECUTIVE_RECV_ERRORS, MAX_EMPTY_RECV_BATCHES_PER_POLL,
+    };
+
+    struct WakeCounter(AtomicUsize);
+    impl ArcWake for WakeCounter {
+        fn wake_by_ref(arc_self: &Arc<Self>) {
+            arc_self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let (mut inbound, address) = fixture(true, "127.0.0.1:0").await?;
+    let valid = packet(950, 0);
+    // Allow the valid packet through while rejecting larger datagrams via MTU.
+    inbound.socket.split_mut().0.set_mtu(Some(valid.len()));
+
+    let peer = UdpSocket::bind("127.0.0.1:0").await?;
+    let oversized = vec![0xAB; valid.len() + 16];
+    // Send more oversized datagrams than MAX_CONSECUTIVE_RECV_ERRORS so any
+    // regression counting MTU drops as socket errors would terminate the stream.
+    for _ in 0..(MAX_CONSECUTIVE_RECV_ERRORS + 2) {
+        peer.send_to(&oversized, address).await?;
+    }
+    peer.send_to(&valid, address).await?;
+
+    // Wait briefly so the kernel has queued packets, then poll once manually to
+    // verify single-packet receive yields after MAX_EMPTY_RECV_BATCHES_PER_POLL.
+    sleep(Duration::from_millis(10)).await;
+    let wakes = Arc::new(WakeCounter(AtomicUsize::new(0)));
+    let waker = waker_ref(&wakes);
+    let mut cx = Context::from_waker(&waker);
+    let first = inbound.poll_next_unpin(&mut cx);
+    assert!(first.is_pending());
+    assert!(wakes.0.load(Ordering::Relaxed) >= 1);
+    let _ = MAX_EMPTY_RECV_BATCHES_PER_POLL;
+
+    let got = timeout(Duration::from_secs(1), inbound.next())
+        .await
+        .expect("stream should stay alive after oversized MTU packets")
+        .expect("stream must not terminate on oversized MTU packets");
+    assert_eq!(got.data.as_ref(), b"request");
     Ok(())
 }

@@ -507,7 +507,7 @@ fn ciphertext_crossing_byte_budget_is_encoded_only_once() {
     assert_eq!(result.sent, 1);
     assert!(result.error.is_none());
     batch.complete();
-    let deferred = outbound.deferred_encrypted.as_ref().unwrap().data.clone();
+    let deferred = outbound.pending_queue.deferred.as_ref().unwrap().data.clone();
     assert_eq!(outbound.ss_control.packet_id, 16);
     while !batch.is_empty() {
         let Poll::Ready(result) = outbound.poll_send_batch(&mut cx, &mut batch) else { panic!("send pending") };
@@ -551,39 +551,37 @@ fn scratch_send_covers_sync_success_would_block_partial_errors_and_budget() {
         ..Default::default()
     };
 
-    // 1. Synchronous full batch leaves `encrypted` empty (0 heap allocations) and increments packet_id.
+    use crate::proxy::shadowsocks::batch::FreshSendOutcome;
+
+    let new_queue = || SpillQueue::with_packets(OutboundPacketBatch::new(server_addr));
+
+    // 1. Synchronous full batch leaves `pending_queue` empty (0 heap allocations) and increments packet_id.
     let (mut socket, mut control) = new_state();
     let mut batch = PacketBatch::default();
     batch.push(make_packet(b"alpha")).unwrap();
     batch.push(make_packet(b"beta")).unwrap();
-    let mut encrypted = PacketBatch::default();
-    let mut deferred = None;
-    let mut prep_err = None;
+    let mut queue = new_queue();
     let mut wire_packets = Vec::new();
     let (_, codec) = socket.split_mut();
-    let result = batch::send_fresh_in_scratch(
+    let FreshSendOutcome::Ready(result) = batch::send_fresh_in_scratch(
         codec,
         &mut control,
-        server_addr,
         None,
         MAX_BATCH_PACKETS,
         &batch,
-        &mut encrypted,
-        &mut deferred,
-        &mut prep_err,
+        &mut queue,
         |slices: &[DatagramSlice<'_>]| {
             for slice in slices {
                 wire_packets.push(slice.payload.to_vec());
             }
             Ok(BatchResult::sent(slices.len()))
         },
-    )
-    .unwrap();
+    ) else {
+        panic!("expected synchronous send");
+    };
     assert_eq!(result.sent, 2);
     assert!(result.error.is_none());
-    assert!(encrypted.is_empty());
-    assert!(deferred.is_none());
-    assert!(prep_err.is_none());
+    assert!(!queue.has_pending());
     assert_eq!(control.packet_id, 2);
     let server_ctx = SsContext::new(ServerType::Server);
     for (idx, mut wire) in wire_packets.into_iter().enumerate() {
@@ -594,31 +592,24 @@ fn scratch_send_covers_sync_success_would_block_partial_errors_and_budget() {
         assert_eq!(&wire[..len], if idx == 0 { b"alpha".as_slice() } else { b"beta" });
     }
 
-    // 2. WouldBlock spills all packets into `encrypted` once without re-encoding or incrementing packet_id.
+    // 2. WouldBlock spills all packets into `queue` once without re-encoding or incrementing packet_id.
     let (mut socket, mut control) = new_state();
     let mut batch = PacketBatch::default();
     batch.push(make_packet(b"one")).unwrap();
     batch.push(make_packet(b"two")).unwrap();
-    let mut encrypted = PacketBatch::default();
-    let mut deferred = None;
-    let mut prep_err = None;
+    let mut queue = new_queue();
     let (_, codec) = socket.split_mut();
-    let err = batch::send_fresh_in_scratch(
+    let outcome = batch::send_fresh_in_scratch(
         codec,
         &mut control,
-        server_addr,
         None,
         MAX_BATCH_PACKETS,
         &batch,
-        &mut encrypted,
-        &mut deferred,
-        &mut prep_err,
+        &mut queue,
         |_| Err(io::Error::from(io::ErrorKind::WouldBlock)),
-    )
-    .err()
-    .unwrap();
-    assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
-    assert_eq!(encrypted.len(), 2);
+    );
+    assert!(matches!(outcome, FreshSendOutcome::WouldBlock));
+    assert_eq!(queue.packets.batch.len(), 2);
     assert_eq!(control.packet_id, 2);
 
     // 3. Partial send + send error preserves unsent suffix and deferred preparation error.
@@ -634,20 +625,15 @@ fn scratch_send_covers_sync_success_would_block_partial_errors_and_budget() {
             ..Default::default()
         })
         .unwrap();
-    let mut encrypted = PacketBatch::default();
-    let mut deferred = None;
-    let mut prep_err = None;
+    let mut queue = new_queue();
     let (_, codec) = socket.split_mut();
-    let result = batch::send_fresh_in_scratch(
+    let FreshSendOutcome::Ready(result) = batch::send_fresh_in_scratch(
         codec,
         &mut control,
-        server_addr,
         None,
         MAX_BATCH_PACKETS,
         &batch,
-        &mut encrypted,
-        &mut deferred,
-        &mut prep_err,
+        &mut queue,
         |slices| {
             assert_eq!(slices.len(), 3);
             Ok(BatchResult {
@@ -656,42 +642,39 @@ fn scratch_send_covers_sync_success_would_block_partial_errors_and_budget() {
                 fatal: false,
             })
         },
-    )
-    .unwrap();
+    ) else {
+        panic!("expected partial send result");
+    };
     assert_eq!(result.sent, 1);
     assert!(result.error.is_some());
-    assert_eq!(encrypted.len(), 1);
-    assert!(prep_err.is_some());
+    assert_eq!(queue.packets.batch.len(), 1);
+    assert!(queue.preparation_error.is_some());
 
-    // 4. First-packet MTU failure drops from scratch; trailing MTU violation spills into `encrypted`.
+    // 4. First-packet MTU failure drops from scratch; trailing MTU violation spills into `queue`.
     let (mut socket, mut control) = new_state();
     let mut batch = PacketBatch::default();
     batch.push(make_packet(b"large-payload")).unwrap();
-    let mut encrypted = PacketBatch::default();
-    let mut deferred = None;
-    let mut prep_err = None;
+    let mut queue = new_queue();
     let called = Cell::new(false);
     let (_, codec) = socket.split_mut();
-    let result = batch::send_fresh_in_scratch(
+    let FreshSendOutcome::Ready(result) = batch::send_fresh_in_scratch(
         codec,
         &mut control,
-        server_addr,
         Some(16),
         MAX_BATCH_PACKETS,
         &batch,
-        &mut encrypted,
-        &mut deferred,
-        &mut prep_err,
+        &mut queue,
         |_| {
             called.set(true);
             Ok(BatchResult::sent(1))
         },
-    )
-    .unwrap();
+    ) else {
+        panic!("expected MTU failure");
+    };
     assert!(!called.get());
     assert_eq!(result.sent, 0);
     assert!(result.error.is_some());
-    assert!(encrypted.is_empty());
+    assert!(queue.packets.batch.is_empty());
 
     let (mut socket, mut control) = new_state();
     let mut batch = PacketBatch::default();
@@ -702,32 +685,28 @@ fn scratch_send_covers_sync_success_would_block_partial_errors_and_budget() {
         ..Default::default()
     })
     .unwrap();
-    let mut encrypted = PacketBatch::default();
-    let mut deferred = None;
-    let mut prep_err = None;
+    let mut queue = new_queue();
     let (_, codec) = socket.split_mut();
-    let result = batch::send_fresh_in_scratch(
+    let FreshSendOutcome::Ready(result) = batch::send_fresh_in_scratch(
         codec,
         &mut control,
-        server_addr,
         Some(150),
         MAX_BATCH_PACKETS,
         &batch,
-        &mut encrypted,
-        &mut deferred,
-        &mut prep_err,
+        &mut queue,
         |slices| {
             assert_eq!(slices.len(), 1);
             Ok(BatchResult::sent(1))
         },
-    )
-    .unwrap();
+    ) else {
+        panic!("expected prefix send result");
+    };
     assert_eq!(result.sent, 1);
     assert!(result.error.is_none());
-    assert_eq!(encrypted.len(), 1);
+    assert_eq!(queue.packets.batch.len(), 1);
     assert_eq!(control.packet_id, 2);
 
-    // 5. Crossing MAX_BATCH_BYTES spills the crossing packet into `deferred_encrypted`.
+    // 5. Crossing MAX_BATCH_BYTES spills the crossing packet into `queue.deferred`.
     let (mut socket, mut control) = new_state();
     let mut batch = PacketBatch::default();
     for _ in 0..16 {
@@ -739,27 +718,23 @@ fn scratch_send_covers_sync_success_would_block_partial_errors_and_budget() {
             })
             .unwrap();
     }
-    let mut encrypted = PacketBatch::default();
-    let mut deferred = None;
-    let mut prep_err = None;
+    let mut queue = new_queue();
     let (_, codec) = socket.split_mut();
-    let result = batch::send_fresh_in_scratch(
+    let FreshSendOutcome::Ready(result) = batch::send_fresh_in_scratch(
         codec,
         &mut control,
-        server_addr,
         None,
         MAX_BATCH_PACKETS,
         &batch,
-        &mut encrypted,
-        &mut deferred,
-        &mut prep_err,
+        &mut queue,
         |slices| Ok(BatchResult::sent(slices.len())),
-    )
-    .unwrap();
+    ) else {
+        panic!("expected budget-bounded send");
+    };
     assert_eq!(result.sent, 15);
     assert!(result.error.is_none());
-    assert!(encrypted.is_empty());
-    assert!(deferred.is_some());
+    assert!(queue.packets.batch.is_empty());
+    assert!(queue.deferred.is_some());
     assert_eq!(control.packet_id, 16);
 }
 
@@ -896,23 +871,19 @@ fn scratch_would_block_spills_without_reencoding_outer_batch() {
             _: &mut Context<'_>,
             codec: &mut UdpPacketCodec,
             ss_control: &mut UdpSocketControlData,
-            remote_addr: SocketAddr,
             packet_batch: &PacketBatch,
-            encrypted: &mut PacketBatch,
-            deferred_encrypted: &mut Option<UdpPacket>,
-            preparation_error: &mut Option<io::Error>,
+            queue: &mut SpillQueue<(), OutboundPacketBatch>,
         ) -> batch::FreshSend {
+            use crate::proxy::shadowsocks::batch::FreshSendOutcome;
+
             let mut state = self.0.lock();
             match batch::send_fresh_in_scratch(
                 codec,
                 ss_control,
-                remote_addr,
                 None,
                 MAX_BATCH_PACKETS,
                 packet_batch,
-                encrypted,
-                deferred_encrypted,
-                preparation_error,
+                queue,
                 |slices| {
                     if state.would_block_fresh {
                         return Err(io::Error::from(io::ErrorKind::WouldBlock));
@@ -923,8 +894,8 @@ fn scratch_would_block_spills_without_reencoding_outer_batch() {
                     Ok(BatchResult::sent(slices.len()))
                 },
             ) {
-                Ok(result) => batch::FreshSend::Done(Poll::Ready(result)),
-                Err(_) => batch::FreshSend::Spilled,
+                FreshSendOutcome::Ready(result) => batch::FreshSend::Done(Poll::Ready(result)),
+                FreshSendOutcome::WouldBlock => batch::FreshSend::Spilled,
             }
         }
 
@@ -975,9 +946,17 @@ fn scratch_would_block_spills_without_reencoding_outer_batch() {
             .unwrap();
     }
     assert!(outbound.poll_send_batch(&mut cx, &mut pkt_batch).is_pending());
-    assert_eq!(outbound.encrypted.len(), 2);
+    assert_eq!(outbound.pending_queue.packets.batch.len(), 2);
     assert_eq!(outbound.ss_control.packet_id, 2);
-    let spilled_first = outbound.encrypted.packets().next().unwrap().data.clone();
+    let spilled_first = outbound
+        .pending_queue
+        .packets
+        .batch
+        .packets()
+        .next()
+        .unwrap()
+        .data
+        .clone();
 
     {
         let mut state = outbound.inner.get_ref().0.lock();
@@ -1024,8 +1003,8 @@ fn scratch_would_block_spills_without_reencoding_outer_batch() {
             .unwrap();
     }
     assert!(outbound.poll_send_batch(&mut cx, &mut pkt_batch).is_pending());
-    assert_eq!(outbound.encrypted.len(), 15);
-    assert!(outbound.deferred_encrypted.is_some());
+    assert_eq!(outbound.pending_queue.packets.batch.len(), 15);
+    assert!(outbound.pending_queue.deferred.is_some());
     assert_eq!(outbound.ss_control.packet_id, 16);
 
     {
@@ -1044,4 +1023,63 @@ fn scratch_would_block_spills_without_reencoding_outer_batch() {
     }
     assert_eq!(outbound.ss_control.packet_id, 16);
     assert_eq!(outbound.inner.get_ref().0.lock().sent.len(), 16);
+}
+
+#[test]
+fn single_recv_yields_after_empty_budget_and_recovers_valid_response() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use futures::task::{ArcWake, waker_ref};
+
+    struct WakeCounter(AtomicUsize);
+    impl ArcWake for WakeCounter {
+        fn wake_by_ref(arc_self: &Arc<Self>) {
+            arc_self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let (io, probe, server_addr) = fixture();
+    let method = CipherKind::AEAD2022_BLAKE3_AES_256_GCM;
+    let cfg = ServerConfig::new(server_addr, STANDARD.encode([7_u8; 32]), method).unwrap();
+    let socket = ProxySocket::from_socket(
+        UdpSocketType::Client,
+        SsContext::new_shared(ServerType::Local),
+        &cfg,
+        io,
+    );
+    let mut outbound = OutboundDatagramShadowsocks::new(socket, server_addr);
+    let ctx = SsContext::new(ServerType::Server);
+    let target: Address = "1.1.1.1:53".parse::<SocketAddr>().unwrap().into();
+    let mut control = UdpSocketControlData::default();
+    control.server_session_id = 1;
+    control.packet_id = 0;
+    control.client_session_id = outbound.ss_control.client_session_id;
+    let mut encrypted = BytesMut::new();
+    encrypt_server_payload(&ctx, method, cfg.key(), &target, &control, b"ok", &mut encrypted);
+
+    {
+        let mut state = probe.lock();
+        for _ in 0..(MAX_EMPTY_RECV_BATCHES_PER_POLL + 1) {
+            state.received.push_back(UdpPacket {
+                data: Bytes::from_static(b"invalid"),
+                src_addr: server_addr.into(),
+                ..Default::default()
+            });
+        }
+        state.received.push_back(UdpPacket {
+            data: encrypted.freeze(),
+            src_addr: server_addr.into(),
+            ..Default::default()
+        });
+    }
+
+    let wakes = Arc::new(WakeCounter(AtomicUsize::new(0)));
+    let waker = waker_ref(&wakes);
+    let mut cx = Context::from_waker(&waker);
+    assert!(outbound.poll_next_unpin(&mut cx).is_pending());
+    assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
+
+    match outbound.poll_next_unpin(&mut cx) {
+        Poll::Ready(Some(packet)) => assert_eq!(packet.data.as_ref(), b"ok"),
+        other => panic!("expected valid response after yield, got {other:?}"),
+    }
 }

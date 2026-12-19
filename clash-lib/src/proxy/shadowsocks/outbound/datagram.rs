@@ -25,7 +25,13 @@ use tracing::{debug, error, trace};
 
 use crate::{
     common::errors::new_io_error,
-    proxy::{AnyOutboundDatagram, datagram::UdpPacket},
+    proxy::{
+        AnyOutboundDatagram,
+        datagram::UdpPacket,
+        shadowsocks::batch::{
+            MAX_EMPTY_RECV_BATCHES_PER_POLL, OutboundPacketBatch, RecvErrorTracker, SpillQueue,
+        },
+    },
     session::SocksAddr,
 };
 
@@ -33,11 +39,6 @@ use super::udp_replay::ServerSessions;
 
 /// OutboundDatagram wrapper for shadowsocks socket, that takes ShadowsocksUdpIo
 /// as underlying I/O
-/// How many consecutive receive failures to tolerate before giving up on the
-/// association. A decrypt failure means one bad datagram — from a replay, a
-/// stale key, or anything else that can reach the socket — and must not end the
-/// session, but a permanently broken socket still has to terminate.
-const MAX_CONSECUTIVE_RECV_ERRORS: usize = 32;
 const MAX_UDP_DATAGRAM_SIZE: usize = 65535;
 
 use std::cell::RefCell;
@@ -66,18 +67,14 @@ impl Drop for RecvBuffer {
 
 pub struct OutboundDatagramShadowsocks<S> {
     inner: ProxySocket<S>,
-    encrypted: PacketBatch,
-    deferred_encrypted: Option<UdpPacket>,
+    pending_queue: SpillQueue<(), OutboundPacketBatch>,
     encrypted_recv: Vec<UdpPacket>,
-    preparation_error: Option<io::Error>,
-    /// The SS server addr
-    remote_addr: SocketAddr,
 
     // for Sink
     pending_send: Option<Bytes>,
 
     // for Stream
-    consecutive_recv_errors: usize,
+    recv_errors: RecvErrorTracker,
 
     ss_control: UdpSocketControlData,
     server_sessions: ServerSessions,
@@ -90,13 +87,10 @@ impl<S> OutboundDatagramShadowsocks<S> {
 
         Self {
             inner,
-            encrypted: PacketBatch::default(),
-            deferred_encrypted: None,
+            pending_queue: SpillQueue::with_packets(OutboundPacketBatch::new(remote_addr)),
             encrypted_recv: Vec::new(),
-            preparation_error: None,
             pending_send: None,
-            remote_addr,
-            consecutive_recv_errors: 0,
+            recv_errors: RecvErrorTracker::default(),
 
             ss_control,
             server_sessions: ServerSessions::default(),
@@ -131,7 +125,11 @@ where
     ) -> Poll<Result<(), Self::Error>> {
         let this = self.get_mut();
         let Some(packet) = &this.pending_send else { return Poll::Ready(Ok(())); };
-        let result = ready!(this.inner.poll_send_encoded(this.remote_addr, packet, cx));
+        let result = ready!(this.inner.poll_send_encoded(
+            this.pending_queue.packets.remote_addr,
+            packet,
+            cx,
+        ));
         this.pending_send = None;
         Poll::Ready(result.map_err(Into::into))
     }
@@ -159,7 +157,8 @@ where
 
         let mut lease = RecvBuffer::acquire();
         let recv_buf = lease.0.as_mut().expect("leased receive buffer");
-        loop {
+        let mut empty_reads = 0usize;
+        while empty_reads < MAX_EMPTY_RECV_BATCHES_PER_POLL {
             let mut read_buf = ReadBuf::new(recv_buf.as_mut());
 
             let (io, codec) = me.inner.split_mut();
@@ -175,13 +174,14 @@ where
 
             match rv {
                 Ok((range, src, ctrl)) => {
-                    me.consecutive_recv_errors = 0;
+                    me.recv_errors.reset();
                     if !accept_response(
                         ctrl,
                         me.ss_control.client_session_id,
                         &mut me.server_sessions,
                         None,
                     ) {
+                        empty_reads += 1;
                         continue;
                     }
                     let src_addr = SocksAddr::from(src);
@@ -201,26 +201,22 @@ where
                 // Drop the packet and keep the session alive instead.
                 Err(e) => {
                     if e.is_packet_error() {
-                        me.consecutive_recv_errors = 0;
+                        me.recv_errors.reset();
                         debug!(
                             "dropping invalid shadowsocks udp packet: {}",
                             e
                         );
+                        empty_reads += 1;
                         continue;
                     }
-                    me.consecutive_recv_errors += 1;
-                    if me.consecutive_recv_errors >= MAX_CONSECUTIVE_RECV_ERRORS {
-                        error!(
-                            "shadowsocks udp recv failed {} times in a row, \
-                             ending association: {}",
-                            me.consecutive_recv_errors, e
-                        );
+                    if me.recv_errors.record("shadowsocks udp recv", &e) {
                         return Poll::Ready(None);
                     }
-                    debug!("dropping undecryptable shadowsocks udp packet: {}", e);
                 }
             }
         }
+        cx.waker().wake_by_ref();
+        Poll::Pending
     }
 }
 

@@ -101,12 +101,20 @@ pub(crate) fn try_send_batch(
                         fatal: false,
                     });
                 }
-                Err(error) if sent > 0 => {
-                    let _ = error;
-                    return Ok(BatchResult::sent(sent));
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    return if sent > 0 {
+                        Ok(BatchResult::sent(sent))
+                    } else {
+                        Err(error)
+                    };
                 }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Err(error),
-                Err(error) => return Ok(BatchResult::failed(error)),
+                Err(error) => {
+                    return Ok(BatchResult {
+                        sent,
+                        error: Some(error),
+                        fatal: false,
+                    });
+                }
             }
         }
         Ok(BatchResult::sent(sent))
