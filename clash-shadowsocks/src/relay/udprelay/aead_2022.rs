@@ -65,11 +65,11 @@ use crate::{
     relay::{
         AddressRef, get_aead_2022_padding_size, write_aead_2022_padding,
         aead_2022::{aes_block_key, decrypt_aes_block, encrypt_aes_block},
-        socks5::{Address, Error as Socks5Error},
+        socks5::Error as Socks5Error,
     },
 };
 
-use super::options::UdpSocketControlData;
+use super::options::{DecodedControl, UdpSocketControlData};
 
 const CLIENT_SOCKET_TYPE: u8 = 0;
 const SERVER_SOCKET_TYPE: u8 = 1;
@@ -377,8 +377,39 @@ static CIPHER_CACHE: LazyLock<Cache<CipherKey, Arc<UdpCipher>>> = LazyLock::new(
     Cache::new(CIPHER_CACHE_LIMIT)
 });
 
+const FAST_PATH_SLOTS: usize = 4;
+
+struct FastCipherCache {
+    slots: [Option<(CipherKey, Arc<UdpCipher>)>; FAST_PATH_SLOTS],
+}
+
+impl FastCipherCache {
+    const fn new() -> Self {
+        Self {
+            slots: [const { None }; FAST_PATH_SLOTS],
+        }
+    }
+
+    #[inline]
+    fn get(&mut self, key: CipherKey) -> Option<&UdpCipher> {
+        let index = self.slots.iter().position(|entry| {
+            entry.as_ref().is_some_and(|(cached_key, _)| *cached_key == key)
+        })?;
+        if index > 0 {
+            self.slots.swap(0, index);
+        }
+        self.slots[0].as_ref().map(|(_, cipher)| cipher.as_ref())
+    }
+
+    #[inline]
+    fn insert(&mut self, key: CipherKey, cipher: Arc<UdpCipher>) -> &UdpCipher {
+        self.slots.rotate_right(1);
+        self.slots[0].insert((key, cipher)).1.as_ref()
+    }
+}
+
 thread_local! {
-    static FAST_PATH: RefCell<Option<(CipherKey, Arc<UdpCipher>)>> = const { RefCell::new(None) };
+    static FAST_PATH: RefCell<FastCipherCache> = const { RefCell::new(FastCipherCache::new()) };
 }
 
 #[inline]
@@ -403,9 +434,7 @@ fn with_global_cipher<T>(
     let cache_key = CipherKey::new(method, key_hash, session_id);
 
     FAST_PATH.with_borrow_mut(|fast| {
-        if let Some((cached_key, cipher)) = fast
-            && *cached_key == cache_key
-        {
+        if let Some(cipher) = fast.get(cache_key) {
             return f(cipher);
         }
 
@@ -414,7 +443,7 @@ fn with_global_cipher<T>(
                 Ok::<_, std::convert::Infallible>(Arc::new(UdpCipher::new(method, key, session_id)))
             })
             .unwrap();
-        let (_, cipher) = fast.insert((cache_key, cipher));
+        let cipher = fast.insert(cache_key, cipher);
         f(cipher)
     })
 }
@@ -463,15 +492,15 @@ fn encrypt_message(
     }
 }
 
-fn decrypt_message(
+fn decrypt_message<'u>(
     method: CipherKind,
     key: &[u8],
     packet: &mut [u8],
-    user_manager: Option<&ServerUserManager>,
+    user_manager: Option<&'u ServerUserManager>,
     aes_header: Option<&AesHeaderCipher>,
     client_cipher: Option<ClientCipher<'_>>,
     server_cache: Option<&UdpCipherCache>,
-) -> ProtocolResult<Option<Arc<ServerUser>>> {
+) -> ProtocolResult<Option<&'u Arc<ServerUser>>> {
     let (session_id, nonce, message, user) = if method_support_eih(method) {
         let fallback;
         let aes_header = match aes_header {
@@ -491,7 +520,7 @@ fn decrypt_message(
             for (byte, mask) in eih.iter_mut().zip(header.iter()) {
                 *byte ^= mask;
             }
-            Some(user_manager.clone_user_by_hash(eih).ok_or_else(|| {
+            Some(user_manager.get_user_arc_by_hash(eih).ok_or_else(|| {
                 ProtocolError::InvalidClientUser(Bytes::copy_from_slice(eih))
             })?)
         } else {
@@ -503,10 +532,10 @@ fn decrypt_message(
         let (nonce, message) = packet.split_at_mut(get_nonce_len(method));
         (0, &*nonce, message, None)
     };
-    let payload_key = user.as_ref().map_or(key, |user| user.key());
+    let payload_key = user.map_or(key, |user| user.key());
     let cipher = match client_cipher {
         Some(cipher) => BodyCipher::Client(cipher),
-        None => BodyCipher::Shared(server_cache, user.as_deref()),
+        None => BodyCipher::Shared(server_cache, user.map(Arc::as_ref)),
     };
     if !cipher.with_cipher(method, payload_key, session_id, |cipher| {
         cipher.decrypt_packet(nonce, message)
@@ -539,6 +568,7 @@ pub(super) fn encrypt_client_payload_aead_2022_cached(
     payload: &[u8],
     dst: &mut BytesMut,
     client_cipher: Option<ClientCipher<'_>>,
+    now_secs: u64,
 ) {
     let padding_size = get_aead_2022_padding_size(payload);
     let nonce_size = get_nonce_len(method);
@@ -593,7 +623,7 @@ pub(super) fn encrypt_client_payload_aead_2022_cached(
     }
 
     dst.put_u8(CLIENT_SOCKET_TYPE);
-    dst.put_u64(get_now_timestamp());
+    dst.put_u64(now_secs);
     dst.put_u16(padding_size as u16);
     write_aead_2022_padding(dst, padding_size);
     addr.write_to_buf(dst);
@@ -608,13 +638,14 @@ pub(super) fn encrypt_client_payload_aead_2022_cached(
 }
 
 /// Decrypt `Client -> Server` UDP AEAD protocol packet
-pub(super) fn decrypt_client_payload_aead_2022(
+pub(super) fn decrypt_client_payload_aead_2022<'buf, 'u>(
     method: CipherKind,
     key: &[u8],
-    payload: &mut [u8],
-    user_manager: Option<&ServerUserManager>,
+    payload: &'buf mut [u8],
+    user_manager: Option<&'u ServerUserManager>,
     server_cache: Option<&UdpCipherCache>,
-) -> ProtocolResult<(Range<usize>, Address, UdpSocketControlData)> {
+    now_secs: u64,
+) -> ProtocolResult<(Range<usize>, AddressRef<'buf>, DecodedControl<'u>)> {
     let nonce_len = get_nonce_len(method);
     let tag_len = method.tag_len();
     let require_eih = method_support_eih(method) && user_manager.is_some();
@@ -628,7 +659,8 @@ pub(super) fn decrypt_client_payload_aead_2022(
     let aes_header = server_cache.and_then(UdpCipherCache::aes_header);
     let user = decrypt_message(method, key, payload, user_manager, aes_header, None, server_cache)?;
 
-    let data = &payload[nonce_len..payload.len() - tag_len];
+    let data_end = payload.len() - tag_len;
+    let data = &payload[nonce_len..data_end];
     let mut cursor = Cursor::new(data);
 
     let client_session_id = cursor.get_u64();
@@ -644,9 +676,8 @@ pub(super) fn decrypt_client_payload_aead_2022(
     }
     let timestamp = cursor.get_u64();
 
-    let now = get_now_timestamp();
-    if now.abs_diff(timestamp) > SERVER_PACKET_TIMESTAMP_MAX_DIFF {
-        return Err(ProtocolError::InvalidTimestamp(timestamp, now));
+    if now_secs.abs_diff(timestamp) > SERVER_PACKET_TIMESTAMP_MAX_DIFF {
+        return Err(ProtocolError::InvalidTimestamp(timestamp, now_secs));
     }
 
     let padding_size = cursor.get_u16() as usize;
@@ -655,23 +686,22 @@ pub(super) fn decrypt_client_payload_aead_2022(
     }
     cursor.advance(padding_size);
 
-    let control = UdpSocketControlData {
+    let pos = cursor.position() as usize;
+    let (addr, consumed) = AddressRef::parse(&data[pos..]).map_err(ProtocolError::InvalidAddress)?;
+
+    let control = DecodedControl {
         client_session_id,
         server_session_id: 0,
         packet_id,
         user,
     };
 
-    let addr = match Address::read_cursor(&mut cursor) {
-        Ok(a) => a,
-        Err(err) => return Err(ProtocolError::InvalidAddress(err)),
-    };
-
-    let payload_start = nonce_len + cursor.position() as usize;
-    Ok((payload_start..payload.len() - tag_len, addr, control))
+    let payload_start = nonce_len + pos + consumed;
+    Ok((payload_start..data_end, addr, control))
 }
 
 /// Encrypt `Server -> Client` UDP AEAD protocol packet
+#[allow(clippy::too_many_arguments)]
 pub(super) fn encrypt_server_payload_aead_2022(
     context: &Context,
     method: CipherKind,
@@ -681,6 +711,7 @@ pub(super) fn encrypt_server_payload_aead_2022(
     payload: &[u8],
     dst: &mut BytesMut,
     server_cache: Option<&UdpCipherCache>,
+    now_secs: u64,
 ) {
     let padding_size = get_aead_2022_padding_size(payload);
     let nonce_size = get_nonce_len(method);
@@ -703,7 +734,7 @@ pub(super) fn encrypt_server_payload_aead_2022(
     dst.put_u64(control.server_session_id);
     dst.put_u64(control.packet_id);
     dst.put_u8(SERVER_SOCKET_TYPE);
-    dst.put_u64(get_now_timestamp());
+    dst.put_u64(now_secs);
     dst.put_u64(control.client_session_id);
     dst.put_u16(padding_size as u16);
     write_aead_2022_padding(dst, padding_size);
@@ -728,12 +759,13 @@ pub(super) fn encrypt_server_payload_aead_2022(
 }
 
 /// Decrypt `Server -> Client` UDP AEAD protocol packet with optional per-socket cipher cache
-pub(super) fn decrypt_server_payload_aead_2022_cached(
+pub(super) fn decrypt_server_payload_aead_2022_cached<'buf>(
     method: CipherKind,
     key: &[u8],
-    payload: &mut [u8],
+    payload: &'buf mut [u8],
     client_cipher: Option<ClientCipher<'_>>,
-) -> ProtocolResult<(Range<usize>, Address, UdpSocketControlData)> {
+    now_secs: u64,
+) -> ProtocolResult<(Range<usize>, AddressRef<'buf>, DecodedControl<'static>)> {
     let nonce_len = get_nonce_len(method);
     let tag_len = method.tag_len();
     let header_len = nonce_len + tag_len + 8 + 8 + 1 + 8 + 8 + 2;
@@ -745,7 +777,8 @@ pub(super) fn decrypt_server_payload_aead_2022_cached(
     let user = decrypt_message(method, key, payload, None, aes_header, client_cipher, None)?;
     debug_assert!(user.is_none(), "server respond packet shouldn't have EIH");
 
-    let data = &payload[nonce_len..payload.len() - tag_len];
+    let data_end = payload.len() - tag_len;
+    let data = &payload[nonce_len..data_end];
     let mut cursor = Cursor::new(data);
 
     let server_session_id = cursor.get_u64();
@@ -756,9 +789,8 @@ pub(super) fn decrypt_server_payload_aead_2022_cached(
     }
     let timestamp = cursor.get_u64();
 
-    let now = get_now_timestamp();
-    if now.abs_diff(timestamp) > SERVER_PACKET_TIMESTAMP_MAX_DIFF {
-        return Err(ProtocolError::InvalidTimestamp(timestamp, now));
+    if now_secs.abs_diff(timestamp) > SERVER_PACKET_TIMESTAMP_MAX_DIFF {
+        return Err(ProtocolError::InvalidTimestamp(timestamp, now_secs));
     }
 
     let client_session_id = cursor.get_u64();
@@ -769,20 +801,18 @@ pub(super) fn decrypt_server_payload_aead_2022_cached(
     }
     cursor.advance(padding_size);
 
-    let control = UdpSocketControlData {
+    let pos = cursor.position() as usize;
+    let (addr, consumed) = AddressRef::parse(&data[pos..]).map_err(ProtocolError::InvalidAddress)?;
+
+    let control = DecodedControl {
         client_session_id,
         server_session_id,
         packet_id,
         user: None,
     };
 
-    let addr = match Address::read_cursor(&mut cursor) {
-        Ok(a) => a,
-        Err(err) => return Err(ProtocolError::InvalidAddress(err)),
-    };
-
-    let payload_start = nonce_len + cursor.position() as usize;
-    Ok((payload_start..payload.len() - tag_len, addr, control))
+    let payload_start = nonce_len + pos + consumed;
+    Ok((payload_start..data_end, addr, control))
 }
 
 #[cfg(test)]
@@ -795,28 +825,35 @@ mod tests {
     fn unaligned_packets_decrypt_for_aes_and_chacha() {
         let context = Context::new(crate::config::ServerType::Local);
         let key = [7_u8; 32];
-        let addr = Address::SocketAddress("127.0.0.1:53".parse().unwrap());
+        let addr = AddressRef::SocketAddress("127.0.0.1:53".parse().unwrap());
         let mut control = UdpSocketControlData::default();
         control.client_session_id = 123;
         control.server_session_id = 456;
+        let now_secs = get_now_timestamp();
         for method in [METHOD, CipherKind::AEAD2022_BLAKE3_AES_256_GCM] {
             let mut encrypted = BytesMut::new();
             encrypt_client_payload_aead_2022_cached(
-                &context, method, &key, addr.as_ref(), &control, &[], b"request", &mut encrypted, None,
+                &context, method, &key, addr, &control, &[], b"request", &mut encrypted, None, now_secs,
             );
             let mut unaligned = vec![0; encrypted.len() + 8];
             let offset = (1..8).find(|offset| (unaligned.as_ptr() as usize + offset) % 8 != 0).unwrap();
             unaligned[offset..offset + encrypted.len()].copy_from_slice(&encrypted);
-            let (range, target, _) = decrypt_client_payload_aead_2022(method, &key, &mut unaligned[offset..offset + encrypted.len()], None, None).unwrap();
+            let (range, target, _) = decrypt_client_payload_aead_2022(
+                method, &key, &mut unaligned[offset..offset + encrypted.len()], None, None, now_secs,
+            ).unwrap();
             assert_eq!(range.len(), 7);
             assert_eq!(target, addr);
             assert_eq!(&unaligned[offset..offset + encrypted.len()][range], b"request");
             encrypted.clear();
-            encrypt_server_payload_aead_2022(&context, method, &key, addr.as_ref(), &control, b"response", &mut encrypted, None);
+            encrypt_server_payload_aead_2022(
+                &context, method, &key, addr, &control, b"response", &mut encrypted, None, now_secs,
+            );
             unaligned.resize(encrypted.len() + 8, 0);
             let offset = (1..8).find(|offset| (unaligned.as_ptr() as usize + offset) % 8 != 0).unwrap();
             unaligned[offset..offset + encrypted.len()].copy_from_slice(&encrypted);
-            let (range, target, _) = decrypt_server_payload_aead_2022_cached(method, &key, &mut unaligned[offset..offset + encrypted.len()], None).unwrap();
+            let (range, target, _) = decrypt_server_payload_aead_2022_cached(
+                method, &key, &mut unaligned[offset..offset + encrypted.len()], None, now_secs,
+            ).unwrap();
             assert_eq!(target, addr);
             assert_eq!(&unaligned[offset..offset + encrypted.len()][range], b"response");
         }
@@ -876,5 +913,81 @@ mod tests {
             assert!(!std::ptr::eq(cipher, Arc::as_ptr(&first)));
         });
         assert_eq!(Arc::strong_count(&first), 1);
+    }
+
+    #[test]
+    fn fast_path_retains_alternating_server_session_ciphers_and_borrowed_user() {
+        use crate::config::ServerUser;
+
+        let method = CipherKind::AEAD2022_BLAKE3_AES_256_GCM;
+        let key = [5_u8; 32];
+        let key_hash = *blake3::hash(&key).as_bytes();
+
+        let mut ptr_a = None;
+        let mut ptr_b = None;
+        for round in 0..4 {
+            with_global_cipher(method, &key, 1001, Some(&key_hash), |c| {
+                let p = c as *const UdpCipher;
+                if let Some(prev) = ptr_a {
+                    assert_eq!(prev, p);
+                } else {
+                    ptr_a = Some(p);
+                }
+            });
+            with_global_cipher(method, &key, 2002, Some(&key_hash), |c| {
+                let p = c as *const UdpCipher;
+                if let Some(prev) = ptr_b {
+                    assert_eq!(prev, p);
+                } else {
+                    ptr_b = Some(p);
+                }
+            });
+            if round > 0 {
+                FAST_PATH.with_borrow(|fast| {
+                    assert_eq!(fast.slots[0].as_ref().unwrap().0.session_id, 2002);
+                    assert_eq!(fast.slots[1].as_ref().unwrap().0.session_id, 1001);
+                });
+            }
+        }
+        assert_ne!(ptr_a, ptr_b);
+
+        let user = ServerUser::new("alice", vec![9_u8; 32]);
+        let mut users = ServerUserManager::new();
+        users.add_user(user.clone());
+        let context = Context::new(crate::config::ServerType::Server);
+        let addr = AddressRef::DomainNameAddress("example.test", 53);
+        let mut control = UdpSocketControlData::default();
+        control.client_session_id = 77;
+        control.packet_id = 3;
+        let now_secs = get_now_timestamp();
+        let cache = UdpCipherCache::new(method, user.key(), &[Bytes::copy_from_slice(&key)]);
+        let mut wire = BytesMut::new();
+        encrypt_client_payload_aead_2022_cached(
+            &context,
+            method,
+            user.key(),
+            addr,
+            &control,
+            &[Bytes::copy_from_slice(&key)],
+            b"ping",
+            &mut wire,
+            Some(cache.client(true)),
+            now_secs,
+        );
+        let server_cache = UdpCipherCache::new(method, &key, &[]);
+        let (range, parsed_addr, decoded_ctrl) = decrypt_client_payload_aead_2022(
+            method,
+            &key,
+            &mut wire,
+            Some(&users),
+            Some(&server_cache),
+            now_secs,
+        )
+        .unwrap();
+        assert_eq!(parsed_addr, addr);
+        assert_eq!(&wire[range], b"ping");
+        let borrowed_user = decoded_ctrl.user.expect("authenticated user");
+        assert_eq!(borrowed_user.name(), "alice");
+        assert_eq!(Arc::strong_count(borrowed_user), 1);
     }
 }

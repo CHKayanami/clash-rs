@@ -1,9 +1,11 @@
 use std::{
     collections::{HashSet, VecDeque},
     io,
-    sync::{Arc, Mutex},
+    sync::Mutex,
     time::{Duration, Instant},
 };
+
+use crate::small_bytes::SmallBytes;
 
 const CAPACITY: usize = 16_384;
 const RETENTION: Duration = Duration::from_secs(60);
@@ -13,8 +15,8 @@ pub(super) struct Nonces(Mutex<NonceSet>);
 
 #[derive(Default)]
 struct NonceSet {
-    salts: HashSet<Arc<[u8]>>,
-    expiry: VecDeque<(Instant, Arc<[u8]>)>,
+    salts: HashSet<SmallBytes>,
+    expiry: VecDeque<(Instant, SmallBytes)>,
 }
 
 impl Nonces {
@@ -36,7 +38,7 @@ impl NonceSet {
         if self.salts.len() >= capacity {
             return Err(io::Error::other("nonce replay cache capacity exhausted"));
         }
-        let salt: Arc<[u8]> = Arc::from(nonce);
+        let salt = SmallBytes::from_slice(nonce);
         self.salts.insert(salt.clone());
         self.expiry.push_back((now + RETENTION, salt));
         Ok(())

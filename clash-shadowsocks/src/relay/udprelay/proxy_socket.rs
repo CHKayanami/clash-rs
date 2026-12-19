@@ -34,10 +34,12 @@ use crate::{
 use super::{
     compat::{DatagramReceive, DatagramSend, DatagramSocket},
     crypto_io::{
-        DecodedPacket, ProtocolError, ProtocolResult, compact_payload,
-        decrypt_client_payload_range, decrypt_server_payload_range, encrypt_client_payload_impl,
-        encrypt_server_payload_ref,
+        DecodedPacket, DecodedPacketRef, ProtocolError, ProtocolResult, compact_payload,
+        decrypt_client_payload_range_ref, decrypt_server_payload_range_ref,
+        encrypt_client_payload_impl, encrypt_server_payload_ref,
     },
+    current_unix_timestamp,
+    options::DecodedControl,
 };
 #[cfg(feature = "aead-cipher-2022")]
 use super::aead_2022::{ClientCipher, UdpCipherCache, encrypt_server_payload_aead_2022};
@@ -210,19 +212,42 @@ impl<S> ProxySocket<S> {
 }
 
 impl PacketConfig {
+    #[inline]
+    fn needs_timestamp(&self) -> bool {
+        #[cfg(feature = "aead-cipher-2022")]
+        {
+            self.method.is_aead_2022()
+        }
+        #[cfg(not(feature = "aead-cipher-2022"))]
+        {
+            false
+        }
+    }
+
+    #[inline]
+    fn current_timestamp(&self) -> u64 {
+        if self.needs_timestamp() {
+            current_unix_timestamp()
+        } else {
+            0
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn encrypt_send_buffer(
         &self,
         addr: AddressRef<'_>,
         control: &UdpSocketControlData,
         payload: &[u8],
         send_buf: &mut BytesMut,
+        now_secs: u64,
         #[cfg(feature = "aead-cipher-2022")]
         cache: CacheAccess<'_>,
     ) {
         match self.socket_type {
             UdpSocketType::Client => encrypt_client_payload_impl(
                 &self.context, self.method, &self.key, addr, control,
-                &self.identity_keys, payload, send_buf,
+                &self.identity_keys, payload, send_buf, now_secs,
                 #[cfg(feature = "aead-cipher-2022")]
                 Some(cache.client(true)),
             ),
@@ -237,18 +262,19 @@ impl PacketConfig {
                 if self.method.is_aead_2022() {
                     encrypt_server_payload_aead_2022(
                         &self.context, self.method, key, addr, control, payload, send_buf,
-                        Some(cache.shared()),
+                        Some(cache.shared()), now_secs,
                     );
                     return;
                 }
-                encrypt_server_payload_ref(&self.context, self.method, key, addr, control, payload, send_buf)
+                encrypt_server_payload_ref(&self.context, self.method, key, addr, control, payload, send_buf, now_secs)
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn encode_packet_into(
         &self, addr: AddressRef<'_>, control: &UdpSocketControlData, payload: &[u8],
-        dst: &mut BytesMut,
+        dst: &mut BytesMut, now_secs: u64,
         #[cfg(feature = "aead-cipher-2022")] cache: CacheAccess<'_>,
     ) -> ProxySocketResult<()> {
         if payload.len() > u16::MAX as usize {
@@ -260,7 +286,7 @@ impl PacketConfig {
             }
         }
         self.encrypt_send_buffer(
-            addr, control, payload, dst,
+            addr, control, payload, dst, now_secs,
             #[cfg(feature = "aead-cipher-2022")]
             cache,
         );
@@ -273,29 +299,41 @@ impl PacketConfig {
     ) -> ProxySocketResult<Bytes> {
         let mut buffer = BytesMut::new();
         self.encode_packet_into(
-            addr, control, payload, &mut buffer,
+            addr, control, payload, &mut buffer, self.current_timestamp(),
             #[cfg(feature = "aead-cipher-2022")]
             cache,
         )?;
         Ok(buffer.freeze())
     }
 
-    fn decode_packet_range(
-        &self, recv_buf: &mut [u8],
-        #[cfg(feature = "aead-cipher-2022")] cache: CacheAccess<'_>,
-    ) -> ProtocolResult<DecodedPacket> {
+    fn decode_packet_range_ref<'buf, 'cfg>(
+        &'cfg self, recv_buf: &'buf mut [u8], now_secs: u64,
+        #[cfg(feature = "aead-cipher-2022")] cache: CacheAccess<'cfg>,
+    ) -> ProtocolResult<DecodedPacketRef<'buf, 'cfg>> {
         match self.socket_type {
-            UdpSocketType::Client => decrypt_server_payload_range(
-                &self.context, self.method, &self.key, recv_buf,
+            UdpSocketType::Client => decrypt_server_payload_range_ref(
+                &self.context, self.method, &self.key, recv_buf, now_secs,
                 #[cfg(feature = "aead-cipher-2022")]
                 Some(cache.client(false)),
             ),
-            UdpSocketType::Server => decrypt_client_payload_range(
-                &self.context, self.method, &self.key, recv_buf, self.user_manager.as_deref(),
+            UdpSocketType::Server => decrypt_client_payload_range_ref(
+                &self.context, self.method, &self.key, recv_buf, self.user_manager.as_deref(), now_secs,
                 #[cfg(feature = "aead-cipher-2022")]
                 Some(cache.shared()),
             ),
         }
+    }
+
+    fn decode_packet_range(
+        &self, recv_buf: &mut [u8],
+        #[cfg(feature = "aead-cipher-2022")] cache: CacheAccess<'_>,
+    ) -> ProtocolResult<DecodedPacket> {
+        self.decode_packet_range_ref(
+            recv_buf, self.current_timestamp(),
+            #[cfg(feature = "aead-cipher-2022")]
+            cache,
+        )
+        .map(|(range, addr, control)| (range, addr.to_owned(), control.map(DecodedControl::to_owned)))
     }
 }
 
@@ -311,6 +349,18 @@ fn reserve_packet_id<R>(
 }
 
 impl UdpPacketCodec {
+    /// Whether this cipher requires UNIX/monotonic timestamps per UDP batch.
+    #[inline]
+    pub fn needs_timestamp(&self) -> bool {
+        self.config.needs_timestamp()
+    }
+
+    /// Return the current UNIX timestamp when required by the cipher, else `0`.
+    #[inline]
+    pub fn current_timestamp(&self) -> u64 {
+        self.config.current_timestamp()
+    }
+
     /// Reserve a packet ID and encode with exclusive access to the cipher cache.
     pub fn encode_next_packet(
         &mut self, addr: &Address, control: &mut UdpSocketControlData, payload: &[u8],
@@ -334,8 +384,16 @@ impl UdpPacketCodec {
         &mut self, addr: AddressRef<'_>, control: &mut UdpSocketControlData, payload: &[u8],
         dst: &mut BytesMut,
     ) -> ProxySocketResult<()> {
+        self.encode_next_packet_into_at(addr, control, payload, dst, self.current_timestamp())
+    }
+
+    /// Reserve a packet ID and append an encoded datagram into `dst` using `now_secs`.
+    pub fn encode_next_packet_into_at(
+        &mut self, addr: AddressRef<'_>, control: &mut UdpSocketControlData, payload: &[u8],
+        dst: &mut BytesMut, now_secs: u64,
+    ) -> ProxySocketResult<()> {
         reserve_packet_id(control, |control| self.config.encode_packet_into(
-            addr, control, payload, dst,
+            addr, control, payload, dst, now_secs,
             #[cfg(feature = "aead-cipher-2022")]
             CacheAccess::Exclusive(&mut self.cipher_cache),
         ))
@@ -345,6 +403,17 @@ impl UdpPacketCodec {
     pub fn decode_packet_range(&mut self, packet: &mut [u8]) -> ProxySocketResult<DecodedPacket> {
         self.config.decode_packet_range(
             packet,
+            #[cfg(feature = "aead-cipher-2022")]
+            CacheAccess::Exclusive(&mut self.cipher_cache),
+        ).map_err(ProxySocketError::ProtocolError)
+    }
+
+    /// Decode in place with borrowed address/control using `now_secs`.
+    pub fn decode_packet_range_ref_at<'buf, 'cfg>(
+        &'cfg mut self, packet: &'buf mut [u8], now_secs: u64,
+    ) -> ProxySocketResult<DecodedPacketRef<'buf, 'cfg>> {
+        self.config.decode_packet_range_ref(
+            packet, now_secs,
             #[cfg(feature = "aead-cipher-2022")]
             CacheAccess::Exclusive(&mut self.cipher_cache),
         ).map_err(ProxySocketError::ProtocolError)

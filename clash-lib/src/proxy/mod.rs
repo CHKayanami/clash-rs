@@ -118,6 +118,11 @@ pub trait ProxyStream: AsyncRead + AsyncWrite + Send + Unpin {
         Poll::Ready(Ok(()))
     }
 
+    /// Preferred plaintext write chunk size matching the protocol's record limit.
+    fn preferred_write_chunk_size(&self) -> Option<usize> {
+        None
+    }
+
     #[cfg(all(target_os = "linux", feature = "zero_copy"))]
     fn underlying_socket(&mut self) -> Option<&mut tokio::net::TcpStream> {
         None
@@ -162,6 +167,10 @@ impl<T: ProxyStream + ?Sized> ProxyStream for Box<T> {
 
     fn poll_handshake(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         (**self).poll_handshake(cx)
+    }
+
+    fn preferred_write_chunk_size(&self) -> Option<usize> {
+        (**self).preferred_write_chunk_size()
     }
 
     #[cfg(all(target_os = "linux", feature = "zero_copy"))]

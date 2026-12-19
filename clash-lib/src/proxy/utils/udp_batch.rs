@@ -69,42 +69,47 @@ pub(crate) fn try_send_batch(
     }
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
-        let packet = &packets[0];
-        let destination = map_destination(packet.destination, local_is_ipv6);
-        loop {
-            if packet.header.is_empty() {
-                match socket.try_send_to(packet.payload, destination) {
-                    Ok(sent) if sent == packet.payload.len() => return Ok(BatchResult::sent(1)),
-                    Ok(_) => {
-                        return Ok(BatchResult::failed(io::Error::new(
+        let mut sent = 0;
+        for packet in packets {
+            let destination = map_destination(packet.destination, local_is_ipv6);
+            let result = loop {
+                if packet.header.is_empty() {
+                    match socket.try_send_to(packet.payload, destination) {
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                        other => break other,
+                    }
+                }
+                match socket.try_io(Interest::WRITABLE, || {
+                    SockRef::from(socket).send_to_vectored(
+                        &[IoSlice::new(packet.header), IoSlice::new(packet.payload)],
+                        &SockAddr::from(destination),
+                    )
+                }) {
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    other => break other,
+                }
+            };
+            match result {
+                Ok(n) if n == packet.header.len() + packet.payload.len() => sent += 1,
+                Ok(_) => {
+                    return Ok(BatchResult {
+                        sent,
+                        error: Some(io::Error::new(
                             io::ErrorKind::WriteZero,
                             "partial UDP datagram send",
-                        )));
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(error) => return Err(error),
+                        )),
+                        fatal: false,
+                    });
                 }
-            }
-            let result = socket.try_io(Interest::WRITABLE, || {
-                SockRef::from(socket).send_to_vectored(
-                    &[IoSlice::new(packet.header), IoSlice::new(packet.payload)],
-                    &SockAddr::from(destination),
-                )
-            });
-            match result {
-                Ok(sent) if sent == packet.header.len() + packet.payload.len() => {
-                    return Ok(BatchResult::sent(1));
+                Err(error) if sent > 0 => {
+                    let _ = error;
+                    return Ok(BatchResult::sent(sent));
                 }
-                Ok(_) => {
-                    return Ok(BatchResult::failed(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "partial UDP datagram send",
-                    )));
-                }
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Err(error),
+                Err(error) => return Ok(BatchResult::failed(error)),
             }
         }
+        Ok(BatchResult::sent(sent))
     }
 }
 

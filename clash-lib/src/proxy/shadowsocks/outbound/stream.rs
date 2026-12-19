@@ -19,6 +19,10 @@ impl ProxyStream for ShadowSocksStream {
     fn poll_handshake(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.0).poll_handshake(cx)
     }
+
+    fn preferred_write_chunk_size(&self) -> Option<usize> {
+        self.0.preferred_write_chunk_size()
+    }
 }
 impl Debug for ShadowSocksStream {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -410,5 +414,51 @@ mod tests {
 
         server_task.await.unwrap();
         assert_eq!(writes.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn copy_bidirectional_aligns_aead_writes_without_one_byte_tail_record() {
+        let addr: Address = ("example.test".to_owned(), 443).into();
+        let (ss_stream, mut server, writes) = ss_pair(&addr);
+        let (mut peer, inbound) = duplex(64 * 1024);
+
+        let copy = tokio::spawn(copy_bidirectional(
+            AnyStream::new(inbound),
+            ss_stream,
+            16 * 1024,
+            TrafficTracker::noop(),
+        ));
+
+        let payload_len = 16_383 * 2;
+        let payload = vec![0xab; payload_len];
+        let write_task = tokio::spawn(async move {
+            peer.write_all(&payload).await.unwrap();
+            peer.shutdown().await.unwrap();
+            let mut resp = Vec::new();
+            peer.read_to_end(&mut resp).await.unwrap();
+            assert_eq!(resp, b"ok");
+        });
+
+        assert_eq!(server.handshake().await.unwrap(), addr);
+        let mut received = Vec::new();
+        server.read_to_end(&mut received).await.unwrap();
+        assert_eq!(received.len(), payload_len);
+        assert!(received.iter().all(|&b| b == 0xab));
+        server.write_all(b"ok").await.unwrap();
+        server.shutdown().await.unwrap();
+
+        write_task.await.unwrap();
+        let (up, _) = copy.await.unwrap().unwrap();
+        assert_eq!(up, payload_len as u64);
+
+        // First write includes the salt (32B) + header len (2+16) + header.
+        // With 16383B alignment, 2 * 16383B emits exactly 2 full AEAD records
+        // (2 + 16 + 16383 + 16 each). Without alignment, 16384B splits into
+        // 16383B + 1B + 16382B (3 records, +34B overhead).
+        let total_written: usize = writes.lock().unwrap().iter().sum();
+        let salt_len = 32;
+        let header_frame = (2 + 16) + (addr.serialized_len() + 16);
+        let two_full_records = 2 * (2 + 16 + 16_383 + 16);
+        assert_eq!(total_written, salt_len + header_frame + two_full_records);
     }
 }

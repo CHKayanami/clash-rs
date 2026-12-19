@@ -11,6 +11,91 @@ mod tests {
     };
     use tokio::{io::{AsyncReadExt, AsyncWriteExt, duplex}, time::timeout};
 
+    #[tokio::test]
+    async fn interrupted_header_and_body_reads_resume_without_losing_state() {
+        use std::{future::poll_fn, pin::Pin, task::{self, Poll}};
+        use clash_shadowsocks::relay::tcprelay::crypto_io::{
+            DecryptedReader, EncryptedWriter, StreamType,
+        };
+        use tokio::io::{AsyncRead, ReadBuf};
+
+        struct Interrupted<'a> {
+            input: &'a [u8],
+            interrupt: bool,
+        }
+
+        impl AsyncRead for Interrupted<'_> {
+            fn poll_read(
+                mut self: Pin<&mut Self>, _: &mut task::Context<'_>, buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                self.interrupt = !self.interrupt;
+                if self.interrupt {
+                    return Poll::Ready(Err(io::ErrorKind::Interrupted.into()));
+                }
+                let n = self.input.len().min(buf.remaining()).min(64);
+                buf.put_slice(&self.input[..n]);
+                self.input = &self.input[n..];
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        for method in [
+            #[cfg(feature = "aead-cipher")]
+            CipherKind::AES_256_GCM,
+            #[cfg(feature = "aead-cipher-2022")]
+            CipherKind::AEAD2022_BLAKE3_AES_256_GCM,
+        ] {
+            let mut tx = EncryptedWriter::new(StreamType::Client, method, &[1; 32], &[2; 32]);
+            let mut rx = DecryptedReader::new(StreamType::Server, method, &[1; 32]);
+            let mut wire = Vec::new();
+            let payload = [42; 256];
+            poll_fn(|cx| tx.poll_write_encrypted(cx, &mut wire, &payload)).await.unwrap();
+            let mut stream = Interrupted { input: &wire, interrupt: false };
+            let context = Context::new(ServerType::Server);
+            let mut out = [0; 256];
+            let mut buf = ReadBuf::new(&mut out);
+            timeout(Duration::from_secs(2), poll_fn(|cx| {
+                rx.poll_read_decrypted(cx, &context, &mut stream, &mut buf)
+            })).await.unwrap().unwrap();
+            assert_eq!(buf.filled(), payload);
+            assert!(stream.input.is_empty());
+        }
+    }
+
+    #[cfg(feature = "aead-cipher-2022")]
+    #[tokio::test]
+    async fn mismatched_response_salt_fails_before_delivering_any_plaintext() {
+        use std::{future::poll_fn, pin::Pin};
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use clash_shadowsocks::relay::tcprelay::crypto_io::{EncryptedWriter, StreamType};
+        use tokio::io::{AsyncRead, ReadBuf};
+
+        let method = CipherKind::AEAD2022_BLAKE3_AES_256_GCM;
+        let cfg = ServerConfig::new(("127.0.0.1", 8388), STANDARD.encode([7; 32]), method).unwrap();
+        let (client, mut server) = duplex(4096);
+        let mut rx = ProxyClientStream::from_stream(
+            Context::new_shared(ServerType::Local), client, &cfg, ("example.test".to_owned(), 443),
+        );
+        poll_fn(|cx| Pin::new(&mut rx).poll_handshake(cx)).await.unwrap();
+        let mut salt = [0; 32];
+        server.read_exact(&mut salt).await.unwrap();
+        salt[0] ^= 1;
+        let mut tx = EncryptedWriter::new(StreamType::Server, method, cfg.key(), &[3; 32]);
+        tx.set_request_nonce(&salt);
+        for payload in [b"first", b"other"] {
+            poll_fn(|cx| tx.poll_write_encrypted(cx, &mut server, payload)).await.unwrap();
+        }
+        let mut out = [0; 64];
+        let mut buf = ReadBuf::new(&mut out);
+        buf.put_slice(b"prefix");
+        for expected in ["unmatched salt", "already failed"] {
+            let err = poll_fn(|cx| Pin::new(&mut rx).poll_read(cx, &mut buf))
+                .await.unwrap_err();
+            assert!(err.to_string().contains(expected), "{err}");
+            assert_eq!(buf.filled(), b"prefix");
+        }
+    }
+
     async fn large_first_write(method: CipherKind, password: &str, max_size: usize) {
         let addr: Address = ("example.test".to_owned(), 443).into();
         let first_payload_limit = max_size - addr.serialized_len()
@@ -200,6 +285,7 @@ mod tests {
         received.unwrap();
     }
 
+    #[cfg(feature = "aead-cipher")]
     #[tokio::test]
     async fn read_before_write_does_not_block_or_drop_first_request() {
         use std::{pin::Pin, task::Poll};
@@ -246,4 +332,52 @@ mod tests {
         received.unwrap();
     }
 
+    #[cfg(feature = "aead-cipher")]
+    #[tokio::test]
+    async fn server_stream_supports_vectored_writes() {
+        use std::io::IoSlice;
+        use tokio::io::AsyncWrite;
+
+        let method = CipherKind::AES_256_GCM;
+        let cfg = ServerConfig::new(("127.0.0.1", 8388), "test-password", method).unwrap();
+        let addr: Address = ("example.test".to_owned(), 443).into();
+        let (client_io, server_io) = duplex(128);
+        let mut client = ProxyClientStream::from_stream(
+            Context::new_shared(ServerType::Local), client_io, &cfg, addr.clone(),
+        );
+        let mut server = ProxyServerStream::from_stream(
+            Context::new_shared(ServerType::Server), server_io, method, cfg.key(),
+        );
+        assert!(server.is_write_vectored());
+        let payload: Vec<u8> = (0..20_000).map(|i| (i % 251) as u8).collect();
+        let send = async {
+            assert_eq!(server.handshake().await?, addr);
+            let mut slices = [
+                IoSlice::new(&payload[..5]),
+                IoSlice::new(&[]),
+                IoSlice::new(&payload[5..16_500]),
+                IoSlice::new(&payload[16_500..]),
+            ];
+            let mut remaining = &mut slices[..];
+            while !remaining.is_empty() {
+                let n = server.write_vectored(remaining).await?;
+                assert!(n > 0);
+                IoSlice::advance_slices(&mut remaining, n);
+            }
+            server.shutdown().await
+        };
+        let receive = async {
+            client.write_all(b"hi").await?;
+            client.flush().await?;
+            let mut got = Vec::new();
+            client.read_to_end(&mut got).await?;
+            assert_eq!(got, payload);
+            Ok::<(), io::Error>(())
+        };
+        let (sent, received) = timeout(Duration::from_secs(5), async {
+            tokio::join!(send, receive)
+        }).await.expect("server vectored write stalled");
+        sent.unwrap();
+        received.unwrap();
+    }
 }

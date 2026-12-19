@@ -1,5 +1,5 @@
 use crate::proxy::datagram::batch::{DatagramBatch, PacketBatch, BatchResult, MAX_BATCH_PACKETS};
-use shadowsocks::{net::UdpSocket as ShadowsocksUdpSocket, relay::{Address, AddressRef}};
+use shadowsocks::{net::UdpSocket as ShadowsocksUdpSocket, relay::AddressRef};
 mod batch;
 use std::{
     io,
@@ -15,7 +15,9 @@ use parking_lot::Mutex;
 use shadowsocks::{
     ProxySocket,
     relay::udprelay::{
-        DatagramReceive, DatagramSend, options::UdpSocketControlData,
+        DatagramReceive, DatagramSend,
+        options::{DecodedControl, UdpSocketControlData},
+        proxy_socket::ProxySocketError,
     },
 };
 use tokio::io::ReadBuf;
@@ -118,7 +120,8 @@ where
     fn start_send(self: Pin<&mut Self>, item: UdpPacket) -> Result<(), Self::Error> {
         let this = self.get_mut();
         let addr = AddressRef::from(&item.dst_addr);
-        this.pending_send = Some(this.inner.encode_next_packet_ref(addr, &mut this.ss_control, &item.data)?);
+        let (_, codec) = this.inner.split_mut();
+        this.pending_send = Some(codec.encode_next_packet_ref(addr, &mut this.ss_control, &item.data)?);
         Ok(())
     }
 
@@ -159,25 +162,33 @@ where
         loop {
             let mut read_buf = ReadBuf::new(recv_buf.as_mut());
 
-            let rv = ready!(me.inner.poll_recv_range(cx, &mut read_buf));
+            let (io, codec) = me.inner.split_mut();
+            let rv = ready!(io.poll_recv(cx, &mut read_buf))
+                .map_err(ProxySocketError::IoError)
+                .and_then(|()| {
+                    codec.decode_packet_range_ref_at(
+                        read_buf.filled_mut(),
+                        codec.current_timestamp(),
+                    )
+                });
             trace!("recv udp packet from remote ss server: {:?}", rv);
 
             match rv {
                 Ok((range, src, ctrl)) => {
                     me.consecutive_recv_errors = 0;
-                    if !accept_response(ctrl, me.ss_control.client_session_id, &mut me.server_sessions) { continue; }
+                    if !accept_response(
+                        ctrl,
+                        me.ss_control.client_session_id,
+                        &mut me.server_sessions,
+                        None,
+                    ) {
+                        continue;
+                    }
+                    let src_addr = SocksAddr::from(src);
                     let data = Bytes::copy_from_slice(&read_buf.filled()[range]);
                     return Poll::Ready(Some(UdpPacket {
                         data,
-                        src_addr: match src {
-                            shadowsocks::relay::Address::SocketAddress(a) => {
-                                a.into()
-                            }
-                            shadowsocks::relay::Address::DomainNameAddress(
-                                domain,
-                                port,
-                            ) => SocksAddr::Domain(domain.into(), port),
-                        },
+                        src_addr,
                         // overwritten by the dispatcher with the original client
                         // address on the reply path
                         dst_addr: SocksAddr::any_ipv4(),
@@ -213,14 +224,19 @@ where
     }
 }
 
-fn accept_response(control: Option<UdpSocketControlData>, client_session_id: u64,
-    sessions: &mut ServerSessions) -> bool {
+fn accept_response(
+    control: Option<DecodedControl<'_>>,
+    client_session_id: u64,
+    sessions: &mut ServerSessions,
+    now: Option<Instant>,
+) -> bool {
     let Some(control) = control else { return true; };
     if control.client_session_id != client_session_id {
         debug!("dropping shadowsocks UDP response with mismatched client session");
         return false;
     }
-    if sessions.check_and_set(control.server_session_id, control.packet_id, Instant::now()) {
+    let now = now.unwrap_or_else(Instant::now);
+    if sessions.check_and_set(control.server_session_id, control.packet_id, now) {
         debug!("dropping replayed shadowsocks UDP response or excess server session");
         return false;
     }

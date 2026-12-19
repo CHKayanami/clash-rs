@@ -74,3 +74,16 @@ pub const MAXIMUM_UDP_PAYLOAD_SIZE: usize = 65536;
 
 /// Default association expire time
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+/// Current UNIX timestamp in seconds for AEAD-2022 UDP batch operations.
+#[inline]
+pub fn current_unix_timestamp() -> u64 {
+    #[cfg(feature = "aead-cipher-2022")]
+    {
+        aead_2022::get_now_timestamp()
+    }
+    #[cfg(not(feature = "aead-cipher-2022"))]
+    {
+        0
+    }
+}

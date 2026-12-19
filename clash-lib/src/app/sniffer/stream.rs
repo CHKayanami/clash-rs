@@ -101,6 +101,10 @@ impl<S: ProxyStream> ProxyStream for PrefixedStream<S> {
         self.inner.poll_handshake(cx)
     }
 
+    fn preferred_write_chunk_size(&self) -> Option<usize> {
+        self.inner.preferred_write_chunk_size()
+    }
+
     #[cfg(all(target_os = "linux", feature = "zero_copy"))]
     fn underlying_socket(&mut self) -> Option<&mut tokio::net::TcpStream> {
         if self.prefix.is_none() {

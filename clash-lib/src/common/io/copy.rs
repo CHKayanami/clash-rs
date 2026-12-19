@@ -21,6 +21,21 @@ enum Mode {
     Splice(splice::CopyState),
 }
 
+#[inline]
+fn align_copy_size(size: usize, chunk: Option<usize>) -> usize {
+    match chunk {
+        Some(chunk) if chunk > 0 && size > chunk => {
+            let rem = size % chunk;
+            if rem <= size / 16 {
+                size - rem
+            } else {
+                size
+            }
+        }
+        _ => size,
+    }
+}
+
 impl Mode {
     fn initialize<A: ProxyStream>(a: &mut A, b: &mut AnyStream, settings: Settings) -> Self {
         #[cfg(all(target_os = "linux", feature = "zero_copy"))]
@@ -38,9 +53,9 @@ impl Mode {
                 }
             }
         }
-        #[cfg(not(all(target_os = "linux", feature = "zero_copy")))]
-        let _ = (a, b);
-        Self::Buffered(buffered::new(settings.size, settings.tracker))
+        let upload_size = align_copy_size(settings.size, b.preferred_write_chunk_size());
+        let download_size = align_copy_size(settings.size, a.preferred_write_chunk_size());
+        Self::Buffered(buffered::new_with_sizes(upload_size, download_size, settings.tracker))
     }
 
     fn poll<A: ProxyStream>(&mut self, a: &mut A, b: &mut AnyStream, cx: &mut Context<'_>)
@@ -560,6 +575,17 @@ mod tests {
         assert!(matches!(copy.poll(), Poll::Ready(Err(
             CopyBidirectionalError::RightClosed(error)
         )) if error.kind() == io::ErrorKind::TimedOut));
+    }
+
+    #[test]
+    fn align_copy_size_preserves_non_aligned_custom_sizes() {
+        const CHUNK: Option<usize> = Some(0x3FFF);
+        assert_eq!(align_copy_size(16384, CHUNK), 16383);
+        assert_eq!(align_copy_size(20480, CHUNK), 20480);
+        assert_eq!(align_copy_size(24576, CHUNK), 24576);
+        assert_eq!(align_copy_size(32765, CHUNK), 32765);
+        assert_eq!(align_copy_size(32768, CHUNK), 32766);
+        assert_eq!(align_copy_size(65536, CHUNK), 65532);
     }
 
 }

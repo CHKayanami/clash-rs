@@ -10,11 +10,21 @@ use super::transfer::TransferState;
 
 pub(super) type CopyState = TransferCopyState<CopyBuffer>;
 
-pub(super) fn new(size: usize, tracker: TrafficTracker) -> CopyState {
+pub(super) fn new_with_sizes(
+    upload_size: usize,
+    download_size: usize,
+    tracker: TrafficTracker,
+) -> CopyState {
     CopyState::new(
-        CopyBuffer::new_with_capacity(size), CopyBuffer::new_with_capacity(size),
+        CopyBuffer::new_with_capacity(upload_size),
+        CopyBuffer::new_with_capacity(download_size),
         tracker,
     )
+}
+
+#[cfg(any(test, feature = "allocation-tests"))]
+pub(super) fn new(size: usize, tracker: TrafficTracker) -> CopyState {
+    new_with_sizes(size, size, tracker)
 }
 
 impl<R, W> Buffer<R, W> for CopyBuffer

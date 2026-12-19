@@ -53,7 +53,7 @@ pub enum ServerType {
 pub struct ServerUser {
     name: String,
     key: Bytes,
-    identity_hash: Bytes,
+    identity_hash: [u8; 16],
     #[cfg(feature = "aead-cipher-2022")]
     key_hash: [u8; 32],
     #[cfg(feature = "aead-cipher-2022")]
@@ -81,7 +81,9 @@ impl ServerUser {
         let key = key.into();
 
         let hash = blake3::hash(&key);
-        let identity_hash = Bytes::from(hash.as_bytes()[0..16].to_owned());
+        let identity_hash: [u8; 16] = hash.as_bytes()[0..16]
+            .try_into()
+            .expect("fixed 16-byte identity hash");
 
         Self {
             name,
@@ -127,14 +129,13 @@ impl ServerUser {
     ///
     /// <https://github.com/Shadowsocks-NET/shadowsocks-specs/blob/main/2022-2-shadowsocks-2022-extensible-identity-headers.md>
     pub fn identity_hash(&self) -> &[u8] {
-        self.identity_hash.as_ref()
+        &self.identity_hash
     }
 
-    /// User's identity hash
-    ///
-    /// <https://github.com/Shadowsocks-NET/shadowsocks-specs/blob/main/2022-2-shadowsocks-2022-extensible-identity-headers.md>
-    fn clone_identity_hash(&self) -> Bytes {
-        self.identity_hash.clone()
+    /// User's fixed-size 16-byte identity hash.
+    #[inline]
+    pub fn identity_hash_bytes(&self) -> [u8; 16] {
+        self.identity_hash
     }
 }
 
@@ -149,7 +150,7 @@ pub enum ServerUserError {
 /// Server multi-users manager
 #[derive(Clone, Debug, Default)]
 pub struct ServerUserManager {
-    users: HashMap<Bytes, Arc<ServerUser>>,
+    users: HashMap<[u8; 16], Arc<ServerUser>>,
 }
 
 impl ServerUserManager {
@@ -160,19 +161,20 @@ impl ServerUserManager {
 
     /// Add a new user
     pub fn add_user(&mut self, user: ServerUser) {
-        self.users.insert(user.clone_identity_hash(), Arc::new(user));
+        self.users.insert(user.identity_hash_bytes(), Arc::new(user));
     }
 
     /// Get user by hash key
     #[cfg(feature = "aead-cipher-2022")]
     pub(crate) fn get_user_by_hash(&self, user_hash: &[u8]) -> Option<&ServerUser> {
-        self.users.get(user_hash).map(AsRef::as_ref)
+        self.get_user_arc_by_hash(user_hash).map(AsRef::as_ref)
     }
 
-    /// Get user by hash key cloned
+    /// Get borrowed shared user reference by hash key without cloning the `Arc`.
     #[cfg(feature = "aead-cipher-2022")]
-    pub(crate) fn clone_user_by_hash(&self, user_hash: &[u8]) -> Option<Arc<ServerUser>> {
-        self.users.get(user_hash).cloned()
+    pub(crate) fn get_user_arc_by_hash(&self, user_hash: &[u8]) -> Option<&Arc<ServerUser>> {
+        let key: [u8; 16] = user_hash.try_into().ok()?;
+        self.users.get(&key)
     }
 
     /// Iterate users

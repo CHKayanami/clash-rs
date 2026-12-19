@@ -44,9 +44,8 @@
 //! +--------------+---------------+--------------+------------+
 //! ```
 use std::{
-    io::{self, Cursor, ErrorKind, IoSlice, Read},
+    io::{self, Cursor, ErrorKind, IoSlice},
     marker::Unpin,
-    pin::Pin,
     sync::Arc,
     task::{self, Poll},
     time::SystemTime,
@@ -60,15 +59,16 @@ use log::{error, trace};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use super::{
-    crypto_io::StreamType,
+    crypto_io::{StreamType, advance_frame, poll_read_retry},
     request_header::{Aead2022TcpRequestHeader, SERVER_STREAM_TIMESTAMP_MAX_DIFF},
+    write::{PendingWrite, Plaintext},
 };
-use super::write::{PendingWrite, Plaintext};
 use crate::{
     config::{ServerUserManager, method_support_eih},
     context::Context,
     crypto::{CipherKind, v2::tcp::TcpCipher},
     relay::aead_2022::{aes_block_key, decrypt_aes_block, encrypt_aes_block},
+    small_bytes::SmallBytes,
 };
 
 #[inline]
@@ -81,8 +81,17 @@ fn get_now_timestamp() -> u64 {
 
 /// AEAD packet payload must be smaller than 0xFFFF (u16::MAX)
 pub const MAX_PACKET_SIZE: usize = 0xFFFF;
+const READ_AHEAD_MIN_CAPACITY: usize = 1024;
 
 const AEAD2022_EIH_SUBKEY_CONTEXT: &str = "shadowsocks 2022 identity subkey";
+
+#[inline]
+fn derive_eih_subkey(key: &[u8], salt: &[u8]) -> [u8; blake3::OUT_LEN] {
+    let mut hasher = blake3::Hasher::new_derive_key(AEAD2022_EIH_SUBKEY_CONTEXT);
+    hasher.update(key);
+    hasher.update(salt);
+    *hasher.finalize().as_bytes()
+}
 
 /// AEAD 2022 Protocol Error
 #[derive(thiserror::Error, Debug)]
@@ -120,10 +129,17 @@ impl From<ProtocolError> for io::Error {
 }
 
 enum DecryptReadState {
-    ReadHeader { key: Bytes },
+    ReadHeader { key: SmallBytes },
     ReadLength,
     ReadData { length: usize },
     BufferedData { pos: usize, end: usize, frame_end: usize },
+    Failed(Option<ProtocolError>),
+}
+
+enum ChunkReadStatus {
+    Ready,
+    Eof,
+    NeedMore,
 }
 
 /// Reader wrapper that will decrypt data automatically
@@ -133,11 +149,10 @@ pub struct DecryptedReader {
     cipher: Option<TcpCipher>,
     buffer: BytesMut,
     method: CipherKind,
-    salt: Option<Bytes>,
-    request_salt: Option<Bytes>,
-    data_chunk_count: u64,
+    salt: Option<SmallBytes>,
+    request_salt: Option<SmallBytes>,
     user_manager: Option<Arc<ServerUserManager>>,
-    user_key: Option<Bytes>,
+    user_key: Option<SmallBytes>,
     has_handshaked: bool,
 }
 
@@ -156,14 +171,13 @@ impl DecryptedReader {
             Self {
                 stream_ty,
                 state: DecryptReadState::ReadHeader {
-                    key: Bytes::copy_from_slice(key),
+                    key: SmallBytes::from_slice(key),
                 },
                 cipher: None,
                 buffer: BytesMut::new(),
                 method,
                 salt: None,
                 request_salt: None,
-                data_chunk_count: 0,
                 user_manager,
                 user_key: None,
                 has_handshaked: false,
@@ -172,14 +186,13 @@ impl DecryptedReader {
             Self {
                 stream_ty,
                 state: DecryptReadState::ReadHeader {
-                    key: Bytes::new(), // EMPTY SALT, no allocation
+                    key: SmallBytes::empty(), // EMPTY SALT, no allocation
                 },
                 cipher: Some(TcpCipher::new(method, key, &[])),
                 buffer: BytesMut::new(),
                 method,
                 salt: None,
                 request_salt: None,
-                data_chunk_count: 0,
                 user_manager,
                 user_key: None,
                 has_handshaked: false,
@@ -188,11 +201,33 @@ impl DecryptedReader {
     }
 
     pub fn salt(&self) -> Option<&[u8]> {
-        self.salt.as_deref()
+        self.salt.as_ref().map(SmallBytes::as_slice)
+    }
+
+    // Before the handshake this slot holds the expected salt. A matching
+    // response authenticates it, so we can reuse the same storage afterwards.
+    pub(super) fn expect_request_salt(&mut self, salt: &[u8]) {
+        self.request_salt = Some(SmallBytes::from_slice(salt));
     }
 
     pub fn request_salt(&self) -> Option<&[u8]> {
-        self.request_salt.as_deref().filter(|&n| !n.is_empty())
+        if !self.has_handshaked {
+            return None;
+        }
+        self.request_salt
+            .as_ref()
+            .map(SmallBytes::as_slice)
+            .filter(|&n| !n.is_empty())
+    }
+
+    fn record_error(&mut self, err: ProtocolError, copied: bool) -> Poll<ProtocolResult<()>> {
+        if copied {
+            self.state = DecryptReadState::Failed(Some(err));
+            Ok(()).into()
+        } else {
+            self.state = DecryptReadState::Failed(None);
+            Err(err).into()
+        }
     }
 
     /// Attempt to read decrypted data from stream
@@ -206,21 +241,33 @@ impl DecryptedReader {
     where
         S: AsyncRead + Unpin + ?Sized,
     {
-        while ready!(self.poll_read_chunk(cx, context, stream))? {
-            let DecryptReadState::BufferedData { ref mut pos, end, frame_end } = self.state else {
-                unreachable!("completed read must buffer a data chunk");
-            };
-            if *pos < end {
-                let consumed = (end - *pos).min(buf.remaining());
-                buf.put_slice(&self.buffer[*pos..*pos + consumed]);
-                *pos += consumed;
-                return Ok(()).into();
-            }
+        let mut copied = false;
+        loop {
+            match self.state {
+                DecryptReadState::BufferedData { ref mut pos, end, frame_end } => {
+                    if *pos < end {
+                        let consumed = (end - *pos).min(buf.remaining());
+                        buf.put_slice(&self.buffer[*pos..*pos + consumed]);
+                        *pos += consumed;
+                        copied = true;
+                        if *pos < end {
+                            return Ok(()).into();
+                        }
+                    }
 
-            self.buffer.advance(frame_end);
-            self.state = DecryptReadState::ReadLength;
+                    advance_frame(&mut self.buffer, frame_end);
+                    self.state = DecryptReadState::ReadLength;
+                    if copied && buf.remaining() == 0 {
+                        return Ok(()).into();
+                    }
+                }
+                _ => match ready!(self.poll_read_chunk(cx, context, stream, !copied)) {
+                    Ok(ChunkReadStatus::Ready) => {}
+                    Ok(ChunkReadStatus::Eof | ChunkReadStatus::NeedMore) => return Ok(()).into(),
+                    Err(err) => return self.record_error(err, copied),
+                },
+            }
         }
-        Ok(()).into()
     }
 
     pub(super) fn poll_read_request<S>(
@@ -229,8 +276,16 @@ impl DecryptedReader {
     where
         S: AsyncRead + Unpin + ?Sized,
     {
-        if !ready!(self.poll_read_chunk(cx, context, stream))? {
-            return Err(io::Error::from(ErrorKind::UnexpectedEof).into()).into();
+        match ready!(self.poll_read_chunk(cx, context, stream, true)) {
+            Ok(ChunkReadStatus::Ready) => {}
+            Ok(ChunkReadStatus::Eof | ChunkReadStatus::NeedMore) => {
+                self.state = DecryptReadState::Failed(None);
+                return Err(io::Error::from(ErrorKind::UnexpectedEof).into()).into();
+            }
+            Err(err) => {
+                self.state = DecryptReadState::Failed(None);
+                return Err(err).into();
+            }
         }
         let DecryptReadState::BufferedData { end, frame_end, .. } = self.state else {
             unreachable!("completed read must buffer a data chunk");
@@ -241,31 +296,58 @@ impl DecryptedReader {
     }
 
     fn poll_read_chunk<S>(
-        &mut self, cx: &mut task::Context<'_>, context: &Context, stream: &mut S,
-    ) -> Poll<ProtocolResult<bool>>
+        &mut self, cx: &mut task::Context<'_>, context: &Context, stream: &mut S, allow_read: bool,
+    ) -> Poll<ProtocolResult<ChunkReadStatus>>
     where
         S: AsyncRead + Unpin + ?Sized,
     {
         loop {
             let length = match self.state {
+                DecryptReadState::Failed(ref mut pending) => {
+                    let err = pending.take().unwrap_or_else(|| {
+                        io::Error::new(ErrorKind::InvalidData, "shadowsocks reader already failed").into()
+                    });
+                    return Err(err).into();
+                }
                 DecryptReadState::ReadHeader { ref key } => {
+                    if !allow_read {
+                        return Ok(ChunkReadStatus::NeedMore).into();
+                    }
                     let key = key.clone();
-                    let length = ready!(self.poll_read_header(cx, context, stream, &key))?;
+                    let length = ready!(self.poll_read_header(cx, context, stream, key.as_slice()))?;
                     self.has_handshaked = length.is_some();
                     // Header is read in a single call without read-ahead.
                     self.buffer.clear();
+                    if let Some(first_len) = length {
+                        // The first length is in the header. Subsequent records
+                        // also need room for a separately authenticated length.
+                        let tag = self.method.tag_len();
+                        let target = (first_len + tag + 2 + tag).max(READ_AHEAD_MIN_CAPACITY);
+                        if self.buffer.capacity() < target {
+                            self.buffer.reserve(target);
+                        }
+                    }
                     length
                 }
-                DecryptReadState::ReadLength => ready!(self.poll_read_length(cx, stream))?,
+                DecryptReadState::ReadLength => {
+                    if !allow_read && self.buffer.len() < 2 + self.method.tag_len() {
+                        return Ok(ChunkReadStatus::NeedMore).into();
+                    }
+                    ready!(self.poll_read_length(cx, stream))?
+                }
                 DecryptReadState::ReadData { length } => {
+                    if !allow_read && self.buffer.len() < length + self.method.tag_len() {
+                        return Ok(ChunkReadStatus::NeedMore).into();
+                    }
                     let frame_end = ready!(self.poll_read_data(cx, stream, length))?;
                     self.state = DecryptReadState::BufferedData { pos: 0, end: length, frame_end };
-                    self.data_chunk_count = self.data_chunk_count.wrapping_add(1);
-                    return Ok(true).into();
+                    return Ok(ChunkReadStatus::Ready).into();
                 }
-                DecryptReadState::BufferedData { .. } => return Ok(true).into(),
+                DecryptReadState::BufferedData { .. } => return Ok(ChunkReadStatus::Ready).into(),
             };
-            let Some(length) = length else { return Ok(false).into(); };
+            let Some(length) = length else {
+                return Ok(ChunkReadStatus::Eof).into();
+            };
             self.state = DecryptReadState::ReadData { length };
         }
     }
@@ -295,7 +377,7 @@ impl DecryptedReader {
             self.buffer.resize(header_len, 0);
         }
         let mut read_buf = ReadBuf::new(&mut self.buffer[..header_len]);
-        ready!(Pin::new(stream).poll_read(cx, &mut read_buf))?;
+        ready!(poll_read_retry(stream, cx, &mut read_buf))?;
         let header_buf = read_buf.filled_mut();
         if header_buf.is_empty() {
             // EOF.
@@ -322,8 +404,7 @@ impl DecryptedReader {
                     let (eih, remain_header_chunk) = header_chunk.split_at_mut(16);
                     header_chunk = remain_header_chunk;
 
-                    let key_material = [key, salt].concat();
-                    let identity_sub_key = blake3::derive_key(AEAD2022_EIH_SUBKEY_CONTEXT, &key_material);
+                    let identity_sub_key = derive_eih_subkey(key, salt);
                     let key = aes_block_key(self.method, &identity_sub_key[..self.method.key_len()]);
                     let cipher = DecryptingKey::ecb(key).expect("AES identity decryption key");
                     let mut user_hash = <[u8; 16]>::try_from(&*eih).expect("fixed EIH block");
@@ -342,7 +423,7 @@ impl DecryptedReader {
                         }
                         Some(user) => {
                             trace!("{:?} chosen by EIH", user);
-                            self.user_key = Some(Bytes::copy_from_slice(user.key()));
+                            self.user_key = Some(SmallBytes::from_slice(user.key()));
                             TcpCipher::new(self.method, user.key(), salt)
                         }
                     }
@@ -379,10 +460,20 @@ impl DecryptedReader {
 
         // Server respond packet will contain a request salt
         if request_salt_len > 0 {
-            let mut request_salt = BytesMut::with_capacity(salt_len);
-            request_salt.resize(salt_len, 0);
-            header_reader.read_exact(&mut request_salt)?;
-            self.request_salt = Some(request_salt.freeze());
+            let pos = header_reader.position() as usize;
+            let end = pos + salt_len;
+            if header_reader.get_ref().len() < end {
+                return Err(io::Error::from(ErrorKind::UnexpectedEof).into()).into();
+            }
+            let received = &header_reader.get_ref()[pos..end];
+            if let Some(expected) = &self.request_salt {
+                if expected.as_slice() != received {
+                    return Err(io::Error::other("received TCP response header with unmatched salt").into()).into();
+                }
+            } else {
+                self.request_salt = Some(SmallBytes::from_slice(received));
+            }
+            header_reader.advance(salt_len);
         }
 
         let data_length = header_reader.get_u16();
@@ -392,7 +483,7 @@ impl DecryptedReader {
             stream_ty,
             timestamp,
             data_length,
-            self.request_salt.as_deref().map(ByteStr::new)
+            self.request_salt.as_ref().map(SmallBytes::as_slice).map(ByteStr::new)
         );
 
         // Salt doesn't need to be checked in client, because it has request_salt in respond header
@@ -404,13 +495,13 @@ impl DecryptedReader {
             context.check_nonce_replay(self.method, salt)?;
         }
 
-        self.salt = Some(Bytes::copy_from_slice(salt));
+        self.salt = Some(SmallBytes::from_slice(salt));
 
         self.cipher = Some(cipher);
         Ok(Some(data_length as usize)).into()
     }
 
-    fn poll_read_length<S>(&mut self, cx: &mut task::Context<'_>, stream: &mut S) -> Poll<io::Result<Option<usize>>>
+    fn poll_read_length<S>(&mut self, cx: &mut task::Context<'_>, stream: &mut S) -> Poll<ProtocolResult<Option<usize>>>
     where
         S: AsyncRead + Unpin + ?Sized,
     {
@@ -460,7 +551,7 @@ impl DecryptedReader {
         while self.buffer.len() < min_size {
             self.buffer.reserve(min_size - self.buffer.len());
             let mut read_buf = ReadBuf::uninit(self.buffer.spare_capacity_mut());
-            ready!(Pin::new(&mut *stream).poll_read(cx, &mut read_buf))?;
+            ready!(poll_read_retry(stream, cx, &mut read_buf))?;
 
             let n = read_buf.filled().len();
             if n == 0 {
@@ -492,19 +583,9 @@ impl DecryptedReader {
         Ok(plen)
     }
 
-    /// Get remaining bytes in the current data chunk
-    ///
-    /// Returning (DataChunkCount, RemainingBytes)
-    pub fn current_data_chunk_remaining(&self) -> (u64, usize) {
-        match self.state {
-            DecryptReadState::BufferedData { pos, end, .. } => (self.data_chunk_count, end - pos),
-            _ => (self.data_chunk_count, 0),
-        }
-    }
-
     /// Get authenticated user key
     pub fn user_key(&self) -> Option<&[u8]> {
-        self.user_key.as_deref()
+        self.user_key.as_ref().map(SmallBytes::as_slice)
     }
 
     /// Check if handshake finished
@@ -521,8 +602,8 @@ pub struct EncryptedWriter {
     buffer: BytesMut,
     pending: PendingWrite,
     first: bool,
-    salt: Bytes,
-    request_salt: Option<Bytes>,
+    salt: SmallBytes,
+    request_salt: Option<SmallBytes>,
 }
 
 impl EncryptedWriter {
@@ -572,8 +653,7 @@ impl EncryptedWriter {
                     make_eih(method, sub_key, ipsk, &mut buffer);
                 }
 
-                let key_material = [ipsk, nonce].concat();
-                sub_key = Some(blake3::derive_key(AEAD2022_EIH_SUBKEY_CONTEXT, &key_material));
+                sub_key = Some(derive_eih_subkey(ipsk, nonce));
             }
 
             if let Some(ref sub_key) = sub_key {
@@ -588,25 +668,25 @@ impl EncryptedWriter {
             buffer,
             pending: PendingWrite::default(),
             first: true,
-            salt: Bytes::copy_from_slice(nonce),
+            salt: SmallBytes::from_slice(nonce),
             request_salt: None,
         }
     }
 
     /// Salt (nonce)
     pub fn salt(&self) -> &[u8] {
-        self.salt.as_ref()
+        self.salt.as_slice()
     }
 
     /// Set request salt (for server stream type)
-    pub fn set_request_salt(&mut self, request_salt: Bytes) {
+    pub fn set_request_salt(&mut self, request_salt: &[u8]) {
         debug_assert!(self.stream_ty == StreamType::Server);
-        self.request_salt = Some(request_salt);
+        self.request_salt = Some(SmallBytes::from_slice(request_salt));
     }
 
     /// Reset cipher with key
     pub fn reset_cipher_with_key(&mut self, key: &[u8]) {
-        self.cipher = TcpCipher::new(self.method, key, &self.salt);
+        self.cipher = TcpCipher::new(self.method, key, self.salt.as_slice());
     }
 
     fn encrypt_chunk(&mut self, start: usize) {
@@ -649,7 +729,7 @@ impl EncryptedWriter {
         self.first = false;
         let tag_len = self.cipher.tag_len();
         let header_len = if first {
-            1 + 8 + self.request_salt.as_ref().map_or(0, Bytes::len)
+            1 + 8 + self.request_salt.as_ref().map_or(0, SmallBytes::len)
         } else {
             0
         };
@@ -664,7 +744,7 @@ impl EncryptedWriter {
             self.buffer.put_u8(stream_ty);
             self.buffer.put_u64(get_now_timestamp());
             if let Some(ref salt) = self.request_salt {
-                self.buffer.put_slice(salt);
+                self.buffer.put_slice(salt.as_slice());
             }
         }
         self.buffer.put_u16(len as u16);
@@ -681,6 +761,7 @@ impl EncryptedWriter {
 
 #[cfg(test)]
 mod tests {
+    use std::pin::Pin;
     use super::*;
     use std::{collections::VecDeque, future::poll_fn};
 
@@ -726,6 +807,30 @@ mod tests {
         }
         fn poll_shutdown(self: Pin<&mut Self>, _: &mut task::Context<'_>) -> Poll<io::Result<()>> {
             Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn equal_sized_records_reuse_capacity_after_small_frames() {
+        let method = CipherKind::AEAD2022_BLAKE3_AES_256_GCM;
+        let key = [7; 32];
+        let context = SsContext::new(ServerType::Server);
+        let mut writer = EncryptedWriter::new(StreamType::Client, method, &key, &[3; 32]);
+        let mut reader = DecryptedReader::new(StreamType::Server, method, &key);
+        let mut capacity = None;
+        for size in [16383, 16383, 64, 16383] {
+            let payload = vec![42; size];
+            let mut wire = Vec::new();
+            poll_fn(|cx| writer.poll_write_encrypted(cx, &mut wire, &payload))
+                .await.unwrap();
+            let mut input = wire.as_slice();
+            let mut out = vec![0; size];
+            let mut buf = ReadBuf::new(&mut out);
+            poll_fn(|cx| reader.poll_read_decrypted(cx, &context, &mut input, &mut buf))
+                .await.unwrap();
+            assert_eq!(buf.filled(), payload);
+            let current = reader.buffer.capacity();
+            assert_eq!(*capacity.get_or_insert(current), current);
         }
     }
 
@@ -830,5 +935,141 @@ mod tests {
         expected_tail.extend_from_slice(tail_b);
         assert_eq!(got_tail, expected_tail);
         assert_eq!(server_io.poll_reads - polls_before_tail, 2);
+    }
+
+    #[tokio::test]
+    async fn read_decrypted_coalesces_already_buffered_small_frames() {
+        let method = CipherKind::AEAD2022_BLAKE3_AES_256_GCM;
+        let key = [7u8; 32];
+        let salt = [5u8; 32];
+        let context = SsContext::new(ServerType::Server);
+        let mut writer = EncryptedWriter::new(StreamType::Client, method, &key, &salt);
+        let mut capture = ScriptedIo {
+            chunks: VecDeque::new(),
+            written: Vec::new(),
+            poll_reads: 0,
+            eof: false,
+        };
+        for data in [b"alpha-".as_slice(), b"beta-", b"gamma"] {
+            poll_fn(|cx| writer.poll_write_encrypted(cx, &mut capture, data))
+                .await
+                .unwrap();
+        }
+        let wire = capture.written;
+        let header_len = method.salt_len() + 1 + 8 + 2 + method.tag_len();
+        let mut server_io = ScriptedIo {
+            chunks: VecDeque::from([wire[..header_len].to_vec(), wire[header_len..].to_vec()]),
+            written: Vec::new(),
+            poll_reads: 0,
+            eof: true,
+        };
+        let mut reader = DecryptedReader::new(StreamType::Server, method, &key);
+        let mut out = [0u8; 64];
+        let mut rb = ReadBuf::new(&mut out);
+        poll_fn(|cx| reader.poll_read_decrypted(cx, &context, &mut server_io, &mut rb))
+            .await
+            .unwrap();
+        assert_eq!(rb.filled(), b"alpha-beta-gamma");
+        assert_eq!(server_io.poll_reads, 2);
+    }
+
+    #[tokio::test]
+    async fn coalesced_read_defers_second_frame_data_error_until_next_poll() {
+        let method = CipherKind::AEAD2022_BLAKE3_AES_256_GCM;
+        let key = [7u8; 32];
+        let salt = [5u8; 32];
+        let context = SsContext::new(ServerType::Server);
+        let mut writer = EncryptedWriter::new(StreamType::Client, method, &key, &salt);
+        let mut capture = ScriptedIo {
+            chunks: VecDeque::new(),
+            written: Vec::new(),
+            poll_reads: 0,
+            eof: false,
+        };
+        for data in [b"one".as_slice(), b"two"] {
+            poll_fn(|cx| writer.poll_write_encrypted(cx, &mut capture, data))
+                .await
+                .unwrap();
+        }
+        let mut wire = capture.written;
+        let last = wire.len() - 1;
+        wire[last] ^= 0xff;
+        let header_len = method.salt_len() + 1 + 8 + 2 + method.tag_len();
+        let mut server_io = ScriptedIo {
+            chunks: VecDeque::from([wire[..header_len].to_vec(), wire[header_len..].to_vec()]),
+            written: Vec::new(),
+            poll_reads: 0,
+            eof: true,
+        };
+        let mut reader = DecryptedReader::new(StreamType::Server, method, &key);
+        let mut out = [0u8; 64];
+        let mut rb = ReadBuf::new(&mut out);
+        poll_fn(|cx| reader.poll_read_decrypted(cx, &context, &mut server_io, &mut rb))
+            .await
+            .unwrap();
+        assert_eq!(rb.filled(), b"one");
+
+        let mut rb = ReadBuf::new(&mut out);
+        let err = poll_fn(|cx| reader.poll_read_decrypted(cx, &context, &mut server_io, &mut rb))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ProtocolError::DecryptDataError));
+        assert!(rb.filled().is_empty());
+
+        let mut rb = ReadBuf::new(&mut out);
+        let err = poll_fn(|cx| reader.poll_read_decrypted(cx, &context, &mut server_io, &mut rb))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ProtocolError::IoError(e) if e.kind() == ErrorKind::InvalidData));
+    }
+
+    #[tokio::test]
+    async fn coalesced_read_defers_second_frame_length_error_until_next_poll() {
+        let method = CipherKind::AEAD2022_BLAKE3_AES_256_GCM;
+        let key = [7u8; 32];
+        let salt = [5u8; 32];
+        let context = SsContext::new(ServerType::Server);
+        let mut writer = EncryptedWriter::new(StreamType::Client, method, &key, &salt);
+        let mut capture = ScriptedIo {
+            chunks: VecDeque::new(),
+            written: Vec::new(),
+            poll_reads: 0,
+            eof: false,
+        };
+        for data in [b"one".as_slice(), b"two"] {
+            poll_fn(|cx| writer.poll_write_encrypted(cx, &mut capture, data))
+                .await
+                .unwrap();
+        }
+        let mut wire = capture.written;
+        let header_len = method.salt_len() + 1 + 8 + 2 + method.tag_len();
+        let frame2_len_start = header_len + 3 + method.tag_len();
+        wire[frame2_len_start] ^= 0xff;
+        let mut server_io = ScriptedIo {
+            chunks: VecDeque::from([wire[..header_len].to_vec(), wire[header_len..].to_vec()]),
+            written: Vec::new(),
+            poll_reads: 0,
+            eof: true,
+        };
+        let mut reader = DecryptedReader::new(StreamType::Server, method, &key);
+        let mut out = [0u8; 64];
+        let mut rb = ReadBuf::new(&mut out);
+        poll_fn(|cx| reader.poll_read_decrypted(cx, &context, &mut server_io, &mut rb))
+            .await
+            .unwrap();
+        assert_eq!(rb.filled(), b"one");
+
+        let mut rb = ReadBuf::new(&mut out);
+        let err = poll_fn(|cx| reader.poll_read_decrypted(cx, &context, &mut server_io, &mut rb))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ProtocolError::DecryptLengthError));
+        assert!(rb.filled().is_empty());
+
+        let mut rb = ReadBuf::new(&mut out);
+        let err = poll_fn(|cx| reader.poll_read_decrypted(cx, &context, &mut server_io, &mut rb))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ProtocolError::IoError(e) if e.kind() == ErrorKind::InvalidData));
     }
 }

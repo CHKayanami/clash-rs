@@ -11,7 +11,7 @@
 //! +--------+-----------+-----------+
 //! ```
 
-use std::{io::Cursor, ops::Range};
+use std::ops::Range;
 
 use byte_string::ByteStr;
 use bytes::{BufMut, BytesMut};
@@ -20,10 +20,7 @@ use log::trace;
 use crate::{
     context::Context,
     crypto::{CipherKind, v1::Cipher},
-    relay::{
-        AddressRef,
-        socks5::{Address, Error as Socks5Error},
-    },
+    relay::{AddressRef, socks5::Error as Socks5Error},
 };
 
 /// AEAD protocol error
@@ -72,21 +69,19 @@ pub(crate) fn encrypt_payload_aead(
     addr.write_to_buf(dst);
     dst.put_slice(payload);
 
-    unsafe {
-        dst.advance_mut(method.tag_len());
-    }
+    dst.resize(dst.len() + method.tag_len(), 0);
 
     let m = &mut dst[start + salt_len..];
     cipher.encrypt_packet(m);
 }
 
-/// Decrypt UDP AEAD protocol packet
-pub fn decrypt_payload_aead(
+/// Decrypt UDP AEAD protocol packet, borrowing the decoded address from `payload`.
+pub(super) fn decrypt_payload_aead_ref<'a>(
     _context: &Context,
     method: CipherKind,
     key: &[u8],
-    payload: &mut [u8],
-) -> ProtocolResult<(Range<usize>, Address)> {
+    payload: &'a mut [u8],
+) -> ProtocolResult<(Range<usize>, AddressRef<'a>)> {
     let plen = payload.len();
     let salt_len = method.salt_len();
     if plen < salt_len {
@@ -111,21 +106,9 @@ pub fn decrypt_payload_aead(
 
     // Truncate TAG
     let data_len = data.len() - tag_len;
-    let data = &mut data[..data_len];
+    let data = &data[..data_len];
 
-    let (dn, addr) = parse_packet(data)?;
+    let (addr, dn) = AddressRef::parse(data).map_err(ProtocolError::InvalidAddress)?;
 
     Ok((salt_len + dn..plen - tag_len, addr))
-}
-
-#[inline]
-fn parse_packet(buf: &[u8]) -> ProtocolResult<(usize, Address)> {
-    let mut cur = Cursor::new(buf);
-    match Address::read_cursor(&mut cur) {
-        Ok(address) => {
-            let pos = cur.position() as usize;
-            Ok((pos, address))
-        }
-        Err(err) => Err(ProtocolError::InvalidAddress(err)),
-    }
 }

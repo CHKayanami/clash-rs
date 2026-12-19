@@ -21,6 +21,8 @@ type ReceivedPacket = (usize, usize, SocketAddr, Option<NonZeroU16>);
 
 pub(super) const MAX_RECV_BATCH: usize = 16;
 const MAX_DATAGRAM_SIZE: usize = 65535;
+const PACK_SLAB_MAX_BYTES: usize = 32 * 1024;
+const INDEPENDENT_PACKET_THRESHOLD: usize = 4096;
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 thread_local! {
@@ -36,9 +38,8 @@ thread_local! {
     static RECV_BUFFER: RefCell<Vec<u8>> = RefCell::new(vec![0; MAX_RECV_BATCH * MAX_DATAGRAM_SIZE]);
 }
 
-/// Drain a bounded batch into one compact allocation shared by its payloads.
-/// A retained packet keeps its batch alive, but never retains the thread-local
-/// maximum-size receive scratch. Empty payloads do not retain batch storage.
+/// Small payloads share bounded slabs. Large packets own their storage and
+/// empty packets retain neither a slab nor the thread-local receive scratch.
 pub(crate) fn recv_batch(
     socket: &UdpSocket,
     limit: usize,
@@ -80,7 +81,6 @@ fn recv_batch_map_impl<M>(socket: &UdpSocket, limit: usize,
     }
     RECV_BUFFER.with_borrow_mut(|buffer| {
         let mut packets: [Option<ReceivedPacket>; MAX_RECV_BATCH] = [None; MAX_RECV_BATCH];
-        let mut total_len = 0;
         let count;
         #[cfg(any(target_os = "linux", target_os = "android"))]
         { count = native::receive(socket, limit, false, buffer.as_mut(), &mut packets)?; }
@@ -112,6 +112,7 @@ fn recv_batch_map_impl<M>(socket: &UdpSocket, limit: usize,
         }
 
         let mut metadata = std::array::from_fn::<_, MAX_RECV_BATCH, _>(|_| None);
+        let mut small_bytes = 0;
         for i in 0..count {
             let Some((offset, len, address, segment)) = packets[i] else { continue; };
             #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -128,34 +129,77 @@ fn recv_batch_map_impl<M>(socket: &UdpSocket, limit: usize,
                 let output_len = range.len();
                 packets[i] = Some((offset + range.start, output_len, address, segment));
                 metadata[i] = Some(value);
-                total_len += output_len;
+                if output_len <= INDEPENDENT_PACKET_THRESHOLD {
+                    small_bytes += output_len;
+                }
             } else { packets[i] = None; }
         }
-        let mut payloads = BytesMut::with_capacity(total_len);
-        for &(offset, len, _, _) in packets[..count].iter().flatten() {
+        pack_payloads(&packets[..count], small_bytes, |offset, len| {
             #[cfg(any(target_os = "linux", target_os = "android"))]
-            // SAFETY: recvmmsg initialized these ranges and truncated packets
-            // were excluded above. The scratch remains borrowed until copying ends.
-            let data = unsafe {
-                std::slice::from_raw_parts(
-                    buffer.as_ptr().add(offset).cast::<u8>(),
-                    len,
-                )
-            };
-            #[cfg(not(any(target_os = "linux", target_os = "android")))]
-            let data = &buffer[offset..offset + len];
-            payloads.extend_from_slice(data);
-        }
-        let payloads = payloads.freeze();
-        let mut offset = 0;
-        for (packet, value) in packets[..count].iter().zip(&mut metadata) {
-            if let Some((_, len, address, _)) = packet {
-                on_packet(payloads.slice(offset..offset + *len), *address, value.take().unwrap());
-                offset += len;
+            // SAFETY: offsets and lengths come only from the checked subranges
+            // of initialized, non-truncated packets above. No writes or scratch
+            // reuse occur until pack_payloads returns.
+            unsafe {
+                std::slice::from_raw_parts(buffer.as_ptr().add(offset).cast::<u8>(), len)
             }
-        }
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            &buffer[offset..offset + len]
+        }, |i, payload, address| {
+            on_packet(payload, address, metadata[i].take().unwrap());
+        });
         Ok(count)
     })
+}
+
+// The common case (16 MTU-sized packets) fits in one slab. Only scan for
+// split points when the remaining small payloads exceed the slab budget.
+fn pack_payloads<'a>(
+    packets: &[Option<ReceivedPacket>],
+    mut small_bytes: usize,
+    data: impl Fn(usize, usize) -> &'a [u8],
+    mut emit: impl FnMut(usize, Bytes, SocketAddr),
+) {
+    let mut start = 0;
+    while start < packets.len() {
+        let mut end = packets.len();
+        let mut size = small_bytes;
+        if size > PACK_SLAB_MAX_BYTES {
+            size = 0;
+            for (i, packet) in packets.iter().enumerate().skip(start) {
+                let Some((_, len, _, _)) = *packet else { continue };
+                if len > INDEPENDENT_PACKET_THRESHOLD { continue; }
+                if size + len > PACK_SLAB_MAX_BYTES {
+                    end = i;
+                    break;
+                }
+                size += len;
+            }
+        }
+        let group = &packets[start..end];
+        let mut slab = BytesMut::with_capacity(size);
+        for &(offset, len, _, _) in group.iter().flatten() {
+            if len > 0 && len <= INDEPENDENT_PACKET_THRESHOLD {
+                slab.extend_from_slice(data(offset, len));
+            }
+        }
+        let slab = slab.freeze();
+        let mut pos = 0;
+        for (i, packet) in group.iter().enumerate() {
+            let Some((offset, len, address, _)) = *packet else { continue };
+            let payload = if len == 0 {
+                Bytes::new()
+            } else if len > INDEPENDENT_PACKET_THRESHOLD {
+                Bytes::copy_from_slice(data(offset, len))
+            } else {
+                let bytes = slab.slice(pos..pos + len);
+                pos += len;
+                bytes
+            };
+            emit(start + i, payload, address);
+        }
+        small_bytes -= size;
+        start = end;
+    }
 }
 
 #[cfg(test)]

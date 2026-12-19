@@ -273,6 +273,10 @@ impl ProxyStream for AnyStream {
         dispatch_stream!(self, |inner| inner.poll_handshake(cx))
     }
 
+    fn preferred_write_chunk_size(&self) -> Option<usize> {
+        dispatch_stream!(self, |inner| inner.preferred_write_chunk_size())
+    }
+
     #[cfg(all(target_os = "linux", feature = "zero_copy"))]
     fn underlying_socket(&mut self) -> Option<&mut TcpStream> {
         dispatch_stream!(self, |inner| inner.underlying_socket())

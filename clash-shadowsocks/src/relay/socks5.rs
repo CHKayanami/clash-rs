@@ -5,7 +5,7 @@ use std::{
     fmt::{self, Debug, Formatter},
     io,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
-    slice,
+    slice, str,
 };
 
 use bytes::{Buf, BufMut};
@@ -47,7 +47,56 @@ pub enum AddressRef<'a> {
     DomainNameAddress(&'a str, u16),
 }
 
-impl AddressRef<'_> {
+impl<'a> AddressRef<'a> {
+    /// Parse a SOCKS5 address borrowing domain bytes from `buf`.
+    pub fn parse(buf: &'a [u8]) -> Result<(Self, usize), Error> {
+        if buf.len() < 2 {
+            return Err(io::Error::other("invalid buf").into());
+        }
+
+        let atyp = buf[0];
+        match atyp {
+            consts::SOCKS5_ADDR_TYPE_IPV4 => {
+                if buf.len() < 1 + 4 + 2 {
+                    return Err(io::Error::other("invalid buf").into());
+                }
+                let addr = Ipv4Addr::new(buf[1], buf[2], buf[3], buf[4]);
+                let port = u16::from_be_bytes([buf[5], buf[6]]);
+                Ok((Self::SocketAddress(SocketAddr::V4(SocketAddrV4::new(addr, port))), 7))
+            }
+            consts::SOCKS5_ADDR_TYPE_IPV6 => {
+                if buf.len() < 1 + 16 + 2 {
+                    return Err(io::Error::other("invalid buf").into());
+                }
+                let raw: [u8; 16] = buf[1..17].try_into().expect("16-byte IPv6 slice");
+                let addr = Ipv6Addr::from(raw);
+                let port = u16::from_be_bytes([buf[17], buf[18]]);
+                Ok((Self::SocketAddress(SocketAddr::V6(SocketAddrV6::new(addr, port, 0, 0))), 19))
+            }
+            consts::SOCKS5_ADDR_TYPE_DOMAIN_NAME => {
+                let domain_len = usize::from(buf[1]);
+                let total = 2 + domain_len + 2;
+                if buf.len() < total {
+                    return Err(io::Error::other("invalid buf").into());
+                }
+                let host = str::from_utf8(&buf[2..2 + domain_len])
+                    .map_err(|_| Error::AddressDomainInvalidEncoding)?;
+                let port = u16::from_be_bytes([buf[2 + domain_len], buf[2 + domain_len + 1]]);
+                Ok((Self::DomainNameAddress(host, port), total))
+            }
+            _ => Err(Error::AddressTypeNotSupported(atyp)),
+        }
+    }
+
+    /// Convert into an owned [`Address`].
+    #[inline]
+    pub fn to_owned(&self) -> Address {
+        match *self {
+            Self::SocketAddress(addr) => Address::SocketAddress(addr),
+            Self::DomainNameAddress(host, port) => Address::DomainNameAddress(host.to_owned(), port),
+        }
+    }
+
     /// Writes to buffer
     #[inline]
     pub fn write_to_buf<B: BufMut>(&self, buf: &mut B) {
@@ -97,41 +146,10 @@ pub enum Address {
 impl Address {
     /// read from a cursor
     pub fn read_cursor<T: AsRef<[u8]>>(cur: &mut io::Cursor<T>) -> Result<Self, Error> {
-        if cur.remaining() < 2 {
-            return Err(io::Error::other("invalid buf").into());
-        }
-
-        let atyp = cur.get_u8();
-        match atyp {
-            consts::SOCKS5_ADDR_TYPE_IPV4 => {
-                if cur.remaining() < 4 + 2 {
-                    return Err(io::Error::other("invalid buf").into());
-                }
-                let addr = Ipv4Addr::from(cur.get_u32());
-                let port = cur.get_u16();
-                Ok(Self::SocketAddress(SocketAddr::V4(SocketAddrV4::new(addr, port))))
-            }
-            consts::SOCKS5_ADDR_TYPE_IPV6 => {
-                if cur.remaining() < 16 + 2 {
-                    return Err(io::Error::other("invalid buf").into());
-                }
-                let addr = Ipv6Addr::from(cur.get_u128());
-                let port = cur.get_u16();
-                Ok(Self::SocketAddress(SocketAddr::V6(SocketAddrV6::new(addr, port, 0, 0))))
-            }
-            consts::SOCKS5_ADDR_TYPE_DOMAIN_NAME => {
-                let domain_len = cur.get_u8() as usize;
-                if cur.remaining() < domain_len + 2 {
-                    return Err(io::Error::other("invalid buf").into());
-                }
-                let mut buf = vec![0u8; domain_len];
-                cur.copy_to_slice(&mut buf);
-                let port = cur.get_u16();
-                let addr = String::from_utf8(buf).map_err(|_| Error::AddressDomainInvalidEncoding)?;
-                Ok(Self::DomainNameAddress(addr, port))
-            }
-            _ => Err(Error::AddressTypeNotSupported(atyp)),
-        }
+        let (addr, consumed) = AddressRef::parse(cur.chunk())?;
+        let owned = addr.to_owned();
+        cur.advance(consumed);
+        Ok(owned)
     }
 
     /// Parse from a `AsyncRead`
@@ -309,12 +327,48 @@ fn write_socket_address<B: BufMut>(addr: &SocketAddr, buf: &mut B) {
 
 #[cfg(test)]
 mod tests {
-    use super::Address;
+    use super::{Address, AddressRef, Error};
     use std::io::Cursor;
 
     #[test]
     fn truncated_domain_port_returns_error() {
         let packet = [0x03, 0x01, b'a'];
         assert!(Address::read_cursor(&mut Cursor::new(packet)).is_err());
+        assert!(AddressRef::parse(&packet).is_err());
+    }
+
+    #[test]
+    fn read_cursor_past_end_returns_error_without_panicking() {
+        let mut cursor = Cursor::new(&[0x01u8, 0x02][..]);
+        cursor.set_position(3);
+        assert!(Address::read_cursor(&mut cursor).is_err());
+    }
+
+    #[test]
+    fn address_ref_parse_handles_ip_domain_and_invalid_inputs() {
+        let v4 = [0x01, 127, 0, 0, 1, 0x00, 0x35, 0xff];
+        let (addr, n) = AddressRef::parse(&v4).unwrap();
+        assert_eq!(n, 7);
+        assert_eq!(addr, AddressRef::SocketAddress("127.0.0.1:53".parse().unwrap()));
+
+        let mut v6 = vec![0x04];
+        v6.extend_from_slice(&[0; 15]);
+        v6.extend_from_slice(&[1, 0x01, 0xbb, 0xaa]);
+        let (addr, n) = AddressRef::parse(&v6).unwrap();
+        assert_eq!(n, 19);
+        assert_eq!(addr, AddressRef::SocketAddress("[::1]:443".parse().unwrap()));
+
+        let mut domain = vec![0x03, 12];
+        domain.extend_from_slice(b"example.test");
+        domain.extend_from_slice(&[0x01, 0xbb, 0x00]);
+        let (addr, n) = AddressRef::parse(&domain).unwrap();
+        assert_eq!(n, 16);
+        assert_eq!(addr, AddressRef::DomainNameAddress("example.test", 443));
+
+        let invalid_utf8 = [0x03, 2, 0xff, 0xfe, 0x00, 0x50];
+        assert!(matches!(AddressRef::parse(&invalid_utf8), Err(Error::AddressDomainInvalidEncoding)));
+        assert!(matches!(AddressRef::parse(&[0x02, 0x00]), Err(Error::AddressTypeNotSupported(0x02))));
+        assert!(AddressRef::parse(&[0x01, 1, 2]).is_err());
+        assert!(AddressRef::parse(&[0x04, 1, 2]).is_err());
     }
 }

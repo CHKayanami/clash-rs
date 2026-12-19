@@ -1,7 +1,9 @@
 use crate::runner::ListenerReady;
 use crate::proxy::AnyStream;
 mod auth;
+mod batch;
 mod datagram;
+mod session;
 use auth::Authentication;
 
 use crate::{
@@ -28,6 +30,9 @@ use tokio::io::{AsyncRead, AsyncWrite};
 impl<S: AsyncRead + AsyncWrite + Send + Unpin + 'static> crate::proxy::ProxyStream
     for ProxyServerStream<S>
 {
+    fn preferred_write_chunk_size(&self) -> Option<usize> {
+        ProxyServerStream::preferred_write_chunk_size(self)
+    }
 }
 use std::{io, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::time::timeout;

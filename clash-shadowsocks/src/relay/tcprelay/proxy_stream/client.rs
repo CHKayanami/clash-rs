@@ -7,7 +7,6 @@ use std::{
 };
 
 use bytes::{BufMut, BytesMut};
-use cfg_if::cfg_if;
 use futures::ready;
 use pin_project::pin_project;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -18,7 +17,12 @@ use crate::relay::tcprelay::aead::MAX_PACKET_SIZE as AEAD_MAX_PACKET_SIZE;
 use crate::relay::tcprelay::aead_2022::MAX_PACKET_SIZE as AEAD2022_MAX_PACKET_SIZE;
 
 #[cfg(feature = "aead-cipher-2022")]
-use crate::relay::{get_aead_2022_padding_size, write_aead_2022_padding};
+use crate::relay::{AEAD2022_MAX_PADDING_SIZE, get_aead_2022_padding_size, write_aead_2022_padding};
+
+#[cfg(feature = "aead-cipher-2022")]
+const MAX_FIRST_HEADER_LEN: usize = 1 + 1 + u8::MAX as usize + 2 + 2 + AEAD2022_MAX_PADDING_SIZE;
+#[cfg(not(feature = "aead-cipher-2022"))]
+const MAX_FIRST_HEADER_LEN: usize = 1 + 1 + u8::MAX as usize + 2;
 use crate::{
     config::ServerConfig,
     context::SharedContext,
@@ -36,13 +40,6 @@ enum ProxyClientStreamWriteState {
     Connected,
 }
 
-#[derive(Debug)]
-enum ProxyClientStreamReadState {
-    #[cfg(feature = "aead-cipher-2022")]
-    CheckRequestNonce,
-    Established,
-}
-
 /// A stream for sending / receiving data stream from remote server via shadowsocks' proxy server
 ///
 /// Writes can be buffered under backpressure. Flush before waiting for a
@@ -53,7 +50,6 @@ pub struct ProxyClientStream<S> {
     #[pin]
     stream: CryptoStream<S>,
     writer_state: ProxyClientStreamWriteState,
-    reader_state: ProxyClientStreamReadState,
     context: SharedContext,
 }
 
@@ -76,21 +72,16 @@ impl<S> ProxyClientStream<S> {
             None,
         );
 
-        #[cfg(not(feature = "aead-cipher-2022"))]
-        let reader_state = ProxyClientStreamReadState::Established;
-
         #[cfg(feature = "aead-cipher-2022")]
-        let reader_state = if svr_cfg.method().is_aead_2022() {
-            // AEAD 2022 has a respond header
-            ProxyClientStreamReadState::CheckRequestNonce
-        } else {
-            ProxyClientStreamReadState::Established
+        let stream = {
+            let mut stream = stream;
+            stream.expect_response_nonce();
+            stream
         };
 
         Self {
             stream,
             writer_state: ProxyClientStreamWriteState::Connect(addr),
-            reader_state,
             context,
         }
     }
@@ -121,55 +112,14 @@ where
             return Poll::Ready(Ok(()));
         }
 
-        #[allow(unused_mut)]
-        let mut this = self.project();
-
-        #[allow(clippy::never_loop)]
-        loop {
-            match this.reader_state {
-                ProxyClientStreamReadState::Established => {
-                    return this
-                        .stream
-                        .poll_read_decrypted(cx, this.context, buf)
-                        .map_err(Into::into);
-                }
-                #[cfg(feature = "aead-cipher-2022")]
-                ProxyClientStreamReadState::CheckRequestNonce => {
-                    ready!(this.stream.as_mut().poll_read_decrypted(cx, this.context, buf))?;
-
-                    // REQUEST_NONCE should be in the respond packet (header) of AEAD-2022.
-                    //
-                    // If received_request_nonce() is None, then:
-                    // 1. method.salt_len() == 0, no checking required.
-                    // 2. TCP stream read() returns EOF before receiving the header, no checking required.
-                    //
-                    // poll_read_decrypted will wait until the first non-zero size data chunk.
-                    let (data_chunk_count, _) = this.stream.current_data_chunk_remaining();
-                    if data_chunk_count > 0 {
-                        // data_chunk_count > 0, so the reader received at least 1 data chunk.
-
-                        let sent_nonce = this.stream.sent_nonce();
-                        let sent_nonce = if sent_nonce.is_empty() { None } else { Some(sent_nonce) };
-                        if sent_nonce != this.stream.received_request_nonce() {
-                            return Err(io::Error::other("received TCP response header with unmatched salt")).into();
-                        }
-
-                        *(this.reader_state) = ProxyClientStreamReadState::Established;
-                    }
-
-                    return Ok(()).into();
-                }
-            }
-        }
+        let this = self.project();
+        this.stream.poll_read_decrypted(cx, this.context, buf).map_err(Into::into)
     }
 }
 
 #[inline]
-fn make_first_packet_buffer(method: CipherKind, addr: &Address, buf: &[u8]) -> (BytesMut, usize) {
-    // Target Address should be sent with the first packet together,
-    // which would prevent from being detected.
-
-    let max_packet_size = match method.category() {
+fn max_first_packet_size(method: CipherKind) -> usize {
+    match method.category() {
         #[cfg(feature = "aead-cipher")]
         CipherCategory::Aead => AEAD_MAX_PACKET_SIZE,
         #[cfg(feature = "aead-cipher-2022")]
@@ -177,39 +127,34 @@ fn make_first_packet_buffer(method: CipherKind, addr: &Address, buf: &[u8]) -> (
         CipherCategory::None => usize::MAX,
         #[cfg(feature = "stream-cipher")]
         CipherCategory::Stream => usize::MAX,
-    };
-    let addr_length = addr.serialized_len();
-    let mut buffer = BytesMut::new();
-
-    cfg_if! {
-        if #[cfg(feature = "aead-cipher-2022")] {
-            let padding_size = get_aead_2022_padding_size(buf);
-            let header_length = if method.is_aead_2022() {
-                addr_length + 2 + padding_size
-            } else {
-                addr_length
-            };
-        } else {
-            let _ = method;
-            let header_length = addr_length;
-        }
     }
+}
 
-    let payload_len = buf.len().min(max_packet_size - header_length);
-    buffer.reserve(header_length + payload_len);
-
-    // STREAM / AEAD / AEAD2022 protocol, append the Address before payload
-    addr.write_to_buf(&mut buffer);
-
+#[inline]
+fn write_first_header(method: CipherKind, addr: &Address, payload: &[u8], dst: &mut impl BufMut) -> usize {
+    addr.write_to_buf(dst);
     #[cfg(feature = "aead-cipher-2022")]
     if method.is_aead_2022() {
-        buffer.put_u16(padding_size as u16);
-
-        write_aead_2022_padding(&mut buffer, padding_size);
+        let padding_size = get_aead_2022_padding_size(payload);
+        dst.put_u16(padding_size as u16);
+        write_aead_2022_padding(dst, padding_size);
+        return addr.serialized_len() + 2 + padding_size;
     }
+    let _ = (method, payload);
+    addr.serialized_len()
+}
 
+#[inline]
+fn make_first_packet_buffer(method: CipherKind, addr: &Address, buf: &[u8]) -> (BytesMut, usize) {
+    // Target Address should be sent with the first packet together,
+    // which would prevent from being detected.
+    let mut header_storage = [0u8; MAX_FIRST_HEADER_LEN];
+    let mut cursor = &mut header_storage[..];
+    let header_len = write_first_header(method, addr, buf, &mut cursor);
+    let payload_len = buf.len().min(max_first_packet_size(method) - header_len);
+    let mut buffer = BytesMut::with_capacity(header_len + payload_len);
+    buffer.put_slice(&header_storage[..header_len]);
     buffer.put_slice(&buf[..payload_len]);
-
     (buffer, payload_len)
 }
 
@@ -217,6 +162,11 @@ impl<S> ProxyClientStream<S>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    /// Preferred plaintext write chunk size matching the protocol's record limit.
+    pub fn preferred_write_chunk_size(&self) -> Option<usize> {
+        self.stream.preferred_write_chunk_size()
+    }
+
     /// Returns whether the target address header has not yet been fully written.
     pub fn needs_handshake(&self) -> bool {
         !matches!(self.writer_state, ProxyClientStreamWriteState::Connected)
@@ -236,9 +186,53 @@ where
         let mut accepted = 0;
         if let ProxyClientStreamWriteState::Connect(addr) = this.writer_state {
             let Some(payload) = payload else { return Poll::Ready(Ok(0)); };
-            let (buffer, payload_len) = make_first_packet_buffer(this.stream.method(), addr, payload);
-            accepted = payload_len;
-            *this.writer_state = ProxyClientStreamWriteState::Connecting { buffer, written: 0 };
+            if this.stream.is_write_vectored() {
+                let mut header_storage = [0u8; MAX_FIRST_HEADER_LEN];
+                let mut cursor = &mut header_storage[..];
+                let header_len = write_first_header(this.stream.method(), addr, payload, &mut cursor);
+                let header = &header_storage[..header_len];
+                let payload_len = payload.len().min(max_first_packet_size(this.stream.method()) - header_len);
+                let total = header_len + payload_len;
+                let slices = [IoSlice::new(header), IoSlice::new(&payload[..payload_len])];
+                match this.stream.as_mut().poll_write_vectored(cx, &slices) {
+                    Poll::Ready(Ok(n)) if n == total => {
+                        *this.writer_state = ProxyClientStreamWriteState::Connected;
+                        return Poll::Ready(Ok(payload_len));
+                    }
+                    Poll::Ready(Ok(0)) => {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::WriteZero, "failed to write shadowsocks request",
+                        )));
+                    }
+                    Poll::Ready(Ok(n)) => {
+                        let mut buffer = BytesMut::with_capacity(total - n);
+                        if n < header_len {
+                            buffer.put_slice(&header[n..]);
+                            buffer.put_slice(&payload[..payload_len]);
+                        } else {
+                            buffer.put_slice(&payload[n - header_len..payload_len]);
+                        }
+                        accepted = payload_len;
+                        *this.writer_state = ProxyClientStreamWriteState::Connecting { buffer, written: 0 };
+                    }
+                    Poll::Pending => {
+                        let mut buffer = BytesMut::with_capacity(total);
+                        buffer.put_slice(header);
+                        buffer.put_slice(&payload[..payload_len]);
+                        *this.writer_state = ProxyClientStreamWriteState::Connecting { buffer, written: 0 };
+                        return if payload_len > 0 {
+                            Poll::Ready(Ok(payload_len))
+                        } else {
+                            Poll::Pending
+                        };
+                    }
+                    Poll::Ready(Err(err)) => return Poll::Ready(Err(err.into())),
+                }
+            } else {
+                let (buffer, payload_len) = make_first_packet_buffer(this.stream.method(), addr, payload);
+                accepted = payload_len;
+                *this.writer_state = ProxyClientStreamWriteState::Connecting { buffer, written: 0 };
+            }
         }
         if let ProxyClientStreamWriteState::Connecting { buffer, written } = this.writer_state {
             while *written < buffer.len() {

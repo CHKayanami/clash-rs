@@ -1,7 +1,7 @@
 //! A TCP stream for communicating with shadowsocks' proxy client
 
 use std::{
-    io,
+    io::{self, IoSlice},
     pin::Pin,
     sync::Arc,
     task::{self, Poll},
@@ -115,6 +115,11 @@ impl<S> ProxyServerStream<S>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    /// Preferred plaintext write chunk size matching the protocol's record limit.
+    pub fn preferred_write_chunk_size(&self) -> Option<usize> {
+        self.stream.preferred_write_chunk_size()
+    }
+
     /// Handshaking. Getting the destination address from client
     ///
     /// This method should be called only once after accepted.
@@ -164,38 +169,62 @@ where
     }
 }
 
+impl<S> ProxyServerStream<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    #[inline]
+    fn poll_prepare_write(self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<()> {
+        #[allow(unused_mut)]
+        let mut this = self.project();
+        match *this.writer_state {
+            ProxyServerStreamWriteState::Established => {
+                let _ = cx;
+                Poll::Ready(())
+            }
+            #[cfg(feature = "aead-cipher-2022")]
+            ProxyServerStreamWriteState::PrepareHeader(ref mut waker) => {
+                if this.stream.set_request_nonce_with_received() {
+                    *(this.writer_state) = ProxyServerStreamWriteState::Established;
+                    Poll::Ready(())
+                } else {
+                    // Reader didn't receive the salt from client yet.
+                    if let Some(waker) = waker.take()
+                        && !waker.will_wake(cx.waker())
+                    {
+                        waker.wake();
+                    }
+                    *waker = Some(cx.waker().clone());
+                    Poll::Pending
+                }
+            }
+        }
+    }
+}
+
 impl<S> AsyncWrite for ProxyServerStream<S>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     #[inline]
-    fn poll_write(self: Pin<&mut Self>, cx: &mut task::Context<'_>, buf: &[u8]) -> Poll<Result<usize, io::Error>> {
-        #[allow(unused_mut)]
-        let mut this = self.project();
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut task::Context<'_>, buf: &[u8]) -> Poll<Result<usize, io::Error>> {
+        ready!(self.as_mut().poll_prepare_write(cx));
+        self.project().stream.poll_write_encrypted(cx, buf).map_err(Into::into)
+    }
 
-        #[allow(clippy::never_loop)]
-        loop {
-            match *this.writer_state {
-                ProxyServerStreamWriteState::Established => {
-                    return this.stream.poll_write_encrypted(cx, buf).map_err(Into::into);
-                }
-                #[cfg(feature = "aead-cipher-2022")]
-                ProxyServerStreamWriteState::PrepareHeader(ref mut waker) => {
-                    if this.stream.set_request_nonce_with_received() {
-                        *(this.writer_state) = ProxyServerStreamWriteState::Established;
-                    } else {
-                        // Reader didn't receive the salt from client yet.
-                        if let Some(waker) = waker.take()
-                            && !waker.will_wake(cx.waker())
-                        {
-                            waker.wake();
-                        }
-                        *waker = Some(cx.waker().clone());
-                        return Poll::Pending;
-                    }
-                }
-            }
-        }
+    #[inline]
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+
+    #[inline]
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut task::Context<'_>,
+        slices: &[IoSlice<'_>],
+    ) -> Poll<Result<usize, io::Error>> {
+        ready!(self.as_mut().poll_prepare_write(cx));
+        self.project().stream.poll_write_vectored(cx, slices).map_err(Into::into)
     }
 
     #[inline]

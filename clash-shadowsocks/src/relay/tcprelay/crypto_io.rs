@@ -12,6 +12,8 @@ use std::{
 #[cfg(any(feature = "stream-cipher", feature = "aead-cipher", feature = "aead-cipher-2022"))]
 use byte_string::ByteStr;
 use bytes::Bytes;
+#[cfg(any(feature = "aead-cipher", feature = "aead-cipher-2022"))]
+use bytes::{Buf, BytesMut};
 use futures::ready;
 #[cfg(any(feature = "stream-cipher", feature = "aead-cipher", feature = "aead-cipher-2022"))]
 use log::trace;
@@ -72,6 +74,33 @@ pub enum StreamType {
     Client,
     /// Server -> Client
     Server,
+}
+
+/// Reclaim the consumed prefix while the buffer is empty. Waiting until the
+/// next large frame is partially buffered can force BytesMut to grow instead.
+#[cfg(any(feature = "aead-cipher", feature = "aead-cipher-2022"))]
+#[inline]
+pub(super) fn advance_frame(buffer: &mut BytesMut, frame_end: usize) {
+    let capacity = buffer.capacity();
+    buffer.advance(frame_end);
+    if buffer.is_empty() {
+        let _ = buffer.try_reclaim(capacity);
+    }
+}
+
+/// An interrupted read consumes no input. Yield before retrying so a transport
+/// that repeatedly reports EINTR cannot spin inside one poll.
+#[cfg(any(feature = "aead-cipher", feature = "aead-cipher-2022"))]
+pub(super) fn poll_read_retry<S: AsyncRead + Unpin + ?Sized>(
+    stream: &mut S, cx: &mut task::Context<'_>, buf: &mut ReadBuf<'_>,
+) -> Poll<io::Result<()>> {
+    match Pin::new(stream).poll_read(cx, buf) {
+        Poll::Ready(Err(err)) if err.kind() == io::ErrorKind::Interrupted => {
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+        result => result,
+    }
 }
 
 /// Reader for reading encrypted data stream from shadowsocks' tunnel
@@ -345,7 +374,7 @@ impl EncryptedWriter {
     }
 
     /// Set request nonce (for server stream of AEAD2022)
-    pub fn set_request_nonce(&mut self, request_nonce: Bytes) {
+    pub fn set_request_nonce(&mut self, request_nonce: &[u8]) {
         match *self {
             #[cfg(feature = "aead-cipher-2022")]
             Self::Aead2022(ref mut writer) => writer.set_request_salt(request_nonce),
@@ -531,7 +560,7 @@ impl<S> CryptoStream<S> {
     /// Set request nonce (for server stream of AEAD2022)
     #[inline]
     pub fn set_request_nonce(&mut self, request_nonce: &[u8]) {
-        self.enc.set_request_nonce(Bytes::copy_from_slice(request_nonce))
+        self.enc.set_request_nonce(request_nonce)
     }
 
     #[cfg(feature = "aead-cipher-2022")]
@@ -539,22 +568,16 @@ impl<S> CryptoStream<S> {
         match self.dec.nonce() {
             None => false,
             Some(nonce) => {
-                self.enc.set_request_nonce(Bytes::copy_from_slice(nonce));
+                self.enc.set_request_nonce(nonce);
                 true
             }
         }
     }
 
-    /// Get remaining bytes in the current data chunk
-    ///
-    /// Returning (DataChunkCount, RemainingBytes)
     #[cfg(feature = "aead-cipher-2022")]
-    pub(crate) fn current_data_chunk_remaining(&self) -> (u64, usize) {
-        match self.dec {
-            DecryptedReader::Aead2022(ref dec) => dec.current_data_chunk_remaining(),
-            _ => {
-                panic!("only AEAD-2022 protocol has data chunk counter");
-            }
+    pub(super) fn expect_response_nonce(&mut self) {
+        if let DecryptedReader::Aead2022(reader) = &mut self.dec {
+            reader.expect_request_salt(self.enc.nonce());
         }
     }
 }
@@ -582,6 +605,14 @@ impl<S> CryptoStream<S> {
     /// Get encryption method
     pub fn method(&self) -> CipherKind {
         self.method
+    }
+
+    pub(super) fn preferred_write_chunk_size(&self) -> Option<usize> {
+        #[cfg(feature = "aead-cipher")]
+        if self.method.category() == CipherCategory::Aead {
+            return Some(super::aead::MAX_PACKET_SIZE);
+        }
+        None
     }
 }
 

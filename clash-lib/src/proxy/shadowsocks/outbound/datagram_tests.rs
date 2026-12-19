@@ -933,7 +933,8 @@ fn scratch_would_block_spills_without_reencoding_outer_batch() {
             _: &mut Context<'_>,
             _: &mut Vec<UdpPacket>,
             _: &mut Vec<UdpPacket>,
-            _: &mut impl FnMut(&mut [u8]) -> Option<(Range<usize>, SocksAddr)>,
+            _: bool,
+            _: &mut impl FnMut(&mut [u8], u64, Option<Instant>) -> Option<(Range<usize>, SocksAddr)>,
         ) -> Poll<io::Result<()>> {
             Poll::Pending
         }

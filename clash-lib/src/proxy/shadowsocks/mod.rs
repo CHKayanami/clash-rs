@@ -3,8 +3,9 @@ use shadowsocks::{
     crypto::CipherKind,
     relay::{Address, AddressRef},
 };
-use std::io;
+use std::{io, sync::Arc};
 
+mod batch;
 pub mod inbound;
 pub mod outbound;
 
@@ -13,6 +14,16 @@ impl From<&SocksAddr> for Address {
         match addr {
             SocksAddr::Ip(addr) => Self::SocketAddress(*addr),
             SocksAddr::Domain(host, port) => Self::DomainNameAddress(host.to_string(), *port),
+        }
+    }
+}
+
+impl From<AddressRef<'_>> for SocksAddr {
+    #[inline]
+    fn from(addr: AddressRef<'_>) -> Self {
+        match addr {
+            AddressRef::SocketAddress(addr) => Self::Ip(addr),
+            AddressRef::DomainNameAddress(host, port) => Self::Domain(Arc::from(host), port),
         }
     }
 }
