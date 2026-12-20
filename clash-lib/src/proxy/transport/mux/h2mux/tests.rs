@@ -817,3 +817,663 @@ async fn reuse_ready_session_before_waiting_on_a_lighter_one() {
         drop((second, third));
     }).await.unwrap();
 }
+
+#[tokio::test]
+async fn test_h2mux_cold_start_dials_concurrently_by_demand() {
+    use tokio::sync::Notify;
+
+    // Case 1: 16 concurrent cold-start requests with max_connections=4, min_streams=4
+    // must dial all 4 carriers concurrently (4 in-flight, 12 waiters) without relying on wall clock.
+    {
+        let pool = H2MuxPool::new(MuxOption {
+            enable: true,
+            max_connections: 4,
+            min_streams: 4,
+            max_streams: 64,
+            ..Default::default()
+        });
+        let dst = SocksAddr::Ip("127.0.0.1:80".parse().unwrap());
+        let total_dials = Arc::new(AtomicUsize::new(0));
+        let active_dials = Arc::new(AtomicUsize::new(0));
+        let max_concurrent_dials = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(Notify::new());
+
+        let mut handles = Vec::with_capacity(16);
+        for _ in 0..16 {
+            let pool = pool.clone();
+            let dst = dst.clone();
+            let total_dials = total_dials.clone();
+            let active_dials = active_dials.clone();
+            let max_concurrent_dials = max_concurrent_dials.clone();
+            let release = release.clone();
+            handles.push(tokio::spawn(async move {
+                pool.open_stream(&dst, false, || {
+                    let total_dials = total_dials.clone();
+                    let active_dials = active_dials.clone();
+                    let max_concurrent_dials = max_concurrent_dials.clone();
+                    let release = release.clone();
+                    async move {
+                        total_dials.fetch_add(1, Ordering::SeqCst);
+                        let now = active_dials.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_concurrent_dials.fetch_max(now, Ordering::SeqCst);
+                        release.notified().await;
+                        active_dials.fetch_sub(1, Ordering::SeqCst);
+                        Ok(mock_carrier())
+                    }
+                })
+                .await
+            }));
+        }
+
+        timeout(Duration::from_secs(2), async {
+            while pool.dial_in_flight_for_test() + pool.dial_waiters_for_test() != 16 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("all 16 requests must reach dial or wait state");
+
+        assert_eq!(pool.dial_in_flight_for_test(), 4);
+        assert_eq!(pool.dial_waiters_for_test(), 12);
+        assert_eq!(total_dials.load(Ordering::SeqCst), 4);
+        assert_eq!(max_concurrent_dials.load(Ordering::SeqCst), 4);
+
+        release.notify_waiters();
+        let mut streams = Vec::with_capacity(16);
+        for h in handles {
+            streams.push(timeout(Duration::from_secs(2), h).await.unwrap().unwrap().unwrap());
+        }
+        assert_eq!(pool.session_count_for_test(), 4);
+        assert_eq!(pool.dial_in_flight_for_test(), 0);
+        assert_eq!(pool.dial_waiters_for_test(), 0);
+        drop(streams);
+    }
+
+    // Case 2: 4 concurrent cold-start requests with min_streams=4 should only dial 1 carrier.
+    {
+        let pool = H2MuxPool::new(MuxOption {
+            enable: true,
+            max_connections: 4,
+            min_streams: 4,
+            max_streams: 64,
+            ..Default::default()
+        });
+        let dst = SocksAddr::Ip("127.0.0.1:80".parse().unwrap());
+        let total_dials = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(Notify::new());
+
+        let mut handles = Vec::with_capacity(4);
+        for _ in 0..4 {
+            let pool = pool.clone();
+            let dst = dst.clone();
+            let total_dials = total_dials.clone();
+            let release = release.clone();
+            handles.push(tokio::spawn(async move {
+                pool.open_stream(&dst, false, || {
+                    let total_dials = total_dials.clone();
+                    let release = release.clone();
+                    async move {
+                        total_dials.fetch_add(1, Ordering::SeqCst);
+                        release.notified().await;
+                        Ok(mock_carrier())
+                    }
+                })
+                .await
+            }));
+        }
+
+        timeout(Duration::from_secs(2), async {
+            while pool.dial_in_flight_for_test() + pool.dial_waiters_for_test() != 4 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("all 4 requests must reach dial or wait state");
+
+        assert_eq!(pool.dial_in_flight_for_test(), 1);
+        assert_eq!(pool.dial_waiters_for_test(), 3);
+        assert_eq!(total_dials.load(Ordering::SeqCst), 1);
+
+        release.notify_waiters();
+        let mut streams = Vec::with_capacity(4);
+        for h in handles {
+            streams.push(timeout(Duration::from_secs(2), h).await.unwrap().unwrap().unwrap());
+        }
+        assert_eq!(pool.session_count_for_test(), 1);
+        assert_eq!(pool.dial_in_flight_for_test(), 0);
+        assert_eq!(pool.dial_waiters_for_test(), 0);
+        drop(streams);
+    }
+
+    // Case 3 (P2-1 regression): max_connections=4, max_streams=1 with default min_streams (0 -> 4)
+    // must bound per-dial capacity by max_streams=1 so 2 concurrent requests dial 2 carriers immediately.
+    {
+        let pool = H2MuxPool::new(MuxOption {
+            enable: true,
+            max_connections: 4,
+            min_streams: 0,
+            max_streams: 1,
+            ..Default::default()
+        });
+        let dst = SocksAddr::Ip("127.0.0.1:80".parse().unwrap());
+        let total_dials = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(Notify::new());
+
+        let mut handles = Vec::with_capacity(2);
+        for _ in 0..2 {
+            let pool = pool.clone();
+            let dst = dst.clone();
+            let total_dials = total_dials.clone();
+            let release = release.clone();
+            handles.push(tokio::spawn(async move {
+                pool.open_stream(&dst, false, || {
+                    let total_dials = total_dials.clone();
+                    let release = release.clone();
+                    async move {
+                        total_dials.fetch_add(1, Ordering::SeqCst);
+                        release.notified().await;
+                        Ok(mock_carrier())
+                    }
+                })
+                .await
+            }));
+        }
+
+        timeout(Duration::from_secs(2), async {
+            while pool.dial_in_flight_for_test() != 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("both requests must dial concurrently when max_streams=1");
+
+        assert_eq!(total_dials.load(Ordering::SeqCst), 2);
+        assert_eq!(pool.dial_waiters_for_test(), 0);
+
+        release.notify_waiters();
+        let mut streams = Vec::with_capacity(2);
+        for h in handles {
+            streams.push(timeout(Duration::from_secs(2), h).await.unwrap().unwrap().unwrap());
+        }
+        assert_eq!(pool.session_count_for_test(), 2);
+        assert_eq!(pool.dial_in_flight_for_test(), 0);
+        assert_eq!(pool.dial_waiters_for_test(), 0);
+        drop(streams);
+    }
+}
+
+#[tokio::test]
+async fn test_h2mux_dial_cancellation_and_failure_handoff() {
+    use tokio::sync::Notify;
+
+    let pool = H2MuxPool::new(MuxOption {
+        enable: true,
+        max_connections: 1,
+        min_streams: 4,
+        max_streams: 16,
+        ..Default::default()
+    });
+    let dst = SocksAddr::Ip("127.0.0.1:80".parse().unwrap());
+    let started = Arc::new(Notify::new());
+
+    let p1 = pool.clone();
+    let d1 = dst.clone();
+    let s1 = started.clone();
+    let stalled = tokio::spawn(async move {
+        p1.open_stream(&d1, false, || {
+            let s1 = s1.clone();
+            async move {
+                s1.notify_one();
+                futures::future::pending::<io::Result<AnyStream>>().await
+            }
+        })
+        .await
+    });
+    started.notified().await;
+
+    let p2 = pool.clone();
+    let d2 = dst.clone();
+    let fail_waiter = tokio::spawn(async move {
+        p2.open_stream(&d2, false, || async {
+            Err(io::Error::new(ErrorKind::ConnectionRefused, "refused"))
+        })
+        .await
+    });
+    timeout(Duration::from_secs(2), async {
+        while pool.dial_waiters_for_test() != 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let p3 = pool.clone();
+    let d3 = dst.clone();
+    let ok_waiter = tokio::spawn(async move {
+        p3.open_stream(&d3, false, || async { Ok(mock_carrier()) }).await
+    });
+    timeout(Duration::from_secs(2), async {
+        while pool.dial_waiters_for_test() != 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    stalled.abort();
+    let _ = stalled.await;
+    assert!(timeout(Duration::from_secs(2), fail_waiter).await.unwrap().unwrap().is_err());
+    let stream = timeout(Duration::from_secs(2), ok_waiter)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(pool.session_count_for_test(), 1);
+    assert_eq!(pool.dial_in_flight_for_test(), 0);
+    assert_eq!(pool.dial_waiters_for_test(), 0);
+    drop(stream);
+}
+
+#[tokio::test]
+async fn test_h2mux_slot_release_wakes_waiter_during_slow_dial() {
+    use tokio::sync::Notify;
+
+    let pool = H2MuxPool::new(MuxOption {
+        enable: true,
+        max_connections: 2,
+        min_streams: 1,
+        max_streams: 1,
+        ..Default::default()
+    });
+    let dst = SocksAddr::Ip("127.0.0.1:80".parse().unwrap());
+    let first = pool
+        .open_stream(&dst, false, || async { Ok(mock_carrier()) })
+        .await
+        .unwrap();
+
+    let started = Arc::new(Notify::new());
+    let p_slow = pool.clone();
+    let d_slow = dst.clone();
+    let s_slow = started.clone();
+    let slow = tokio::spawn(async move {
+        p_slow
+            .open_stream(&d_slow, false, || {
+                let s_slow = s_slow.clone();
+                async move {
+                    s_slow.notify_one();
+                    futures::future::pending::<io::Result<AnyStream>>().await
+                }
+            })
+            .await
+    });
+    started.notified().await;
+
+    let p_wait = pool.clone();
+    let d_wait = dst.clone();
+    let waiting = tokio::spawn(async move {
+        p_wait
+            .open_stream(&d_wait, false, || async {
+                panic!("waiter should reuse released h2mux slot")
+            })
+            .await
+    });
+    timeout(Duration::from_secs(2), async {
+        while pool.dial_waiters_for_test() != 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    drop(first);
+    let reused = timeout(Duration::from_secs(2), waiting)
+        .await
+        .expect("slot release must wake waiting caller")
+        .unwrap()
+        .unwrap();
+    slow.abort();
+    let _ = slow.await;
+    assert_eq!(pool.session_count_for_test(), 1);
+    assert_eq!(pool.dial_in_flight_for_test(), 0);
+    assert_eq!(pool.dial_waiters_for_test(), 0);
+    drop(reused);
+}
+
+#[tokio::test]
+async fn test_h2mux_slow_dial_does_not_stall_waiter_when_fast_carrier_has_capacity() {
+    use tokio::{sync::Notify, task::JoinSet};
+
+    let pool = H2MuxPool::new(MuxOption {
+        enable: true,
+        max_connections: 2,
+        min_streams: 4,
+        max_streams: 64,
+        ..Default::default()
+    });
+    let dst = SocksAddr::Ip("127.0.0.1:80".parse().unwrap());
+    let dial_seq = Arc::new(AtomicUsize::new(0));
+    let fast_release = Arc::new(Notify::new());
+
+    // 6 concurrent requests: 2 dials (1 fast, 1 permanently stalled) + 4 waiters.
+    let mut tasks = JoinSet::new();
+    for _ in 0..6 {
+        let pool = pool.clone();
+        let dst = dst.clone();
+        let dial_seq = dial_seq.clone();
+        let fast_release = fast_release.clone();
+        tasks.spawn(async move {
+            pool.open_stream(&dst, false, || {
+                let n = dial_seq.fetch_add(1, Ordering::SeqCst);
+                let fast_release = fast_release.clone();
+                async move {
+                    if n == 0 {
+                        fast_release.notified().await;
+                        Ok(mock_carrier())
+                    } else {
+                        futures::future::pending::<io::Result<AnyStream>>().await
+                    }
+                }
+            })
+            .await
+        });
+    }
+
+    timeout(Duration::from_secs(2), async {
+        while pool.dial_in_flight_for_test() != 2 || pool.dial_waiters_for_test() != 4 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("expected 2 in-flight dials and 4 waiters");
+
+    // Complete only the first carrier (spare capacity = 63 >> 4 waiters).
+    fast_release.notify_one();
+
+    // Explicitly verify all 5 non-stalled requests (fast dialer + 4 earlier waiters)
+    // succeed and return valid streams rather than stalling behind the slow dial.
+    let mut streams = Vec::with_capacity(6);
+    for _ in 0..5 {
+        let stream = timeout(Duration::from_secs(2), tasks.join_next())
+            .await
+            .expect("all 5 non-stalled requests must succeed promptly")
+            .unwrap()
+            .unwrap()
+            .expect("open_stream must succeed on fast carrier");
+        streams.push(stream);
+    }
+    assert_eq!(pool.sessions_for_test().len(), 1);
+    assert_eq!(pool.sessions_for_test()[0].active_streams(), 5);
+    assert_eq!(pool.dial_in_flight_for_test(), 1);
+    assert_eq!(pool.dial_waiters_for_test(), 0);
+    // The 6th task (hung slow dial) must still be pending.
+    assert!(tasks.try_join_next().is_none());
+
+    // A 7th late request also succeeds on the fast carrier without waiting or dialing.
+    let late = timeout(
+        Duration::from_secs(2),
+        pool.open_stream(&dst, false, || async {
+            panic!("late request must reuse fast carrier")
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    streams.push(late);
+    assert_eq!(pool.sessions_for_test()[0].active_streams(), 6);
+    assert_eq!(pool.dial_in_flight_for_test(), 1);
+    assert_eq!(pool.dial_waiters_for_test(), 0);
+
+    // Abort only the remaining hung slow-dial task and verify full cleanup.
+    tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
+    drop(streams);
+    assert_eq!(pool.dial_in_flight_for_test(), 0);
+    assert_eq!(pool.dial_waiters_for_test(), 0);
+}
+
+#[tokio::test]
+async fn test_h2mux_low_peer_limit_rechecks_dial_demand() {
+    use tokio::{sync::Notify, task::JoinSet};
+
+    fn mock_carrier_with_limit(limit: u32) -> AnyStream {
+        let (client_io, mut server_io) = tokio::io::duplex(4096);
+        tokio::spawn(async move {
+            server_io.read_u8().await.unwrap();
+            server_io.read_u8().await.unwrap();
+            let mut server = ServerBuilder::new()
+                .max_concurrent_streams(limit)
+                .handshake::<_, Bytes>(server_io)
+                .await
+                .unwrap();
+            while let Some(Ok((_req, mut respond))) = server.accept().await {
+                let response = Response::builder().status(200).body(()).unwrap();
+                let mut send = respond.send_response(response, false).unwrap();
+                send.send_data(Bytes::from_static(&[STATUS_SUCCESS]), false)
+                    .unwrap();
+            }
+        });
+        AnyStream::new(client_io)
+    }
+
+    let pool = H2MuxPool::new(MuxOption {
+        enable: true,
+        max_connections: 4,
+        min_streams: 4,
+        max_streams: 64,
+        ..Default::default()
+    });
+    let dst = SocksAddr::Ip("127.0.0.1:80".parse().unwrap());
+    let dial_seq = Arc::new(AtomicUsize::new(0));
+    let first_release = Arc::new(Notify::new());
+    let third_release = Arc::new(Notify::new());
+
+    // 6 concurrent requests: 2 dials (dial 0 has peer limit=1, dial 1 is hung) + 4 waiters.
+    let mut tasks = JoinSet::new();
+    for _ in 0..6 {
+        let pool = pool.clone();
+        let dst = dst.clone();
+        let dial_seq = dial_seq.clone();
+        let first_release = first_release.clone();
+        let third_release = third_release.clone();
+        tasks.spawn(async move {
+            pool.open_stream(&dst, false, || {
+                let n = dial_seq.fetch_add(1, Ordering::SeqCst);
+                let first_release = first_release.clone();
+                let third_release = third_release.clone();
+                async move {
+                    match n {
+                        0 => {
+                            first_release.notified().await;
+                            Ok(mock_carrier_with_limit(1))
+                        }
+                        1 => futures::future::pending::<io::Result<AnyStream>>().await,
+                        _ => {
+                            third_release.notified().await;
+                            Ok(mock_carrier_with_limit(64))
+                        }
+                    }
+                }
+            })
+            .await
+        });
+    }
+
+    timeout(Duration::from_secs(2), async {
+        while pool.dial_in_flight_for_test() != 2 || pool.dial_waiters_for_test() != 4 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("expected 2 in-flight dials and 4 waiters");
+
+    // Dial 0 completes with peer max_concurrent_streams=1 (0 spare capacity).
+    // The 1 remaining in-flight dial only covers 3 of the 4 waiters, so one
+    // waiter must wake and initiate dial 2 immediately.
+    first_release.notify_one();
+    let mut streams = Vec::with_capacity(5);
+    streams.push(
+        timeout(Duration::from_secs(2), tasks.join_next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .expect("first request must succeed on limit=1 carrier"),
+    );
+
+    timeout(Duration::from_secs(2), async {
+        while dial_seq.load(Ordering::SeqCst) != 3
+            || pool.dial_in_flight_for_test() != 2
+            || pool.dial_waiters_for_test() != 3
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("peer limit=1 shortfall must wake a waiter to start a 3rd dial");
+
+    // Completing dial 2 (peer limit=64) must resolve the dialer + all 3 remaining waiters.
+    third_release.notify_one();
+    for _ in 0..4 {
+        streams.push(
+            timeout(Duration::from_secs(2), tasks.join_next())
+                .await
+                .expect("3rd dial must resolve all remaining waiting requests")
+                .unwrap()
+                .unwrap()
+                .expect("open_stream must succeed on 3rd carrier"),
+        );
+    }
+    assert_eq!(pool.session_count_for_test(), 2);
+    assert_eq!(pool.dial_in_flight_for_test(), 1);
+    assert_eq!(pool.dial_waiters_for_test(), 0);
+    assert!(tasks.try_join_next().is_none());
+
+    tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
+    drop(streams);
+    assert_eq!(pool.dial_in_flight_for_test(), 0);
+    assert_eq!(pool.dial_waiters_for_test(), 0);
+}
+
+#[tokio::test]
+async fn settings_growth_wakes_waiters_without_releasing_a_stream() {
+    use futures::{future::select_all, poll};
+    use std::{future::pending, sync::Mutex};
+
+    let pool = H2MuxPool::new(MuxOption {
+        max_connections: 2, min_streams: 4, max_streams: 3, ..Default::default()
+    });
+    let dst = SocksAddr::Ip("127.0.0.1:80".parse().unwrap());
+    let (client, mut peer) = tokio::io::duplex(4096);
+    let client = Mutex::new(Some(client));
+    let mut settings = [0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 1];
+    peer.write_all(&settings).await.unwrap();
+    let first = pool.open_stream(&dst, false, || async {
+        Ok(AnyStream::new(client.lock().unwrap().take().unwrap()))
+    }).await.unwrap();
+    let mut slow = Box::pin(pool.open_stream(&dst, false, pending));
+    assert!(poll!(&mut slow).is_pending());
+    let mut requests = Vec::new();
+    for _ in 0..3 {
+        let mut request = Box::pin(pool.open_stream(&dst, false, pending));
+        assert!(poll!(&mut request).is_pending());
+        requests.push(request);
+    }
+    assert_eq!(pool.dial_waiters_for_test(), 3);
+    settings[14] = 8;
+    peer.write_all(&settings).await.unwrap();
+    let mut held = vec![first];
+    for _ in 0..2 {
+        let (stream, _, remaining) =
+            timeout(Duration::from_secs(1), select_all(requests))
+                .await
+                .unwrap();
+        held.push(stream.unwrap());
+        requests = remaining;
+    }
+    assert_eq!(requests.len(), 1);
+    assert!(poll!(&mut requests[0]).is_pending());
+    assert_eq!(pool.dial_waiters_for_test(), 1);
+    assert_eq!(pool.dial_in_flight_for_test(), 1);
+    drop(held.pop());
+    let _last = timeout(Duration::from_secs(1), &mut requests[0]).await.unwrap().unwrap();
+    drop(slow);
+    assert_eq!(pool.dial_waiters_for_test(), 0);
+    assert_eq!(pool.dial_in_flight_for_test(), 0);
+}
+
+#[tokio::test]
+async fn stale_route_settings_growth_does_not_wake_waiters() {
+    use crate::proxy::{
+        RouteChange,
+        utils::dial_trace::{PooledRoute, watch_change},
+    };
+    use futures::poll;
+    use std::{
+        future::{Future, pending},
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
+        task::{Context, Wake, Waker},
+    };
+
+    struct CountWake(AtomicUsize);
+    impl Wake for CountWake {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let pool = H2MuxPool::new(MuxOption {
+        max_connections: 1, min_streams: 4, max_streams: 8, ..Default::default()
+    });
+    let dst = SocksAddr::Ip("127.0.0.1:80".parse().unwrap());
+    let change = Arc::new(RouteChange::default());
+    let (client, mut peer) = tokio::io::duplex(4096);
+    let client = Mutex::new(Some(client));
+    let mut settings = [0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 1];
+    peer.write_all(&settings).await.unwrap();
+    let (_first, _) = PooledRoute::record(true, pool.open_stream(&dst, false, || {
+        let change = change.clone();
+        let client = client.lock().unwrap().take().unwrap();
+        async move {
+            watch_change(&change);
+            Ok(AnyStream::new(client))
+        }
+    })).await.unwrap();
+    let stale_session = pool.sessions_for_test().pop().unwrap();
+    assert_eq!(stale_session.spare_capacity(), 0);
+
+    // Switch route while the old session still has an active stream.
+    change.notify();
+    let mut slow = Box::pin(pool.open_stream(&dst, false, pending));
+    assert!(poll!(&mut slow).is_pending());
+
+    let wakes = Arc::new(CountWake(AtomicUsize::new(0)));
+    let waker = Waker::from(wakes.clone());
+    let mut cx = Context::from_waker(&waker);
+    let mut waiter = Box::pin(pool.open_stream(&dst, false, pending));
+    assert!(waiter.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(pool.dial_waiters_for_test(), 1);
+    assert_eq!(wakes.0.load(Ordering::SeqCst), 0);
+
+    // Peer grows SETTINGS on the stale session; waiters must not be woken.
+    settings[14] = 8;
+    peer.write_all(&settings).await.unwrap();
+    timeout(Duration::from_secs(1), async {
+        while stale_session.spare_capacity() == 0 {
+            tokio::task::yield_now().await;
+        }
+    }).await.unwrap();
+    assert_eq!(wakes.0.load(Ordering::SeqCst), 0);
+    assert_eq!(pool.dial_waiters_for_test(), 1);
+
+    drop(waiter);
+    drop(slow);
+    assert_eq!(pool.dial_waiters_for_test(), 0);
+    assert_eq!(pool.dial_in_flight_for_test(), 0);
+}

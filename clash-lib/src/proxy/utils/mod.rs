@@ -1,6 +1,7 @@
 #[cfg(test)]
 pub mod test_utils;
 
+pub(crate) mod dial_coordinator;
 pub(crate) mod lease;
 mod platform;
 pub(crate) use platform::must_bind_socket_on_interface;

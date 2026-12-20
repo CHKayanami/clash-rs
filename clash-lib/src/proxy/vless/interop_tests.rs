@@ -106,7 +106,7 @@ async fn run_case(
     let client = handler(fixture, case, true)?;
     let tcp = session(&fixture.tcp_target)?;
     for connection in 0..3 {
-        if connection > 0 && let Some(encryption) = &client.encryption {
+        if connection > 0 && let Some(encryption) = &client.dial.encryption {
             ensure!(encryption.cached_ticket().is_some(),
                 "missing authenticated session ticket before resumption");
         }

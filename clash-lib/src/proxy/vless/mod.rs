@@ -12,7 +12,7 @@ use super::{
     utils::RemoteConnector,
 };
 use crate::{
-    app::dns::ThreadSafeDNSResolver, impl_default_connector,
+    app::dns::ThreadSafeDNSResolver,
     session::{Session, SocksAddr},
 };
 use erased_serde::Serialize as ErasedSerialize;
@@ -47,11 +47,15 @@ pub struct HandlerOptions {
 }
 
 pub struct Handler {
-    opts: HandlerOptions,
-    vision: bool,
+    dial: Arc<DialConfig>,
     connector: Option<Arc<RemoteConnector>>,
     mux: MuxManager,
     xudp_pool: Arc<xudp::XudpPool>,
+}
+
+struct DialConfig {
+    opts: HandlerOptions,
+    vision: bool,
     encryption: Option<Arc<EncryptionClient>>,
 }
 
@@ -73,8 +77,8 @@ mod config_tests {
         for network in [None, Some("tcp"), Some("raw")] {
             config.network = network.map(str::to_owned);
             let handler = Handler::try_from(&config).unwrap();
-            assert_eq!(handler.opts.flow.as_deref(), Some("xtls-rprx-vision"));
-            assert!(handler.opts.udp);
+            assert_eq!(handler.dial.opts.flow.as_deref(), Some("xtls-rprx-vision"));
+            assert!(handler.dial.opts.udp);
         }
         for flow in ["xtls-rprx-vision", "xtls-rprx-vision-udp443"] {
             config.flow = Some(flow.into());
@@ -90,12 +94,20 @@ mod config_tests {
 impl std::fmt::Debug for Handler {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Vless")
-            .field("name", &self.opts.name)
+            .field("name", &self.dial.opts.name)
             .finish()
     }
 }
 
-impl_default_connector!(Handler);
+impl DialWithConnector for Handler {
+    fn dialer_connector(&self) -> Option<&RemoteConnector> {
+        self.connector.as_deref()
+    }
+
+    fn support_dialer(&self) -> Option<&str> {
+        self.dial.opts.common_opts.connector.as_deref()
+    }
+}
 
 impl Handler {
     pub fn new(
@@ -109,17 +121,22 @@ impl Handler {
         let vision = opts.flow.as_deref() == Some("xtls-rprx-vision");
 
         Self {
-            opts,
-            vision,
+            dial: Arc::new(DialConfig { opts, vision, encryption }),
             connector,
             mux,
             xudp_pool,
-            encryption,
         }
     }
 
+    fn connector(&self) -> &RemoteConnector {
+        RemoteConnector::resolve_or_direct(self.connector.as_ref(), self)
+    }
+}
+
+impl DialConfig {
     async fn dial_proxy_stream(
         &self,
+        connector: &RemoteConnector,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
         destination: &SocksAddr,
@@ -132,9 +149,7 @@ impl Handler {
             session: sess,
             tls: self.opts.tls.as_ref(),
             resolver,
-            connector: RemoteConnector::resolve_or_direct(
-                self.connector.as_ref(), self,
-            ),
+            connector,
         };
         let (s, mut vision_opts) = match &self.opts.transport {
             Some(TransportLayer::XHttp(client)) => (client.dial(&dialer).await?, None),
@@ -175,7 +190,9 @@ impl MuxOutbound for Handler {
         resolver: ThreadSafeDNSResolver,
         destination: &SocksAddr,
     ) -> io::Result<AnyStream> {
-        self.dial_proxy_stream(sess, resolver, destination, VLESS_COMMAND_TCP).await
+        self.dial.dial_proxy_stream(
+            self.connector(), sess, resolver, destination, VLESS_COMMAND_TCP,
+        ).await
     }
 
     async fn dial_datagram(
@@ -183,9 +200,19 @@ impl MuxOutbound for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<AnyOutboundDatagram> {
-        let dial_carrier = || self.dial_proxy_stream(
-            sess, resolver.clone(), &sess.destination, VLESS_COMMAND_MUX,
-        );
+        // A slow expansion may outlive this request. Capture the named
+        // dialer's route and recursion guard only when a dial is admitted.
+        let dial_carrier = || {
+            let dial = self.dial.clone();
+            let connector = self.connector().clone_connector();
+            let sess = sess.clone();
+            let resolver = resolver.clone();
+            async move {
+                dial.dial_proxy_stream(
+                    &connector, &sess, resolver, &sess.destination, VLESS_COMMAND_MUX,
+                ).await
+            }
+        };
         let child = self.xudp_pool.open_stream(&sess.destination, dial_carrier).await?;
         Ok(AnyOutboundDatagram::new(child))
     }
@@ -193,11 +220,11 @@ impl MuxOutbound for Handler {
 
 impl OutboundHandler for Handler {
     fn name(&self) -> &str {
-        &self.opts.name
+        &self.dial.opts.name
     }
 
     fn server_name(&self) -> Option<&str> {
-        Some(&self.opts.server)
+        Some(&self.dial.opts.server)
     }
 
     fn proto(&self) -> OutboundType {
@@ -205,7 +232,7 @@ impl OutboundHandler for Handler {
     }
 
     fn support_udp(&self) -> bool {
-        self.opts.udp || self.mux.supports_udp()
+        self.dial.opts.udp || self.mux.supports_udp()
     }
 
     async fn connect_stream(
@@ -227,7 +254,7 @@ impl OutboundHandler for Handler {
     fn set_keep_idle(&self, keep: bool) {
         self.mux.set_keep_idle(keep);
         self.xudp_pool.set_keep_idle(keep);
-        if let Some(transport) = &self.opts.transport {
+        if let Some(transport) = &self.dial.opts.transport {
             transport.set_keep_idle(keep);
         }
     }
@@ -235,7 +262,7 @@ impl OutboundHandler for Handler {
     fn close_idle_connections(&self) {
         self.mux.close_idle_connections();
         self.xudp_pool.close_idle_connections();
-        if let Some(transport) = &self.opts.transport {
+        if let Some(transport) = &self.dial.opts.transport {
             transport.close_idle_connections();
         }
     }
@@ -244,10 +271,10 @@ impl OutboundHandler for Handler {
 impl PlainProxyAPIResponse for Handler {
     async fn as_map(&self) -> HashMap<String, Box<dyn ErasedSerialize + Send>> {
         let mut m = HashMap::new();
-        m.insert("server".to_owned(), Box::new(self.opts.server.clone()) as _);
-        m.insert("port".to_owned(), Box::new(self.opts.port) as _);
-        m.insert("uuid".to_owned(), Box::new(self.opts.uuid) as _);
-        if self.opts.tls.is_some() {
+        m.insert("server".to_owned(), Box::new(self.dial.opts.server.clone()) as _);
+        m.insert("port".to_owned(), Box::new(self.dial.opts.port) as _);
+        m.insert("uuid".to_owned(), Box::new(self.dial.opts.uuid) as _);
+        if self.dial.opts.tls.is_some() {
             m.insert("tls".to_owned(), Box::new(true) as _);
         }
         m

@@ -1,92 +1,9 @@
 //! Coordinate cold misses without serializing reservations on warm sessions.
 
-use parking_lot::Mutex;
-use std::{
-    future::Future,
-    io,
-    sync::{Arc, atomic::{AtomicUsize, Ordering}},
-};
-use tokio::sync::Notify;
+use std::{convert::Infallible, future::Future, io, sync::Arc};
 
 use super::{AnyTlsClientSession, SessionPool};
-
-#[derive(Default)]
-pub(super) struct DialCoordinator {
-    in_flight: Mutex<usize>,
-    waiters: AtomicUsize,
-    changed: Notify,
-}
-
-impl DialCoordinator {
-    pub(super) fn wake_waiter(&self) {
-        if self.waiters.load(Ordering::SeqCst) != 0 {
-            self.changed.notify_one();
-        }
-    }
-}
-
-struct Waiter<'a>(&'a DialCoordinator);
-
-impl Drop for Waiter<'_> {
-    fn drop(&mut self) {
-        self.0.waiters.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
-struct DialGuard<'a> {
-    pool: &'a SessionPool,
-    completed: bool,
-}
-
-impl DialGuard<'_> {
-    fn publish(mut self, session: &Arc<AnyTlsClientSession>) {
-        let coord = &self.pool.inner.dials;
-        let mut to_close = Vec::new();
-        // The same lock protects admission. A carrier can never count as
-        // both live and in flight in an admission decision.
-        let (live, remaining) = {
-            let mut active = coord.in_flight.lock();
-            let live = self.pool.insert_session(session, &mut to_close);
-            *active -= 1;
-            self.completed = true;
-            (live, *active)
-        };
-        self.pool.finish_publication(session, live.is_some(), to_close);
-
-        let waiting = coord.waiters.load(Ordering::SeqCst);
-        if waiting == 0 {
-            return;
-        }
-        let config = self.pool.config();
-        if remaining == 0 || live.is_none_or(|n| n >= config.max_connections) {
-            coord.changed.notify_waiters();
-        } else {
-            let extra = config.max_streams_per_connection.saturating_sub(1);
-            for _ in 0..extra.min(waiting) {
-                coord.changed.notify_one();
-            }
-        }
-    }
-}
-
-impl Drop for DialGuard<'_> {
-    fn drop(&mut self) {
-        if self.completed {
-            return;
-        }
-        let coord = &self.pool.inner.dials;
-        let remaining = {
-            let mut active = coord.in_flight.lock();
-            *active -= 1;
-            *active
-        };
-        // One failed or cancelled dial frees at most one dial position.
-        let extra = self.pool.config().max_streams_per_connection.saturating_sub(1);
-        if coord.waiters.load(Ordering::SeqCst) > remaining.saturating_mul(extra) {
-            coord.changed.notify_one();
-        }
-    }
-}
+use crate::proxy::utils::dial_coordinator::{AcquireOutcome, DialDecision};
 
 impl SessionPool {
     pub(in crate::proxy::anytls) async fn reserve_or_dial<F>(
@@ -99,50 +16,57 @@ impl SessionPool {
         let coord = &self.inner.dials;
         let config = self.config();
         let extra = config.max_streams_per_connection.saturating_sub(1);
-        loop {
-            // A completed dial may wake many callers at the connection cap.
-            // They can reserve concurrently without the coordination mutex.
-            if let Some(session) = self.reserve() {
-                return Ok(session);
-            }
-            let changed = coord.changed.notified();
-            tokio::pin!(changed);
-            let waiter = {
-                let mut active = coord.in_flight.lock();
-                // Register before checking capacity. Neither a slot release nor
-                // a completed dial can be missed between the check and await.
-                coord.waiters.fetch_add(1, Ordering::SeqCst);
-                let waiter = Waiter(coord);
-                changed.as_mut().enable();
-                let live = match self.reserve_or_live_count() {
-                    Ok(session) => return Ok(session),
-                    Err(live) => live,
-                };
-                // Count after the scan. A woken caller can leave the wait set
-                // and take the last free slot while we scan. Counting it
-                // twice would start a redundant dial. Include our own request.
-                let waiting = coord.waiters.load(Ordering::SeqCst);
-                let needs_capacity = waiting > active.saturating_mul(extra);
-                let can_grow = live.saturating_add(*active) < config.max_connections;
-                if *active == 0 || (needs_capacity && can_grow) {
-                    *active += 1;
-                    break;
-                }
-                waiter
-            };
-            changed.await;
-            drop(waiter);
-        }
+        let outcome = coord
+            .acquire::<_, Infallible, _>(
+                extra,
+                // A completed dial may wake many callers at the connection cap.
+                // They can reserve concurrently without the coordination mutex.
+                || self.reserve(),
+                |admission| {
+                    let live = match self.reserve_or_live_count() {
+                        Ok(session) => return (DialDecision::Ready(session), ()),
+                        Err(live) => live,
+                    };
+                    let decision = if admission.in_flight() == 0
+                        || (admission.needs_capacity(extra)
+                            && admission.can_grow(live, config.max_connections))
+                    {
+                        DialDecision::Dial
+                    } else {
+                        DialDecision::Wait
+                    };
+                    (decision, ())
+                },
+                |()| {},
+            )
+            .await;
 
-        let guard = DialGuard { pool: self, completed: false };
+        let permit = match outcome {
+            Ok(AcquireOutcome::Ready(session)) => return Ok(session),
+            Ok(AcquireOutcome::Dial(permit)) => permit,
+            Err(never) => match never {},
+        };
+
         let session = dial().await?;
         // The dialling caller owns the first slot before the session is visible.
         if !session.try_reserve_stream(1) {
             return Err(io::Error::new(
-                io::ErrorKind::NotConnected, "AnyTLS closed during setup",
+                io::ErrorKind::NotConnected,
+                "AnyTLS closed during setup",
             ));
         }
-        guard.publish(&session);
+        permit.publish(
+            config.max_connections,
+            extra,
+            || {
+                let mut to_close = Vec::new();
+                let live = self.insert_session(&session, &mut to_close);
+                (live, to_close)
+            },
+            |live, to_close| {
+                self.finish_publication(&session, live.is_some(), to_close);
+            },
+        );
         Ok(session)
     }
 }
@@ -151,7 +75,8 @@ impl SessionPool {
 mod tests {
     use super::*;
     use crate::proxy::{
-        AnyStream, anytls::{padding::PaddingFactory, pool::SessionPoolConfig},
+        AnyStream,
+        anytls::{padding::PaddingFactory, pool::SessionPoolConfig},
     };
     use futures::poll;
     use std::{future::pending, task::Poll};
@@ -167,8 +92,12 @@ mod tests {
             });
             let (client, _server) = duplex(4096);
             let session = AnyTlsClientSession::new(
-                AnyStream::new(client), "secret", PaddingFactory::default_factory(),
-            ).await.unwrap();
+                AnyStream::new(client),
+                "secret",
+                PaddingFactory::default_factory(),
+            )
+            .await
+            .unwrap();
             assert!(session.try_reserve_stream(1));
             pool.add_session(session.clone()).await;
             let mut slow = Box::pin(pool.reserve_or_dial(pending));
@@ -198,13 +127,19 @@ mod tests {
         assert!(poll!(&mut slow).is_pending());
         let (client, _server) = duplex(4096);
         let session = AnyTlsClientSession::new(
-            AnyStream::new(client), "secret", PaddingFactory::default_factory(),
-        ).await.unwrap();
-        let published = pool.reserve_or_dial(|| async { Ok(session.clone()) })
-            .await.unwrap();
+            AnyStream::new(client),
+            "secret",
+            PaddingFactory::default_factory(),
+        )
+        .await
+        .unwrap();
+        let published = pool
+            .reserve_or_dial(|| async { Ok(session.clone()) })
+            .await
+            .unwrap();
         assert!(Arc::ptr_eq(&session, &published));
         assert_eq!(pool.session_stream_counts(), [1]);
-        assert_eq!(*pool.inner.dials.in_flight.lock(), 1);
+        assert_eq!(pool.inner.dials.in_flight(), 1);
         let mut waiting = Box::pin(pool.reserve_or_dial(|| async {
             Err(io::ErrorKind::ConnectionRefused.into())
         }));
@@ -220,9 +155,11 @@ mod tests {
         });
         let mut blocked = Box::pin(pool.reserve_or_dial(pending));
         assert!(poll!(&mut blocked).is_pending());
-        let request = || pool.reserve_or_dial(|| async {
-            Err(io::ErrorKind::ConnectionRefused.into())
-        });
+        let request = || {
+            pool.reserve_or_dial(|| async {
+                Err(io::ErrorKind::ConnectionRefused.into())
+            })
+        };
         let mut cancelled = Box::pin(request());
         let mut first = Box::pin(request());
         let mut second = Box::pin(request());
@@ -233,7 +170,7 @@ mod tests {
         drop(cancelled);
         assert!(matches!(poll!(&mut first), Poll::Ready(Err(_))));
         assert!(matches!(poll!(&mut second), Poll::Ready(Err(_))));
-        assert_eq!(*pool.inner.dials.in_flight.lock(), 0);
-        assert_eq!(pool.inner.dials.waiters.load(Ordering::SeqCst), 0);
+        assert_eq!(pool.inner.dials.in_flight(), 0);
+        assert_eq!(pool.inner.dials.waiters(), 0);
     }
 }

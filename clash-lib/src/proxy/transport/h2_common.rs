@@ -1,5 +1,5 @@
 use std::{future::{Future, poll_fn}, io, pin::Pin,
-    sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}},
+    sync::{Arc, OnceLock, Weak, atomic::{AtomicBool, AtomicUsize, Ordering}},
     task::{Context, Poll}, time::Duration};
 use bytes::Bytes;
 use h2::{Ping, RecvStream, SendStream, client::{Builder, Connection}};
@@ -20,18 +20,35 @@ pub(crate) fn client_builder() -> Builder {
     builder
 }
 
+pub(super) trait CapacityListener: Send + Sync {
+    fn capacity_increased(&self, previous: usize, current: usize);
+}
+
 #[derive(Default)]
 pub(crate) struct ConnectionState {
     limit: AtomicUsize,
     closed: AtomicBool,
     changed: Notify,
+    listener: OnceLock<Weak<dyn CapacityListener>>,
 }
 
 impl ConnectionState {
+    pub(super) fn listen(&self, listener: Weak<dyn CapacityListener>) {
+        let _ = self.listener.set(listener);
+    }
+
     pub(crate) fn update(&self, limit: usize) {
-        if self.limit.load(Ordering::Acquire) != limit
-            && self.limit.swap(limit, Ordering::AcqRel) != limit {
+        if self.limit.load(Ordering::Acquire) != limit {
+            // SeqCst pairs with `limit()` and `DialCoordinator::waiters` to
+            // prevent Store-Load reordering from losing a SETTINGS wakeup.
+            let previous = self.limit.swap(limit, Ordering::SeqCst);
+            if previous == limit { return; }
             self.changed.notify_waiters();
+            if limit > previous
+                && let Some(listener) = self.listener.get().and_then(Weak::upgrade)
+            {
+                listener.capacity_increased(previous, limit);
+            }
         }
     }
 
@@ -41,7 +58,7 @@ impl ConnectionState {
     }
 
     pub(crate) fn closed(&self) -> bool { self.closed.load(Ordering::Acquire) }
-    pub(crate) fn limit(&self) -> usize { self.limit.load(Ordering::Acquire) }
+    pub(crate) fn limit(&self) -> usize { self.limit.load(Ordering::SeqCst) }
 
     pub(crate) async fn initialized(&self) -> io::Result<()> {
         loop {

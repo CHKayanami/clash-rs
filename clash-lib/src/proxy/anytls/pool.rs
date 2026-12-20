@@ -8,7 +8,7 @@ use std::sync::{
 use std::time::Duration;
 
 use super::session::AnyTlsClientSession;
-use dial::DialCoordinator;
+use crate::proxy::utils::dial_coordinator::DialCoordinator;
 
 mod dial;
 

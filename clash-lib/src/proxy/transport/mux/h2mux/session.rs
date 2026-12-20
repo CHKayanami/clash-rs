@@ -28,7 +28,7 @@ use crate::{
     proxy::{
         AnyStream, utils::dial_trace::PooledRoute,
         transport::{
-            h2_common::{ConnectionDriver, ConnectionState, client_builder},
+            h2_common::{CapacityListener, ConnectionDriver, ConnectionState, client_builder},
             mux::MuxOption,
         },
     },
@@ -69,6 +69,20 @@ pub struct H2MuxSession {
     runtime: Handle,
     drain_timeout_ms: AtomicU64,
     max_streams: usize,
+}
+
+impl CapacityListener for H2MuxSession {
+    fn capacity_increased(&self, previous: usize, current: usize) {
+        if !self.route.current() || self.driver_state.closed() {
+            return;
+        }
+        let Some(active) = self.leases.open_count() else { return };
+        let new_limit = self.effective_limit(current);
+        let added = new_limit.saturating_sub(active.max(self.effective_limit(previous)));
+        if added > 0 && let Some(pool) = self.pool.upgrade() {
+            pool.slots_available(added);
+        }
+    }
 }
 
 impl H2MuxSession {
@@ -115,7 +129,7 @@ impl H2MuxSession {
 
         driver_state.initialized().await?;
 
-        Ok(Arc::new_cyclic(|weak| Self {
+        let session = Arc::new_cyclic(|weak| Self {
             route,
             openers: Openers::new(driver, send_request),
             used: AtomicBool::new(true),
@@ -129,7 +143,10 @@ impl H2MuxSession {
                 H2MUX_DRAIN_TIMEOUT.as_millis() as u64,
             ),
             max_streams: opt.max_streams,
-        }))
+        });
+        let listener = Arc::downgrade(&session);
+        session.driver_state.listen(listener);
+        Ok(session)
     }
 
     // Two consecutive idle samples avoid a timer reset on every short stream.
@@ -172,11 +189,28 @@ impl H2MuxSession {
         if self.leases.mark_closing() {
             self.begin_graceful_close();
         }
+        if let Some(pool) = self.pool.upgrade() {
+            pool.slot_released();
+        }
     }
 
     fn stream_limit(&self) -> usize {
-        let peer = self.driver_state.limit();
+        self.effective_limit(self.driver_state.limit())
+    }
+
+    fn effective_limit(&self, peer: usize) -> usize {
         if self.max_streams == 0 { peer } else { peer.min(self.max_streams) }
+    }
+
+    /// Remaining stream slots currently available on this session based on the
+    /// negotiated peer limit and local `max_streams` cap.
+    pub(super) fn spare_capacity(&self) -> usize {
+        if self.driver_state.closed() {
+            return 0;
+        }
+        self.leases
+            .open_count()
+            .map_or(0, |active| self.stream_limit().saturating_sub(active))
     }
 
     pub fn is_closing(&self) -> bool {
@@ -244,6 +278,8 @@ impl H2MuxSession {
                 pool.remove_session(self);
             }
             self.begin_graceful_close();
+        } else if let Some(pool) = self.pool.upgrade() {
+            pool.slot_released();
         }
     }
 
