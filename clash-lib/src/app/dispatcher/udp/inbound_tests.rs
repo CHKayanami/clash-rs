@@ -1,9 +1,9 @@
 use super::*;
 use super::super::replies;
 use tokio::sync::mpsc;
-use std::{io, sync::{Arc, atomic::{AtomicUsize, Ordering}}};
+use std::{io, pin::Pin, sync::{Arc, atomic::{AtomicUsize, Ordering}}};
 use bytes::Bytes;
-use futures::{Sink, StreamExt, future::poll_fn, task::{ArcWake, noop_waker_ref, waker}};
+use futures::{Sink, Stream, future::poll_fn, task::{ArcWake, noop_waker_ref, waker}};
 use crate::proxy::ProxyStream;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::{timeout, Duration};
@@ -54,6 +54,37 @@ impl Sink<UdpPacket> for TestDatagram {
 impl DatagramBatch for TestDatagram {}
 
 #[tokio::test]
+async fn interrupted_batch_resumes_in_order_without_polling_the_socket() {
+    let (tx, incoming) = mpsc::channel(4);
+    let (permit_tx, permits) = mpsc::channel(1);
+    let (sent, mut received) = mpsc::unbounded_channel();
+    let (reply_tx, replies) = replies::channel(4);
+    let mut input = InboundIo::new(TestDatagram {
+        incoming, permits, sent, pending: None,
+        attempts: Arc::new(AtomicUsize::new(0)), fail_first: false,
+    }, replies);
+    for index in 0..4 {
+        tx.try_send(UdpPacket {
+            data: Bytes::from(vec![index]),
+            src_addr: "[::ffff:127.0.0.1]:53".parse().unwrap(),
+            ..Default::default()
+        }).unwrap();
+    }
+    drop(tx);
+    poll_fn(|cx| input.poll_batch(cx)).await.unwrap();
+    let first = input.packets().next().unwrap();
+    assert_eq!(first.src_addr, "127.0.0.1:53".parse::<SocksAddr>().unwrap());
+    assert_eq!(first.data[0], 0);
+    reply_tx.send(UdpPacket { data: Bytes::from_static(b"reply"), ..Default::default() }).await.unwrap();
+    permit_tx.try_send(()).unwrap();
+    poll_fn(|cx| input.poll_batch(cx)).await.unwrap();
+    assert_eq!(received.try_recv().unwrap().data, b"reply"[..]);
+    let rest: Vec<_> = input.packets().map(|packet| packet.data[0]).collect();
+    assert_eq!(rest, [1, 2, 3]);
+    assert!(poll_fn(|cx| input.poll_batch(cx)).await.is_none());
+}
+
+#[tokio::test]
 async fn blocked_reply_preserves_reads_and_resumes_without_new_input() {
     timeout(Duration::from_secs(3), async {
         let (incoming_tx, incoming) = mpsc::channel(4);
@@ -65,14 +96,20 @@ async fn blocked_reply_preserves_reads_and_resumes_without_new_input() {
             pending: None, fail_first: false, attempts: attempts.clone() }, reply_rx);
         reply_tx.send(UdpPacket { data: Bytes::from_static(b"reply"), ..Default::default() }).await.unwrap();
         let mut cx = Context::from_waker(noop_waker_ref());
-        assert!(Pin::new(&mut io).poll_next(&mut cx).is_pending());
-        assert!(Pin::new(&mut io).poll_next(&mut cx).is_pending());
+        assert!(io.poll_recv_batch(&mut cx, &mut Vec::new()).is_pending());
+        assert!(io.poll_recv_batch(&mut cx, &mut Vec::new()).is_pending());
         assert_eq!(attempts.load(Ordering::Relaxed), 1);
         incoming_tx.send(UdpPacket { data: Bytes::from_static(b"request"), ..Default::default() }).await.unwrap();
-        assert_eq!(io.next().await.unwrap().data, b"request"[..]);
+        let mut packets = Vec::new();
+        poll_fn(|cx| io.poll_recv_batch(cx, &mut packets)).await.unwrap();
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0].data, b"request"[..]);
         // Keep the input open but idle. Only a write readiness notification
         // may wake the owner; no additional incoming packet is available.
-        let owner = tokio::spawn(async move { io.next().await });
+        let owner = tokio::spawn(async move {
+            packets.clear();
+            poll_fn(|cx| io.poll_recv_batch(cx, &mut packets)).await
+        });
         permits_tx.send(()).await.unwrap();
         assert_eq!(received.recv().await.unwrap().data, b"reply"[..]);
         assert_eq!(attempts.load(Ordering::Relaxed), 1);
@@ -125,8 +162,14 @@ async fn failed_reply_does_not_discard_suffix_or_block_reads() {
             permits_tx.send(()).await.unwrap();
         }
         incoming_tx.send(UdpPacket { data: Bytes::from_static(b"request"), ..Default::default() }).await.unwrap();
-        assert_eq!(io.next().await.unwrap().data, b"request"[..]);
-        let owner = tokio::spawn(async move { io.next().await });
+        let mut packets = Vec::new();
+        poll_fn(|cx| io.poll_recv_batch(cx, &mut packets)).await.unwrap();
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0].data, b"request"[..]);
+        let owner = tokio::spawn(async move {
+            packets.clear();
+            poll_fn(|cx| io.poll_recv_batch(cx, &mut packets)).await
+        });
         assert_eq!(received.recv().await.unwrap().data, b"good"[..]);
         assert_eq!(attempts.load(Ordering::Relaxed), 2);
         drop(incoming_tx);
@@ -155,7 +198,7 @@ async fn idle_reply_writer_subscribes_to_next_reply_without_self_waking() {
         permits_tx.send(()).await.unwrap();
         // Ignore the legitimate channel/readiness notification before polling.
         wakes.0.store(0, Ordering::Relaxed);
-        assert!(Pin::new(&mut io).poll_next(&mut cx).is_pending());
+        assert!(io.poll_recv_batch(&mut cx, &mut Vec::new()).is_pending());
         assert!(received.try_recv().is_ok());
         assert_eq!(wakes.0.load(Ordering::Relaxed), 0);
     }
@@ -189,9 +232,10 @@ async fn stream_write_failure_terminates_single_and_multi_packet_replies() {
         for _ in 0..count { reply_tx.send(UdpPacket::default()).await.unwrap(); }
         let mut io = InboundIo::new(datagram, reply_rx);
         let mut cx = Context::from_waker(noop_waker_ref());
-        assert!(matches!(Pin::new(&mut io).poll_next(&mut cx), Poll::Ready(None)));
+        io.packets.push(UdpPacket::default());
+        assert_eq!(io.poll_batch(&mut cx), Poll::Ready(None));
         let remaining = io.sending.len();
-        assert!(matches!(Pin::new(&mut io).poll_next(&mut cx), Poll::Ready(None)));
+        assert!(matches!(io.poll_recv_batch(&mut cx, &mut Vec::new()), Poll::Ready(None)));
         assert_eq!(io.sending.len(), remaining, "terminal writer must not retry its suffix");
         assert_eq!(calls.load(Ordering::Relaxed), 2);
         assert!(reply_tx.is_closed());

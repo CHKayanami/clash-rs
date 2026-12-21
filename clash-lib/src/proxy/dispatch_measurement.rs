@@ -198,7 +198,7 @@ pub async fn measure_dispatch_futures(start: impl Fn(), finish: impl Fn(&str, us
     let (lhs, _) = tokio::io::duplex(64);
     let (rhs, _) = tokio::io::duplex(64);
     let tracker = TrafficTracker::new(
-        Arc::new(TrackerInfo::new(&sess, None)), StatisticsManager::new(),
+        Arc::new(TrackerInfo::new(sess.clone(), None)), StatisticsManager::new(),
     );
     measurement.measure("TCP bidirectional copy", || copy_bidirectional(
         lhs.into(), rhs.into(), 1024, tracker,
@@ -207,7 +207,7 @@ pub async fn measure_dispatch_futures(start: impl Fn(), finish: impl Fn(&str, us
     let (mut lhs, _) = tokio::io::duplex(64);
     let (mut rhs, _) = tokio::io::duplex(64);
     let tracker = TrafficTracker::new(
-        Arc::new(TrackerInfo::new(&sess, None)), StatisticsManager::new(),
+        Arc::new(TrackerInfo::new(sess.clone(), None)), StatisticsManager::new(),
     );
     measurement.measure("TCP buffered copy", || copy_buf_bidirectional(
         &mut lhs, &mut rhs, 1024, tracker,

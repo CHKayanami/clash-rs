@@ -2,15 +2,18 @@
 use std::{future::Future, io, mem::replace, pin::Pin, task::{Context, Poll}, time::Duration};
 use tokio::{net::TcpStream, time::{Sleep, sleep}};
 use crate::proxy::{AnyStream, ProxyStream, dispatch_stream};
-use super::{buffered::{self, CopyState}, CopyBidirectionalError, TrafficTracker};
+use super::{buffered::{self, CopyState}, CopyBidirectionalError, SlideBuffer, TrafficTracker};
 #[cfg(all(target_os = "linux", feature = "zero_copy"))]
 use super::splice;
+#[cfg(all(target_os = "linux", feature = "zero_copy"))]
+use crate::app::sniffer::stream::join_prefixes;
 
 type CopyResult = Result<(u64, u64), CopyBidirectionalError>;
 /// Bounds the handshake step; when both endpoints wait, they share one budget.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 struct Settings {
+    prefix: Option<SlideBuffer>,
     size: usize,
     tracker: TrafficTracker,
 }
@@ -44,7 +47,8 @@ impl Mode {
                 Ok(pipes) => {
                     tracing::trace!("using zero copy for bidirectional copy");
                     return Self::Splice(pipes.into_copy(
-                        a.take_read_prefix(), b.take_read_prefix(), settings.size,
+                        join_prefixes(settings.prefix, a.take_read_prefix()),
+                        b.take_read_prefix(), settings.size,
                         settings.tracker,
                     ));
                 }
@@ -55,7 +59,9 @@ impl Mode {
         }
         let upload_size = align_copy_size(settings.size, b.preferred_write_chunk_size());
         let download_size = align_copy_size(settings.size, a.preferred_write_chunk_size());
-        Self::Buffered(buffered::new_with_sizes(upload_size, download_size, settings.tracker))
+        Self::Buffered(buffered::new_with_sizes(
+            upload_size, download_size, settings.tracker, settings.prefix.as_ref(),
+        ))
     }
 
     fn poll<A: ProxyStream>(&mut self, a: &mut A, b: &mut AnyStream, cx: &mut Context<'_>)
@@ -132,7 +138,7 @@ impl<A: ProxyStream> Future for StreamCopy<A> {
         let Self { phase, a, b } = self.get_mut();
         loop {
             match phase {
-                Phase::Handshaking { a_done, timer, .. } => {
+                Phase::Handshaking { a_done, timer, settings } => {
                     if !*a_done {
                         match poll_handshake_side(
                             a, timer, cx, CopyBidirectionalError::LeftClosed,
@@ -155,7 +161,8 @@ impl<A: ProxyStream> Future for StreamCopy<A> {
                     // Only existing cached data may defer the outbound header.
                     // Let normal bidirectional copying drive that first write,
                     // including backpressure, flush and traffic accounting.
-                    let coalesce = b.needs_handshake() && a.has_read_prefix()
+                    let coalesce = b.needs_handshake()
+                        && (settings.prefix.is_some() || a.has_read_prefix())
                         && !zero_copy_eligible;
                     if !coalesce {
                         match poll_handshake_side(
@@ -213,27 +220,24 @@ impl Future for BidirectionalCopy {
 pub fn copy_bidirectional(
     a: AnyStream, b: AnyStream, size: usize, tracker: TrafficTracker,
 ) -> impl Future<Output = CopyResult> + Send {
+    let (a, prefix) = a.into_unprefixed();
     #[cfg(feature = "tun")]
-    // Bypasses StreamCopy (and poll_handshake) because `b` is plain `AnyStream::Tcp`.
-    // Re-add explicit handshake handling if non-TCP targets ever take this path.
+    // Native forwarding requires a plain TCP target with no pending handshake.
     let (a, b) = match (a, b) {
-        (a, AnyStream::Tcp(socket)) => match a.into_tun() {
-            Ok((stream, prefix)) => {
-                tracing::trace!("handing native TCP relay to TUN stack");
-                let counter = Box::new(move |upload, download| {
-                    if upload != 0 { tracker.push_upload(upload); }
-                    if download != 0 { tracker.push_download(download); }
-                });
-                return BidirectionalCopy::Tun(Box::pin(async move {
-                    stream.forward(socket, prefix, counter)
-                        .await.map_err(CopyBidirectionalError::Other)
-                }));
-            }
-            Err(a) => (a, AnyStream::Tcp(socket)),
-        },
+        (AnyStream::Tun(stream), AnyStream::Tcp(socket)) => {
+            let bytes = prefix.map(|p| p.as_slice().to_vec()).unwrap_or_default();
+            let counter = Box::new(move |upload, download| {
+                if upload != 0 { tracker.push_upload(upload); }
+                if download != 0 { tracker.push_download(download); }
+            });
+            return BidirectionalCopy::Tun(Box::pin(async move {
+                stream.forward(socket, bytes, counter)
+                    .await.map_err(CopyBidirectionalError::Other)
+            }));
+        }
         pair => pair,
     };
-    let settings = Settings { size, tracker };
+    let settings = Settings { size, tracker, prefix };
     match a {
         AnyStream::Tcp(stream) => BidirectionalCopy::Tcp(StreamCopy::new(stream, b, settings)),
         stream => BidirectionalCopy::Other(StreamCopy::new(stream, b, settings)),
@@ -245,6 +249,35 @@ mod tests {
     use super::*;
     use std::{io, sync::{Arc, atomic::{AtomicUsize, Ordering}}};
     use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+    #[tokio::test]
+    async fn tcp_prefix_survives_backpressure_and_half_close() {
+        use crate::app::sniffer::PrefixedStream;
+        use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::TcpListener};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (input, _) = listener.accept().await.unwrap();
+        let mut prefix = SlideBuffer::new(2048);
+        prefix.extend_from_slice(&[7; 2048]);
+        let input = AnyStream::new(PrefixedStream::new(prefix, AnyStream::Tcp(input)));
+        let (output, mut peer) = tokio::io::duplex(32);
+        let relay = tokio::spawn(copy_bidirectional(
+            input, AnyStream::new(output), 1024, TrafficTracker::noop(),
+        ));
+        client.write_all(b"body").await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut received = Vec::new();
+        peer.read_to_end(&mut received).await.unwrap();
+        assert_eq!(&received[..2048], &[7; 2048]);
+        assert_eq!(&received[2048..], b"body");
+        peer.write_all(b"ok").await.unwrap();
+        peer.shutdown().await.unwrap();
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).await.unwrap();
+        assert_eq!(response, b"ok");
+        assert_eq!(relay.await.unwrap().unwrap(), (2052, 2));
+    }
 
     struct TestStream {
         shutdowns: Arc<AtomicUsize>,

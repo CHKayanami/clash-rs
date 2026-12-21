@@ -1,3 +1,5 @@
+use std::net::SocketAddr;
+use crate::session::Network;
 use super::{RuleMatcher, RuleOffloadKind, contains_ignore_ascii_case};
 
 pub struct Process {
@@ -59,15 +61,15 @@ impl RuleMatcher for Process {
 /// This walks the OS socket table and blocks, so it must not be called from the
 /// async dispatch path directly — `Router::match_route` runs it on the blocking
 /// pool, at most once per session.
-pub fn find_process_name(sess: &crate::session::Session) -> Option<String> {
+pub fn find_process_name(
+    source: SocketAddr, destination: Option<SocketAddr>, network: Network,
+) -> Option<String> {
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     {
-        use crate::session::Network;
-
         sock2proc::find_process_name(
-            Some(sess.source),
-            sess.destination.clone().try_into_socket_addr(),
-            match sess.network {
+            Some(source),
+            destination,
+            match network {
                 Network::Tcp => sock2proc::NetworkProtocol::TCP,
                 Network::Udp => sock2proc::NetworkProtocol::UDP,
             },
@@ -79,7 +81,7 @@ pub fn find_process_name(sess: &crate::session::Session) -> Option<String> {
         target_os = "windows"
     )))]
     {
-        tracing::info!("PROCESS-NAME not supported on this platform: {}", &sess);
+        tracing::info!(?source, ?destination, ?network, "PROCESS-NAME not supported on this platform");
         None
     }
 }

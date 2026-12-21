@@ -17,28 +17,21 @@ impl IdleTimeout {
         }
     }
 
-    pub(super) fn record_activity(&mut self, active: bool) {
-        if active {
-            self.last_active = Instant::now();
-        }
+    pub(super) fn record_activity(&mut self, now: Instant) {
+        self.last_active = now;
     }
 
-    pub(super) fn expired(&self) -> bool {
-        Instant::now() >= self.last_active + COPY_IDLE_TIMEOUT
-    }
-
-    pub(super) fn poll_wait(&mut self, cx: &mut Context<'_>) {
-        if self.timer.as_mut().poll(cx).is_ready() {
-            let deadline = self.last_active + COPY_IDLE_TIMEOUT;
-            if Instant::now() >= deadline {
-                cx.waker().wake_by_ref();
-            } else {
-                self.timer.as_mut().reset(deadline);
-                if self.timer.as_mut().poll(cx).is_ready() {
-                    cx.waker().wake_by_ref();
-                }
-            }
+    pub(super) fn poll_expired(&mut self, cx: &mut Context<'_>, now: Instant) -> bool {
+        // Sleep can still be pending at the exact deadline due to timer granularity.
+        let deadline = self.last_active + COPY_IDLE_TIMEOUT;
+        if now >= deadline {
+            return true;
         }
+        if self.timer.as_mut().poll(cx).is_pending() {
+            return false;
+        }
+        self.timer.as_mut().reset(deadline);
+        self.timer.as_mut().poll(cx).is_ready()
     }
 }
 
@@ -53,17 +46,16 @@ mod tests {
         let mut timeouts = IdleTimeout::new();
         let initial = timeouts.timer.deadline();
         let mut task = tokio_test::task::spawn(pending::<()>());
-        task.enter(|cx, _| timeouts.poll_wait(cx));
+        assert!(!task.enter(|cx, _| timeouts.poll_expired(cx, Instant::now())));
         advance(Duration::from_secs(90)).await;
-        timeouts.record_activity(true);
-        task.enter(|cx, _| timeouts.poll_wait(cx));
+        timeouts.record_activity(Instant::now());
+        assert!(!task.enter(|cx, _| timeouts.poll_expired(cx, Instant::now())));
         assert_eq!(timeouts.timer.deadline(), initial);
         advance(Duration::from_secs(90)).await;
         assert!(task.is_woken());
-        assert!(!timeouts.expired());
-        task.enter(|cx, _| timeouts.poll_wait(cx));
+        assert!(!task.enter(|cx, _| timeouts.poll_expired(cx, Instant::now())));
         assert_eq!(timeouts.timer.deadline(), initial + Duration::from_secs(90));
         advance(Duration::from_secs(90)).await;
-        assert!(timeouts.expired());
+        assert!(task.enter(|cx, _| timeouts.poll_expired(cx, Instant::now())));
     }
 }

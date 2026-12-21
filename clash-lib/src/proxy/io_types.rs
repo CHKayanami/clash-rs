@@ -11,7 +11,7 @@ use super::{
     datagram::DatagramReadError,
     anytls::{inbound::InboundStream, stream::AnyTlsStream},
     datagram::UdpPacket,
-    direct::{datagram::OutboundDatagramImpl, native::NativeDatagram, pool::PooledDirectDatagram},
+    direct::{datagram::OutboundDatagramImpl, native::NativeDatagram},
     hysteria2::{HystStream, HysteriaDatagramOutbound},
     socks::outbound::Socks5Datagram,
     transport::{
@@ -29,7 +29,6 @@ use super::{
     },
     vmess::{OutboundDatagramVmess, VmessStream},
 };
-#[cfg(all(target_os = "linux", feature = "zero_copy"))]
 use crate::common::io::SlideBuffer;
 use futures::{Sink, Stream};
 use std::{
@@ -42,7 +41,7 @@ use tokio::{
     net::{TcpStream, UdpSocket},
 };
 
-use crate::app::sniffer::PrefixedStream;
+use crate::app::sniffer::{PrefixedStream, stream::join_prefixes};
 use tokio_boring::SslStream;
 use tokio_rustls::client::TlsStream;
 
@@ -175,36 +174,15 @@ define_transport!($, AnyStream, DynamicStream, [ProxyStream + Sync], dispatch_st
 ]);
 
 impl AnyStream {
-    /// Only transparent prefix wrappers may be removed for a stack handoff.
-    #[cfg(feature = "tun")]
-    pub(crate) fn into_tun(self) -> Result<(TunTcpStream, Vec<u8>), Self> {
-        // Preserve all ordinary transports without rebuilding their wrappers.
-        if !self.is_tun() { return Err(self); }
-        let mut stream = self;
-        let mut bytes = Vec::new();
-        loop {
-            match stream {
-                Self::Tun(stream) => return Ok((*stream, bytes)),
-                Self::Prefixed(wrapper) => {
-                    let (prefix, inner) = wrapper.into_parts();
-                    if let Some(prefix) = prefix { bytes.extend_from_slice(prefix.as_slice()); }
-                    stream = inner;
-                }
-                _ => unreachable!("TUN transport checked before consuming wrappers"),
-            }
+    /// Strip only transparent wrappers, in the order a reader would see them.
+    pub(crate) fn into_unprefixed(mut self) -> (Self, Option<SlideBuffer>) {
+        let mut prefix = None;
+        while let Self::Prefixed(wrapper) = self {
+            let (next, inner) = wrapper.into_parts();
+            prefix = join_prefixes(prefix, next);
+            self = inner;
         }
-    }
-
-    #[cfg(feature = "tun")]
-    fn is_tun(&self) -> bool {
-        let mut stream = self;
-        loop {
-            match stream {
-                Self::Tun(_) => return true,
-                Self::Prefixed(wrapper) => stream = wrapper.inner_ref(),
-                _ => return false,
-            }
-        }
+        (self, prefix)
     }
 }
 
@@ -294,7 +272,7 @@ impl ProxyStream for AnyStream {
 }
 
 define_transport!($, AnyOutboundDatagram, DynamicDatagram, [OutboundDatagram], dispatch_datagram,
-    [Direct(Box<PooledDirectDatagram>), Udp(Box<OutboundDatagramImpl>), NativeUdp(Box<NativeDatagram>)], [
+    [Udp(Box<OutboundDatagramImpl>), NativeUdp(Box<NativeDatagram>)], [
     Socks5(Socks5Datagram),
     Hysteria2(HysteriaDatagramOutbound),
     #[cfg(feature = "tuic")]
@@ -350,7 +328,7 @@ impl AnyOutboundDatagram {
     pub(crate) fn physical_socket(&self) -> Option<(&UdpSocket, bool)> {
         match self {
             Self::NativeUdp(inner) => Some(inner.physical_socket()),
-            Self::Udp(inner) => Some(inner.physical_socket()),
+            Self::Udp(inner) => inner.physical_socket(),
             _ => None,
         }
     }
@@ -462,7 +440,6 @@ macro_rules! single_packet_transport {
     };
 }
 single_packet_transport!(
-    PooledDirectDatagram,
     OutboundDatagramVmess,
     #[cfg(feature = "wireguard")] UdpPair,
     #[cfg(feature = "tailscale")] TailscaleDatagramOutbound,
@@ -471,7 +448,6 @@ single_packet_transport!(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::common::io::SlideBuffer;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
@@ -546,9 +522,8 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "tun")]
     #[tokio::test]
-    async fn failed_tun_handoff_preserves_nested_prefixes() {
+    async fn nested_prefixes_are_removed_in_read_order() {
         let (client, mut peer) = tokio::io::duplex(64);
         let mut inner_prefix = SlideBuffer::new(8);
         inner_prefix.extend_from_slice(b"inner:");
@@ -556,14 +531,13 @@ mod tests {
         outer_prefix.extend_from_slice(b"outer:");
         let stream = AnyStream::new(PrefixedStream::new(outer_prefix,
             AnyStream::new(PrefixedStream::new(inner_prefix, AnyStream::new(client)))));
-        let mut stream = match stream.into_tun() {
-            Err(stream) => stream,
-            Ok(_) => panic!("duplex transport cannot be handed to a TCP stack"),
-        };
+        let (mut stream, prefix) = stream.into_unprefixed();
+        assert!(!matches!(stream, AnyStream::Prefixed(_)));
+        assert_eq!(prefix.unwrap().as_slice(), b"outer:inner:");
         peer.write_all(b"body").await.unwrap();
         peer.shutdown().await.unwrap();
         let mut bytes = Vec::new();
         stream.read_to_end(&mut bytes).await.unwrap();
-        assert_eq!(bytes, b"outer:inner:body");
+        assert_eq!(bytes, b"body");
     }
 }

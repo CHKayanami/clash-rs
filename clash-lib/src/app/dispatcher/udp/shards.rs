@@ -9,7 +9,8 @@ use std::{
     task::{Context, Poll, ready},
 };
 
-use futures::stream::poll_fn;
+use std::iter::from_fn as iter_from_fn;
+use super::routes::RouteInput;
 use futures::future::poll_fn as poll_batch;
 use tokio::sync::mpsc::{self, error::TrySendError};
 use tokio::task::consume_budget;
@@ -154,17 +155,35 @@ struct RouteReceiver {
     current: Option<RouteBatch>,
 }
 
-impl RouteReceiver {
-    fn poll_packet(&mut self, cx: &mut Context<'_>) -> Poll<Option<UdpPacket>> {
+impl RouteInput for RouteReceiver {
+    fn poll_batch(&mut self, cx: &mut Context<'_>) -> Poll<Option<()>> {
         if self.current.is_none() {
             self.current = ready!(self.channel.poll_recv(cx));
         }
-        let Some(batch) = &mut self.current else { return Poll::Ready(None); };
-        let packet = batch.pop_front();
-        if batch.packets.len() == 0 {
-            self.current = None;
-        }
-        Poll::Ready(packet)
+        Poll::Ready(self.current.as_ref().map(|_| ()))
+    }
+
+    fn packets(&mut self) -> impl Iterator<Item = UdpPacket> {
+        iter_from_fn(|| {
+            if self.current.is_none() {
+                // Only poll_batch needs to register a waker or report closure.
+                self.current = self.channel.try_recv().ok();
+            }
+            let batch = self.current.as_mut()?;
+            let packet = batch.pop_front();
+            if batch.packets.len() == 0 {
+                self.current = None;
+            }
+            packet
+        })
+    }
+}
+
+#[cfg(test)]
+impl RouteReceiver {
+    fn poll_packet(&mut self, cx: &mut Context<'_>) -> Poll<Option<UdpPacket>> {
+        ready!(self.poll_batch(cx));
+        Poll::Ready(self.packets().next())
     }
 }
 
@@ -189,11 +208,11 @@ impl RouteShards {
         let mut closed = Vec::with_capacity(UDP_ROUTE_SHARDS);
         let mut tasks = Vec::with_capacity(UDP_ROUTE_SHARDS);
         for _ in 0..UDP_ROUTE_SHARDS {
-            let (packet_tx, mut incoming) = route_channel(limits.per_route_shard);
+            let (packet_tx, incoming) = route_channel(limits.per_route_shard);
             let (closed_tx, closed_rx) = mpsc::unbounded_channel();
             tasks.push(AbortOnDropHandle::new(tokio::spawn(routes::run(
                 sess.clone(), ctx.clone(), sniffer.clone(), allow_quic.clone(),
-                poll_fn(move |cx| incoming.poll_packet(cx)), closed_rx,
+                incoming, closed_rx,
             ).instrument(Span::current()))));
             packets.push(packet_tx);
             closed.push(closed_tx);
@@ -331,6 +350,28 @@ mod tests {
         assert_eq!(next(receiver), 7);
         drop(receivers);
         assert_eq!(sender.credits.load(Ordering::Acquire), 3);
+    }
+
+    #[test]
+    fn routing_turn_spans_batches_and_leaves_unread_credits_reserved() {
+        let (sender, mut receiver) = route_channel(MAX_BATCH_PACKETS + 2);
+        for index in 0..MAX_BATCH_PACKETS + 2 {
+            let mut batch = RoutePackets::default();
+            batch.push_back(UdpPacket { data: Bytes::from(vec![index as u8]), ..Default::default() });
+            assert_eq!(sender.send(batch), Some(0));
+        }
+        let mut cx = Context::from_waker(noop_waker_ref());
+        assert_eq!(receiver.poll_batch(&mut cx), Poll::Ready(Some(())));
+        let first: Vec<_> = receiver.packets().take(MAX_BATCH_PACKETS)
+            .map(|packet| packet.data[0]).collect();
+        assert_eq!(first, (0..MAX_BATCH_PACKETS as u8).collect::<Vec<_>>());
+        assert_eq!(sender.credits.load(Ordering::Acquire), MAX_BATCH_PACKETS);
+        assert_eq!(receiver.channel.len(), 2);
+        assert_eq!(receiver.poll_batch(&mut cx), Poll::Ready(Some(())));
+        assert_eq!(receiver.packets().count(), 2);
+        assert!(receiver.poll_batch(&mut cx).is_pending());
+        drop(sender);
+        assert_eq!(receiver.poll_batch(&mut cx), Poll::Ready(None));
     }
 
     #[test]

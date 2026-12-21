@@ -92,7 +92,8 @@ struct AssociationKey {
     source: SocketAddr,
     inbound: Type,
     user: Option<Arc<str>>,
-    interface: Option<InterfaceKey>,
+    // Retain the configured interface scope even when loopback skips binding.
+    interface: Option<(InterfaceKey, bool)>,
     #[cfg(feature = "tun")]
     network_generation: u64,
     mark: Option<u32>,
@@ -226,16 +227,14 @@ impl UdpAssociationPool {
             return Err(io::Error::new(io::ErrorKind::InvalidData,
                 "UDP target resolution returned a Fake-IP"));
         }
-        let direct_target_ipv6 = direct.then(|| {
-            resolved
-                .or_else(|| sess.destination.ip())
-                .is_some_and(|ip| ip.to_canonical().is_ipv6())
-        });
+        let target_ip = resolved.or_else(|| sess.destination.ip()).map(|ip| ip.to_canonical());
+        let direct_target_ipv6 = direct.then(|| target_ip.is_some_and(|ip| ip.is_ipv6()));
+        let bind_iface = !(direct && target_ip.is_some_and(|ip| ip.is_loopback()));
         let unresolved_fake = fake && resolved.is_none() && !direct;
         let key = AssociationKey {
             outbound: outbound.identity(), source: sess.source, inbound: sess.typ,
             user: sess.inbound_user.clone(),
-            interface: sess.iface.clone().map(InterfaceKey),
+            interface: sess.iface.clone().map(|iface| (InterfaceKey(iface), bind_iface)),
             #[cfg(feature = "tun")]
             network_generation: if sess.typ == Type::Tun { network_generation() } else { 0 },
             mark: sess.so_mark,
@@ -258,7 +257,10 @@ impl UdpAssociationPool {
                 .map_err(|_| io::Error::new(ErrorKind::OutOfMemory, "UDP association limit reached"))?;
             let datagram = match outbound.direct() {
                 Some(handler) => {
-                    handler.connect_datagram_unpooled(sess, direct_target_ipv6.unwrap_or(true))?
+                    handler.connect_native_datagram(
+                        sess, direct_target_ipv6.unwrap_or(true),
+                        sess.iface.as_deref().filter(|_| bind_iface),
+                    )?
                 }
                 None => outbound.connect_datagram(sess, resolver.clone()).await?,
             };
@@ -451,7 +453,7 @@ impl DatagramConnector for UdpConnectContext<'_> {
     fn connect<'a>(&'a self, handler: &'a ProtocolOutbound, sess: &'a Session,
         resolver: ThreadSafeDNSResolver,
     ) -> BoxFuture<'a, io::Result<UdpFlow>> {
-        let tracker = Arc::new(TrackerInfo::new(sess, self.rule));
+        let tracker = Arc::new(TrackerInfo::new(sess.clone(), self.rule));
         self.pool.connect(handler, sess, resolver, tracker)
     }
 }

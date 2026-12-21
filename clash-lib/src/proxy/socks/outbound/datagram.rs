@@ -83,7 +83,7 @@ impl Sink<UdpPacket> for Socks5Datagram {
         if pin.pending.is_some() {
             return Err(io::Error::other("previous SOCKS UDP packet is pending"));
         }
-        if matches!(pin.inner, AnyOutboundDatagram::Udp(_) | AnyOutboundDatagram::NativeUdp(_)) {
+        if pin.has_native_send() {
             pin.header.clear();
             Socks5UDPCodec::encode_header(&item.dst_addr, &mut pin.header);
             pin.pending = Some(item.data);

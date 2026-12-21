@@ -296,17 +296,18 @@ impl Dispatcher {
                     }
                 };
                 debug!("remote connection established {}", sess);
-                let tracker_info = Arc::new(TrackerInfo::new(&sess, rule));
+                let tracker_info = Arc::new(TrackerInfo::new(sess, rule));
                 let copy_span = info_span!("copy_bidirectional", outbound_name = outbound_name);
                 (rhs, tracker_info, copy_span)
             };
 
             let (close_tx, close_rx) = oneshot::channel();
+            let sess = &tracker_info.session_holder;
             self.manager.track(sess.id, tracker_info.clone(), close_tx);
             let _track_guard = TrackGuard::new(sess.id, self.manager.clone());
 
             let tracker =
-                TrafficTracker::new(tracker_info, self.manager.clone());
+                TrafficTracker::new(tracker_info.clone(), self.manager.clone());
 
             let copy_fut = copy_bidirectional(
                 lhs,

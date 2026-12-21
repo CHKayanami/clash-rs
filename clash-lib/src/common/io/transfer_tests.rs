@@ -68,6 +68,8 @@ async fn progress_registers_updated_idle_deadline() {
     assert!(copy.poll().is_pending());
     advance(Duration::from_secs(1)).await;
     assert!(copy.is_woken());
+    // Input ready at the idle deadline must not revive the expired connection.
+    client.write_all(b"late").await.unwrap();
     assert!(matches!(copy.poll(), Poll::Ready(Err(CopyBidirectionalError::Other(_)))));
 }
 

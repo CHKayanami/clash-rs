@@ -87,8 +87,8 @@ async fn direct_data_keeps_fullcone_mapping_and_releases_weak_upload_cache() {
     let unknown = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let a = session(first.local_addr().unwrap());
     let b = session(second.local_addr().unwrap());
-    let flow_a = pool.connect(&outbound, &a, resolver(), Arc::new(TrackerInfo::new(&a, None))).await.unwrap();
-    let flow_b = pool.connect(&outbound, &b, resolver(), Arc::new(TrackerInfo::new(&b, None))).await.unwrap();
+    let flow_a = pool.connect(&outbound, &a, resolver(), Arc::new(TrackerInfo::new(a.clone(), None))).await.unwrap();
+    let flow_b = pool.connect(&outbound, &b, resolver(), Arc::new(TrackerInfo::new(b.clone(), None))).await.unwrap();
     assert!(Arc::ptr_eq(&flow_a.association, &flow_b.association));
     assert!(upload(&path, &incoming, packet(&a, b"not-yet-handed-off")).await.is_err());
     flow_a.enable_direct_upload();
@@ -156,7 +156,7 @@ async fn fake_ip_upload_and_reply_use_the_established_projection() {
     let mut dns = MockClashResolver::new();
     dns.expect_is_fake_ip().returning(move |ip| ip == fake.ip());
     dns.expect_resolve().returning(move |_, _| Ok(Some(real.ip())));
-    let flow = pool.connect(&outbound, &sess, Arc::new(dns), Arc::new(TrackerInfo::new(&sess, None))).await.unwrap();
+    let flow = pool.connect(&outbound, &sess, Arc::new(dns), Arc::new(TrackerInfo::new(sess.clone(), None))).await.unwrap();
     flow.enable_direct_upload();
     assert!(upload(&path, &incoming, packet(&sess, b"fake-request")).await.is_ok());
     let mut buffer = [0; 64];
@@ -190,7 +190,7 @@ async fn segmented_upload_preserves_boundaries_and_counts_partial_progress_once(
     let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let sess = session(server.local_addr().unwrap());
     let outbound: ProtocolOutbound = Arc::new(Handler::new("DIRECT")).into();
-    let flow = pool.connect(&outbound, &sess, resolver(), Arc::new(TrackerInfo::new(&sess, None))).await.unwrap();
+    let flow = pool.connect(&outbound, &sess, resolver(), Arc::new(TrackerInfo::new(sess.clone(), None))).await.unwrap();
     flow.enable_direct_upload();
     let mut data = Vec::new();
     for marker in 0..33u8 { data.extend_from_slice(&[marker; 32]); }
@@ -228,8 +228,8 @@ async fn interleaved_upload_batch_preserves_peer_order_and_flow_totals() {
     let b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let sa = session(a.local_addr().unwrap());
     let sb = session(b.local_addr().unwrap());
-    let fa = pool.connect(&outbound, &sa, resolver(), Arc::new(TrackerInfo::new(&sa, None))).await.unwrap();
-    let fb = pool.connect(&outbound, &sb, resolver(), Arc::new(TrackerInfo::new(&sb, None))).await.unwrap();
+    let fa = pool.connect(&outbound, &sa, resolver(), Arc::new(TrackerInfo::new(sa.clone(), None))).await.unwrap();
+    let fb = pool.connect(&outbound, &sb, resolver(), Arc::new(TrackerInfo::new(sb.clone(), None))).await.unwrap();
     fa.enable_direct_upload(); fb.enable_direct_upload();
     assert!(Arc::ptr_eq(&fa.association, &fb.association));
     // Queue a whole burst before yielding, mixing both consecutive and
@@ -267,7 +267,7 @@ async fn warm_owner_cache_observes_policy_and_close_without_holding_a_flow_lease
         timeout: Duration::from_secs(60), capacity: Arc::new(Semaphore::new(64)) });
     let sess = session("127.0.0.1:443".parse().unwrap());
     let outbound: ProtocolOutbound = Arc::new(Handler::new("DIRECT")).into();
-    let flow = pool.connect(&outbound, &sess, resolver(), Arc::new(TrackerInfo::new(&sess, None))).await.unwrap();
+    let flow = pool.connect(&outbound, &sess, resolver(), Arc::new(TrackerInfo::new(sess.clone(), None))).await.unwrap();
     flow.enable_direct_upload();
     let mut cache = UploadCache::default();
     let retained = Arc::strong_count(&flow.state);
@@ -305,7 +305,7 @@ async fn interleaved_clients_keep_each_sessions_order_and_completion_owner() {
         let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut client = session(server.local_addr().unwrap());
         client.source.set_port(24000 + index);
-        let flow = pool.connect(&outbound, &client, resolver(), Arc::new(TrackerInfo::new(&client, None))).await.unwrap();
+        let flow = pool.connect(&outbound, &client, resolver(), Arc::new(TrackerInfo::new(client.clone(), None))).await.unwrap();
         flow.enable_direct_upload();
         servers.push(server); clients.push(client); flows.push(flow);
     }
@@ -342,7 +342,7 @@ async fn unpublished_slot_falls_back_without_evicting_the_route() {
     let outbound: ProtocolOutbound = Arc::new(Handler::new("DIRECT")).into();
     let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let sess = session(server.local_addr().unwrap());
-    let flow = pool.connect(&outbound, &sess, resolver(), Arc::new(TrackerInfo::new(&sess, None))).await.unwrap();
+    let flow = pool.connect(&outbound, &sess, resolver(), Arc::new(TrackerInfo::new(sess.clone(), None))).await.unwrap();
     flow.enable_direct_upload();
     let direct_state = &flow.association.direct.as_ref().unwrap().state;
     let published = direct_state.swap_location(usize::MAX);
@@ -395,7 +395,7 @@ async fn unrelated_flow_churn_keeps_warm_cache_entry_and_replaces_same_tuple() {
     let mut churn_sess = session(churn_server.local_addr().unwrap());
     churn_sess.source.set_port(24567);
 
-    let stable_flow = pool.connect(&outbound, &stable_sess, resolver(), Arc::new(TrackerInfo::new(&stable_sess, None))).await.unwrap();
+    let stable_flow = pool.connect(&outbound, &stable_sess, resolver(), Arc::new(TrackerInfo::new(stable_sess.clone(), None))).await.unwrap();
     stable_flow.enable_direct_upload();
     let stable_key = (stable_sess.source, stable_server.local_addr().unwrap());
     let churn_key = (churn_sess.source, churn_server.local_addr().unwrap());
@@ -406,7 +406,7 @@ async fn unrelated_flow_churn_keeps_warm_cache_entry_and_replaces_same_tuple() {
 
     // Churn an unrelated 4-tuple and verify the stable flow stays cached
     // without touching DashMap (proven by removing stable_key from uploads).
-    let churn_flow = pool.connect(&outbound, &churn_sess, resolver(), Arc::new(TrackerInfo::new(&churn_sess, None))).await.unwrap();
+    let churn_flow = pool.connect(&outbound, &churn_sess, resolver(), Arc::new(TrackerInfo::new(churn_sess.clone(), None))).await.unwrap();
     churn_flow.enable_direct_upload();
     assert!(path.upload_frame(Packet::from(packet(&churn_sess, b"churn")), &mut cache, Instant::now()).unwrap().is_some());
     assert!(cache.entries.contains_key(&churn_key));
@@ -422,7 +422,7 @@ async fn unrelated_flow_churn_keeps_warm_cache_entry_and_replaces_same_tuple() {
     // Replacing the same 4-tuple before the old flow is dropped invalidates the old cache entry.
     let mut replacement_sess = stable_sess.clone();
     replacement_sess.id = stable_flow.state.id + 1000;
-    let replacement = pool.connect(&outbound, &replacement_sess, resolver(), Arc::new(TrackerInfo::new(&replacement_sess, None))).await.unwrap();
+    let replacement = pool.connect(&outbound, &replacement_sess, resolver(), Arc::new(TrackerInfo::new(replacement_sess.clone(), None))).await.unwrap();
     replacement.enable_direct_upload();
     assert_ne!(replacement.state.id, stable_flow.state.id);
     let updated = path.upload_frame(Packet::from(packet(&stable_sess, b"replaced")), &mut cache, Instant::now()).unwrap().unwrap();
@@ -452,7 +452,7 @@ async fn invalidation_overflow_falls_back_to_clearing_cache() {
     let outbound: ProtocolOutbound = Arc::new(Handler::new("DIRECT")).into();
     let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let sess = session(server.local_addr().unwrap());
-    let flow = pool.connect(&outbound, &sess, resolver(), Arc::new(TrackerInfo::new(&sess, None))).await.unwrap();
+    let flow = pool.connect(&outbound, &sess, resolver(), Arc::new(TrackerInfo::new(sess.clone(), None))).await.unwrap();
     flow.enable_direct_upload();
     let key = (sess.source, server.local_addr().unwrap());
     let mut cache = UploadCache::default();

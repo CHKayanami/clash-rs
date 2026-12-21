@@ -11,10 +11,10 @@ use crate::{app::net::subscribe_network_changes, session::Type};
 use std::{
     hash::{Hash, Hasher, RandomState},
     mem::take,
-    pin::Pin as PacketPin,
-    task::Poll,
+    task::{Context, Poll},
 };
-use futures::{Stream, future::poll_fn};
+use futures::future::poll_fn;
+use crate::proxy::datagram::batch::MAX_BATCH_PACKETS;
 use hashbrown::{Equivalent, HashMap as RouteMap};
 use tokio::sync::{mpsc, watch};
 use tokio::task::consume_budget;
@@ -54,12 +54,18 @@ struct UdpRoutes {
     session_established_tx: mpsc::Sender<EstablishOutcome>,
 }
 
-const PACKET_BATCH_LIMIT: usize = 16;
 const PACKET_BATCH_TIME: Duration = Duration::from_millis(1);
 
-pub(super) async fn run<S: Stream<Item = UdpPacket> + Unpin>(
+pub(super) trait RouteInput {
+    fn poll_batch(&mut self, cx: &mut Context<'_>) -> Poll<Option<()>>;
+    // Dropping the iterator at the time budget must retain the unread suffix.
+    fn packets(&mut self) -> impl Iterator<Item = UdpPacket>;
+}
+
+pub(super) async fn run(
     sess: Session, ctx: UdpDispatchContext, sniffer: Option<ArcSniffer>,
-    allow_quic: Arc<AtomicBool>, mut incoming: S,
+    allow_quic: Arc<AtomicBool>,
+    mut incoming: impl RouteInput,
     mut closed: mpsc::UnboundedReceiver<FlowClosed>,
 ) {
     #[cfg(feature = "tun")]
@@ -90,36 +96,30 @@ pub(super) async fn run<S: Stream<Item = UdpPacket> + Unpin>(
             Some(outcome) = established.recv() => routes.established(outcome),
             Some(closed) = closed.recv() => routes.closed(closed),
             Some(expired) = routes.delay_queue.next() => routes.expired(expired.into_inner()),
-            packet = incoming.next() => match packet {
-                Some(packet) => {
-                    let started = Instant::now();
-                    let mut now = started;
-                    routes.packet(packet, now);
-                    for index in 1..PACKET_BATCH_LIMIT {
-                        if index % 4 == 0 {
-                            now = Instant::now();
-                            if now.saturating_duration_since(started) >= PACKET_BATCH_TIME {
-                                break;
-                            }
-                        }
-                        let next = poll_fn(|cx| Poll::Ready(PacketPin::new(&mut incoming).poll_next(cx))).await;
-                        match next {
-                            Poll::Ready(Some(packet)) => {
-                                routes.packet(packet, now);
-                            },
-                            Poll::Ready(None) => return,
-                            Poll::Pending => break,
-                        }
-                    }
-                    consume_budget().await;
-                },
-                None => break,
-            },
+            result = poll_fn(|cx| incoming.poll_batch(cx)) => {
+                if result.is_none() { break; }
+                routes.batch(incoming.packets());
+                consume_budget().await;
+            }
         }
     }
 }
 
 impl UdpRoutes {
+    fn batch(&mut self, packets: impl Iterator<Item = UdpPacket>) {
+        let started = Instant::now();
+        let mut now = started;
+        for (index, packet) in packets.take(MAX_BATCH_PACKETS).enumerate() {
+            self.packet(packet, now);
+            if index % 4 == 3 {
+                now = Instant::now();
+                if now.saturating_duration_since(started) >= PACKET_BATCH_TIME {
+                    break;
+                }
+            }
+        }
+    }
+
     fn reset_network(&mut self) {
         // Dropping leases closes old flows; dropping connecting tasks aborts
         // their establishment. Late results cannot resurrect removed entries.
@@ -273,9 +273,6 @@ impl UdpRoutes {
     }
 
     fn packet(&mut self, mut packet: UdpPacket, now: Instant) {
-        if let SocksAddr::Ip(addr) = &mut packet.src_addr {
-            addr.set_ip(addr.ip().to_canonical());
-        }
         if let SocksAddr::Ip(addr) = &mut packet.dst_addr {
             addr.set_ip(addr.ip().to_canonical());
         }

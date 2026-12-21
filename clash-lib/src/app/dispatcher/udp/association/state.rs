@@ -427,7 +427,7 @@ mod tests {
             Arc::new(FlowState { id, source: "192.0.2.1:1234".parse().unwrap(),
                 original: "192.0.2.2:4321".parse::<SocketAddr>().unwrap().into(),
                 target: "192.0.2.2:4321".parse::<SocketAddr>().unwrap().into(), aliases: Vec::new(),
-                tracker: Arc::new(TrackerInfo::new(&sess, None)), activity: Arc::new(ReplyActivity::new()),
+                tracker: Arc::new(TrackerInfo::new(sess, None)), activity: Arc::new(ReplyActivity::new()),
                 events: events.clone(), _guard: TrackGuard::new(id, manager.clone()) })
         };
         let a = flow(1);
@@ -478,7 +478,7 @@ mod tests {
                 original: original.into(),
                 target: target.into(),
                 aliases: vec![target.into()],
-                tracker: Arc::new(TrackerInfo::new(&sess, None)),
+                tracker: Arc::new(TrackerInfo::new(sess, None)),
                 activity: Arc::new(ReplyActivity::new()),
                 events: events.clone(),
                 _guard: TrackGuard::new(id, manager.clone()),

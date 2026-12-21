@@ -366,11 +366,11 @@ mod tests {
                 };
                 let metadata = serde_json::to_value(&sess).unwrap();
                 assert_eq!(metadata["host"], expected);
-                let tracker = Arc::new(TrackerInfo::new(&sess, None));
+                let tracker = Arc::new(TrackerInfo::new(sess, None));
                 tracker.record_upload(10);
                 tracker.record_download(20);
                 let (close, _) = tokio::sync::oneshot::channel();
-                mgr.track(sess.id, tracker, close);
+                mgr.track(tracker.id, tracker, close);
             }
             // Different sniffed domains sharing one real IP remain separate.
             let active = build_flow_records(&mgr, 20, false).await;

@@ -1,6 +1,6 @@
 //! Shared direction state, accounting and shutdown for buffered and splice I/O.
 use std::{io::{Error, ErrorKind}, pin::Pin, task::{Context, Poll}};
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::{io::{AsyncRead, AsyncWrite}, time::Instant};
 use super::{CopyBidirectionalError, TrafficTracker, timeout::IdleTimeout};
 
 #[derive(Clone, Copy)]
@@ -134,7 +134,8 @@ impl<C> CopyState<C> {
         R: AsyncRead + AsyncWrite + Unpin + ?Sized,
         W: AsyncRead + AsyncWrite + Unpin + ?Sized,
     {
-        if self.idle_timeout.expired() {
+        let now = Instant::now();
+        if self.idle_timeout.poll_expired(cx, now) {
             return Poll::Ready(Err(CopyBidirectionalError::Other(Error::new(
                 ErrorKind::TimedOut, "connection idle timeout",
             ))));
@@ -149,13 +150,12 @@ impl<C> CopyState<C> {
         let mut active = false;
         self.poll_direction(a, b, cx, first, &mut active)?;
         self.poll_direction(a, b, cx, second, &mut active)?;
-        self.idle_timeout.record_activity(active);
+        if active { self.idle_timeout.record_activity(now); }
         if let (TransferState::Done(upload), TransferState::Done(download)) =
             (&self.upload, &self.download)
         {
             return Poll::Ready(Ok((*upload, *download)));
         }
-        self.idle_timeout.poll_wait(cx);
         Poll::Pending
     }
 }

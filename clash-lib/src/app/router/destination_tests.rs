@@ -5,7 +5,7 @@ use crate::{
         dns::MockClashResolver,
         remote_content_manager::providers::rule_provider::RuleSetBehavior,
     },
-    common::mmdb::{MmdbLookup, MmdbLookupAsn, MockMmdbLookupTrait},
+    common::mmdb::{MmdbLookup, MmdbLookupAsn, MmdbLookupCountry, MockMmdbLookupTrait},
     config::internal::config::{InlineRuleProvider, RuleProviderDef},
     session::{Session, SocksAddr},
 };
@@ -160,4 +160,33 @@ async fn asn_misses_are_not_retried_by_classical_rules() {
     };
     assert!(!router.get_rule_providers()["test"].search(&sess));
     assert_eq!(router.match_route(&mut sess).await.0, "DIRECT");
+}
+
+#[tokio::test]
+async fn country_probes_share_hits_and_misses_across_geoip_rules() {
+    let mut db = MockMmdbLookupTrait::new();
+    // One standalone and one routed search for each address.
+    db.expect_lookup_country().times(4).returning(|ip| {
+        if ip.is_loopback() {
+            return Err(ErrorKind::NotFound.into());
+        }
+        Ok(MmdbLookupCountry { country_code: "US".into() })
+    });
+    let provider = RuleProviderDef::Inline(InlineRuleProvider {
+        path: "test".into(),
+        behavior: RuleSetBehavior::Classical,
+        inline_rules: vec!["GEOIP,DE".into(), "GEOIP,US".into()],
+    });
+    let router = Router::new(
+        ["GEOIP,FR,OTHER", "RULE-SET,test,PROXY", "GEOIP,JP,OTHER", "MATCH,DIRECT"]
+            .into_iter().map(|s| s.parse().unwrap()).collect(),
+        HashMap::from([("test".into(), provider)]),
+        Arc::new(MockClashResolver::new()), None, None, Some(Arc::new(db)),
+        None, None, String::new(),
+    ).await.unwrap();
+    for (addr, target) in [("127.0.0.1:80", "DIRECT"), ("192.0.2.1:80", "PROXY")] {
+        let mut sess = Session { destination: addr.parse().unwrap(), ..Default::default() };
+        assert_eq!(router.get_rule_providers()["test"].search(&sess), target == "PROXY");
+        assert_eq!(router.match_route(&mut sess).await.0, target);
+    }
 }

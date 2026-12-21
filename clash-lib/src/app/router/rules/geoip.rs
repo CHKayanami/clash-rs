@@ -1,14 +1,11 @@
-use tracing::warn;
-
 use super::RuleMatcher;
-use crate::{common::mmdb::MmdbLookup, session::Session};
+use crate::session::Session;
 
 #[derive(Clone)]
 pub struct GeoIP {
     pub target: String,
     pub country_code: String,
     pub no_resolve: bool,
-    pub mmdb: Option<MmdbLookup>,
 }
 
 impl std::fmt::Display for GeoIP {
@@ -19,33 +16,10 @@ impl std::fmt::Display for GeoIP {
 
 impl RuleMatcher for GeoIP {
     fn apply(&self, sess: &Session) -> bool {
-        // `Router::match_route` already looked this IP up in the same country
-        // mmdb and cached the result on the session — reuse it instead of
-        // paying for another lookup per GEOIP rule.
-        if let Some(country) = &sess.country {
-            return country.eq_ignore_ascii_case(&self.country_code);
-        }
-
-        let ip = sess.resolved_ip.or(sess.destination.ip());
-
-        if let Some(ip) = ip {
-            if let Some(mmdb) = &self.mmdb {
-                // Check if the IP matches the country code
-                mmdb.lookup_country(ip).is_ok_and(|country| {
-                    country
-                        .country_code
-                        .eq_ignore_ascii_case(&self.country_code)
-                })
-            } else {
-                warn!(
-                    "GeoIP lookup failed: MMDB not available. Maybe config.mmdb is \
-                     not set?"
-                );
-                false
-            }
-        } else {
-            false
-        }
+        // Router and standalone provider probes enrich once, including misses.
+        sess.country.as_ref().is_some_and(|country| {
+            country.eq_ignore_ascii_case(&self.country_code)
+        })
     }
 
     fn target(&self) -> &str {

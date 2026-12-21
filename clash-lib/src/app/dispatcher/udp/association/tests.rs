@@ -43,7 +43,7 @@ impl Fixture {
         Self { pool, replies: rx, events, manager }
     }
     async fn connect(&self, outbound: &ProtocolOutbound, sess: &Session) -> UdpFlow {
-        self.pool.connect(outbound, sess, resolver(), Arc::new(TrackerInfo::new(sess, None))).await.unwrap()
+        self.pool.connect(outbound, sess, resolver(), Arc::new(TrackerInfo::new(sess.clone(), None))).await.unwrap()
     }
     async fn receive(&mut self) -> UdpPacket {
         timeout(Duration::from_secs(2), self.replies.recv()).await.unwrap().unwrap()
@@ -66,7 +66,7 @@ pub(crate) fn inert_flow() -> UdpFlow {
     UdpFlow {
         #[cfg(feature = "tun")] _direct_registration: None,
         state: Arc::new(FlowState { id: sess.id, source: sess.source, target: sess.destination.clone(),
-            original: sess.destination.clone(), aliases: vec![], tracker: Arc::new(TrackerInfo::new(&sess, None)),
+            original: sess.destination.clone(), aliases: vec![], tracker: Arc::new(TrackerInfo::new(sess.clone(), None)),
             activity: Arc::new(ReplyActivity::new()), events,
             _guard: TrackGuard::new(sess.id, manager), }),
         association: Arc::new(Association { #[cfg(feature = "tun")] direct: None, id: 0, outgoing, control, chain: vec![], task: tokio::spawn(std::future::pending()).into() }),
@@ -230,7 +230,7 @@ async fn fake_ip_restoration_survives_route_expiration_without_guessing_unknown_
     let (outbound, _, mut servers) = outbound();
     let mut first = fake_session(30001);
     first.resolved_ip = Some("127.0.0.1".parse().unwrap());
-    let a = fixture.pool.connect(&outbound, &first, fake_resolver(), Arc::new(TrackerInfo::new(&first, None))).await.unwrap();
+    let a = fixture.pool.connect(&outbound, &first, fake_resolver(), Arc::new(TrackerInfo::new(first.clone(), None))).await.unwrap();
     let mut server = servers.recv().await.unwrap();
     send(&a, b"fake");
     let target = request(&mut server).await.dst_addr;
@@ -247,8 +247,8 @@ async fn unresolved_fake_ip_keeps_remote_dns_and_private_association() {
     let fixture = Fixture::new(Duration::from_secs(60));
     let (outbound, count, _servers) = outbound();
     let first = fake_session(30001); let second = fake_session(30002);
-    let a = fixture.pool.connect(&outbound, &first, fake_resolver(), Arc::new(TrackerInfo::new(&first, None))).await.unwrap();
-    let b = fixture.pool.connect(&outbound, &second, fake_resolver(), Arc::new(TrackerInfo::new(&second, None))).await.unwrap();
+    let a = fixture.pool.connect(&outbound, &first, fake_resolver(), Arc::new(TrackerInfo::new(first.clone(), None))).await.unwrap();
+    let b = fixture.pool.connect(&outbound, &second, fake_resolver(), Arc::new(TrackerInfo::new(second.clone(), None))).await.unwrap();
     assert!(!Arc::ptr_eq(&a.association, &b.association));
     assert_eq!(count.load(Ordering::Relaxed), 2);
 }
@@ -263,7 +263,7 @@ async fn conflicting_logical_alias_cannot_overwrite_a_persistent_binding() {
     let mut server = servers.recv().await.unwrap(); request(&mut server).await;
     drop(a);
     let mut second = fake_session(30001); second.resolved_ip = Some("127.0.0.1".parse().unwrap());
-    let b = fixture.pool.connect(&outbound, &second, fake_resolver(), Arc::new(TrackerInfo::new(&second, None))).await.unwrap();
+    let b = fixture.pool.connect(&outbound, &second, fake_resolver(), Arc::new(TrackerInfo::new(second.clone(), None))).await.unwrap();
     assert_eq!(count.load(Ordering::Relaxed), 2);
     assert_eq!(second.proxy_chain.snapshot(), vec!["test-proxy"]);
     reply(&mut server, &first.destination, b"real-reply").await;
@@ -291,7 +291,7 @@ async fn fake_ip_cannot_be_used_as_a_resolved_target() {
     let fixture = Fixture::new(Duration::from_secs(60));
     let (outbound, count, _) = outbound();
     let mut first = fake_session(30001); first.resolved_ip = Some("198.18.0.6".parse().unwrap());
-    let result = fixture.pool.connect(&outbound, &first, fake_resolver(), Arc::new(TrackerInfo::new(&first, None))).await;
+    let result = fixture.pool.connect(&outbound, &first, fake_resolver(), Arc::new(TrackerInfo::new(first.clone(), None))).await;
     let Err(err) = result else { panic!("Fake-IP must be rejected"); };
     assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     assert_eq!(count.load(Ordering::Relaxed), 0);
@@ -380,7 +380,7 @@ async fn failed_dial_does_not_leave_an_empty_slot() {
     handler.expect_connect_datagram().returning(|_, _| Err(io::Error::other("test dial error")));
     let outbound: ProtocolOutbound = Arc::new(handler).into();
     let first = session(30001);
-    assert!(fixture.pool.connect(&outbound, &first, resolver(), Arc::new(TrackerInfo::new(&first, None))).await.is_err());
+    assert!(fixture.pool.connect(&outbound, &first, resolver(), Arc::new(TrackerInfo::new(first.clone(), None))).await.is_err());
     assert_eq!(slot_count(&fixture.pool), 0);
 }
 
@@ -393,7 +393,7 @@ async fn capacity_is_reserved_before_dial_and_shared_routes_can_reuse_it() {
     let b = fixture.connect(&outbound, &session(30002)).await;
     assert!(Arc::ptr_eq(&a.association, &b.association));
     let mut other = session(30003); other.source.set_port(23457);
-    let result = fixture.pool.connect(&outbound, &other, resolver(), Arc::new(TrackerInfo::new(&other, None))).await;
+    let result = fixture.pool.connect(&outbound, &other, resolver(), Arc::new(TrackerInfo::new(other.clone(), None))).await;
     let Err(err) = result else { panic!("new association must respect capacity"); };
     assert_eq!(err.kind(), io::ErrorKind::OutOfMemory);
     assert_eq!(count.load(Ordering::Relaxed), 1);
@@ -413,7 +413,7 @@ async fn cancelled_dial_releases_the_slot_and_capacity_reservation() {
     let pool = fixture.pool.clone();
     let task = tokio::spawn(async move {
         let sess = session(30001);
-        pool.connect(&outbound, &sess, resolver(), Arc::new(TrackerInfo::new(&sess, None))).await
+        pool.connect(&outbound, &sess, resolver(), Arc::new(TrackerInfo::new(sess.clone(), None))).await
     });
     let (mut stream, _) = timeout(Duration::from_secs(2), listener.accept()).await.unwrap().unwrap();
     assert_eq!(stream.read_u8().await.unwrap(), 5);
@@ -421,6 +421,36 @@ async fn cancelled_dial_releases_the_slot_and_capacity_reservation() {
     assert!(matches!(task.await, Err(err) if err.is_cancelled()));
     assert_eq!(slot_count(&fixture.pool), 0);
     assert_eq!(fixture.pool.config.capacity.available_permits(), 64);
+}
+
+#[tokio::test]
+async fn direct_loopback_uses_the_unbound_association_after_resolution() {
+    use crate::proxy::direct::Handler;
+    use tokio::net::UdpSocket;
+
+    let fixture = Fixture::new(Duration::from_secs(60));
+    let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = server.local_addr().unwrap();
+    let outbound: ProtocolOutbound = Arc::new(Handler::new("test-direct")).into();
+    let first = fixture.connect(&outbound, &session(addr.port())).await;
+    let mut sess = session(addr.port());
+    sess.destination = SocksAddr::Domain("local.test".into(), addr.port());
+    sess.iface = Some(Arc::new(OutboundInterface {
+        name: "missing-test-if".into(), index: u32::MAX, ..Default::default()
+    }));
+    let mut dns = MockClashResolver::new();
+    dns.expect_is_fake_ip().returning(|_| false);
+    dns.expect_resolve().returning(move |_, _| Ok(Some(addr.ip())));
+    let second = fixture.pool.connect(&outbound, &sess, Arc::new(dns),
+        Arc::new(TrackerInfo::new(sess.clone(), None))).await.unwrap();
+    assert_eq!(slot_count(&fixture.pool), 2);
+    let mut buf = [0; 16];
+    for (flow, payload) in [(&first, b"ip".as_slice()), (&second, b"domain")] {
+        send(flow, payload);
+        let (len, _) = timeout(Duration::from_secs(2), server.recv_from(&mut buf))
+            .await.unwrap().unwrap();
+        assert_eq!(&buf[..len], payload);
+    }
 }
 
 #[tokio::test]
@@ -525,13 +555,13 @@ async fn shared_routes_can_register_before_an_earlier_registration_is_acknowledg
     let pool = fixture.pool.clone();
     let leaf = outbound.clone();
     let pending = tokio::spawn(async move {
-        pool.connect(&leaf, &first, resolver(), Arc::new(TrackerInfo::new(&first, None))).await
+        pool.connect(&leaf, &first, resolver(), Arc::new(TrackerInfo::new(first.clone(), None))).await
     });
     let Registration { reply: first_ack, .. } = timeout(Duration::from_secs(2), commands.recv()).await.unwrap().unwrap();
     let pool = fixture.pool.clone();
     let second = tokio::spawn(async move {
         let sess = session(30002);
-        pool.connect(&outbound, &sess, resolver(), Arc::new(TrackerInfo::new(&sess, None))).await
+        pool.connect(&outbound, &sess, resolver(), Arc::new(TrackerInfo::new(sess.clone(), None))).await
     });
     let Registration { reply: second_ack, .. } = timeout(Duration::from_secs(2), commands.recv()).await
         .expect("registration must not hold the slot lock while waiting for acknowledgment").unwrap();
@@ -554,7 +584,7 @@ async fn native_targets_reject_fake_ips_even_without_a_fake_original_address() {
         dns.expect_is_fake_ip().returning(move |ip| ip == fake);
         if destination.is_domain() { dns.expect_resolve().returning(move |_, _| Ok(Some(fake))); }
         let sess = Session { destination, ..session(30001) };
-        let result = fixture.pool.connect(&outbound, &sess, Arc::new(dns), Arc::new(TrackerInfo::new(&sess, None))).await;
+        let result = fixture.pool.connect(&outbound, &sess, Arc::new(dns), Arc::new(TrackerInfo::new(sess.clone(), None))).await;
         let Err(err) = result else { panic!("Fake-IP must not reach physical UDP I/O"); };
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }

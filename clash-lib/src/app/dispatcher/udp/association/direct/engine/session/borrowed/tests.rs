@@ -16,7 +16,7 @@ async fn synchronous_batch_borrows_payload_and_pending_copy_survives_owner_drop(
     let flow = Arc::new(FlowState { id: 1, source: "192.0.2.1:1234".parse().unwrap(),
         original: "198.51.100.1:9000".parse::<SocketAddr>().unwrap().into(),
         target: "198.51.100.1:9000".parse::<SocketAddr>().unwrap().into(), aliases: Vec::new(),
-        tracker: Arc::new(TrackerInfo::new(&client, None)), activity: Arc::new(ReplyActivity::new()),
+        tracker: Arc::new(TrackerInfo::new(client, None)), activity: Arc::new(ReplyActivity::new()),
         events: events.clone(), _guard: TrackGuard::new(1, manager.clone()) });
     let (sender, _receiver) = replies::channel(16);
     let config = AssociationConfig { replies: sender.into(), direct: None, closed_flows: events,
@@ -97,7 +97,7 @@ async fn batch_collect_preserves_upload_indices_beyond_u8_max() {
         original: "198.51.100.1:9000".parse::<SocketAddr>().unwrap().into(),
         target: "198.51.100.1:9000".parse::<SocketAddr>().unwrap().into(),
         aliases: Vec::new(),
-        tracker: Arc::new(TrackerInfo::new(&client, None)),
+        tracker: Arc::new(TrackerInfo::new(client, None)),
         activity: Arc::new(ReplyActivity::new()),
         events: events.clone(),
         _guard: TrackGuard::new(1, manager.clone()),

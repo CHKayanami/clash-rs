@@ -1,11 +1,10 @@
 use std::{fmt::Debug, io};
 use native::NativeDatagram;
 use super::utils::{new_dual_stack_udp_socket, new_ipv4_udp_socket};
-use std::sync::Arc;
+use datagram::OutboundDatagramImpl;
 
 pub(crate) mod datagram;
 pub(crate) mod native;
-pub(crate) mod pool;
 pub(crate) mod recv;
 mod resolve;
 #[cfg(any(target_os = "linux", test))]
@@ -14,10 +13,9 @@ mod segment_plan;
 mod offload;
 
 use crate::{
-    app::dns::ThreadSafeDNSResolver,
+    app::{dns::ThreadSafeDNSResolver, net::OutboundInterface},
     proxy::{
         AnyOutboundDatagram, AnyStream, OutboundHandler,
-        direct::pool::{DirectDatagramPool, DirectSocketKey},
         utils::{dial_tcp_with_happy_eyeballs, new_tcp_stream},
     },
     session::{Session, SocksAddr},
@@ -30,7 +28,6 @@ use super::{DialWithConnector, OutboundType, PlainProxyAPIResponse};
 #[derive(Clone)]
 pub struct Handler {
     pub name: String,
-    pool: Arc<DirectDatagramPool>,
 }
 
 impl Debug for Handler {
@@ -40,20 +37,15 @@ impl Debug for Handler {
 }
 
 impl Handler {
-    pub(crate) fn connect_datagram_unpooled(&self, sess: &Session, ipv6: bool) -> io::Result<AnyOutboundDatagram> {
-        let socket = if ipv6 {
-            new_dual_stack_udp_socket(
-                sess.iface.as_deref(),
-                #[cfg(target_os = "linux")]
-                sess.so_mark,
-            )?
-        } else {
-            new_ipv4_udp_socket(
-                sess.iface.as_deref(),
-                #[cfg(target_os = "linux")]
-                sess.so_mark,
-            )?
-        };
+    pub(crate) fn connect_native_datagram(
+        &self, sess: &Session, ipv6: bool, iface: Option<&OutboundInterface>,
+    ) -> io::Result<AnyOutboundDatagram> {
+        let create = if ipv6 { new_dual_stack_udp_socket } else { new_ipv4_udp_socket };
+        let socket = create(
+            iface,
+            #[cfg(target_os = "linux")]
+            sess.so_mark,
+        )?;
         sess.push_chain(self.name());
         Ok(AnyOutboundDatagram::new(Box::new(NativeDatagram::new(socket)?)))
     }
@@ -61,7 +53,6 @@ impl Handler {
     pub fn new(name: &str) -> Self {
         Self {
             name: name.to_owned(),
-            pool: Arc::new(DirectDatagramPool::new()),
         }
     }
 }
@@ -126,29 +117,8 @@ impl OutboundHandler for Handler {
     ) -> std::io::Result<AnyOutboundDatagram> {
         sess.push_chain(self.name());
 
-        let key = DirectSocketKey {
-            source: sess.source,
-            iface_name: sess.iface.as_ref().map(|i| i.name.clone()),
-            #[cfg(target_os = "linux")]
-            so_mark: sess.so_mark,
-            #[cfg(not(target_os = "linux"))]
-            so_mark: None,
-        };
-
-        // An unspecified source has no stable client identity. Give it a private
-        // pool so unrelated sessions cannot share a socket or receive each other's replies.
-        let pool = if sess.source.port() == 0 {
-            Arc::new(DirectDatagramPool::new())
-        } else {
-            self.pool.clone()
-        };
-        let datagram = pool.connect(
-            key,
-            sess.iface.as_ref(),
-            sess.destination.clone(),
-            resolver,
-        )?;
-        Ok(AnyOutboundDatagram::Direct(Box::new(datagram)))
+        let datagram = OutboundDatagramImpl::direct(sess, resolver)?;
+        Ok(AnyOutboundDatagram::Udp(Box::new(datagram)))
     }
 }
 
@@ -250,7 +220,7 @@ mod tests {
                 .unwrap();
         }
     }
-    /// IPv4 echo over the concrete pooled transport, including dual-stack socket creation.
+    /// IPv4 echo over the concrete dialer transport, including dual-stack socket creation.
     #[tokio::test]
     async fn test_connect_datagram_ipv4_roundtrip() {
         let echo = spawn_udp_echo("127.0.0.1:0").await;
@@ -266,7 +236,7 @@ mod tests {
             .connect_datagram(&sess, make_resolver())
             .await
             .expect("connect_datagram failed");
-        let AnyOutboundDatagram::Direct(mut d) = transport else {
+        let AnyOutboundDatagram::Udp(mut d) = transport else {
             panic!("Direct UDP must retain its concrete transport");
         };
 
@@ -384,10 +354,9 @@ mod tests {
         addr
     }
 
-    /// Verifies that multiple sessions from the same client source reuse the
-    /// exact same underlying OS UDP socket (Full-Cone NAT).
+    /// Physical dials are independent even when their source is identical.
     #[tokio::test]
-    async fn test_connect_datagram_pooled_multi_session() {
+    async fn test_connect_datagram_multi_session() {
         let recorded_peers = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let echo_a =
             spawn_recording_udp_echo("127.0.0.1:0", recorded_peers.clone()).await;
@@ -449,20 +418,16 @@ mod tests {
             .unwrap();
         assert_eq!(pkt_b.data.as_ref(), b"hello-b");
 
-        // Verify that both echo_a and echo_b observed the exact same client socket address!
         let peers = recorded_peers.lock();
         assert_eq!(peers.len(), 2);
-        assert_eq!(
-            peers[0], peers[1],
-            "Both sessions must reuse the same underlying OS socket"
-        );
+        assert_ne!(peers[0], peers[1]);
     }
 
     /// Verifies that multiple sessions from the same client accessing the
     /// EXACT SAME destination do not overwrite each other, and dropping one
     /// does not break the remaining active session.
     #[tokio::test]
-    async fn test_connect_datagram_pooled_same_destination_isolation() {
+    async fn test_connect_datagram_same_destination_isolation() {
         let echo = spawn_udp_echo("127.0.0.1:0").await;
         let handler = Handler::new("DIRECT");
         let client_src: SocketAddr = "127.0.0.1:45679".parse().unwrap();
@@ -543,7 +508,7 @@ mod tests {
     /// Verifies that packets from un-registered remote addresses (e.g. STUN alternate-port
     /// replies or P2P hole-punching packets) are accepted and delivered under Full-Cone NAT.
     #[tokio::test]
-    async fn test_connect_datagram_pooled_unsolicited_inbound_accepted() {
+    async fn test_connect_datagram_unsolicited_inbound_accepted() {
         let recorded_peers = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let echo =
             spawn_recording_udp_echo("127.0.0.1:0", recorded_peers.clone()).await;
@@ -579,7 +544,7 @@ mod tests {
             .unwrap();
         assert_eq!(pkt.data.as_ref(), b"ping");
 
-        // Determine the outbound port that the pool allocated
+        // Determine the outbound socket address
         let outbound_client_port = {
             let peers = recorded_peers.lock();
             peers[0]
@@ -605,7 +570,7 @@ mod tests {
     /// Verifies that concurrent in-flight requests to the EXACT SAME destination
     /// are never crossed or misrouted even if replies arrive out-of-order.
     #[tokio::test]
-    async fn test_connect_datagram_pooled_concurrent_same_destination_reordering() {
+    async fn test_connect_datagram_concurrent_same_destination_reordering() {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let server_addr = socket.local_addr().unwrap();
 
@@ -682,99 +647,9 @@ mod tests {
         assert_eq!(pkt2.data.as_ref(), b"req-2");
     }
 
-    /// Verifies that when multiple sessions share a socket with different destinations,
-    /// an unsolicited packet from an external party (e.g. P2P hole punching) is ACCEPTED
-    /// under Full-Cone NAT semantics, and its true source address is strictly preserved (not rewritten).
+    /// A domain resolving to the same peer must retain its own logical address.
     #[tokio::test]
-    async fn test_connect_datagram_pooled_unsolicited_full_cone_multiple_sessions() {
-        let recorded_peers = Arc::new(parking_lot::Mutex::new(Vec::new()));
-        let echo_1 =
-            spawn_recording_udp_echo("127.0.0.1:0", recorded_peers.clone()).await;
-        let echo_2 =
-            spawn_recording_udp_echo("127.0.0.1:0", recorded_peers.clone()).await;
-
-        let handler = Handler::new("DIRECT");
-        let client_src: SocketAddr = "127.0.0.1:45682".parse().unwrap();
-
-        let sess_1 = Session {
-            network: Network::Udp,
-            typ: Type::Socks5,
-            source: client_src,
-            destination: SocksAddr::Ip(echo_1),
-            ..Default::default()
-        };
-        let sess_2 = Session {
-            network: Network::Udp,
-            typ: Type::Socks5,
-            source: client_src,
-            destination: SocksAddr::Ip(echo_2),
-            ..Default::default()
-        };
-
-        let mut d1 = handler
-            .connect_datagram(&sess_1, make_resolver())
-            .await
-            .unwrap();
-        let mut d2 = handler
-            .connect_datagram(&sess_2, make_resolver())
-            .await
-            .unwrap();
-
-        // Send to establish socket and register destinations
-        d1.send(UdpPacket {
-            data: bytes::Bytes::from_static(b"ping-1"),
-            dst_addr: SocksAddr::Ip(echo_1),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-
-        d2.send(UdpPacket {
-            data: bytes::Bytes::from_static(b"ping-2"),
-            dst_addr: SocksAddr::Ip(echo_2),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-
-        let _ = tokio::time::timeout(Duration::from_secs(2), d1.next())
-            .await
-            .unwrap()
-            .unwrap();
-        let _ = tokio::time::timeout(Duration::from_secs(2), d2.next())
-            .await
-            .unwrap()
-            .unwrap();
-
-        let outbound_port = {
-            let peers = recorded_peers.lock();
-            peers[0]
-        };
-
-        // Third party sends unsolicited P2P hole-punching packet to the shared socket
-        let third_party = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let third_party_addr = third_party.local_addr().unwrap();
-        third_party
-            .send_to(b"p2p-punch", outbound_port)
-            .await
-            .unwrap();
-
-        // Under Full-Cone NAT semantics, the active session receives the hole punch packet
-        let r = tokio::time::timeout(Duration::from_secs(2), d2.next()).await;
-        let pkt = r
-            .expect("timed out waiting for P2P punch packet")
-            .expect("stream ended");
-
-        assert_eq!(pkt.data.as_ref(), b"p2p-punch");
-        // Verify source address is NOT rewritten to echo_2's address; it must stay as the third party's true IP!
-        assert_eq!(pkt.src_addr, SocksAddr::Ip(third_party_addr));
-    }
-
-    /// Verifies that if a domain-based session lazily resolves to an IP that collides with an
-    /// existing active session on the same socket, it dynamically re-homes to another socket,
-    /// ensuring both sessions receive their own replies without crossing.
-    #[tokio::test]
-    async fn test_connect_datagram_pooled_domain_ip_collision_rehoming() {
+    async fn test_connect_datagram_domain_ip_isolation() {
         let echo = spawn_udp_echo("127.0.0.1:0").await;
         let handler = Handler::new("DIRECT");
         let client_src: SocketAddr = "127.0.0.1:45683".parse().unwrap();
@@ -824,7 +699,6 @@ mod tests {
         .await
         .unwrap();
 
-        // Send from d_domain (triggers lazy DNS resolution -> collides with d_ip -> re-homes to new socket)
         d_domain
             .send(UdpPacket {
                 data: bytes::Bytes::from_static(b"from-domain-session"),
@@ -847,7 +721,6 @@ mod tests {
 
         assert_eq!(pkt_ip.data.as_ref(), b"from-ip-session");
         assert_eq!(pkt_domain.data.as_ref(), b"from-domain-session");
-        // Verify logical address restoration on rehomed domain session
         assert_eq!(
             pkt_domain.src_addr,
             SocksAddr::Domain("localhost".into(), echo.port())
@@ -855,7 +728,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_connect_datagram_pooled_domain_logical_address_restoration() {
+    async fn test_connect_datagram_domain_logical_address_restoration() {
         let echo_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let echo_addr = echo_socket.local_addr().unwrap();
 

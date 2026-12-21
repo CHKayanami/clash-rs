@@ -69,9 +69,10 @@ mod tests {
         let user: Arc<str> = Arc::from("test-user");
         let udp = UdpTraffic::new(manager.clone(), Some(&user));
         let sess = Session { inbound_user: Some(user), ..Session::default() };
-        let info = Arc::new(TrackerInfo::new(&sess, None));
+        let id = sess.id;
+        let info = Arc::new(TrackerInfo::new(sess, None));
         let (tx, _) = oneshot::channel();
-        manager.track(sess.id, info.clone(), tx);
+        manager.track(id, info.clone(), tx);
         let tcp = TrafficTracker::new(info, manager.clone());
         tcp.push_upload(11);
         tcp.push_download(13);
@@ -84,7 +85,7 @@ mod tests {
         let stats = manager.drain_user_stats();
         assert_eq!(stats["test-user"].upload, 16);
         assert_eq!(stats["test-user"].download, 20);
-        manager.untrack(sess.id);
+        manager.untrack(id);
         drop(udp);
         assert!(manager.drain_user_stats().is_empty());
         assert_eq!(manager.traffic_summary().4, 0);

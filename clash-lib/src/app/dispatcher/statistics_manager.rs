@@ -79,10 +79,10 @@ impl Serialize for TrackerInfo {
 }
 
 impl TrackerInfo {
-    pub fn new(sess: &Session, rule: Option<&Rule>) -> Self {
+    pub fn new(sess: Session, rule: Option<&Rule>) -> Self {
         Self {
             id: sess.id,
-            session_holder: sess.clone(),
+            session_holder: sess,
             start_time: Utc::now(),
             rule: rule.map(|r| r.type_name().to_string()).unwrap_or_default(),
             rule_payload: rule.map(|r| r.payload()).unwrap_or_default(),
@@ -875,7 +875,7 @@ mod tests {
         sess1.country = Some("US".into());
         sess1.asn = Some("Cloudflare".into());
 
-        let tracker1 = Arc::new(TrackerInfo::new(&sess1, None));
+        let tracker1 = Arc::new(TrackerInfo::new(sess1.clone(), None));
         tracker1.record_upload(100);
         tracker1.record_download(200);
 
@@ -886,7 +886,7 @@ mod tests {
         sess2.destination = SocksAddr::Domain("example.com".into(), 443);
         sess2.source = "192.168.1.20:12346".parse::<SocketAddr>().unwrap();
 
-        let tracker2 = Arc::new(TrackerInfo::new(&sess2, None));
+        let tracker2 = Arc::new(TrackerInfo::new(sess2.clone(), None));
         tracker2.record_upload(300);
         tracker2.record_download(400);
 
@@ -932,7 +932,7 @@ mod tests {
         for i in 0..2000u64 {
             let mut sess = Session::default();
             sess.id = i;
-            let tracker = Arc::new(TrackerInfo::new(&sess, None));
+            let tracker = Arc::new(TrackerInfo::new(sess, None));
             let (tx, _) = oneshot::channel();
             mgr.track(i, tracker, tx);
         }
@@ -978,7 +978,7 @@ mod tests {
         let mut sess = Session::default();
         sess.id = 42;
         sess.push_chain("DIRECT");
-        let tracker = TrackerInfo::new(&sess, None);
+        let tracker = TrackerInfo::new(sess, None);
         tracker.record_upload(12);
         tracker.record_download(34);
 

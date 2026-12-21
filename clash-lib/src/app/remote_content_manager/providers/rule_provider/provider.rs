@@ -86,6 +86,7 @@ pub struct ClassicalRules {
     resolve_process: bool,
     context_sensitive: bool,
     uses_asn: bool,
+    uses_country: bool,
 }
 
 impl ClassicalRules {
@@ -94,25 +95,31 @@ impl ClassicalRules {
         self.resolve_process |= rule.should_resolve_process();
         self.context_sensitive |= rule.offload_kind() == RuleOffloadKind::ContextSensitive;
         self.uses_asn |= rule.uses_asn();
+        self.uses_country |= rule.uses_country();
         self.rules.push(rule);
     }
 
     fn search(&self, sess: &Session, geo: Option<&GeoDatabases>) -> bool {
-        // Direct API/DNS probes have no router enrichment. Never resolve a domain
-        // here, and don't repeat a failed lookup for each IP-ASN leaf.
-        let mut probe;
-        let sess = if self.uses_asn && sess.asn_number.is_none()
-            && let Some(db) = geo.and_then(|d| d.asn.as_ref())
+        // Only standalone API/DNS probes need enrichment. A routed miss is final.
+        let mut probe = None;
+        if let Some(geo) = geo
             && let Some(ip) = sess.resolved_ip.or(sess.destination.ip())
-            && let Ok(record) = db.lookup_asn(ip)
-            && record.asn_number.is_some()
         {
-            probe = sess.clone();
-            probe.asn_number = record.asn_number;
-            &probe
-        } else {
-            sess
-        };
+            if self.uses_country && sess.country.is_none()
+                && let Some(db) = &geo.country
+                && let Ok(record) = db.lookup_country(ip)
+            {
+                probe.get_or_insert_with(|| sess.clone()).country = Some(record.country_code);
+            }
+            if self.uses_asn && sess.asn_number.is_none()
+                && let Some(db) = &geo.asn
+                && let Ok(record) = db.lookup_asn(ip)
+                && record.asn_number.is_some()
+            {
+                probe.get_or_insert_with(|| sess.clone()).asn_number = record.asn_number;
+            }
+        }
+        let sess = probe.as_ref().unwrap_or(sess);
         self.rules.iter().any(|rule| rule.apply(sess))
     }
 }

@@ -18,7 +18,7 @@ use crate::{
     },
     print_and_exit,
     proxy::utils::OutboundNodeRegistry,
-    session::Session,
+    session::{Session, SocksAddr},
 };
 
 use std::{
@@ -28,7 +28,7 @@ use std::{
 #[cfg(any(test, all(target_os = "linux", feature = "ebpf")))]
 use std::sync::OnceLock;
 #[cfg(any(test, all(target_os = "linux", feature = "ebpf")))]
-use crate::session::{SocksAddr, Type};
+use crate::session::Type;
 
 use futures::future::join_all;
 use hyper::Uri;
@@ -237,9 +237,14 @@ impl Router {
             if r.should_resolve_process() && !process_resolved {
                 process_resolved = true;
 
-                let probe = sess.clone();
+                let source = sess.source;
+                let destination = match &sess.destination {
+                    SocksAddr::Ip(addr) => Some(*addr),
+                    SocksAddr::Domain(..) => None,
+                };
+                let network = sess.network;
                 sess.process_name = tokio::task::spawn_blocking(move || {
-                    rules::process::find_process_name(&probe)
+                    rules::process::find_process_name(source, destination, network)
                 })
                 .await
                 .unwrap_or_else(|e| {
@@ -509,7 +514,6 @@ pub fn map_rule_type(
             target,
             country_code,
             no_resolve,
-            mmdb: geo.country.clone(),
         })),
         RuleType::GeoSite {
             target,

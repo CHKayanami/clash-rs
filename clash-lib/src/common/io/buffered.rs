@@ -3,7 +3,7 @@ use std::{pin::Pin, task::{Context, Poll}};
 #[cfg(any(test, feature = "allocation-tests"))]
 use std::{future::Future, mem::replace};
 use tokio::io::{AsyncRead, AsyncWrite};
-use super::{CopyBuffer, CopyBidirectionalError, TrafficTracker};
+use super::{CopyBuffer, CopyBidirectionalError, SlideBuffer, TrafficTracker};
 use super::transfer::{Buffer, CopyState as TransferCopyState, Direction};
 #[cfg(feature = "allocation-tests")]
 use super::transfer::TransferState;
@@ -14,9 +14,15 @@ pub(super) fn new_with_sizes(
     upload_size: usize,
     download_size: usize,
     tracker: TrafficTracker,
+    prefix: Option<&SlideBuffer>,
 ) -> CopyState {
+    let bytes = prefix.map(SlideBuffer::as_slice).unwrap_or_default();
+    let mut upload = CopyBuffer::new_with_capacity(upload_size.max(bytes.len()));
+    upload.buf[..bytes.len()].copy_from_slice(bytes);
+    // Count the prefix only as the writer accepts it, like ordinary reads.
+    upload.cache_length = bytes.len();
     CopyState::new(
-        CopyBuffer::new_with_capacity(upload_size),
+        upload,
         CopyBuffer::new_with_capacity(download_size),
         tracker,
     )
@@ -24,7 +30,7 @@ pub(super) fn new_with_sizes(
 
 #[cfg(any(test, feature = "allocation-tests"))]
 pub(super) fn new(size: usize, tracker: TrafficTracker) -> CopyState {
-    new_with_sizes(size, size, tracker)
+    new_with_sizes(size, size, tracker, None)
 }
 
 impl<R, W> Buffer<R, W> for CopyBuffer

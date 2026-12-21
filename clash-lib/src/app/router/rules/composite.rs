@@ -70,6 +70,10 @@ impl CompositeRule {
         self.expression.any(Rule::uses_asn)
     }
 
+    pub(super) fn uses_country(&self) -> bool {
+        self.expression.any(Rule::uses_country)
+    }
+
     /// Create a new CompositeRule
     ///
     /// # Arguments

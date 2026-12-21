@@ -24,10 +24,6 @@ impl<S> PrefixedStream<S> {
         self.inner
     }
 
-    #[cfg(feature = "tun")]
-    pub(crate) fn inner_ref(&self) -> &S { &self.inner }
-
-    #[cfg(feature = "tun")]
     pub(crate) fn into_parts(self) -> (Option<SlideBuffer>, S) {
         (self.prefix, self.inner)
     }
@@ -121,14 +117,19 @@ impl<S: ProxyStream> ProxyStream for PrefixedStream<S> {
 
     #[cfg(all(target_os = "linux", feature = "zero_copy"))]
     fn take_read_prefix(&mut self) -> Option<SlideBuffer> {
-        let prefix = self.prefix.take();
-        match (prefix, self.inner.take_read_prefix()) {
-            (Some(mut outer), Some(inner)) => {
-                outer.extend_from_slice(inner.as_slice());
-                Some(outer)
-            }
-            (outer, inner) => outer.or(inner),
+        join_prefixes(self.prefix.take(), self.inner.take_read_prefix())
+    }
+}
+
+pub(crate) fn join_prefixes(
+    outer: Option<SlideBuffer>, inner: Option<SlideBuffer>,
+) -> Option<SlideBuffer> {
+    match (outer, inner) {
+        (Some(mut outer), Some(inner)) => {
+            outer.extend_from_slice(inner.as_slice());
+            Some(outer)
         }
+        (outer, inner) => outer.or(inner),
     }
 }
 

@@ -72,7 +72,7 @@ async fn old_worker_cannot_remove_slot_while_replacement_dial_is_pending() {
     let old_worker = WorkerGuard(Arc::downgrade(&slot), 77);
     let pool = fixture.pool.clone();
     let task = tokio::spawn(async move {
-        pool.connect(&outbound, &sess, resolver(), Arc::new(TrackerInfo::new(&sess, None))).await
+        pool.connect(&outbound, &sess, resolver(), Arc::new(TrackerInfo::new(sess.clone(), None))).await
     });
     let (mut stream, _) = timeout(Duration::from_secs(2), listener.accept()).await.unwrap().unwrap();
     assert_eq!(stream.read_u8().await.unwrap(), 5);
@@ -99,7 +99,7 @@ async fn waiter_retries_a_slot_removed_before_it_acquires_the_dial_lock() {
     let pool = fixture.pool.clone();
     let leaf = outbound.clone();
     let task = tokio::spawn(async move {
-        pool.connect(&leaf, &sess, resolver(), Arc::new(TrackerInfo::new(&sess, None))).await
+        pool.connect(&leaf, &sess, resolver(), Arc::new(TrackerInfo::new(sess.clone(), None))).await
     });
     tokio::task::yield_now().await;
     drop(WorkerGuard(Arc::downgrade(&slot), 0));
@@ -162,7 +162,7 @@ async fn failed_or_retried_registration_does_not_record_spurious_closed_flows() 
             &outbound,
             &conflicting,
             fake_resolver(),
-            Arc::new(TrackerInfo::new(&conflicting, None)),
+            Arc::new(TrackerInfo::new(conflicting.clone(), None)),
         )
         .await
         .unwrap();
@@ -204,7 +204,7 @@ async fn failed_or_retried_registration_does_not_record_spurious_closed_flows() 
     failed_sess.destination = SocksAddr::Domain("never-registered.test".into(), 30009);
     let err = fixture
         .pool
-        .register(&dead, &failed_sess, Arc::new(TrackerInfo::new(&failed_sess, None)), None, false)
+        .register(&dead, &failed_sess, Arc::new(TrackerInfo::new(failed_sess.clone(), None)), None, false)
         .await;
     assert!(err.is_err());
     tokio::task::yield_now().await;

@@ -140,6 +140,14 @@ impl Rule {
             _ => false,
         }
     }
+
+    pub(crate) fn uses_country(&self) -> bool {
+        match self {
+            Self::GeoIP(_) => true,
+            Self::Composite(rule) => rule.uses_country(),
+            _ => false,
+        }
+    }
 }
 
 impl Display for Rule {
