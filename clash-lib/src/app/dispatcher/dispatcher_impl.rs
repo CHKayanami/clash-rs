@@ -548,7 +548,7 @@ mod sniffed_domain_tests {
 // if the destination is an IP address, check if it's a fake IP
 // or look for cached IP
 // if the destination is a domain name, don't resolve
-pub(super) fn reverse_lookup(
+pub(crate) fn reverse_lookup(
     resolver: &Arc<dyn ClashResolver>,
     dst: &SocksAddr,
     force_dns_mapping: bool,

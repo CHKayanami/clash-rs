@@ -12,9 +12,26 @@ use crate::common::trie::StringTrie;
 
 const HOSTS_TTL: u32 = 3600;
 
-#[derive(Clone, Default)]
+struct HostsEntry {
+    ipv4: Arc<[IpAddr]>,
+    ipv6: Arc<[IpAddr]>,
+}
+
+impl HostsEntry {
+    fn from_ips(ips: &[IpAddr]) -> Self {
+        let ipv4: Vec<IpAddr> = ips.iter().copied().filter(IpAddr::is_ipv4).collect();
+        let ipv6: Vec<IpAddr> = ips.iter().copied().filter(IpAddr::is_ipv6).collect();
+        Self {
+            ipv4: ipv4.into(),
+            ipv6: ipv6.into(),
+        }
+    }
+}
+
+#[derive(Default)]
 pub struct HostsSnapshot {
-    trie: Arc<StringTrie<Vec<IpAddr>>>,
+    trie: StringTrie<HostsEntry>,
+    has_entries: bool,
 }
 
 impl HostsSnapshot {
@@ -24,6 +41,7 @@ impl HostsSnapshot {
     ) -> Self {
         let mut trie = StringTrie::new();
         let mut collected: HashMap<String, Vec<IpAddr>> = HashMap::new();
+        let mut has_entries = false;
 
         // 1. 加载外部文件到临时 map
         for file_path in files {
@@ -45,34 +63,37 @@ impl HostsSnapshot {
 
         // 批量插入外部文件条目
         for (domain, ips) in collected {
-            trie.insert(&domain, Arc::new(ips));
+            if !ips.is_empty() {
+                has_entries |= trie.insert(&domain, Arc::new(HostsEntry::from_ips(&ips)));
+            }
         }
 
         // 2. 加载内联 hosts（内联优先级更高，覆盖外部文件）
         for (domain, ips) in inline_hosts {
             let domain_normalized = domain.trim().trim_end_matches('.').to_ascii_lowercase();
             if !domain_normalized.is_empty() && !ips.is_empty() {
-                trie.insert(&domain_normalized, Arc::new(ips.clone()));
+                has_entries |= trie.insert(&domain_normalized, Arc::new(HostsEntry::from_ips(ips)));
             }
         }
 
-        Self {
-            trie: Arc::new(trie),
-        }
+        Self { trie, has_entries }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        !self.has_entries
     }
 
     #[cfg(test)]
     pub fn lookup(&self, domain: &str, ipv6: bool) -> Option<Vec<IpAddr>> {
         let domain_normalized = domain.trim().trim_end_matches('.').to_ascii_lowercase();
-        let ips = self.trie.search(&domain_normalized)?.get_data()?;
-        let filtered: Vec<IpAddr> = ips
-            .iter()
-            .copied()
-            .filter(|ip| match ip {
-                IpAddr::V4(_) => true,
-                IpAddr::V6(_) => ipv6,
-            })
-            .collect();
+        let entry = self.trie.search(&domain_normalized)?.get_data()?;
+        let mut filtered = Vec::with_capacity(
+            entry.ipv4.len() + if ipv6 { entry.ipv6.len() } else { 0 },
+        );
+        filtered.extend_from_slice(&entry.ipv4);
+        if ipv6 {
+            filtered.extend_from_slice(&entry.ipv6);
+        }
 
         if filtered.is_empty() {
             None
@@ -88,11 +109,11 @@ impl HostsSnapshot {
     ) -> Option<RenderedResponse> {
         let domain = query.qdomain()?;
         let qtype = query.qtype()?;
-        let ips = self.trie.search(domain)?.get_data()?;
+        let entry = self.trie.search(domain)?.get_data()?;
 
-        let matching_ips: Vec<IpAddr> = match qtype {
-            QType::A => ips.iter().copied().filter(|ip| ip.is_ipv4()).collect(),
-            QType::AAAA if ipv6 => ips.iter().copied().filter(|ip| ip.is_ipv6()).collect(),
+        let matching_ips = match qtype {
+            QType::A => &entry.ipv4,
+            QType::AAAA if ipv6 => &entry.ipv6,
             _ => return None,
         };
 
@@ -103,9 +124,12 @@ impl HostsSnapshot {
         let wire = if query.addresses_only() {
             Vec::new()
         } else {
-            build_dns_ip_response(query, &matching_ips, HOSTS_TTL)?
+            build_dns_ip_response(query, matching_ips, HOSTS_TTL)?
         };
-        Some(RenderedResponse { wire, answer_ips: matching_ips.into() })
+        Some(RenderedResponse {
+            wire,
+            answer_ips: Arc::clone(matching_ips),
+        })
     }
 }
 

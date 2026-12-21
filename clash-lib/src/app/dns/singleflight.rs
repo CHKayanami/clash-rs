@@ -14,16 +14,20 @@ pub const NUM_SHARDS: usize = 32;
 pub const MAX_ACTIVE_FLIGHTS: usize = 2048;
 pub const MAX_WAITERS_PER_FLIGHT: usize = 256;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum FlightKey {
-    Query(Arc<[u8]>),
-    Refresh(Arc<[u8]>),
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct ScopeId(u64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum FlightKind {
+    Query,
+    Refresh,
 }
 
-impl FlightKey {
-    pub fn is_refresh(&self) -> bool {
-        matches!(self, Self::Refresh(_))
-    }
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct FlightKey {
+    scope: ScopeId,
+    kind: FlightKind,
+    wire: Arc<[u8]>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -38,6 +42,7 @@ pub struct FlightCounters {
     pub retries: u64,
 }
 
+#[cfg(test)]
 #[derive(Default)]
 struct CounterSet {
     leaders: AtomicU64,
@@ -52,14 +57,14 @@ struct CounterSet {
 type FlightResult = Result<Arc<ResponseTemplate>, Arc<str>>;
 
 struct FlightEntry {
+    refresh_flags: u8,
     waiters: Vec<oneshot::Sender<FlightResult>>,
     state: FlightState,
 }
 
 enum FlightState {
     Running,
-    Published(Arc<ResponseTemplate>),
-    Failed(Arc<str>),
+    Published(FlightResult),
 }
 
 #[derive(Default)]
@@ -69,8 +74,7 @@ struct Shard {
 
 struct SingleflightInner {
     shards: [Shard; NUM_SHARDS],
-    active_count: AtomicUsize,
-    counters: Arc<CounterSet>,
+    next_scope: AtomicU64,
 }
 
 impl SingleflightInner {
@@ -85,6 +89,10 @@ impl SingleflightInner {
 #[derive(Clone)]
 pub struct Singleflight {
     inner: Arc<SingleflightInner>,
+    scope: ScopeId,
+    active_count: Arc<AtomicUsize>,
+    #[cfg(test)]
+    counters: Arc<CounterSet>,
 }
 
 impl Default for Singleflight {
@@ -103,12 +111,16 @@ pub enum FlightRole {
 
 pub struct FlightWaiter {
     receiver: oneshot::Receiver<FlightResult>,
+    #[cfg(test)]
     counters: Arc<CounterSet>,
 }
 
 pub struct FlightLeader {
     key: Option<FlightKey>,
     inner: Arc<SingleflightInner>,
+    active_count: Arc<AtomicUsize>,
+    #[cfg(test)]
+    counters: Arc<CounterSet>,
     shard_idx: usize,
 }
 
@@ -117,27 +129,51 @@ impl Singleflight {
         Self {
             inner: Arc::new(SingleflightInner {
                 shards: std::array::from_fn(|_| Shard::default()),
-                active_count: AtomicUsize::new(0),
-                counters: Arc::new(CounterSet::default()),
+                next_scope: AtomicU64::new(1),
             }),
+            scope: ScopeId(0),
+            active_count: Arc::new(AtomicUsize::new(0)),
+            #[cfg(test)]
+            counters: Arc::new(CounterSet::default()),
         }
     }
 
-    pub fn acquire(&self, key: FlightKey) -> FlightRole {
+    /// Share the same shard table with an independent scope identity and active-flight quota.
+    pub fn scoped(&self) -> Self {
+        let scope = ScopeId(self.inner.next_scope.fetch_add(1, Ordering::Relaxed));
+        Self {
+            inner: Arc::clone(&self.inner),
+            scope,
+            active_count: Arc::new(AtomicUsize::new(0)),
+            #[cfg(test)]
+            counters: Arc::new(CounterSet::default()),
+        }
+    }
+
+    pub fn acquire(&self, wire: Arc<[u8]>) -> FlightRole {
+        let key = FlightKey {
+            scope: self.scope,
+            kind: FlightKind::Query,
+            wire,
+        };
         let shard_idx = self.inner.shard_idx(&key);
         let mut entries = lock(&self.inner.shards[shard_idx].entries);
 
         if let Some(entry) = entries.get_mut(&key) {
-            if let FlightState::Published(template) = &entry.state {
-                self.inner.counters.waiters.fetch_add(1, Ordering::Relaxed);
-                return FlightRole::Ready(Arc::clone(template));
-            }
-            if let FlightState::Failed(error) = &entry.state {
-                return FlightRole::Failed(Arc::clone(error));
+            match &entry.state {
+                FlightState::Published(Ok(template)) => {
+                    #[cfg(test)]
+                    self.counters.waiters.fetch_add(1, Ordering::Relaxed);
+                    return FlightRole::Ready(Arc::clone(template));
+                }
+                FlightState::Published(Err(error)) => {
+                    return FlightRole::Failed(Arc::clone(error));
+                }
+                FlightState::Running => {}
             }
             if entry.waiters.len() >= MAX_WAITERS_PER_FLIGHT {
-                self.inner
-                    .counters
+                #[cfg(test)]
+                self.counters
                     .rejections
                     .fetch_add(1, Ordering::Relaxed);
                 tracing::warn!(
@@ -149,30 +185,46 @@ impl Singleflight {
             }
             let (tx, rx) = oneshot::channel();
             entry.waiters.push(tx);
-            self.inner.counters.waiters.fetch_add(1, Ordering::Relaxed);
-            self.inner
-                .counters
-                .amplification_avoided
-                .fetch_add(1, Ordering::Relaxed);
+            #[cfg(test)]
+            {
+                self.counters.waiters.fetch_add(1, Ordering::Relaxed);
+                self.counters
+                    .amplification_avoided
+                    .fetch_add(1, Ordering::Relaxed);
+            }
             return FlightRole::Waiter(FlightWaiter {
                 receiver: rx,
-                counters: Arc::clone(&self.inner.counters),
+                #[cfg(test)]
+                counters: Arc::clone(&self.counters),
             });
         }
 
-        self.start(key, shard_idx, &mut entries)
+        self.start(key, shard_idx, &mut entries, 0)
             .map_or(FlightRole::Rejected, FlightRole::Leader)
     }
 
     // Stale callers already have an answer and never wait for the refresh.
     pub fn try_acquire_refresh(&self, wire: Arc<[u8]>) -> Option<FlightLeader> {
-        let key = FlightKey::Refresh(wire);
+        self.try_acquire_refresh_with_flags(wire, 0)
+    }
+
+    pub fn try_acquire_refresh_with_flags(
+        &self,
+        wire: Arc<[u8]>,
+        flags: u8,
+    ) -> Option<FlightLeader> {
+        let key = FlightKey {
+            scope: self.scope,
+            kind: FlightKind::Refresh,
+            wire,
+        };
         let shard_idx = self.inner.shard_idx(&key);
         let mut entries = lock(&self.inner.shards[shard_idx].entries);
-        if entries.contains_key(&key) {
+        if let Some(entry) = entries.get_mut(&key) {
+            entry.refresh_flags |= flags;
             return None;
         }
-        self.start(key, shard_idx, &mut entries)
+        self.start(key, shard_idx, &mut entries, flags)
     }
 
     fn start(
@@ -180,12 +232,13 @@ impl Singleflight {
         key: FlightKey,
         shard_idx: usize,
         entries: &mut HashMap<FlightKey, FlightEntry>,
+        refresh_flags: u8,
     ) -> Option<FlightLeader> {
-        if self.inner.active_count.try_update(Ordering::Relaxed, Ordering::Relaxed, |active| {
+        if self.active_count.try_update(Ordering::Relaxed, Ordering::Relaxed, |active| {
             (active < MAX_ACTIVE_FLIGHTS).then_some(active + 1)
         }).is_err() {
-            self.inner
-                .counters
+            #[cfg(test)]
+            self.counters
                 .rejections
                 .fetch_add(1, Ordering::Relaxed);
             tracing::warn!(
@@ -196,24 +249,30 @@ impl Singleflight {
             return None;
         }
 
-        let is_refresh = key.is_refresh();
+        #[cfg(test)]
+        let is_refresh = key.kind == FlightKind::Refresh;
         entries.insert(
             key.clone(),
             FlightEntry {
+                refresh_flags,
                 waiters: Vec::new(),
                 state: FlightState::Running,
             },
         );
 
+        #[cfg(test)]
         if is_refresh {
-            self.inner.counters.refreshes.fetch_add(1, Ordering::Relaxed);
+            self.counters.refreshes.fetch_add(1, Ordering::Relaxed);
         } else {
-            self.inner.counters.leaders.fetch_add(1, Ordering::Relaxed);
+            self.counters.leaders.fetch_add(1, Ordering::Relaxed);
         }
 
         Some(FlightLeader {
             key: Some(key),
             inner: Arc::clone(&self.inner),
+            active_count: Arc::clone(&self.active_count),
+            #[cfg(test)]
+            counters: Arc::clone(&self.counters),
             shard_idx,
         })
     }
@@ -221,23 +280,22 @@ impl Singleflight {
     #[cfg(test)]
     pub fn counters(&self) -> FlightCounters {
         FlightCounters {
-            leaders: self.inner.counters.leaders.load(Ordering::Relaxed),
-            waiters: self.inner.counters.waiters.load(Ordering::Relaxed),
-            refreshes: self.inner.counters.refreshes.load(Ordering::Relaxed),
-            rejections: self.inner.counters.rejections.load(Ordering::Relaxed),
+            leaders: self.counters.leaders.load(Ordering::Relaxed),
+            waiters: self.counters.waiters.load(Ordering::Relaxed),
+            refreshes: self.counters.refreshes.load(Ordering::Relaxed),
+            rejections: self.counters.rejections.load(Ordering::Relaxed),
             amplification_avoided: self
-                .inner
                 .counters
                 .amplification_avoided
                 .load(Ordering::Relaxed),
-            aborts: self.inner.counters.aborts.load(Ordering::Relaxed),
-            retries: self.inner.counters.retries.load(Ordering::Relaxed),
+            aborts: self.counters.aborts.load(Ordering::Relaxed),
+            retries: self.counters.retries.load(Ordering::Relaxed),
         }
     }
 
     #[cfg(test)]
     pub fn active_len(&self) -> usize {
-        self.inner.active_count.load(Ordering::Relaxed)
+        self.active_count.load(Ordering::Relaxed)
     }
 }
 
@@ -250,6 +308,7 @@ impl FlightWaiter {
         match self.receiver.await {
             Ok(result) => Some(result),
             Err(_) => {
+                #[cfg(test)]
                 self.counters.retries.fetch_add(1, Ordering::Relaxed);
                 tracing::debug!(reason = "leader_unavailable", "DNS singleflight retry");
                 None
@@ -260,44 +319,55 @@ impl FlightWaiter {
 
 impl FlightLeader {
     pub fn publish(&mut self, template: Arc<ResponseTemplate>) {
-        let Some(key) = self.key.as_ref() else {
-            return;
-        };
-        let mut entries = lock(&self.inner.shards[self.shard_idx].entries);
-        if let Some(entry) = entries.get_mut(key) {
-            entry.state = FlightState::Published(Arc::clone(&template));
-            let waiters = std::mem::take(&mut entry.waiters);
-            for tx in waiters {
-                let _ = tx.send(Ok(Arc::clone(&template)));
-            }
-        }
+        self.publish_result(Ok(template));
     }
 
     pub fn publish_error(&mut self, error: Arc<str>) {
-        let Some(key) = self.key.as_ref() else { return; };
-        let mut entries = lock(&self.inner.shards[self.shard_idx].entries);
-        if let Some(entry) = entries.get_mut(key) {
-            entry.state = FlightState::Failed(Arc::clone(&error));
-            for tx in std::mem::take(&mut entry.waiters) {
-                let _ = tx.send(Err(Arc::clone(&error)));
-            }
+        self.publish_result(Err(error));
+    }
+
+    fn publish_result(&mut self, result: FlightResult) {
+        let Some(key) = self.key.as_ref() else {
+            return;
+        };
+        let waiters = {
+            let mut entries = lock(&self.inner.shards[self.shard_idx].entries);
+            let Some(entry) = entries.get_mut(key) else {
+                return;
+            };
+            entry.state = FlightState::Published(result.clone());
+            std::mem::take(&mut entry.waiters)
+        };
+        for tx in waiters {
+            let _ = tx.send(result.clone());
         }
     }
 
+    // Removing the entry closes registration and snapshots all interests under
+    // the same shard lock. Never wake cancelled waiters while holding the lock.
+    fn remove_entry(&mut self) -> Option<FlightEntry> {
+        let key = self.key.take()?;
+        let mut entries = lock(&self.inner.shards[self.shard_idx].entries);
+        let entry = entries.remove(&key)?;
+        self.active_count.fetch_sub(1, Ordering::Relaxed);
+        Some(entry)
+    }
+
+    pub fn finish_refresh(mut self) -> u8 {
+        debug_assert!(self.key.as_ref().is_some_and(|k| k.kind == FlightKind::Refresh));
+        self.remove_entry().expect("active refresh leader").refresh_flags
+    }
 }
 
 impl Drop for FlightLeader {
     fn drop(&mut self) {
-        let Some(key) = self.key.take() else {
-            return;
-        };
-        let mut entries = lock(&self.inner.shards[self.shard_idx].entries);
-        if let Some(entry) = entries.remove(&key) {
-            self.inner.active_count.fetch_sub(1, Ordering::Relaxed);
+        if let Some(entry) = self.remove_entry() {
             if matches!(entry.state, FlightState::Running) {
-                self.inner.counters.aborts.fetch_add(1, Ordering::Relaxed);
+                #[cfg(test)]
+                self.counters.aborts.fetch_add(1, Ordering::Relaxed);
                 tracing::debug!(role = "leader", "DNS singleflight cancelled");
             }
+            drop(entry);
         }
     }
 }
@@ -328,33 +398,33 @@ mod tests {
     #[tokio::test]
     async fn failures_are_published_to_waiters_and_late_joiners() {
         let sf = Singleflight::new();
-        let key = FlightKey::Query(Arc::from(b"failure" as &[u8]));
-        let mut leader = match sf.acquire(key.clone()) {
+        let wire: Arc<[u8]> = Arc::from(b"failure" as &[u8]);
+        let mut leader = match sf.acquire(Arc::clone(&wire)) {
             FlightRole::Leader(leader) => leader,
             _ => panic!("expected leader"),
         };
-        let waiter = match sf.acquire(key.clone()) {
+        let waiter = match sf.acquire(Arc::clone(&wire)) {
             FlightRole::Waiter(waiter) => waiter,
             _ => panic!("expected waiter"),
         };
         leader.publish_error(Arc::from("upstream failed"));
         assert_eq!(waiter.receive_result().await.unwrap().unwrap_err().as_ref(), "upstream failed");
-        match sf.acquire(key.clone()) {
+        match sf.acquire(Arc::clone(&wire)) {
             FlightRole::Failed(error) => assert_eq!(error.as_ref(), "upstream failed"),
             _ => panic!("expected shared error"),
         }
         drop(leader);
         assert_eq!(sf.active_len(), 0);
-        assert!(matches!(sf.acquire(key), FlightRole::Leader(_)));
+        assert!(matches!(sf.acquire(wire), FlightRole::Leader(_)));
     }
 
     #[tokio::test]
     async fn test_singleflight_leader_waiter_coalesce_and_publish() {
         let sf = Singleflight::new();
         let (_query, template) = make_test_template();
-        let key = FlightKey::Query(Arc::from(b"example.com" as &[u8]));
+        let wire: Arc<[u8]> = Arc::from(b"example.com" as &[u8]);
 
-        let leader_role = sf.acquire(key.clone());
+        let leader_role = sf.acquire(Arc::clone(&wire));
         let mut leader = match leader_role {
             FlightRole::Leader(leader) => leader,
             _ => panic!("expected leader"),
@@ -363,11 +433,11 @@ mod tests {
         assert_eq!(sf.active_len(), 1);
 
         // 注册两个 Waiter
-        let waiter1 = match sf.acquire(key.clone()) {
+        let waiter1 = match sf.acquire(Arc::clone(&wire)) {
             FlightRole::Waiter(w) => w,
             _ => panic!("expected waiter1"),
         };
-        let waiter2 = match sf.acquire(key.clone()) {
+        let waiter2 = match sf.acquire(Arc::clone(&wire)) {
             FlightRole::Waiter(w) => w,
             _ => panic!("expected waiter2"),
         };
@@ -382,7 +452,7 @@ mod tests {
         assert!(Arc::ptr_eq(&res2, &template));
 
         // 发布后新来的请求应直接为 Ready
-        match sf.acquire(key.clone()) {
+        match sf.acquire(wire) {
             FlightRole::Ready(ready_tmpl) => {
                 assert!(Arc::ptr_eq(&ready_tmpl, &template));
             }
@@ -403,15 +473,15 @@ mod tests {
     #[tokio::test]
     async fn test_singleflight_leader_abort() {
         let sf = Singleflight::new();
-        let key = FlightKey::Query(Arc::from(b"abort.com" as &[u8]));
+        let wire: Arc<[u8]> = Arc::from(b"abort.com" as &[u8]);
 
-        let leader_role = sf.acquire(key.clone());
+        let leader_role = sf.acquire(Arc::clone(&wire));
         let leader = match leader_role {
             FlightRole::Leader(leader) => leader,
             _ => panic!("expected leader"),
         };
 
-        let waiter = match sf.acquire(key.clone()) {
+        let waiter = match sf.acquire(wire) {
             FlightRole::Waiter(w) => w,
             _ => panic!("expected waiter"),
         };
@@ -432,9 +502,9 @@ mod tests {
     #[tokio::test]
     async fn test_singleflight_waiter_saturation() {
         let sf = Singleflight::new();
-        let key = FlightKey::Query(Arc::from(b"saturated.com" as &[u8]));
+        let wire: Arc<[u8]> = Arc::from(b"saturated.com" as &[u8]);
 
-        let leader_role = sf.acquire(key.clone());
+        let leader_role = sf.acquire(Arc::clone(&wire));
         let _leader = match leader_role {
             FlightRole::Leader(leader) => leader,
             _ => panic!("expected leader"),
@@ -442,14 +512,14 @@ mod tests {
 
         let mut waiters = Vec::new();
         for _ in 0..MAX_WAITERS_PER_FLIGHT {
-            match sf.acquire(key.clone()) {
+            match sf.acquire(Arc::clone(&wire)) {
                 FlightRole::Waiter(w) => waiters.push(w),
                 _ => panic!("expected waiter"),
             }
         }
 
         // 超出最大 Waiter 数，应当被拒绝
-        match sf.acquire(key.clone()) {
+        match sf.acquire(wire) {
             FlightRole::Rejected => {}
             _ => panic!("expected rejected on waiter saturation"),
         }
@@ -463,8 +533,8 @@ mod tests {
         let mut leaders = Vec::new();
 
         for i in 0..MAX_ACTIVE_FLIGHTS {
-            let key = FlightKey::Query(Arc::from(format!("flight-{}.com", i).into_bytes()));
-            match sf.acquire(key) {
+            let wire: Arc<[u8]> = Arc::from(format!("flight-{}.com", i).into_bytes());
+            match sf.acquire(wire) {
                 FlightRole::Leader(l) => leaders.push(l),
                 _ => panic!("expected leader"),
             }
@@ -473,13 +543,33 @@ mod tests {
         assert_eq!(sf.active_len(), MAX_ACTIVE_FLIGHTS);
 
         // 超出最大活跃 Flight 数，应当被拒绝
-        let overflow_key = FlightKey::Query(Arc::from(b"overflow.com" as &[u8]));
-        match sf.acquire(overflow_key) {
+        let overflow_wire: Arc<[u8]> = Arc::from(b"overflow.com" as &[u8]);
+        match sf.acquire(overflow_wire) {
             FlightRole::Rejected => {}
             _ => panic!("expected rejected on key saturation"),
         }
 
         assert_eq!(sf.counters().rejections, 1);
+    }
+
+    #[test]
+    fn refresh_interests_are_scoped_and_cleared_on_finish_or_cancel() {
+        let sf = Singleflight::new();
+        let other = sf.scoped();
+        let wire: Arc<[u8]> = Arc::from(&b"refresh.test"[..]);
+        let leader = sf.try_acquire_refresh_with_flags(wire.clone(), 2).unwrap();
+        let independent = other.try_acquire_refresh_with_flags(wire.clone(), 1).unwrap();
+        assert!(sf.try_acquire_refresh_with_flags(wire.clone(), 4).is_none());
+        assert!(sf.try_acquire_refresh_with_flags(wire.clone(), 4).is_none());
+        assert_eq!(leader.finish_refresh(), 6);
+        assert_eq!(sf.active_len(), 0);
+        assert_eq!(sf.counters().aborts, 0);
+        assert_eq!(independent.finish_refresh(), 1);
+
+        drop(sf.try_acquire_refresh_with_flags(wire.clone(), 2).unwrap());
+        assert_eq!(sf.active_len(), 0);
+        assert_eq!(sf.counters().aborts, 1);
+        assert_eq!(sf.try_acquire_refresh_with_flags(wire, 4).unwrap().finish_refresh(), 4);
     }
 
     #[tokio::test]
@@ -505,8 +595,8 @@ mod tests {
         for i in 0..64 {
             let sf_clone = sf.clone();
             handles.push(tokio::spawn(async move {
-                let key = FlightKey::Query(Arc::from(format!("concurrent-{}.com", i % 8).into_bytes()));
-                match sf_clone.acquire(key) {
+                let wire: Arc<[u8]> = Arc::from(format!("concurrent-{}.com", i % 8).into_bytes());
+                match sf_clone.acquire(wire) {
                     FlightRole::Leader(leader) => {
                         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
                         drop(leader);
@@ -524,5 +614,42 @@ mod tests {
         }
 
         assert_eq!(sf.active_len(), 0);
+    }
+
+    #[tokio::test]
+    async fn scoped_singleflight_isolates_active_quota_and_entries_across_scopes() {
+        let shared = Singleflight::new();
+        let slow = shared.scoped();
+        let healthy = shared.scoped();
+
+        let mut leaders = Vec::with_capacity(MAX_ACTIVE_FLIGHTS);
+        for i in 0..MAX_ACTIVE_FLIGHTS {
+            let wire: Arc<[u8]> = Arc::from(format!("slow-{i}.test").into_bytes());
+            match slow.acquire(wire) {
+                FlightRole::Leader(l) => leaders.push(l),
+                _ => panic!("expected leader for slow scope"),
+            }
+        }
+        assert_eq!(slow.active_len(), MAX_ACTIVE_FLIGHTS);
+        assert_eq!(healthy.active_len(), 0);
+
+        // Slow scope is saturated.
+        assert!(matches!(
+            slow.acquire(Arc::from(b"slow-overflow.test" as &[u8])),
+            FlightRole::Rejected
+        ));
+
+        // Healthy scope sharing the same shard table still has full independent quota
+        // and does not collide with identical wire bytes in slow scope.
+        let same_wire: Arc<[u8]> = Arc::from(b"slow-0.test" as &[u8]);
+        let healthy_leader = match healthy.acquire(same_wire) {
+            FlightRole::Leader(l) => l,
+            _ => panic!("healthy scope must not be blocked or coalesced with slow scope"),
+        };
+        assert_eq!(healthy.active_len(), 1);
+        drop(healthy_leader);
+        assert_eq!(healthy.active_len(), 0);
+        drop(leaders);
+        assert_eq!(slow.active_len(), 0);
     }
 }

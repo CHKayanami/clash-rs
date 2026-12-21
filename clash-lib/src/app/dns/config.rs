@@ -293,7 +293,7 @@ impl Config {
     }
 
     pub fn parse_nameserver_policy(
-        policy_map: &HashMap<String, crate::config::def::NameServerPolicyValue>,
+        policy_map: &HashMap<String, crate::config::def::StringOrList>,
     ) -> Result<HashMap<String, Vec<NameServer>>, Error> {
         let mut policy = HashMap::new();
 
@@ -851,23 +851,23 @@ dns2:
 
     #[test]
     fn parse_nameserver_policy_with_geosite_and_ruleset() {
-        use crate::config::def::NameServerPolicyValue;
+        use crate::config::def::StringOrList;
 
         let mut policy_map = std::collections::HashMap::new();
         policy_map.insert(
             "geosite:cn,private".to_string(),
-            NameServerPolicyValue::List(vec![
+            StringOrList::List(vec![
                 "114.114.114.114".to_string(),
                 "223.5.5.5".to_string(),
             ]),
         );
         policy_map.insert(
             "rule-set:adblock".to_string(),
-            NameServerPolicyValue::Single("1.1.1.1".to_string()),
+            StringOrList::Single("1.1.1.1".to_string()),
         );
         policy_map.insert(
             "+.google.com".to_string(),
-            NameServerPolicyValue::Single("8.8.8.8".to_string()),
+            StringOrList::Single("8.8.8.8".to_string()),
         );
 
         let res = Config::parse_nameserver_policy(&policy_map);

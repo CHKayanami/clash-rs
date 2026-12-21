@@ -117,9 +117,9 @@ impl DnsCache {
         if let Some(entry) = self.inner.get(&key) {
             if entry.is_fresh(now) {
                 let remaining_ttl = entry.remaining_ttl_secs(now).max(1);
-                return CacheLookup::Hit(Arc::clone(&entry.template), remaining_ttl);
+                return CacheLookup::Hit(entry.template, remaining_ttl);
             } else if entry.is_stale_valid(now) {
-                return CacheLookup::Stale(Arc::clone(&entry.template));
+                return CacheLookup::Stale(entry.template);
             } else {
                 self.inner.invalidate(&key);
             }

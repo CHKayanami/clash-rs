@@ -976,7 +976,7 @@ pub struct DNS {
     /// Proxy server nameservers, used to resolve proxy server hostnames
     pub proxy_server_nameserver: Vec<String>,
     /// Lookup domains via specific nameservers
-    pub nameserver_policy: HashMap<String, NameServerPolicyValue>,
+    pub nameserver_policy: HashMap<String, StringOrList>,
     /// Configure EDNS Client Subnet information to send with upstream queries
     pub edns_client_subnet: Option<EdnsClientSubnet>,
     /// When true, upstream DNS queries from `nameserver`, `fallback` and
@@ -992,25 +992,20 @@ pub struct DNS {
     pub fixed_domain_ttl: HashMap<String, u32>,
     /// Retention duration in seconds for expired cache entries used for serve-stale fallback
     #[educe(Default = 3600)]
-    #[serde(default = "default_stale_cache_retention")]
     pub stale_cache_retention: u32,
     /// DNS query types to filter (return NODATA immediately without forwarding upstream)
     #[serde(default)]
     pub qtype_filter: Vec<String>,
 }
 
-fn default_stale_cache_retention() -> u32 {
-    3600
-}
-
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(untagged)]
-pub enum Dns2StringOrList {
+pub enum StringOrList {
     Single(String),
     List(Vec<String>),
 }
 
-impl Dns2StringOrList {
+impl StringOrList {
     pub(crate) fn as_slice(&self) -> &[String] {
         match self {
             Self::Single(s) => std::slice::from_ref(s),
@@ -1032,18 +1027,16 @@ pub struct Dns2Config {
     pub use_hosts: bool,
     #[serde(alias = "hosts-file", alias = "hosts_files", alias = "hosts_file")]
     pub hosts_files: Vec<String>,
-    pub hosts: HashMap<String, Dns2StringOrList>,
+    pub hosts: HashMap<String, StringOrList>,
     #[serde(alias = "bootstrap")]
     pub default_nameserver: Vec<String>,
     pub proxy_server_nameserver: Vec<String>,
     pub upstreams: Vec<Dns2UpstreamDef>,
     pub routing: Dns2RoutingDef,
     /// Minimum TTL for optimistic DNS cache in seconds (0 = follow upstream TTL)
-    #[serde(default)]
     pub optimistic_cache_ttl: u32,
     /// Retention duration in seconds for expired cache entries used for serve-stale fallback
     #[educe(Default = 3600)]
-    #[serde(default = "default_stale_cache_retention")]
     pub stale_cache_retention: u32,
     /// Maximum capacity for DNS LRU cache and reverse lookup cache
     #[serde(alias = "cache-size", alias = "cache_size")]
@@ -1058,7 +1051,7 @@ pub struct Dns2UpstreamDef {
     #[serde(rename = "type")]
     pub r#type: String,
     #[serde(alias = "server", alias = "address")]
-    pub servers: Option<Dns2StringOrList>,
+    pub servers: Option<StringOrList>,
     #[serde(alias = "detour")]
     pub proxy: Option<String>,
     pub client_subnet: Option<String>,
@@ -1080,11 +1073,9 @@ pub struct Dns2RoutingDef {
 #[serde(rename_all = "kebab-case", default)]
 pub struct Dns2RequestRuleDef {
     pub domain: Vec<String>,
-    #[serde(alias = "rule-set")]
     pub rule_set: Vec<String>,
-    #[serde(alias = "query-type")]
     pub query_type: Vec<String>,
-    #[serde(alias = "source-ip-cidr", alias = "source_ip", alias = "sip")]
+    #[serde(alias = "source_ip", alias = "sip")]
     pub source_ip_cidr: Vec<String>,
     #[serde(alias = "server")]
     pub upstream: Option<String>,
@@ -1097,15 +1088,13 @@ pub struct Dns2RequestRuleDef {
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 #[serde(rename_all = "kebab-case", default)]
 pub struct Dns2ResponseRuleDef {
-    #[serde(alias = "from-upstream", alias = "from_upstream")]
+    #[serde(alias = "from_upstream")]
     pub from_upstream: Option<String>,
     pub domain: Vec<String>,
-    #[serde(alias = "rule-set")]
     pub rule_set: Vec<String>,
-    #[serde(alias = "query-type")]
     pub query_type: Vec<String>,
     pub rcode: Vec<Dns2RcodeDef>,
-    #[serde(alias = "ip-cidr", alias = "ip")]
+    #[serde(alias = "ip")]
     pub ip_cidr: Vec<String>,
     #[serde(alias = "to-upstream", alias = "server", alias = "requery")]
     pub upstream: Option<String>,
@@ -1119,22 +1108,6 @@ pub struct Dns2ResponseRuleDef {
 pub enum Dns2RcodeDef {
     Name(String),
     Number(i64),
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone)]
-#[serde(untagged)]
-pub enum NameServerPolicyValue {
-    Single(String),
-    List(Vec<String>),
-}
-
-impl NameServerPolicyValue {
-    pub(crate) fn as_slice(&self) -> &[String] {
-        match self {
-            NameServerPolicyValue::Single(s) => std::slice::from_ref(s),
-            NameServerPolicyValue::List(list) => list.as_slice(),
-        }
-    }
 }
 
 #[derive(Serialize, Deserialize, Default, Clone, Copy, Debug, PartialEq, Eq)]

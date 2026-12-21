@@ -1,6 +1,7 @@
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
+use std::sync::Arc;
 
 use tracing::debug;
 
@@ -13,11 +14,54 @@ use crate::session::Session;
 use crate::app::remote_content_manager::providers::rule_provider::ThreadSafeRuleProvider;
 
 use super::config::{
-    RequestAction, RequestRule, ResponseAction, ResponseRule, RouterConfig,
+    RejectCode, RequestAction, RequestRule, ResponseAction, ResponseRule, RouterConfig,
 };
 use super::matcher::{
     IpNetMatcher, QTypeMatcher, RuleSetMatcher,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct UpstreamId(pub(super) usize);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CompiledRequestAction {
+    Route(UpstreamId),
+    Reject(RejectCode),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CompiledResponseAction {
+    Accept,
+    Reject,
+    Requery(UpstreamId),
+}
+
+fn lookup_tag(index: &HashMap<&str, UpstreamId>, tag: &str) -> UpstreamId {
+    *index
+        .get(tag)
+        .unwrap_or_else(|| panic!("validated dns2 upstream '{tag}' missing"))
+}
+
+fn compile_request_action(
+    action: &RequestAction,
+    index: &HashMap<&str, UpstreamId>,
+) -> CompiledRequestAction {
+    match action {
+        RequestAction::Route(tag) => CompiledRequestAction::Route(lookup_tag(index, tag)),
+        RequestAction::Reject(code) => CompiledRequestAction::Reject(*code),
+    }
+}
+
+fn compile_response_action(
+    action: &ResponseAction,
+    index: &HashMap<&str, UpstreamId>,
+) -> CompiledResponseAction {
+    match action {
+        ResponseAction::Accept => CompiledResponseAction::Accept,
+        ResponseAction::Reject => CompiledResponseAction::Reject,
+        ResponseAction::Requery(tag) => CompiledResponseAction::Requery(lookup_tag(index, tag)),
+    }
+}
 
 #[derive(Clone)]
 pub struct CompiledRequestRule {
@@ -25,7 +69,7 @@ pub struct CompiledRequestRule {
     rule_set: RuleSetMatcher,
     query_type: QTypeMatcher,
     source_ip: IpNetMatcher,
-    action: RequestAction,
+    action: CompiledRequestAction,
     invert: bool,
     has_domain: bool,
     has_rule_set: bool,
@@ -34,7 +78,7 @@ pub struct CompiledRequestRule {
 }
 
 impl CompiledRequestRule {
-    pub fn new(rule: &RequestRule) -> Self {
+    fn new(rule: &RequestRule, index: &HashMap<&str, UpstreamId>) -> Self {
         Self {
             has_domain: !rule.domain.is_empty(),
             domain: DomainMatcher::new(&rule.domain),
@@ -44,7 +88,7 @@ impl CompiledRequestRule {
             query_type: QTypeMatcher::new(rule.query_type.clone()),
             has_source_ip: !rule.source_ip_cidr.is_empty(),
             source_ip: IpNetMatcher::new(rule.source_ip_cidr.clone()),
-            action: rule.action.clone(),
+            action: compile_request_action(&rule.action, index),
             invert: rule.invert,
         }
     }
@@ -87,20 +131,20 @@ impl CompiledRequestRule {
         !self.invert
     }
 
-    pub fn action(&self) -> &RequestAction {
-        &self.action
+    fn action(&self) -> CompiledRequestAction {
+        self.action
     }
 }
 
 #[derive(Clone)]
 pub struct CompiledResponseRule {
-    from_upstream: Option<String>,
+    from_upstream: Option<UpstreamId>,
     domain: DomainMatcher,
     rule_set: RuleSetMatcher,
     query_type: QTypeMatcher,
     rcode: HashSet<u16>,
     ip_cidr: IpNetMatcher,
-    action: ResponseAction,
+    action: CompiledResponseAction,
     invert: bool,
     has_domain: bool,
     has_rule_set: bool,
@@ -109,9 +153,9 @@ pub struct CompiledResponseRule {
 }
 
 impl CompiledResponseRule {
-    pub fn new(rule: &ResponseRule) -> Self {
+    fn new(rule: &ResponseRule, index: &HashMap<&str, UpstreamId>) -> Self {
         Self {
-            from_upstream: rule.from_upstream.clone(),
+            from_upstream: rule.from_upstream.as_deref().map(|tag| lookup_tag(index, tag)),
             has_domain: !rule.domain.is_empty(),
             domain: DomainMatcher::new(&rule.domain),
             has_rule_set: !rule.rule_set.is_empty(),
@@ -121,7 +165,7 @@ impl CompiledResponseRule {
             rcode: rule.rcode.clone(),
             has_ip_cidr: !rule.ip_cidr.is_empty(),
             ip_cidr: IpNetMatcher::new(rule.ip_cidr.clone()),
-            action: rule.action.clone(),
+            action: compile_response_action(&rule.action, index),
             invert: rule.invert,
         }
     }
@@ -133,7 +177,7 @@ impl CompiledResponseRule {
 
     fn matches(
         &self,
-        from_upstream: &str,
+        from_upstream: Option<UpstreamId>,
         query: Option<&DomainSetQuery<'_>>,
         qtype: QType,
         rcode: u16,
@@ -151,10 +195,10 @@ impl CompiledResponseRule {
         }
 
         // 2. 来源上游检查
-        if let Some(ref expected) = self.from_upstream {
-            if expected != from_upstream {
-                return false;
-            }
+        if let Some(expected) = self.from_upstream
+            && from_upstream != Some(expected)
+        {
+            return false;
         }
 
         // 无答案 IP 时跳过 IP 规则，避免类型、域名或状态码不匹配触发反选。
@@ -182,35 +226,58 @@ impl CompiledResponseRule {
         !self.invert
     }
 
-    pub fn action(&self) -> &ResponseAction {
-        &self.action
+    fn action(&self) -> CompiledResponseAction {
+        self.action
     }
 }
 
 #[derive(Clone)]
 pub struct DnsRouter {
+    upstream_tags: Box<[Arc<str>]>,
     request_rules: Vec<CompiledRequestRule>,
-    request_fallback: RequestAction,
+    request_fallback: CompiledRequestAction,
     response_rules: Vec<CompiledResponseRule>,
-    response_fallback: ResponseAction,
+    response_fallback: CompiledResponseAction,
     has_request_domains: bool,
     has_response_domains: bool,
 }
 
 impl DnsRouter {
+    #[cfg(test)]
     pub fn new(cfg: &RouterConfig) -> Self {
-        let request_rules = cfg.request_rules.iter().map(CompiledRequestRule::new).collect();
+        let tags: Box<[Arc<str>]> = cfg
+            .upstreams
+            .iter()
+            .map(|u| Arc::from(u.tag.as_str()))
+            .collect();
+        Self::new_with_tags(cfg, tags)
+    }
+
+    pub(super) fn new_with_tags(cfg: &RouterConfig, upstream_tags: Box<[Arc<str>]>) -> Self {
+        let tag_index: HashMap<&str, UpstreamId> = upstream_tags
+            .iter()
+            .enumerate()
+            .map(|(index, tag)| (tag.as_ref(), UpstreamId(index)))
+            .collect();
+        let request_rules = cfg
+            .request_rules
+            .iter()
+            .map(|r| CompiledRequestRule::new(r, &tag_index))
+            .collect();
+        let request_fallback = compile_request_action(&cfg.request_fallback, &tag_index);
         let response_rules = cfg
             .response_rules
             .iter()
-            .map(CompiledResponseRule::new)
+            .map(|r| CompiledResponseRule::new(r, &tag_index))
             .collect();
+        let response_fallback = compile_response_action(&cfg.response_fallback, &tag_index);
 
         Self {
+            upstream_tags,
             request_rules,
-            request_fallback: cfg.request_fallback.clone(),
+            request_fallback,
             response_rules,
-            response_fallback: cfg.response_fallback.clone(),
+            response_fallback,
             has_request_domains: cfg.request_rules.iter().any(|rule| !rule.domain.is_empty()),
             has_response_domains: cfg.response_rules.iter().any(|rule| !rule.domain.is_empty()),
         }
@@ -225,27 +292,81 @@ impl DnsRouter {
         }
     }
 
+    pub(super) fn upstream_tag(&self, id: UpstreamId) -> &str {
+        &self.upstream_tags[id.0]
+    }
+
+    pub(super) fn route_request_id(
+        &self,
+        domain: &str,
+        qtype: QType,
+        source_ip: Option<IpAddr>,
+    ) -> CompiledRequestAction {
+        let domain = normalize_domain(domain);
+        let query = if self.has_request_domains {
+            DomainSetQuery::from_normalized(&domain)
+        } else {
+            None
+        };
+        let session = OnceCell::new();
+        for rule in &self.request_rules {
+            if rule.matches(&domain, query.as_ref(), &session, qtype, source_ip) {
+                let action = rule.action();
+                debug!(domain = %domain, ?qtype, ?action, "matched request rule");
+                return action;
+            }
+        }
+        debug!(domain = %domain, ?qtype, action = ?self.request_fallback, "using request fallback");
+        self.request_fallback
+    }
+
+    pub(super) fn route_response_id(
+        &self,
+        from_upstream: Option<UpstreamId>,
+        domain: &str,
+        qtype: QType,
+        rcode: u16,
+        answer_ips: &[IpAddr],
+    ) -> CompiledResponseAction {
+        let domain = normalize_domain(domain);
+        let query = if self.has_response_domains {
+            DomainSetQuery::from_normalized(&domain)
+        } else {
+            None
+        };
+        for rule in &self.response_rules {
+            if rule.matches(from_upstream, query.as_ref(), qtype, rcode, answer_ips) {
+                let action = rule.action();
+                debug!(
+                    from_upstream = from_upstream.map(|id| self.upstream_tag(id)),
+                    domain = %domain,
+                    ?qtype,
+                    rcode,
+                    ?action,
+                    "matched response rule"
+                );
+                return action;
+            }
+        }
+        self.response_fallback
+    }
+
+    #[cfg(test)]
     pub fn route_request(
         &self,
         domain: &str,
         qtype: QType,
         source_ip: Option<IpAddr>,
-    ) -> &RequestAction {
-        let domain = normalize_domain(domain);
-        let query = if self.has_request_domains {
-            DomainSetQuery::from_normalized(&domain)
-        } else { None };
-        let session = OnceCell::new();
-        for rule in &self.request_rules {
-            if rule.matches(&domain, query.as_ref(), &session, qtype, source_ip) {
-                debug!(domain = %domain, ?qtype, action = ?rule.action(), "matched request rule");
-                return rule.action();
+    ) -> RequestAction {
+        match self.route_request_id(domain, qtype, source_ip) {
+            CompiledRequestAction::Route(id) => {
+                RequestAction::Route(self.upstream_tag(id).to_owned())
             }
+            CompiledRequestAction::Reject(code) => RequestAction::Reject(code),
         }
-        debug!(domain = %domain, ?qtype, action = ?self.request_fallback, "using request fallback");
-        &self.request_fallback
     }
 
+    #[cfg(test)]
     pub fn route_response(
         &self,
         from_upstream: &str,
@@ -253,24 +374,18 @@ impl DnsRouter {
         qtype: QType,
         rcode: u16,
         answer_ips: &[IpAddr],
-    ) -> &ResponseAction {
-        let domain = normalize_domain(domain);
-        let query = if self.has_response_domains {
-            DomainSetQuery::from_normalized(&domain)
-        } else { None };
-        for rule in &self.response_rules {
-            if rule.matches(from_upstream, query.as_ref(), qtype, rcode, answer_ips) {
-                debug!(
-                    from_upstream,
-                    domain = %domain,
-                    ?qtype,
-                    rcode,
-                    action = ?rule.action(),
-                    "matched response rule"
-                );
-                return rule.action();
+    ) -> ResponseAction {
+        let from_id = self
+            .upstream_tags
+            .iter()
+            .position(|tag| tag.as_ref() == from_upstream)
+            .map(UpstreamId);
+        match self.route_response_id(from_id, domain, qtype, rcode, answer_ips) {
+            CompiledResponseAction::Accept => ResponseAction::Accept,
+            CompiledResponseAction::Reject => ResponseAction::Reject,
+            CompiledResponseAction::Requery(id) => {
+                ResponseAction::Requery(self.upstream_tag(id).to_owned())
             }
         }
-        &self.response_fallback
     }
 }

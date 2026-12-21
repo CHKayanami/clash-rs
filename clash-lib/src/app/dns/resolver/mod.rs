@@ -1,10 +1,17 @@
+mod bootstrap;
+mod cache;
 mod enhanced;
+mod reverse_cache;
 pub mod router;
 mod system;
 
 use std::sync::Arc;
 
+pub(crate) use bootstrap::BootstrapResolver;
+pub(crate) use cache::DnsCacheEntryDetail;
+pub use cache::{CacheLookup, DnsCache, SERVE_STALE_WIRE_TTL};
 pub use enhanced::EnhancedResolver;
+pub use reverse_cache::ReverseLookupCache;
 pub use router::RouterResolver;
 pub(crate) use system::SystemResolver;
 

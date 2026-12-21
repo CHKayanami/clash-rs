@@ -138,7 +138,7 @@ async fn test_dns_resolution_hook_end_to_end_on_exchange() {
     use crate::app::dns::config::{DNSNetMode, NameServer};
     use crate::app::dns::query::{DnsName, QType, build_dns_query_wire_with_id};
     use crate::app::dns::response::build_dns_ip_response;
-    use crate::app::dns::resolver::enhanced::cache::DnsCache;
+    use crate::app::dns::resolver::DnsCache;
     use crate::app::dns::upstream_pool::UpstreamEntry;
 
     let server_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();

@@ -11,14 +11,15 @@ use tracing::debug;
 
 use crate::app::dns::fakeip::FakeDns;
 use crate::app::dns::query::{IngressProfile, QType, QueryContext};
-use crate::app::dns::resolver::enhanced::{
+use crate::app::dns::resolver::{
     CacheLookup, DnsCache, ReverseLookupCache,
 };
 use crate::app::dns::response::{
-    RenderedResponse, ResponseMetadata, ResponseTemplate, build_dns_ip_response, build_dns_nodata, build_dns_nxdomain,
+    RenderedResponse, ResponseMetadata, ResponseTemplate, build_dns_ip_response,
+    build_dns_nodata, build_dns_nxdomain,
 };
 use crate::app::dns::singleflight::{
-    FlightKey, FlightLeader, FlightRole, Singleflight,
+    FlightLeader, FlightRole, Singleflight,
 };
 use crate::app::dns::upstream_pool::UpstreamPool;
 
@@ -26,6 +27,7 @@ use crate::app::dns::upstream_pool::UpstreamPool;
 use crate::app::dns::DnsResolutionHookWrapper;
 
 use super::config::UpstreamType;
+use super::exchange::RefreshInterest;
 
 const STALE_RESPONSE_TTL: u32 = 60;
 const ZERO_NEGATIVE_CACHE_TTL: u32 = 5;
@@ -102,6 +104,24 @@ impl DnsResolvedNotifier {
             (hook.0)(qname, ips, Duration::from_secs(effective_ttl as u64));
         }
     }
+
+    pub(super) fn notify_template(
+        &self,
+        domain: &str,
+        template: &ResponseTemplate,
+        ttl: u32,
+    ) {
+        let ips = template.answer_ips_slice();
+        if !ips.is_empty() && template.claim_notification() {
+            self.on_fresh_response(domain, ips, ttl);
+        }
+    }
+}
+
+pub(super) struct RefreshResult {
+    pub(super) template: Arc<ResponseTemplate>,
+    pub(super) ttl: u32,
+    pub(super) interest: RefreshInterest,
 }
 
 pub struct RefreshTicket {
@@ -111,76 +131,100 @@ pub struct RefreshTicket {
 }
 
 impl RefreshTicket {
-    pub fn tag(&self) -> &str {
-        self.transport.tag()
-    }
-
     pub fn query(&self) -> &QueryContext {
         &self.query
     }
 
-    pub async fn run(self) -> anyhow::Result<ExchangeResult> {
-        self.transport
-            .fetch_and_cache(&self.query, Some(self.leader))
-            .await
+    pub(super) async fn run(self) -> anyhow::Result<RefreshResult> {
+        // A previous refresh may have completed between the stale lookup and
+        // registration. Reuse its template, including its notification state.
+        let Self { transport, leader, query } = self;
+        let fetched = match transport.cache.lookup_scoped(
+            &transport.tag, &query, Instant::now(),
+        ) {
+            CacheLookup::Hit(template, ttl) => Ok((template, ttl)),
+            _ => transport.fetch_template(&query).await.map(|(template, _, ttl)| (template, ttl)),
+        };
+        let interest = RefreshInterest::from_flags(leader.finish_refresh());
+        let (template, ttl) = fetched?;
+        Ok(RefreshResult { template, ttl, interest })
     }
 }
 
 pub struct ExchangeResult {
     pub wire: Vec<u8>,
     pub rcode: u16,
+    #[cfg(test)]
     pub is_fresh: bool,
     pub refresh_ticket: Option<RefreshTicket>,
     pub answer_ips: Arc<[IpAddr]>,
-    pub ttl: u32,
+    // Keep the full answer for policy even when the UDP wire is truncated.
+    // Stale answers still need policy checks but cannot trigger notifications.
+    template: Option<Arc<ResponseTemplate>>,
+    notify_ttl: Option<u32>,
 }
 
 impl ExchangeResult {
-    fn fresh(wire: Vec<u8>, rcode: u16, answer_ips: Arc<[IpAddr]>, ttl: u32) -> Self {
-        Self {
-            wire,
-            rcode,
-            is_fresh: true,
-            refresh_ticket: None,
-            answer_ips,
-            ttl,
+    pub(super) fn policy_ips(&self) -> &[IpAddr] {
+        self.template.as_deref()
+            .map_or(&self.answer_ips, ResponseTemplate::answer_ips_slice)
+    }
+
+    pub fn notify_if_accepted(&self, notifier: &DnsResolvedNotifier, domain: &str) {
+        if let (Some(template), Some(ttl)) = (&self.template, self.notify_ttl) {
+            notifier.notify_template(domain, template, ttl);
         }
     }
 
-    fn synthetic(wire: Vec<u8>, answer_ips: Arc<[IpAddr]>, ttl: u32) -> Self {
-        Self { wire, rcode: 0, answer_ips, ttl, is_fresh: false, refresh_ticket: None }
-    }
-
-    fn addresses(template: &ResponseTemplate, ttl: u32, ticket: Option<RefreshTicket>) -> Self {
+    fn synthetic(wire: Vec<u8>, answer_ips: Arc<[IpAddr]>) -> Self {
         Self {
-            wire: Vec::new(),
-            rcode: template.rcode(),
+            wire, rcode: 0, answer_ips,
+            #[cfg(test)]
             is_fresh: false,
-            refresh_ticket: ticket,
-            answer_ips: template.answer_ips(),
-            ttl,
+            refresh_ticket: None,
+            template: None,
+            notify_ttl: None,
         }
     }
 
-    fn coalesced(template: &ResponseTemplate, query: &QueryContext) -> anyhow::Result<Self> {
-        if query.addresses_only() {
-            return Ok(Self::addresses(template, template.cache_ttl().unwrap_or(0), None));
-        }
-        let rendered = template.render_with_ips(query)?;
-        // UDP truncation makes the rendered packet uncacheable even when the
-        // complete published template has a cache TTL.
-        let ttl = if rendered.wire[2] & 2 != 0 { 0 } else { template.cache_ttl().unwrap_or(0) };
-        Ok(Self { wire: rendered.wire, rcode: template.rcode(), answer_ips: rendered.answer_ips,
-            is_fresh: false, refresh_ticket: None, ttl })
+    fn from_template(
+        template: Arc<ResponseTemplate>,
+        query: &QueryContext,
+        ttl: u32,
+    ) -> anyhow::Result<Self> {
+        Self::render(template, query, Some(ttl))
     }
 
-    fn cached_with_ttl(template: &ResponseTemplate, query: &QueryContext, ttl: u32, refresh_ticket: Option<RefreshTicket>) -> anyhow::Result<Self> {
-        if query.addresses_only() {
-            return Ok(Self::addresses(template, ttl, refresh_ticket));
-        }
-        let rendered = template.render_cached(query, ttl)?;
-        Ok(Self { wire: rendered.wire, rcode: template.rcode(), is_fresh: false, refresh_ticket,
-            answer_ips: rendered.answer_ips, ttl })
+    fn coalesced(
+        template: Arc<ResponseTemplate>,
+        query: &QueryContext,
+    ) -> anyhow::Result<Self> {
+        Self::render(template, query, None)
+    }
+
+    fn render(
+        template: Arc<ResponseTemplate>,
+        query: &QueryContext,
+        cached_ttl: Option<u32>,
+    ) -> anyhow::Result<Self> {
+        let rendered = if query.addresses_only() {
+            RenderedResponse { wire: Vec::new(), answer_ips: template.answer_ips() }
+        } else if let Some(ttl) = cached_ttl {
+            template.render_cached(query, ttl)?
+        } else {
+            template.render_with_ips(query)?
+        };
+        let notify_ttl = cached_ttl.unwrap_or_else(|| template.cache_ttl().unwrap_or(0));
+        Ok(Self {
+            wire: rendered.wire,
+            rcode: template.rcode(),
+            answer_ips: rendered.answer_ips,
+            #[cfg(test)]
+            is_fresh: false,
+            refresh_ticket: None,
+            template: Some(template),
+            notify_ttl: Some(notify_ttl),
+        })
     }
 }
 
@@ -190,18 +234,13 @@ impl From<ExchangeResult> for RenderedResponse {
     }
 }
 
-#[derive(Clone)]
-pub struct LocalEndpoint {
-    tag: String,
-}
+#[derive(Clone, Copy)]
+pub struct LocalEndpoint;
 
 impl LocalEndpoint {
-    pub fn new(tag: String) -> Self {
-        Self { tag }
-    }
-
     pub async fn fetch(
         &self,
+        tag: &str,
         query: &QueryContext,
     ) -> anyhow::Result<Vec<u8>> {
         let domain = query.qdomain().unwrap_or_default();
@@ -211,22 +250,20 @@ impl LocalEndpoint {
             return Ok(build_dns_nodata(raw_query));
         }
 
-        let addrs = match tokio::net::lookup_host(format!("{domain}:0")).await {
-            Ok(iter) => iter.map(|s| s.ip()).collect::<Vec<_>>(),
+        let matching: Vec<IpAddr> = match tokio::net::lookup_host((domain, 0)).await {
+            Ok(iter) => iter
+                .map(|addr| addr.ip())
+                .filter(|ip| match qtype {
+                    QType::A => ip.is_ipv4(),
+                    QType::AAAA => ip.is_ipv6(),
+                    _ => false,
+                })
+                .collect(),
             Err(err) => {
-                debug!(upstream = %self.tag, domain, "local dns lookup failed: {err}");
+                debug!(upstream = %tag, domain, "local dns lookup failed: {err}");
                 return Ok(build_dns_nxdomain(raw_query));
             }
         };
-
-        let matching: Vec<IpAddr> = addrs
-            .into_iter()
-            .filter(|ip| match qtype {
-                QType::A => ip.is_ipv4(),
-                QType::AAAA => ip.is_ipv6(),
-                _ => false,
-            })
-            .collect();
 
         if matching.is_empty() {
             Ok(build_dns_nodata(raw_query))
@@ -254,11 +291,12 @@ impl Endpoint {
 
     pub async fn fetch(
         &self,
+        tag: &str,
         query: &QueryContext,
     ) -> anyhow::Result<Vec<u8>> {
         match self {
-            Self::Remote(endpoint) => endpoint.fetch(query).await,
-            Self::Local(endpoint) => endpoint.fetch(query).await,
+            Self::Remote(endpoint) => endpoint.fetch(tag, query).await,
+            Self::Local(endpoint) => endpoint.fetch(tag, query).await,
         }
     }
 }
@@ -275,48 +313,34 @@ pub struct CachedTransport {
 
 impl CachedTransport {
     pub fn new(
-        tag: String,
+        tag: Arc<str>,
         override_ttl: Option<u32>,
         endpoint: Endpoint,
         cache: DnsCache,
+        singleflight: Singleflight,
         policy: DnsCachePolicy,
     ) -> Self {
         Self {
-            tag: Arc::from(tag),
+            tag,
             override_ttl,
             endpoint,
             cache,
-            singleflight: Singleflight::new(),
+            singleflight,
             policy,
         }
     }
 
-    pub async fn fetch_and_cache(
+    async fn fetch_template(
         &self,
         query: &QueryContext,
-        mut leader: Option<FlightLeader>,
-    ) -> anyhow::Result<ExchangeResult> {
-        let result = self.fetch_response(query, leader.as_mut()).await;
-        if let Err(error) = &result
-            && let Some(leader) = leader.as_mut()
-        {
-            leader.publish_error(Arc::from(format!("{error:#}")));
-        }
-        result
-    }
-
-    async fn fetch_response(
-        &self,
-        query: &QueryContext,
-        leader: Option<&mut FlightLeader>,
-    ) -> anyhow::Result<ExchangeResult> {
+    ) -> anyhow::Result<(Arc<ResponseTemplate>, Vec<u8>, u32)> {
         let domain = query.qdomain().unwrap_or_default();
         let qtype = query.qtype().unwrap_or(QType::A);
-        let mut wire = self.endpoint.fetch(query).await?;
+        let mut wire = self.endpoint.fetch(&self.tag, query).await?;
         let (template, negative, ttl) = ResponseTemplate::validate_with_ttl(query, &mut wire,
             |metadata| self.policy.effective_ttl(self.override_ttl, metadata))?;
         let is_acme = qtype == QType::TXT && domain.starts_with("_acme-challenge.");
-        let answer_ips = template.answer_ips();
+        let answer_ips = template.answer_ips_slice();
         let is_unspecified = !answer_ips.is_empty()
             && answer_ips.iter().all(|ip| ip.is_unspecified());
         let template = Arc::new(template);
@@ -328,53 +352,70 @@ impl CachedTransport {
             };
             self.cache.insert_scoped(&self.tag, query, Arc::clone(&template), ttl, retention);
         }
-        let (wire, answer_ips, ttl) = match query.ingress() {
+        Ok((template, wire, ttl))
+    }
+
+    async fn fetch_response(
+        &self,
+        query: &QueryContext,
+        leader: &mut FlightLeader,
+    ) -> anyhow::Result<ExchangeResult> {
+        let (template, wire, notify_ttl) = self.fetch_template(query).await?;
+        let (wire, answer_ips) = match query.ingress() {
             IngressProfile::Udp { advertised_size }
                 if wire.len() > usize::from(advertised_size) =>
             {
                 let rendered = template.render_with_ips(query)?;
-                (rendered.wire, rendered.answer_ips, 0)
+                (rendered.wire, rendered.answer_ips)
             }
-            _ => (wire, answer_ips, ttl),
+            _ => (wire, template.answer_ips()),
         };
-        let rcode = template.rcode();
-        if let Some(leader) = leader {
-            leader.publish(template);
-        }
-        Ok(ExchangeResult::fresh(wire, rcode, answer_ips, ttl))
+        leader.publish(Arc::clone(&template));
+        Ok(ExchangeResult {
+            wire,
+            rcode: template.rcode(),
+            answer_ips,
+            #[cfg(test)]
+            is_fresh: true,
+            refresh_ticket: None,
+            template: Some(template),
+            notify_ttl: Some(notify_ttl),
+        })
     }
 
     pub fn new_remote(
-        tag: String,
+        tag: impl Into<Arc<str>>,
         override_ttl: Option<u32>,
         upstream_keys: Vec<String>,
         pool: Arc<UpstreamPool>,
         cache: DnsCache,
+        singleflight: Singleflight,
         policy: DnsCachePolicy,
     ) -> Self {
-        let endpoint =
-            Endpoint::Remote(RemoteEndpoint::new(tag.clone(), upstream_keys, pool));
+        let endpoint = Endpoint::Remote(RemoteEndpoint::new(upstream_keys, pool));
         Self::new(
-            tag,
+            tag.into(),
             override_ttl,
             endpoint,
             cache,
+            singleflight,
             policy,
         )
     }
 
     pub fn new_local(
-        tag: String,
+        tag: impl Into<Arc<str>>,
         override_ttl: Option<u32>,
         cache: DnsCache,
+        singleflight: Singleflight,
         policy: DnsCachePolicy,
     ) -> Self {
-        let endpoint = Endpoint::Local(LocalEndpoint::new(tag.clone()));
         Self::new(
-            tag,
+            tag.into(),
             override_ttl,
-            endpoint,
+            Endpoint::Local(LocalEndpoint),
             cache,
+            singleflight,
             policy,
         )
     }
@@ -387,9 +428,10 @@ impl CachedTransport {
         self.endpoint.upstream_type()
     }
 
-    pub async fn exchange(
+    pub(super) async fn exchange(
         &self,
         query: &QueryContext,
+        interest: RefreshInterest,
     ) -> anyhow::Result<ExchangeResult> {
         let domain = query.qdomain().unwrap_or_default();
         let qtype = query.qtype().unwrap_or(QType::A);
@@ -405,7 +447,7 @@ impl CachedTransport {
                     remaining_ttl,
                     "cache hit"
                 );
-                return ExchangeResult::cached_with_ttl(&template, query, remaining_ttl, None);
+                return ExchangeResult::from_template(template, query, remaining_ttl);
             }
             CacheLookup::Stale(template) => {
                 debug!(
@@ -415,39 +457,48 @@ impl CachedTransport {
                     "stale cache hit, serving stale"
                 );
                 let refresh_ticket = self.singleflight
-                    .try_acquire_refresh(query.canonical_wire_arc())
+                    .try_acquire_refresh_with_flags(query.canonical_wire_arc(), interest.flags())
                     .map(|leader| RefreshTicket {
                         transport: self.clone(),
                         leader,
-                        query: query.clone(),
+                        query: query.for_refresh(),
                     });
 
-                return ExchangeResult::cached_with_ttl(&template, query, STALE_RESPONSE_TTL, refresh_ticket);
+                let mut result = ExchangeResult::from_template(
+                    template, query, STALE_RESPONSE_TTL,
+                )?;
+                result.notify_ttl = None;
+                result.refresh_ticket = refresh_ticket;
+                return Ok(result);
             }
             CacheLookup::Miss => {}
         }
 
         // 2. 并发抑制 (Singleflight)
-        let flight_key = FlightKey::Query(query.canonical_wire_arc());
+        let wire_key = query.canonical_wire_arc();
         // A cancelled leader permits one coalesced retry. Endpoint failures are
         // published to all waiters instead of making each waiter query upstream.
         for _ in 0..2 {
-            match self.singleflight.acquire(flight_key.clone()) {
+            match self.singleflight.acquire(Arc::clone(&wire_key)) {
                 FlightRole::Ready(template) => {
-                    return ExchangeResult::coalesced(&template, query);
+                    return ExchangeResult::coalesced(template, query);
                 }
                 FlightRole::Failed(error) => anyhow::bail!("{error}"),
                 FlightRole::Waiter(waiter) => {
                     match waiter.receive_result().await {
                         Some(Ok(template)) => {
-                            return ExchangeResult::coalesced(&template, query);
+                            return ExchangeResult::coalesced(template, query);
                         }
                         Some(Err(error)) => anyhow::bail!("{error}"),
                         None => continue,
                     }
                 }
-                FlightRole::Leader(leader) => {
-                    return self.fetch_and_cache(query, Some(leader)).await;
+                FlightRole::Leader(mut leader) => {
+                    let result = self.fetch_response(query, &mut leader).await;
+                    if let Err(error) = &result {
+                        leader.publish_error(Arc::from(format!("{error:#}")));
+                    }
+                    return result;
                 }
                 FlightRole::Rejected => anyhow::bail!("DNS singleflight capacity exhausted"),
             }
@@ -458,18 +509,22 @@ impl CachedTransport {
 
 #[derive(Clone)]
 pub struct FakeIpTransport {
-    tag: String,
+    tag: Arc<str>,
     fake_dns: Arc<FakeDns>,
-    ttl: u32,
+    configured_ttl: Option<u32>,
 }
 
 impl FakeIpTransport {
-    pub fn new(tag: String, fake_dns: Arc<FakeDns>, ttl: u32) -> Self {
-        Self { tag, fake_dns, ttl }
+    pub fn new(tag: impl Into<Arc<str>>, fake_dns: Arc<FakeDns>, ttl: Option<u32>) -> Self {
+        Self { tag: tag.into(), fake_dns, configured_ttl: ttl }
     }
 
     pub fn tag(&self) -> &str {
         &self.tag
+    }
+
+    pub fn configured_ttl(&self) -> Option<u32> {
+        self.configured_ttl
     }
 
     pub fn upstream_type(&self) -> UpstreamType {
@@ -483,7 +538,7 @@ impl FakeIpTransport {
         let raw_query = query.wire();
         let domain = query.qdomain().unwrap_or_default();
         if domain.is_empty() {
-            return Ok(ExchangeResult::synthetic(build_dns_nodata(raw_query), Arc::from([]), 0));
+            return Ok(ExchangeResult::synthetic(build_dns_nodata(raw_query), Arc::from([])));
         }
         let qtype = query.qtype().unwrap_or(QType::A);
         let ip = match qtype {
@@ -503,12 +558,12 @@ impl FakeIpTransport {
             let wire = if query.addresses_only() {
                 Vec::new()
             } else {
-                build_dns_ip_response(query, &[ip], self.ttl)
+                build_dns_ip_response(query, &[ip], self.configured_ttl.unwrap_or(1))
                     .ok_or_else(|| anyhow::anyhow!("failed to construct fakeip response"))?
             };
-            Ok(ExchangeResult::synthetic(wire, Arc::from([ip]), self.ttl))
+            Ok(ExchangeResult::synthetic(wire, Arc::from([ip])))
         } else {
-            Ok(ExchangeResult::synthetic(build_dns_nodata(raw_query), Arc::from([]), 0))
+            Ok(ExchangeResult::synthetic(build_dns_nodata(raw_query), Arc::from([])))
         }
     }
 }
@@ -520,10 +575,25 @@ pub enum Transport {
 }
 
 impl Transport {
+    #[cfg(test)]
+    pub(super) fn singleflight(&self) -> Option<&Singleflight> {
+        match self {
+            Self::Cached(transport) => Some(&transport.singleflight),
+            Self::FakeIp(_) => None,
+        }
+    }
+
     pub fn tag(&self) -> &str {
         match self {
             Self::Cached(transport) => transport.tag(),
             Self::FakeIp(transport) => transport.tag(),
+        }
+    }
+
+    pub fn fake_ip_ttl(&self) -> Option<u32> {
+        match self {
+            Self::FakeIp(transport) => transport.configured_ttl(),
+            Self::Cached(_) => None,
         }
     }
 
@@ -538,12 +608,13 @@ impl Transport {
         matches!(self, Self::FakeIp(_))
     }
 
-    pub async fn exchange(
+    pub(super) async fn exchange(
         &self,
         query: &QueryContext,
+        interest: RefreshInterest,
     ) -> anyhow::Result<ExchangeResult> {
         match self {
-            Self::Cached(transport) => transport.exchange(query).await,
+            Self::Cached(transport) => transport.exchange(query, interest).await,
             Self::FakeIp(transport) => transport.exchange(query).await,
         }
     }

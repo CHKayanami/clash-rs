@@ -1,14 +1,11 @@
-mod cache;
 mod policy;
-mod reverse_cache;
 #[cfg(test)]
 mod tests;
 
-#[cfg(test)]
-pub(super) use cache::DnsCacheEntryDetail;
-pub use cache::{CacheLookup, DnsCache, SERVE_STALE_WIRE_TTL};
 pub use policy::NameServerPolicyContainer;
-pub use reverse_cache::ReverseLookupCache;
+use super::{
+    BootstrapResolver, CacheLookup, DnsCache, ReverseLookupCache, SERVE_STALE_WIRE_TTL,
+};
 
 use std::collections::{HashMap, HashSet};
 use std::net::{self, IpAddr};
@@ -31,7 +28,7 @@ use crate::app::dns::query::{DnsName, QType, QueryContext};
 use crate::app::dns::response::{
     ResponseTemplate, build_dns_ip_response, build_dns_nodata, build_dns_nxdomain,
 };
-use crate::app::dns::singleflight::{FlightKey, FlightRole, Singleflight};
+use crate::app::dns::singleflight::{FlightRole, Singleflight};
 use crate::app::dns::upstream_pool::{UpstreamEntry, UpstreamPool};
 use crate::app::dns::wire::{
     extract_ips_from_dns_response, extract_min_ttl_from_dns_response, rewrite_dns_response_ttl,
@@ -538,9 +535,8 @@ impl EnhancedResolver {
                 }
                 CacheLookup::Stale(template) => {
                     debug!(domain = %host, ?qtype, "DNS exchange cache stale, initiating background refresh");
-                    let raw_key = query.canonical_wire_arc();
-                    if let Some(mut leader) =
-                        self.singleflight.try_acquire_refresh(Arc::clone(&raw_key))
+                    if let Some(leader) =
+                        self.singleflight.try_acquire_refresh(query.canonical_wire_arc())
                     {
                         let query_clone = query.clone();
                         let this = self.clone();
@@ -550,9 +546,6 @@ impl EnhancedResolver {
                                 let fresh_template = ResponseTemplate::validate(&query_clone, &fresh_resp)
                                     .ok()
                                     .map(Arc::new);
-                                if let Some(ref tmpl) = fresh_template {
-                                    leader.publish(Arc::clone(tmpl));
-                                }
                                 let domain = query_clone.qdomain().unwrap_or_default();
                                 this.process_fresh_response(
                                     &query_clone,
@@ -562,6 +555,7 @@ impl EnhancedResolver {
                                 )
                                 .await;
                             }
+                            let _ = leader.finish_refresh();
                         });
                     }
 
@@ -575,8 +569,7 @@ impl EnhancedResolver {
         }
 
         // Singleflight execution
-        let flight_key = FlightKey::Query(query.canonical_wire_arc());
-        let (raw_resp, template_to_publish) = match self.singleflight.acquire(flight_key) {
+        let (raw_resp, template_to_publish) = match self.singleflight.acquire(query.canonical_wire_arc()) {
             FlightRole::Failed(error) => anyhow::bail!("{error}"),
             FlightRole::Ready(template) => {
                 let rendered = template.render(&query)?;
@@ -900,123 +893,5 @@ impl ClashResolver for EnhancedResolver {
         }
         let total = upstreams.iter().map(|u| u.count).sum();
         DnsCacheReport { upstreams, total }
-    }
-}
-
-pub struct BootstrapResolver {
-    pub pool: Arc<UpstreamPool>,
-    pub upstreams: Vec<String>,
-}
-
-#[async_trait]
-impl ClashResolver for BootstrapResolver {
-    async fn resolve(
-        &self,
-        host: &str,
-        _enhanced: bool,
-    ) -> anyhow::Result<Option<net::IpAddr>> {
-        if let Some(ip) = parse_ip_literal(host) {
-            return Ok(Some(ip));
-        }
-        if let Some(v4) = self.resolve_v4(host, false).await? {
-            return Ok(Some(net::IpAddr::V4(v4)));
-        }
-        if let Some(v6) = self.resolve_v6(host, false).await? {
-            return Ok(Some(net::IpAddr::V6(v6)));
-        }
-        Ok(None)
-    }
-
-    async fn resolve_v4(
-        &self,
-        host: &str,
-        _enhanced: bool,
-    ) -> anyhow::Result<Option<net::Ipv4Addr>> {
-        if let Some(ip) = parse_ip_literal(host) {
-            match ip {
-                net::IpAddr::V4(v4) => return Ok(Some(v4)),
-                _ => return Ok(None),
-            }
-        }
-        let name = DnsName::from_domain(host)
-            .ok_or_else(|| anyhow!("invalid domain name: {host}"))?;
-        let query = QueryContext::new(name, QType::A);
-        let queries = self
-            .upstreams
-            .iter()
-            .map(|ns| Box::pin(self.pool.query(ns, &query, None)));
-        let (resp, _) = futures::future::select_ok(queries).await?;
-        let ips = extract_ips_from_dns_response(&resp);
-        for ip in ips {
-            if let net::IpAddr::V4(v4) = ip {
-                return Ok(Some(v4));
-            }
-        }
-        Ok(None)
-    }
-
-    async fn resolve_v6(
-        &self,
-        host: &str,
-        _enhanced: bool,
-    ) -> anyhow::Result<Option<net::Ipv6Addr>> {
-        if let Some(ip) = parse_ip_literal(host) {
-            match ip {
-                net::IpAddr::V6(v6) => return Ok(Some(v6)),
-                _ => return Ok(None),
-            }
-        }
-        let name = DnsName::from_domain(host)
-            .ok_or_else(|| anyhow!("invalid domain name: {host}"))?;
-        let query = QueryContext::new(name, QType::AAAA);
-        let queries = self
-            .upstreams
-            .iter()
-            .map(|ns| Box::pin(self.pool.query(ns, &query, None)));
-        let (resp, _) = futures::future::select_ok(queries).await?;
-        let ips = extract_ips_from_dns_response(&resp);
-        for ip in ips {
-            if let net::IpAddr::V6(v6) = ip {
-                return Ok(Some(v6));
-            }
-        }
-        Ok(None)
-    }
-
-    fn cached_for(&self, _ip: net::IpAddr) -> Option<String> {
-        None
-    }
-
-    async fn exchange(&self, query: &QueryContext, _source_ip: Option<net::IpAddr>) -> anyhow::Result<Vec<u8>> {
-        let queries = self
-            .upstreams
-            .iter()
-            .map(|ns| Box::pin(self.pool.query(ns, query, None)));
-        let (resp, _) = futures::future::select_ok(queries).await?;
-        Ok(resp)
-    }
-
-    fn reverse_lookup(&self, _ip: net::IpAddr) -> Option<String> {
-        None
-    }
-
-    fn is_fake_ip(&self, _ip: net::IpAddr) -> bool {
-        false
-    }
-
-    fn fake_ip_enabled(&self) -> bool {
-        false
-    }
-
-    async fn after_router_inited(&self, _r: Arc<Router>) {}
-
-    fn ipv6(&self) -> bool {
-        true
-    }
-
-    fn set_ipv6(&self, _enable: bool) {}
-
-    fn kind(&self) -> ResolverKind {
-        ResolverKind::Clash
     }
 }

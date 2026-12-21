@@ -10,10 +10,12 @@ use tokio::sync::Notify;
 
 use crate::app::dns::config::{DNSNetMode, NameServer};
 use crate::app::dns::query::{DnsName, IngressProfile, build_dns_query_wire};
-use crate::app::dns::response::build_dns_nxdomain;
+use crate::app::dns::response::{build_dns_nxdomain, is_truncated_response};
 use crate::app::dns::singleflight::MAX_WAITERS_PER_FLIGHT;
 use crate::app::dns::upstream_pool::UpstreamEntry;
-use crate::app::dns::wire::{extract_ips_from_dns_response, skip_dns_name};
+use crate::app::dns::wire::{
+    extract_ips_from_dns_response, extract_ips_with_ttl, skip_dns_name,
+};
 
 impl DnsCachePolicy {
     pub(crate) fn calculate_effective_ttl(
@@ -81,8 +83,8 @@ async fn remote(socket: &UdpSocket, ttl: Option<u32>, policy: DnsCachePolicy) ->
     let mutable_pool = Arc::get_mut(&mut pool).unwrap();
     mutable_pool.dns_query_timeout = Duration::from_millis(200);
     mutable_pool.dns_dial_timeout = Duration::from_millis(200);
-    CachedTransport::new_remote("remote".into(), ttl, vec!["server".into()], pool,
-        DnsCache::new(128), policy)
+    CachedTransport::new_remote("remote", ttl, vec!["server".into()], pool,
+        DnsCache::new(128), Singleflight::new(), policy)
 }
 
 #[test]
@@ -125,13 +127,13 @@ async fn zero_ttl_negative_is_cached_for_five_seconds_without_stale_retention() 
             socket.send_to(&negative_response(&buf[..len], code, 0, 0), peer).await.unwrap();
         });
         let (_, query) = query();
-        let result = transport.exchange(&query).await.unwrap();
-        assert_eq!(result.ttl, 5);
+        let result = transport.exchange(&query, RefreshInterest::DIRECT).await.unwrap();
+        assert_eq!(result.notify_ttl, Some(5));
         assert_eq!(result.rcode, u16::from(code));
         task.await.unwrap();
         // The endpoint no longer responds: repeated queries must use the cache.
         for _ in 0..3 {
-            let cached = transport.exchange(&query).await.unwrap();
+            let cached = transport.exchange(&query, RefreshInterest::DIRECT).await.unwrap();
             assert!(!cached.is_fresh);
             assert_eq!(cached.rcode, u16::from(code));
         }
@@ -275,10 +277,10 @@ async fn negative_cache_expires_without_stale_retention_and_ages_soa_ttl() {
         socket.send_to(&negative_response(&buf[..len], 3, 3600, 7200), peer).await.unwrap();
     });
     let (_, query) = query();
-    let result = transport.exchange(&query).await.unwrap();
-    assert_eq!(result.ttl, 1800);
+    let result = transport.exchange(&query, RefreshInterest::DIRECT).await.unwrap();
+    assert_eq!(result.notify_ttl, Some(1800));
     assert_eq!(ResponseMetadata::parse(&result.wire).unwrap().cache_ttl, Some(1800));
-    let cached = transport.exchange(&query).await.unwrap();
+    let cached = transport.exchange(&query, RefreshInterest::DIRECT).await.unwrap();
     assert!(!cached.is_fresh);
     let mut position = 12;
     assert!(skip_dns_name(&cached.wire, &mut position));
@@ -306,10 +308,63 @@ async fn server_errors_are_not_cached() {
     });
     let (_, query) = query();
     for _ in 0..2 {
-        assert!(transport.exchange(&query).await.unwrap().is_fresh);
+        assert!(transport.exchange(&query, RefreshInterest::DIRECT).await.unwrap().is_fresh);
         assert!(matches!(transport.cache.lookup_scoped(&transport.tag, &query, Instant::now()), CacheLookup::Miss));
     }
     task.await.unwrap();
+}
+
+#[tokio::test]
+async fn late_refresh_reuses_new_cache_entry_and_notifies_once() {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let transport = remote(&socket, None, DnsCachePolicy::default()).await;
+    let (_, query) = query();
+    let ip = "192.0.2.12".parse().unwrap();
+    let wire = build_dns_ip_response(&query, &[ip], 60).unwrap();
+    let template = Arc::new(ResponseTemplate::validate(&query, &wire).unwrap());
+    let notifier = DnsResolvedNotifier::new(ReverseLookupCache::new(8, Duration::ZERO));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&calls);
+    notifier.resolution_hook.store(Some(Arc::new(DnsResolutionHookWrapper(
+        Arc::new(move |_, _, _| {
+            count.fetch_add(1, Ordering::Relaxed);
+        }),
+    ))));
+
+    // The stale reader acquired a new ticket after the previous leader finished.
+    transport.cache.insert_scoped(
+        &transport.tag, &query, template, 60, Duration::ZERO,
+    );
+    let leader = transport.singleflight.try_acquire_refresh_with_flags(
+        query.canonical_wire_arc(), RefreshInterest::DIRECT.flags(),
+    ).unwrap();
+    let ticket = RefreshTicket { transport: transport.clone(), query: query.for_refresh(), leader };
+    let refreshed = ticket.run().await.unwrap();
+    assert_eq!(refreshed.template.answer_ips_slice(), &[ip]);
+    notifier.notify_template("negative.test", &refreshed.template, refreshed.ttl);
+    notifier.notify_template("negative.test", &refreshed.template, refreshed.ttl);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_eq!(transport.singleflight.active_len(), 0);
+    let mut buf = [0; 512];
+    assert!(socket.try_recv_from(&mut buf).is_err());
+}
+
+#[tokio::test]
+async fn failed_refresh_releases_quota_and_allows_retry() {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let transport = remote(&socket, None, DnsCachePolicy::default()).await;
+    let (_, query) = query();
+    let wire = query.canonical_wire_arc();
+    let sf = &transport.singleflight;
+    let ticket = RefreshTicket {
+        transport: transport.clone(),
+        leader: sf.try_acquire_refresh_with_flags(Arc::clone(&wire), 1).unwrap(),
+        query: query.for_refresh(),
+    };
+    assert!(ticket.run().await.is_err());
+    assert_eq!(sf.active_len(), 0);
+    assert_eq!(sf.counters().aborts, 0);
+    assert_eq!(sf.try_acquire_refresh_with_flags(wire, 2).unwrap().finish_refresh(), 2);
 }
 
 #[tokio::test]
@@ -323,7 +378,7 @@ async fn endpoint_failure_is_shared_without_waiter_fanout() {
         }
     });
     let (_, query) = query();
-    let results = join_all((0..32).map(|_| transport.exchange(&query))).await;
+    let results = join_all((0..32).map(|_| transport.exchange(&query, RefreshInterest::DIRECT))).await;
     assert!(results.iter().all(Result::is_err));
     let counters = transport.singleflight.counters();
     assert_eq!(counters.leaders, 1);
@@ -337,11 +392,11 @@ async fn saturation_rejects_without_bypassing_singleflight() {
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let transport = remote(&socket, None, DnsCachePolicy::default()).await;
     let (_, query) = query();
-    let key = FlightKey::Query(query.canonical_wire_arc());
-    let leader = transport.singleflight.acquire(key.clone());
+    let wire = query.canonical_wire_arc();
+    let leader = transport.singleflight.acquire(Arc::clone(&wire));
     let waiters: Vec<_> = (0..MAX_WAITERS_PER_FLIGHT)
-        .map(|_| transport.singleflight.acquire(key.clone())).collect();
-    assert!(transport.exchange(&query).await.err().unwrap().to_string().contains("capacity"));
+        .map(|_| transport.singleflight.acquire(Arc::clone(&wire))).collect();
+    assert!(transport.exchange(&query, RefreshInterest::DIRECT).await.err().unwrap().to_string().contains("capacity"));
     assert!(tokio::time::timeout(Duration::from_millis(20), socket.readable()).await.is_err());
     drop(waiters);
     drop(leader);
@@ -352,8 +407,7 @@ async fn cancelled_leader_retries_once_through_singleflight() {
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let transport = remote(&socket, None, DnsCachePolicy::default()).await;
     let (_, query) = query();
-    let key = FlightKey::Query(query.canonical_wire_arc());
-    let leader = transport.singleflight.acquire(key);
+    let leader = transport.singleflight.acquire(query.canonical_wire_arc());
     let entered = Arc::new(Notify::new());
     let counter = Arc::new(AtomicUsize::new(0));
     let task = tokio::spawn({
@@ -368,7 +422,7 @@ async fn cancelled_leader_retries_once_through_singleflight() {
     });
     let exchanges = async {
         entered.notify_one();
-        join_all((0..16).map(|_| transport.exchange(&query))).await
+        join_all((0..16).map(|_| transport.exchange(&query, RefreshInterest::DIRECT))).await
     };
     let cancel = async {
         entered.notified().await;
@@ -412,12 +466,14 @@ fn unified_validation_preserves_ttl_policy_and_coalesced_results() {
                 else { initial_ttl.map(|_| ttl) };
             assert_eq!(template.cache_ttl(), expected_ttl);
             assert_eq!(template.answer_ips().as_ref(), extract_ips_from_dns_response(&response));
-            let result = ExchangeResult::coalesced(&template, &context).unwrap();
-            assert_eq!(result.ttl, expected_ttl.unwrap_or(0));
+            let template = Arc::new(template);
+            let result = ExchangeResult::coalesced(Arc::clone(&template), &context).unwrap();
+            assert_eq!(result.notify_ttl, Some(expected_ttl.unwrap_or(0)));
             assert!(Arc::ptr_eq(&result.answer_ips, &template.answer_ips()));
             let udp = QueryContext::parse(Bytes::copy_from_slice(&query_wire), IngressProfile::Udp { advertised_size: query_wire.len() as u16 }).unwrap();
-            let truncated = ExchangeResult::coalesced(&template, &udp).unwrap();
-            assert_eq!(truncated.ttl, 0);
+            let truncated = ExchangeResult::coalesced(template, &udp).unwrap();
+            assert_eq!(is_truncated_response(&truncated.wire), response.len() > query_wire.len());
+            assert_eq!(truncated.notify_ttl, Some(expected_ttl.unwrap_or(0)));
             assert!(truncated.answer_ips.is_empty());
         }
     }
@@ -438,19 +494,24 @@ async fn fresh_udp_response_is_limited_without_truncating_cached_template() {
     });
     let query = QueryContext::new(DnsName::from_domain("large.test").unwrap(), QType::A);
     let udp = QueryContext::parse(Bytes::copy_from_slice(query.wire()), IngressProfile::Udp { advertised_size: 512 }).unwrap();
-    let fresh = transport.exchange(&udp).await.unwrap();
+    let fresh = transport.exchange(&udp, RefreshInterest::DIRECT).await.unwrap();
     assert!(fresh.is_fresh);
     assert!(fresh.wire.len() <= 512);
-    assert_ne!(fresh.wire[2] & 2, 0);
-    assert_eq!(fresh.ttl, 0);
+    assert!(is_truncated_response(&fresh.wire));
+    assert_eq!(fresh.notify_ttl, Some(600));
+    let visible = extract_ips_with_ttl(&fresh.wire);
+    assert_eq!(visible.len(), fresh.answer_ips.len());
+    assert!(visible.iter().all(|(_, ttl)| *ttl == 600));
     assert_eq!(fresh.answer_ips.len(), usize::from(u16::from_be_bytes([
         fresh.wire[6], fresh.wire[7],
     ])));
     server.await.unwrap();
     let tcp = QueryContext::parse(Bytes::copy_from_slice(query.wire()), IngressProfile::Tcp).unwrap();
-    let cached = transport.exchange(&tcp).await.unwrap();
+    let cached = transport.exchange(&tcp, RefreshInterest::DIRECT).await.unwrap();
     assert!(!cached.is_fresh);
     assert!(cached.wire.len() > 512);
-    assert_eq!(cached.wire[2] & 2, 0);
+    assert!(!is_truncated_response(&cached.wire));
     assert_eq!(cached.answer_ips.len(), 80);
+    let cached_ttl = ResponseMetadata::parse(&cached.wire).unwrap().cache_ttl.unwrap();
+    assert!((1..=600).contains(&cached_ttl));
 }

@@ -41,19 +41,16 @@ impl Server {
 
 #[derive(Clone)]
 pub struct RemoteEndpoint {
-    tag: String,
     servers: Arc<[Server]>,
     pool: Arc<UpstreamPool>,
 }
 
 impl RemoteEndpoint {
     pub fn new(
-        tag: String,
         upstream_keys: Vec<String>,
         pool: Arc<UpstreamPool>,
     ) -> Self {
         Self {
-            tag,
             servers: upstream_keys.into_iter().map(|key| Server {
                 key,
                 health: Mutex::new(Health::Ready),
@@ -78,22 +75,23 @@ impl RemoteEndpoint {
         })
     }
 
-    pub async fn fetch(&self, query: &QueryContext) -> Result<Vec<u8>> {
+    pub async fn fetch(&self, tag: &str, query: &QueryContext) -> Result<Vec<u8>> {
         let domain = query.qdomain().unwrap_or_default();
         let qtype = query.qtype().unwrap_or(QType::A);
         if self.servers.is_empty() {
-            bail!("upstream '{}' has no servers configured", self.tag);
+            bail!("upstream '{tag}' has no servers configured");
         }
 
         let budget = self.pool.dns_query_timeout + self.pool.dns_dial_timeout;
-        let deadline = Instant::now() + budget;
+        let start = Instant::now();
+        let deadline = start + budget;
         let mut last_err = None;
         for (index, server) in self.ordered_servers(Instant::now).enumerate() {
             let key = &server.key;
-            let now = Instant::now();
+            let now = if index == 0 { start } else { Instant::now() };
             let remaining = deadline.saturating_duration_since(now);
             if remaining.is_zero() {
-                bail!("DNS upstream '{}' failover budget exhausted", self.tag);
+                bail!("DNS upstream '{tag}' failover budget exhausted");
             }
             // One timer per attempt so the last timeout also updates health.
             let servers_left = (self.servers.len() - index) as u32;
@@ -114,7 +112,7 @@ impl RemoteEndpoint {
                 Ok(resp) => return Ok(resp),
                 Err(err) => {
                     debug!(
-                        upstream = %self.tag,
+                        upstream = %tag,
                         server = %key,
                         domain,
                         qtype = %qtype,
@@ -125,7 +123,7 @@ impl RemoteEndpoint {
             }
         }
 
-        Err(last_err.unwrap_or_else(|| anyhow!("all servers in '{}' failed", self.tag)))
+        Err(last_err.unwrap_or_else(|| anyhow!("all servers in '{tag}' failed")))
     }
 }
 
@@ -165,11 +163,11 @@ mod tests {
         inner.dns_query_timeout = Duration::from_millis(180);
         inner.dns_dial_timeout = Duration::from_millis(20);
         let endpoint = RemoteEndpoint::new(
-            "test".into(), vec!["a".into(), "b".into()], pool.clone(),
+            vec!["a".into(), "b".into()], pool.clone(),
         );
         for name in ["one.test", "two.test"] {
             let query = QueryContext::new(DnsName::from_domain(name).unwrap(), QType::A);
-            let error = endpoint.fetch(&query).await.unwrap_err();
+            let error = endpoint.fetch("test", &query).await.unwrap_err();
             assert!(
                 error.to_string().contains("'b' failover attempt timed out"),
                 "{error}",
@@ -191,7 +189,7 @@ mod tests {
             None, None, None, None,
         );
         let endpoint = RemoteEndpoint::new(
-            "test".into(), vec!["a".into(), "b".into()], pool.clone(),
+            vec!["a".into(), "b".into()], pool.clone(),
         );
         let order = |now| endpoint.ordered_servers(|| now)
             .map(|server| server.key.as_str()).collect::<Vec<_>>();

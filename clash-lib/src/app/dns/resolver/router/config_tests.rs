@@ -84,3 +84,21 @@ routing:
     assert_eq!(cfg.upstreams.len(), 3);
     assert_eq!(cfg.default_nameserver.len(), 2);
 }
+
+#[test]
+fn rejects_invalid_actions_reject_codes_and_fallback_combinations() {
+    for (yaml, needle) in [
+        ("upstreams: [{tag: a, type: local}]\nrouting: {request: [{domain: [a.test], action: rejct}]}", "action"),
+        ("upstreams: [{tag: a, type: local}]\nrouting: {request: [{domain: [a.test], action: reject, reject-code: nxdoman}]}", "reject-code"),
+        ("upstreams: [{tag: a, type: local}]\nrouting: {request: [{domain: [a.test], action: route}]}", "requires upstream"),
+        ("upstreams: [{tag: a, type: local}]\nrouting: {request: [{domain: [a.test]}]}", "must specify upstream or action"),
+        ("upstreams: [{tag: a, type: local}]\nrouting: {request: [{domain: [a.test], fallback: a}]}", "cannot be combined"),
+        ("upstreams: [{tag: a, type: local}]\nrouting: {response: [{fallback: rejct}]}", "fallback"),
+        ("upstreams: [{tag: a, type: local}]\nrouting: {response: [{domain: [a.test], fallback: reject}]}", "cannot be combined"),
+        ("upstreams: [{tag: a, type: local}]\nrouting: {response: [{domain: [a.test], action: acpt}]}", "action"),
+        ("upstreams: [{tag: a, type: local}]\nrouting: {response: [{domain: [a.test], action: requery}]}", "requires upstream"),
+    ] {
+        let error = config(yaml).unwrap_err().to_string();
+        assert!(error.contains(needle), "{yaml}: {error}");
+    }
+}

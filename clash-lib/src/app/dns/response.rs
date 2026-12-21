@@ -1,6 +1,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
 use thiserror::Error;
@@ -97,8 +98,10 @@ impl RenderedResponse {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct ResponseTemplate {
+    // The cache, leader and followers share one notification per response.
+    notified: AtomicBool,
     domain: Arc<str>,
     qtype: QType,
     rcode: u16,
@@ -130,6 +133,7 @@ impl ResponseTemplate {
             .unwrap_or_else(|| Arc::from(""));
         let qtype = request.qtype().unwrap_or(QType::A);
         Self {
+            notified: AtomicBool::new(false),
             domain,
             qtype,
             rcode: layout.rcode,
@@ -140,6 +144,15 @@ impl ResponseTemplate {
             cache_ttl,
             answer_ip_ends,
         }
+    }
+
+    pub(crate) fn claim_notification(&self) -> bool {
+        !self.notified.load(Ordering::Relaxed)
+            && !self.notified.swap(true, Ordering::Relaxed)
+    }
+
+    pub(crate) fn answer_ips_slice(&self) -> &[IpAddr] {
+        &self.answer_ips
     }
 
     pub(crate) fn answer_ips(&self) -> Arc<[IpAddr]> {

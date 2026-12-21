@@ -11,10 +11,29 @@ use crate::app::dns::query::{build_dns_query_wire, DnsName, QType, QueryContext}
 use crate::app::dns::wire::extract_ips_from_dns_response;
 use super::config::{
     RejectCode, RequestAction, RequestRule, ResponseAction, ResponseRule, RouterConfig,
+    UpstreamConfig, UpstreamType,
 };
 use super::hosts::HostsSnapshot;
 use crate::app::dns::domain::DomainMatcher;
 use super::routing::DnsRouter;
+
+fn router_with_upstreams(mut cfg: RouterConfig, tags: &[&str]) -> DnsRouter {
+    cfg.upstreams = tags
+        .iter()
+        .map(|tag| UpstreamConfig {
+            tag: (*tag).to_string(),
+            upstream_type: UpstreamType::Local,
+            servers: vec![],
+            proxy: None,
+            client_subnet: None,
+            inet4_range: "198.18.0.0/16".parse().unwrap(),
+            inet6_range: "fc00::/64".parse().unwrap(),
+            ttl: None,
+        })
+        .collect();
+    cfg.validate().unwrap();
+    DnsRouter::new(&cfg)
+}
 
 #[tokio::test]
 async fn test_cache_delete_prefers_configured_upstream_tag_over_fakeip_alias() {
@@ -142,20 +161,20 @@ fn test_dns_domain_set_request_and_response_routing() {
         response_fallback: ResponseAction::Accept,
         ..Default::default()
     };
-    let router = DnsRouter::new(&cfg);
+    let router = router_with_upstreams(cfg, &["unused", "matched", "source", "fallback"]);
     for domain in ["b.example", " B.EXAMPLE. "] {
         assert_eq!(router.route_request(domain, QType::A, None),
-            &RequestAction::Route("matched".to_owned()));
+            RequestAction::Route("matched".to_owned()));
         assert_eq!(router.route_response("source", domain, QType::A, 0, &[]),
-            &ResponseAction::Requery("matched".to_owned()));
+            ResponseAction::Requery("matched".to_owned()));
         assert_eq!(router.route_response("other", domain, QType::A, 0, &[]),
-            &ResponseAction::Accept);
+            ResponseAction::Accept);
     }
     for domain in ["example", "a.b.example", "a..example", ""] {
         assert_eq!(router.route_request(domain, QType::A, None),
-            &RequestAction::Route("fallback".to_owned()));
+            RequestAction::Route("fallback".to_owned()));
         assert_eq!(router.route_response("source", domain, QType::A, 0, &[]),
-            &ResponseAction::Accept);
+            ResponseAction::Accept);
     }
 }
 
@@ -177,15 +196,15 @@ fn test_dns_domain_set_routing_invert() {
         response_fallback: ResponseAction::Accept,
         ..Default::default()
     };
-    let router = DnsRouter::new(&cfg);
+    let router = router_with_upstreams(cfg, &["outside", "fallback"]);
     assert_eq!(router.route_request("outside.test", QType::A, None),
-        &RequestAction::Route("outside".to_owned()));
+        RequestAction::Route("outside".to_owned()));
     assert_eq!(router.route_response("source", "outside.test", QType::A, 0, &[]),
-        &ResponseAction::Requery("outside".to_owned()));
+        ResponseAction::Requery("outside".to_owned()));
     assert_eq!(router.route_request("a.example", QType::A, None),
-        &RequestAction::Route("fallback".to_owned()));
+        RequestAction::Route("fallback".to_owned()));
     assert_eq!(router.route_response("source", "example", QType::A, 0, &[]),
-        &ResponseAction::Accept);
+        ResponseAction::Accept);
 }
 
 #[test]
@@ -303,22 +322,22 @@ fn test_request_routing() {
         request_fallback: RequestAction::Route("default-dns".to_string()),
         ..Default::default()
     };
-    let router = DnsRouter::new(&cfg);
+    let router = router_with_upstreams(cfg, &["local-dns", "foreign-dns", "default-dns"]);
 
     // 测试 HTTPS 规则阻断
     let act1 = router.route_request("www.baidu.com", QType::HTTPS, None);
-    assert_eq!(*act1, RequestAction::Reject(RejectCode::Nodata));
+    assert_eq!(act1, RequestAction::Reject(RejectCode::Nodata));
 
     // 测试 A 记录匹配
     let act2 = router.route_request("tieba.baidu.com", QType::A, None);
-    assert_eq!(*act2, RequestAction::Route("local-dns".to_string()));
+    assert_eq!(act2, RequestAction::Route("local-dns".to_string()));
 
     let act3 = router.route_request("youtube.google.com", QType::A, None);
-    assert_eq!(*act3, RequestAction::Route("foreign-dns".to_string()));
+    assert_eq!(act3, RequestAction::Route("foreign-dns".to_string()));
 
     // 测试 Fallback
     let act4 = router.route_request("github.com", QType::A, None);
-    assert_eq!(*act4, RequestAction::Route("default-dns".to_string()));
+    assert_eq!(act4, RequestAction::Route("default-dns".to_string()));
 }
 
 #[test]
@@ -344,7 +363,7 @@ fn test_response_routing_with_from_upstream() {
         response_fallback: ResponseAction::Accept,
         ..Default::default()
     };
-    let router = DnsRouter::new(&cfg);
+    let router = router_with_upstreams(cfg, &["local-dns", "foreign-dns"]);
 
     let polluted_ip = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1));
     let normal_ip = IpAddr::V4(Ipv4Addr::new(110, 242, 68, 66));
@@ -357,7 +376,7 @@ fn test_response_routing_with_from_upstream() {
         0,
         &[polluted_ip],
     );
-    assert_eq!(*res1, ResponseAction::Requery("foreign-dns".to_string()));
+    assert_eq!(res1, ResponseAction::Requery("foreign-dns".to_string()));
 
     // 2. 来自 local-dns 但 IP 正常 -> Accept
     let res2 = router.route_response(
@@ -367,7 +386,7 @@ fn test_response_routing_with_from_upstream() {
         0,
         &[normal_ip],
     );
-    assert_eq!(*res2, ResponseAction::Accept);
+    assert_eq!(res2, ResponseAction::Accept);
 
     // 3. 同样的 127.0.0.1 IP，但来自 foreign-dns（非 local-dns）-> from_upstream 不匹配，不会误拦截 -> Accept
     let res3 = router.route_response(
@@ -377,7 +396,7 @@ fn test_response_routing_with_from_upstream() {
         0,
         &[polluted_ip],
     );
-    assert_eq!(*res3, ResponseAction::Accept);
+    assert_eq!(res3, ResponseAction::Accept);
 }
 
 #[test]
@@ -395,26 +414,26 @@ fn test_response_routing_rcode_and_invert() {
         }],
         ..Default::default()
     };
-    let router = DnsRouter::new(&cfg);
+    let router = router_with_upstreams(cfg.clone(), &["primary"]);
     for rcode in [2, 3, 23] {
         assert_eq!(router.route_response("primary", "example.test", QType::A, rcode, &[]),
-            &ResponseAction::Reject);
+            ResponseAction::Reject);
     }
     assert_eq!(router.route_response("primary", "example.test", QType::A, 0, &[]),
-        &ResponseAction::Accept);
+        ResponseAction::Accept);
 
     let rule = &mut cfg.response_rules[0];
     rule.from_upstream = Some("primary".into());
     rule.query_type.insert(QType::A);
     rule.invert = true;
-    let router = DnsRouter::new(&cfg);
+    let router = router_with_upstreams(cfg, &["primary"]);
     for (tag, qtype, rcode, expected) in [
         ("primary", QType::A, 3, ResponseAction::Accept),
         ("primary", QType::TXT, 3, ResponseAction::Reject),
         ("primary", QType::A, 0, ResponseAction::Reject),
         ("other", QType::A, 0, ResponseAction::Accept),
     ] {
-        assert_eq!(router.route_response(tag, "example.test", qtype, rcode, &[]), &expected);
+        assert_eq!(router.route_response(tag, "example.test", qtype, rcode, &[]), expected);
     }
 }
 
@@ -441,35 +460,35 @@ fn test_response_routing_empty_ips_and_invert() {
         response_fallback: ResponseAction::Accept,
         ..Default::default()
     };
-    let router = DnsRouter::new(&cfg);
+    let router = router_with_upstreams(cfg.clone(), &["local-dns", "foreign-dns"]);
 
     // 1. 普通非 10.0.0.0/8 IP -> 命中 invert，触发 Requery
     let public_ip = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
     let res1 = router.route_response("local-dns", "example.com", QType::A, 0, &[public_ip]);
-    assert_eq!(*res1, ResponseAction::Requery("foreign-dns".to_string()));
+    assert_eq!(res1, ResponseAction::Requery("foreign-dns".to_string()));
 
     // 2. NODATA 或非 IP 请求（answer_ips 为空）-> 不应被 invert 误判为触发 Requery，应安全放行走 fallback (Accept)
     let res2 = router.route_response("local-dns", "example.com", QType::TXT, 0, &[]);
-    assert_eq!(*res2, ResponseAction::Accept);
+    assert_eq!(res2, ResponseAction::Accept);
 
     cfg.response_rules[0].query_type.insert(QType::A);
     cfg.response_rules[0].domain.push("example.com".into());
-    let router = DnsRouter::new(&cfg);
+    let router = router_with_upstreams(cfg.clone(), &["local-dns", "foreign-dns"]);
     for (domain, qt) in [("example.com", QType::TXT), ("other.test", QType::A)] {
         assert_eq!(
             router.route_response("local-dns", domain, qt, 0, &[]),
-            &ResponseAction::Accept,
+            ResponseAction::Accept,
         );
     }
 
     cfg.response_rules[0].rcode.insert(0);
-    let router = DnsRouter::new(&cfg);
+    let router = router_with_upstreams(cfg, &["local-dns", "foreign-dns"]);
     for rcode in [0, 3] {
         let action = router.route_response("local-dns", "example.com", QType::A, rcode, &[]);
-        assert_eq!(*action, ResponseAction::Accept);
+        assert_eq!(action, ResponseAction::Accept);
     }
     let action = router.route_response("local-dns", "example.com", QType::A, 0, &[public_ip]);
-    assert_eq!(*action, ResponseAction::Requery("foreign-dns".to_string()));
+    assert_eq!(action, ResponseAction::Requery("foreign-dns".to_string()));
 }
 
 #[tokio::test]
@@ -493,7 +512,8 @@ async fn test_fakeip_transport_ttl() {
     );
 
     let custom_ttl = 60;
-    let transport = FakeIpTransport::new("fakeip".to_string(), fake, custom_ttl);
+    let transport = FakeIpTransport::new("fakeip".to_string(), Arc::clone(&fake), Some(custom_ttl));
+    assert_eq!(transport.configured_ttl(), Some(custom_ttl));
 
     let name = DnsName::from_domain("google.com").unwrap();
     let raw_query = build_dns_query_wire(&name, QType::A);
@@ -503,6 +523,13 @@ async fn test_fakeip_transport_ttl() {
     let records = extract_ips_with_ttl(&resp.wire);
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].1, custom_ttl);
+
+    let default_transport = FakeIpTransport::new("fakeip", fake, None);
+    assert_eq!(default_transport.configured_ttl(), None);
+    let default_resp = default_transport.exchange(&query_ctx).await.unwrap();
+    let default_records = extract_ips_with_ttl(&default_resp.wire);
+    assert_eq!(default_records.len(), 1);
+    assert_eq!(default_records[0].1, 1);
 
     // Root/empty domain should return NODATA and not allocate fake-ip
     let root_name = DnsName::from_domain(".").unwrap();
@@ -541,19 +568,19 @@ fn test_request_routing_or_and_empty_conditions() {
         request_fallback: RequestAction::Route("fallback-dns".to_string()),
         ..Default::default()
     };
-    let router = DnsRouter::new(&cfg);
+    let router = router_with_upstreams(cfg, &["empty-dns", "baidu-a-dns", "fallback-dns"]);
 
     // 1. 空规则不匹配，继续走规则 2
     let act_a = router.route_request("www.baidu.com", QType::A, None);
-    assert_eq!(*act_a, RequestAction::Route("baidu-a-dns".to_string()));
+    assert_eq!(act_a, RequestAction::Route("baidu-a-dns".to_string()));
 
     // 2. 命中 domain 但未命中 QType -> 跳过规则 2，走 fallback
     let act_https = router.route_request("www.baidu.com", QType::HTTPS, None);
-    assert_eq!(*act_https, RequestAction::Route("fallback-dns".to_string()));
+    assert_eq!(act_https, RequestAction::Route("fallback-dns".to_string()));
 
     // 3. 完全不相关域名 -> 走 fallback
     let act_other = router.route_request("google.com", QType::A, None);
-    assert_eq!(*act_other, RequestAction::Route("fallback-dns".to_string()));
+    assert_eq!(act_other, RequestAction::Route("fallback-dns".to_string()));
 }
 
 #[test]
@@ -965,10 +992,10 @@ async fn remote_failover_leaves_budget_for_second_server() {
         buffer[2] |= 0x80;
         healthy.send_to(&buffer[..len], peer).await.unwrap();
     });
-    let endpoint = RemoteEndpoint::new("test".into(), vec!["silent".into(), "healthy".into()], pool.clone());
+    let endpoint = RemoteEndpoint::new(vec!["silent".into(), "healthy".into()], pool.clone());
     let query = build_dns_query_wire(&DnsName::from_domain("failover.test").unwrap(), QType::A);
     let context = QueryContext::parse(Bytes::copy_from_slice(&query), IngressProfile::Internal).unwrap();
-    let response = tokio::time::timeout(Duration::from_secs(1), endpoint.fetch(&context))
+    let response = tokio::time::timeout(Duration::from_secs(1), endpoint.fetch("test", &context))
         .await.unwrap().unwrap();
     assert_eq!(response[..2], query[..2]);
     server.await.unwrap();

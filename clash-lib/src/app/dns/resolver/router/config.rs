@@ -10,7 +10,7 @@ use url::Host;
 use crate::app::dns::query::QType;
 use crate::app::dns::fakeip::{compute_v4_range, compute_v6_range};
 use crate::config::def::{
-    DNSListen, Dns2Config as DefDns2Config, Dns2RcodeDef, Dns2StringOrList,
+    DNSListen, Dns2Config as DefDns2Config, Dns2RcodeDef,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,11 +21,12 @@ pub enum RejectCode {
 }
 
 impl RejectCode {
-    pub fn parse(s: &str) -> Self {
+    pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "nxdomain" => Self::Nxdomain,
-            "refused" => Self::Refused,
-            _ => Self::Nodata,
+            "nodata" => Some(Self::Nodata),
+            "nxdomain" => Some(Self::Nxdomain),
+            "refused" => Some(Self::Refused),
+            _ => None,
         }
     }
 }
@@ -82,6 +83,33 @@ pub struct ResponseRule {
     pub ip_cidr: Vec<IpNet>,
     pub action: ResponseAction,
     pub invert: bool,
+}
+
+fn parse_ip_or_cidr(value: &str) -> Result<IpNet, ipnet::AddrParseError> {
+    let value = value.trim();
+    value.parse::<IpNet>().or_else(|error| {
+        value.parse::<IpAddr>().map(IpNet::from).map_err(|_| error)
+    })
+}
+
+fn parse_query_types(values: &[String], field: &str) -> Result<HashSet<QType>, Error> {
+    let mut qtypes = HashSet::with_capacity(values.len());
+    for qt_str in values {
+        let qt = QType::from_str(qt_str)
+            .map_err(|e| Error::InvalidConfig(format!("invalid {field} '{qt_str}': {e}")))?;
+        qtypes.insert(qt);
+    }
+    Ok(qtypes)
+}
+
+fn parse_ip_cidrs(values: &[String], field: &str) -> Result<Vec<IpNet>, Error> {
+    let mut cidrs = Vec::with_capacity(values.len());
+    for ip_str in values {
+        let net = parse_ip_or_cidr(ip_str)
+            .map_err(|_| Error::InvalidConfig(format!("invalid {field} '{ip_str}'")))?;
+        cidrs.push(net);
+    }
+    Ok(cidrs)
 }
 
 fn parse_rcode(value: &str) -> Option<u16> {
@@ -262,23 +290,12 @@ impl RouterConfig {
         let mut hosts = HashMap::new();
         for (domain, value) in &def.hosts {
             let mut ips = Vec::new();
-            match value {
-                Dns2StringOrList::Single(s) => {
-                    ips.push(s.parse::<IpAddr>().map_err(|e| {
-                        Error::InvalidConfig(format!(
-                            "invalid dns2.hosts['{domain}'] address '{s}': {e}"
-                        ))
-                    })?);
-                }
-                Dns2StringOrList::List(l) => {
-                    for s in l {
-                        ips.push(s.parse::<IpAddr>().map_err(|e| {
-                            Error::InvalidConfig(format!(
-                                "invalid dns2.hosts['{domain}'] address '{s}': {e}"
-                            ))
-                        })?);
-                    }
-                }
+            for s in value.as_slice() {
+                ips.push(s.parse::<IpAddr>().map_err(|e| {
+                    Error::InvalidConfig(format!(
+                        "invalid dns2.hosts['{domain}'] address '{s}': {e}"
+                    ))
+                })?);
             }
             if !ips.is_empty() {
                 hosts.insert(domain.to_ascii_lowercase(), ips);
@@ -335,11 +352,9 @@ impl RouterConfig {
             })?;
 
             let client_subnet = u.client_subnet.as_deref().map(|value| {
-                let subnet = value.trim().parse::<IpNet>()
-                    .or_else(|_| value.trim().parse::<IpAddr>().map(IpNet::from))
-                    .map_err(|error| Error::InvalidConfig(format!(
-                        "invalid dns2.upstreams['{}'].client-subnet '{value}': {error}", u.tag,
-                    )))?;
+                let subnet = parse_ip_or_cidr(value).map_err(|error| Error::InvalidConfig(format!(
+                    "invalid dns2.upstreams['{}'].client-subnet '{value}': {error}", u.tag,
+                )))?;
                 Ok::<_, Error>(match subnet {
                     IpNet::V4(ipv4) => EdnsClientSubnet { ipv4: Some(ipv4), ipv6: None },
                     IpNet::V6(ipv6) => EdnsClientSubnet { ipv4: None, ipv6: Some(ipv6) },
@@ -363,53 +378,65 @@ impl RouterConfig {
 
         for (index, r) in def.routing.request.iter().enumerate() {
             if let Some(ref fb) = r.fallback {
+                if !r.domain.is_empty()
+                    || !r.rule_set.is_empty()
+                    || !r.query_type.is_empty()
+                    || !r.source_ip_cidr.is_empty()
+                    || r.upstream.is_some()
+                    || r.action.is_some()
+                    || r.reject_code.is_some()
+                    || r.invert
+                {
+                    return Err(Error::InvalidConfig(format!(
+                        "dns2.routing.request[{index}].fallback cannot be combined with match conditions or actions"
+                    )));
+                }
                 request_fallback = RequestAction::Route(fb.clone());
                 continue;
             }
 
-            let mut qtypes = HashSet::new();
-            for qt_str in &r.query_type {
-                let qt = QType::from_str(qt_str).map_err(|e| Error::InvalidConfig(format!(
-                    "invalid dns2.routing.request[{index}].query-type '{qt_str}': {e}"
-                )))?;
-                qtypes.insert(qt);
-            }
-
-            let mut sips = Vec::new();
-            for sip_str in &r.source_ip_cidr {
-                if let Ok(net) = sip_str.parse::<IpNet>() {
-                    sips.push(net);
-                } else if let Ok(ip) = sip_str.parse::<IpAddr>() {
-                    sips.push(IpNet::from(ip));
-                } else {
-                    return Err(Error::InvalidConfig(format!(
-                        "invalid dns2.routing.request[{index}].source-ip-cidr '{sip_str}'"
-                    )));
-                }
-            }
+            let qtypes = parse_query_types(
+                &r.query_type,
+                &format!("dns2.routing.request[{index}].query-type"),
+            )?;
+            let sips = parse_ip_cidrs(
+                &r.source_ip_cidr,
+                &format!("dns2.routing.request[{index}].source-ip-cidr"),
+            )?;
 
             let action = if let Some(ref action_str) = r.action {
-                match action_str.to_ascii_lowercase().as_str() {
+                match action_str.trim().to_ascii_lowercase().as_str() {
                     "reject" => {
-                        let code = r
-                            .reject_code
-                            .as_deref()
-                            .map(RejectCode::parse)
-                            .unwrap_or(RejectCode::Nodata);
+                        let code = match r.reject_code.as_deref() {
+                            Some(raw) => RejectCode::parse(raw).ok_or_else(|| {
+                                Error::InvalidConfig(format!(
+                                    "invalid dns2.routing.request[{index}].reject-code '{raw}': expected nodata, nxdomain, or refused"
+                                ))
+                            })?,
+                            None => RejectCode::Nodata,
+                        };
                         RequestAction::Reject(code)
                     }
+                    "route" => {
+                        let ups = r.upstream.clone().ok_or_else(|| {
+                            Error::InvalidConfig(format!(
+                                "dns2.routing.request[{index}]: action 'route' requires upstream"
+                            ))
+                        })?;
+                        RequestAction::Route(ups)
+                    }
                     _ => {
-                        if let Some(ref ups) = r.upstream {
-                            RequestAction::Route(ups.clone())
-                        } else {
-                            RequestAction::Reject(RejectCode::Nodata)
-                        }
+                        return Err(Error::InvalidConfig(format!(
+                            "invalid dns2.routing.request[{index}].action '{action_str}': expected route or reject"
+                        )));
                     }
                 }
             } else if let Some(ref ups) = r.upstream {
                 RequestAction::Route(ups.clone())
             } else {
-                continue;
+                return Err(Error::InvalidConfig(format!(
+                    "dns2.routing.request[{index}] must specify upstream or action"
+                )));
             };
 
             request_rules.push(RequestRule {
@@ -432,20 +459,35 @@ impl RouterConfig {
                         "dns2.routing.response[{index}].rcode cannot be used with an unconditional fallback"
                     )));
                 }
-                response_fallback = match fb.to_ascii_lowercase().as_str() {
+                if r.from_upstream.is_some()
+                    || !r.domain.is_empty()
+                    || !r.rule_set.is_empty()
+                    || !r.query_type.is_empty()
+                    || !r.ip_cidr.is_empty()
+                    || r.upstream.is_some()
+                    || r.action.is_some()
+                    || r.invert
+                {
+                    return Err(Error::InvalidConfig(format!(
+                        "dns2.routing.response[{index}].fallback cannot be combined with match conditions or actions"
+                    )));
+                }
+                response_fallback = match fb.trim().to_ascii_lowercase().as_str() {
+                    "accept" => ResponseAction::Accept,
                     "reject" => ResponseAction::Reject,
-                    _ => ResponseAction::Accept,
+                    _ => {
+                        return Err(Error::InvalidConfig(format!(
+                            "invalid dns2.routing.response[{index}].fallback '{fb}': expected accept or reject"
+                        )));
+                    }
                 };
                 continue;
             }
 
-            let mut qtypes = HashSet::new();
-            for qt_str in &r.query_type {
-                let qt = QType::from_str(qt_str).map_err(|e| Error::InvalidConfig(format!(
-                    "invalid dns2.routing.response[{index}].query-type '{qt_str}': {e}"
-                )))?;
-                qtypes.insert(qt);
-            }
+            let qtypes = parse_query_types(
+                &r.query_type,
+                &format!("dns2.routing.response[{index}].query-type"),
+            )?;
 
             let mut rcodes = HashSet::new();
             for rcode in &r.rcode {
@@ -465,29 +507,27 @@ impl RouterConfig {
                 rcodes.insert(code);
             }
 
-            let mut cidrs = Vec::new();
-            for ip_str in &r.ip_cidr {
-                if let Ok(net) = ip_str.parse::<IpNet>() {
-                    cidrs.push(net);
-                } else if let Ok(ip) = ip_str.parse::<IpAddr>() {
-                    cidrs.push(IpNet::from(ip));
-                } else {
-                    return Err(Error::InvalidConfig(format!(
-                        "invalid dns2.routing.response[{index}].ip-cidr '{ip_str}'"
-                    )));
-                }
-            }
+            let cidrs = parse_ip_cidrs(
+                &r.ip_cidr,
+                &format!("dns2.routing.response[{index}].ip-cidr"),
+            )?;
 
             let action = if let Some(ref action_str) = r.action {
-                match action_str.to_ascii_lowercase().as_str() {
+                match action_str.trim().to_ascii_lowercase().as_str() {
                     "reject" => ResponseAction::Reject,
                     "accept" => ResponseAction::Accept,
+                    "requery" => {
+                        let ups = r.upstream.clone().ok_or_else(|| {
+                            Error::InvalidConfig(format!(
+                                "dns2.routing.response[{index}]: action 'requery' requires upstream"
+                            ))
+                        })?;
+                        ResponseAction::Requery(ups)
+                    }
                     _ => {
-                        if let Some(ref ups) = r.upstream {
-                            ResponseAction::Requery(ups.clone())
-                        } else {
-                            ResponseAction::Accept
-                        }
+                        return Err(Error::InvalidConfig(format!(
+                            "invalid dns2.routing.response[{index}].action '{action_str}': expected accept, reject, or requery"
+                        )));
                     }
                 }
             } else if let Some(ref ups) = r.upstream {
@@ -534,7 +574,7 @@ impl RouterConfig {
 #[cfg(test)]
 mod config_error_tests {
     use super::*;
-    use crate::config::def::Dns2UpstreamDef;
+    use crate::config::def::{Dns2UpstreamDef, StringOrList};
 
     #[test]
     fn client_subnet_parses_both_families_and_rejects_invalid_values() {
@@ -542,7 +582,7 @@ mod config_error_tests {
             let mut def = DefDns2Config::default();
             def.upstreams.push(Dns2UpstreamDef {
                 tag: "primary".into(), r#type: "remote".into(),
-                servers: Some(Dns2StringOrList::Single("192.0.2.53".into())),
+                servers: Some(StringOrList::Single("192.0.2.53".into())),
                 client_subnet: Some(value.into()), ..Default::default()
             });
             let cfg = RouterConfig::from_def(&def, true).unwrap();

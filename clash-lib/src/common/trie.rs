@@ -87,16 +87,14 @@ impl<T> StringTrie<T> {
     }
 
     pub fn search(&self, domain: &str) -> Option<&Node<T>> {
-        let (parts, valid) = valid_and_split_domain(domain);
-        if !valid {
+        if domain.is_empty()
+            || domain.starts_with(DOMAIN_STEP)
+            || domain.ends_with(DOMAIN_STEP)
+            || domain.contains("..")
+        {
             return None;
         }
-
-        let parts = parts.unwrap();
-        if parts.iter().any(|part| part.is_empty()) {
-            return None;
-        }
-        if let Some(node) = Self::search_inner(&self.root, &parts)
+        if let Some(node) = Self::search_domain(&self.root, Some(domain))
             && node.data.is_some()
         {
             return Some(node);
@@ -162,20 +160,24 @@ impl<T> StringTrie<T> {
         node.data = Some(data);
     }
 
-    fn search_inner<'a>(node: &'a Node<T>, parts: &[&str]) -> Option<&'a Node<T>> {
-        if parts.is_empty() {
+    fn search_domain<'a>(node: &'a Node<T>, domain: Option<&str>) -> Option<&'a Node<T>> {
+        let Some(rest) = domain else {
             return Some(node);
-        }
+        };
+        let (prefix, label) = match rest.rsplit_once(DOMAIN_STEP) {
+            Some((prefix, label)) => (Some(prefix), label),
+            None => (None, rest),
+        };
 
-        if let Some(c) = node.get_child(*parts.last().unwrap())
-            && let Some(n) = Self::search_inner(c, &parts[0..parts.len() - 1])
+        if let Some(c) = node.get_child(label)
+            && let Some(n) = Self::search_domain(c, prefix)
             && n.data.is_some()
         {
             return Some(n);
         }
 
         if let Some(c) = node.get_child(WILDCARD)
-            && let Some(n) = Self::search_inner(c, &parts[0..parts.len() - 1])
+            && let Some(n) = Self::search_domain(c, prefix)
             && n.data.is_some()
         {
             return Some(n);

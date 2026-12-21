@@ -362,6 +362,16 @@ impl QueryContext {
         Self { addresses_only: true, ..Self::new(name, qtype) }
     }
 
+    /// Background refreshes reuse the query identity without inheriting a
+    /// triggering UDP caller's truncation limit or rendering a wire response.
+    pub(crate) fn for_refresh(&self) -> Self {
+        Self {
+            ingress: IngressProfile::Internal,
+            addresses_only: true,
+            ..self.clone()
+        }
+    }
+
     pub(crate) fn addresses_only(&self) -> bool {
         self.addresses_only
     }

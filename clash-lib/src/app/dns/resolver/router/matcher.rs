@@ -41,7 +41,7 @@ impl RuleSetMatcher {
             && !providers.is_empty()
         {
             let session = session.get_or_init(|| Session {
-                destination: SocksAddr::Domain(domain.to_string().into(), 443),
+                destination: SocksAddr::Domain(domain.into(), 443),
                 ..Default::default()
             });
             return providers.iter().any(|p| p.upgrade()
