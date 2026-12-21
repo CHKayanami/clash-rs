@@ -7,7 +7,7 @@ use clash_netstack::Packet;
 #[cfg(test)]
 use clash_netstack::parse_udp_packet;
 use crate::{app::net::network_generation, proxy::datagram::{UdpPacket, segments::DatagramSegments}, session::SocksAddr};
-use super::{Association, Outgoing, flow::{FlowState, ReplyActivity}, task::DirectState};
+use super::{Association, Outgoing, flow::{FlowState, ReplyActivity}, task::{DirectState, DirectStatus}};
 use parking_lot::Mutex;
 pub(crate) mod engine;
 use super::super::is_short_flow_port;
@@ -197,17 +197,18 @@ impl DirectPath {
                 })
             }
         };
-        if live.generation != network_generation() || live.activity.is_closed() || live.direct.is_finished() {
-            let id = live.id;
-            cache.entries.remove(&key);
-            self.uploads.remove_if(&key, |_, entry| entry.id == id);
-            return Err(packet);
-        }
-        let slot = live.direct.location();
-        // An installed registration is not sufficient: until the owner has
-        // published a slot, keep this packet on the ordinary association path.
-        // Do not evict the registration/cache; the same lease can become ready.
-        if slot == usize::MAX { return Err(packet); }
+        let valid = live.generation == network_generation() && !live.activity.is_closed();
+        let slot = match (valid, live.direct.status()) {
+            (true, DirectStatus::Active(slot)) => slot,
+            // Keep the registration warm until the owner publishes its slot.
+            (true, DirectStatus::Pending) => return Err(packet),
+            (false, _) | (_, DirectStatus::Finished) => {
+                let id = live.id;
+                cache.entries.remove(&key);
+                self.uploads.remove_if(&key, |_, entry| entry.id == id);
+                return Err(packet);
+            }
+        };
         if destination.port() == 443 && !live.allow_quic.load(Ordering::Relaxed) { return Ok(None); }
         let (id, association) = (live.id, live.association);
         // Activity is observed even on congestion drops, as in routes.packet.

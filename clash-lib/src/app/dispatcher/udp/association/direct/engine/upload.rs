@@ -8,7 +8,7 @@ const END: usize = usize::MAX;
 pub(super) struct Uploads {
     packets: Vec<Upload>,
     next: [usize; MAX_DIRECT_BATCH_PACKETS],
-    dirty: Vec<(usize, u64)>,
+    dirty: Vec<EntryKey>,
     send: BorrowedWorkspace,
 }
 impl Uploads {
@@ -20,11 +20,12 @@ impl Uploads {
 impl Engine {
     pub(crate) fn queue_upload(&mut self, upload: Upload) {
         assert!(self.ingress.packets.len() < MAX_DIRECT_BATCH_PACKETS);
-        let Some(entry) = self.entries.at_mut(upload.slot, upload.association) else { return; };
+        let key = EntryKey { slot: upload.slot, id: upload.association };
+        let Some(entry) = self.entries.get_mut(key) else { return; };
         let index = self.ingress.packets.len();
         if entry.upload_head == END {
             entry.upload_head = index;
-            self.ingress.dirty.push((upload.slot, upload.association));
+            self.ingress.dirty.push(key);
         } else { self.ingress.next[entry.upload_tail] = index; }
         entry.upload_tail = index;
         self.ingress.next[index] = END;
@@ -34,8 +35,8 @@ impl Engine {
         if self.ingress.dirty.is_empty() { return; }
         let mut step = unconstrained(poll_fn(|_| {
             for index in 0..self.ingress.dirty.len() {
-                let (slot, id) = self.ingress.dirty[index];
-                let Some(entry) = self.entries.at_mut(slot, id) else { continue; };
+                let key = self.ingress.dirty[index];
+                let Some(entry) = self.entries.get_mut(key) else { continue; };
                 let mut cursor = entry.upload_head;
                 entry.upload_head = END; entry.upload_tail = END;
                 let first = &self.ingress.packets[cursor];
@@ -53,12 +54,11 @@ impl Engine {
                 let checked = entry.control_generation == Some(generation);
                 let work = entry.session.upload_borrowed(&mut local, &group[..count], checked, now, &mut self.ingress.send);
                 entry.control_generation = Some(generation);
-                if work.close { self.remove(id); continue; }
+                if work.close { self.remove(key); continue; }
                 // A Pending socket is already armed. Only runnable local work
                 // needs another step; do not immediately retry the same send.
-                if entry.session.has_buffered_upload() { self.pending_uploads.insert(id); }
-                else { self.pending_uploads.remove(&id); }
-                if work.again { self.schedule_local(id); }
+                entry.schedule_compact(&mut self.compact, false);
+                if work.again { entry.schedule_local(&mut self.local); }
             }
             self.ingress.packets.clear(); self.ingress.dirty.clear();
             Poll::Ready(())

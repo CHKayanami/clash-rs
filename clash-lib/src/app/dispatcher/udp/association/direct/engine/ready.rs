@@ -1,5 +1,6 @@
 //! Readiness is coalesced per association; only the owner drains the queue.
 use std::{collections::VecDeque, sync::{Arc, Weak, atomic::{AtomicBool, AtomicU64, Ordering}}};
+use super::EntryKey;
 use parking_lot::Mutex;
 use futures::task::{ArcWake, AtomicWaker};
 
@@ -10,15 +11,15 @@ pub(super) struct Queue {
     pub waker: AtomicWaker,
 }
 pub(super) struct Ready {
-    pub id: u64,
+    pub key: EntryKey,
     queued: AtomicBool,
     generation: AtomicU64,
     live: AtomicBool,
     queue: Weak<Queue>,
 }
 impl Ready {
-    pub fn new(id: u64, queue: &Arc<Queue>) -> Arc<Self> {
-        Arc::new(Self { id, queued: AtomicBool::new(false), generation: AtomicU64::new(0), live: AtomicBool::new(true), queue: Arc::downgrade(queue) })
+    pub fn new(key: EntryKey, queue: &Arc<Queue>) -> Arc<Self> {
+        Arc::new(Self { key, queued: AtomicBool::new(false), generation: AtomicU64::new(0), live: AtomicBool::new(true), queue: Arc::downgrade(queue) })
     }
     pub fn generation(&self) -> u64 { self.generation.load(Ordering::Acquire) }
     pub fn mark_dequeued(&self) {

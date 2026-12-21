@@ -1,27 +1,45 @@
 //! Association cancellation does not require a separate forwarding task.
 #[cfg(feature = "tun")]
-use std::sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}};
+use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
 #[cfg(feature = "tun")]
 use tokio_util::sync::CancellationToken;
 use tokio::task::JoinHandle;
 
 #[cfg(feature = "tun")]
-pub(super) struct DirectState {
-    location: AtomicUsize,
-    finished: AtomicBool,
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum DirectStatus {
+    Pending,
+    Active(usize),
+    Finished,
 }
 
 #[cfg(feature = "tun")]
+pub(super) struct DirectState(AtomicUsize);
+
+#[cfg(feature = "tun")]
 impl DirectState {
-    pub fn new() -> Self {
-        Self { location: AtomicUsize::new(usize::MAX), finished: AtomicBool::new(false) }
+    // Neither sentinel can index the engine's Vec<Option<Entry>>.
+    const PENDING: usize = usize::MAX;
+    const FINISHED: usize = usize::MAX - 1;
+
+    fn new() -> Self { Self(AtomicUsize::new(Self::PENDING)) }
+
+    pub fn status(&self) -> DirectStatus {
+        match self.0.load(Ordering::Acquire) {
+            Self::PENDING => DirectStatus::Pending,
+            Self::FINISHED => DirectStatus::Finished,
+            slot => DirectStatus::Active(slot),
+        }
     }
-    pub fn location(&self) -> usize { self.location.load(Ordering::Acquire) }
-    pub fn set_location(&self, slot: usize) { self.location.store(slot, Ordering::Release); }
-    #[cfg(test)]
-    pub fn swap_location(&self, slot: usize) -> usize { self.location.swap(slot, Ordering::AcqRel) }
-    pub fn is_finished(&self) -> bool { self.finished.load(Ordering::Acquire) }
-    pub fn mark_finished(&self) { self.finished.store(true, Ordering::Release); }
+
+    // Only the session owner publishes slots. Cancellation requests do
+    // not write this state, and dropping the owner is always the last write.
+    pub fn publish(&self, slot: usize) {
+        debug_assert!(slot < Self::FINISHED);
+        self.0.store(slot, Ordering::Release);
+    }
+    pub fn unpublish(&self) { self.0.store(Self::PENDING, Ordering::Release); }
+    fn mark_finished(&self) { self.0.store(Self::FINISHED, Ordering::Release); }
 }
 
 pub(super) enum Task {
@@ -72,7 +90,7 @@ impl Task {
     pub fn is_finished(&self) -> bool {
         match self {
             Self::Spawned(task) => task.is_finished(),
-            Self::Owned { state, .. } => state.is_finished(),
+            Self::Owned { state, .. } => state.status() == DirectStatus::Finished,
         }
     }
 }
@@ -84,9 +102,9 @@ mod tests {
     fn owner_drop_publishes_completion_without_retaining_the_session() {
         let (task, owner) = Task::owned();
         let state = task.direct_state().unwrap();
-        assert!(!state.is_finished());
+        assert_eq!(state.status(), DirectStatus::Pending);
         drop(owner);
-        assert!(state.is_finished());
+        assert_eq!(state.status(), DirectStatus::Finished);
         assert!(task.is_finished());
     }
 }

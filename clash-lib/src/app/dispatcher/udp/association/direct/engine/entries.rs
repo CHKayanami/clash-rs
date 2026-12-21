@@ -1,44 +1,55 @@
-//! Stable local slots are validated against the association ID before use.
-//! The ID prevents an ingress packet from addressing a recycled session slot.
-use std::collections::HashMap;
-use super::Entry;
+//! Delayed wakes and queued packets must not address a recycled slot.
+use std::sync::Arc;
+use super::{Entry, Queue, Ready, Session};
 #[cfg(test)]
 use std::ops::Index;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct EntryKey {
+    pub slot: usize,
+    pub id: u64,
+}
 
 #[derive(Default)]
 pub(super) struct Entries {
     slots: Vec<Option<Entry>>,
     free: Vec<usize>,
-    ids: HashMap<u64, usize>,
 }
 impl Entries {
-    pub fn insert(&mut self, id: u64, entry: Entry) {
-        assert!(!self.ids.contains_key(&id), "duplicate UDP session");
-        let slot = self.free.pop().unwrap_or_else(|| { self.slots.push(None); self.slots.len() - 1 });
-        entry.session.direct.set_location(slot);
-        self.slots[slot] = Some(entry);
-        self.ids.insert(id, slot);
+    pub fn insert(&mut self, session: Session, queue: &Arc<Queue>) -> &mut Entry {
+        let slot = self.free.pop().unwrap_or_else(|| {
+            self.slots.push(None);
+            self.slots.len() - 1
+        });
+        let key = EntryKey { slot, id: session.id };
+        let entry = self.slots[slot].insert(Entry {
+            session, ready: Ready::new(key, queue),
+            output_queued: false, output_frames: 0, output_bytes: 0,
+            upload_head: usize::MAX, upload_tail: usize::MAX,
+            control_generation: None, local_queued: false, compact_queued: false,
+            blocked_queued: false, serviced: 0,
+        });
+        entry.session.direct.publish(slot);
+        entry
     }
-    pub fn at_mut(&mut self, slot: usize, id: u64) -> Option<&mut Entry> {
-        self.slots.get_mut(slot)?.as_mut().filter(|entry| entry.session.id == id)
+    pub fn contains(&self, key: EntryKey) -> bool {
+        self.slots.get(key.slot).and_then(Option::as_ref)
+            .is_some_and(|entry| entry.session.id == key.id)
     }
-    pub fn get(&self, id: &u64) -> Option<&Entry> { self.slots[*self.ids.get(id)?].as_ref() }
-    pub fn get_mut(&mut self, id: &u64) -> Option<&mut Entry> {
-        let slot = *self.ids.get(id)?;
-        self.slots[slot].as_mut()
+    pub fn get_mut(&mut self, key: EntryKey) -> Option<&mut Entry> {
+        self.slots.get_mut(key.slot)?.as_mut().filter(|entry| entry.session.id == key.id)
     }
-    pub fn remove(&mut self, id: &u64) -> Option<Entry> {
-        let slot = self.ids.remove(id)?;
-        let entry = self.slots[slot].take()?;
-        entry.session.direct.set_location(usize::MAX);
-        self.free.push(slot);
-        Some(entry)
+    pub fn remove(&mut self, key: EntryKey) -> Option<Entry> {
+        self.get_mut(key)?.session.direct.unpublish();
+        self.free.push(key.slot);
+        self.slots[key.slot].take()
     }
-    #[cfg(test)]
-    pub fn is_empty(&self) -> bool { self.ids.is_empty() }
+    pub fn len(&self) -> usize { self.slots.len() - self.free.len() }
 }
 #[cfg(test)]
 impl Index<&u64> for Entries {
     type Output = Entry;
-    fn index(&self, id: &u64) -> &Entry { self.get(id).unwrap() }
+    fn index(&self, id: &u64) -> &Entry {
+        self.slots.iter().flatten().find(|entry| entry.session.id == *id).unwrap()
+    }
 }

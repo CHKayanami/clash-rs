@@ -113,6 +113,10 @@ impl Session {
         }
         true
     }
+    #[cfg(test)]
+    pub(super) fn defer_upload(&mut self, data: Bytes) {
+        self.deferred = Some(UdpPacket { data, ..UdpPacket::default() });
+    }
     pub(super) fn has_buffered_upload(&self) -> bool {
         self.aggregate.is_some() || !self.sending.is_empty() || self.deferred.is_some()
     }

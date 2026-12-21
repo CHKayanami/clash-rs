@@ -5,10 +5,10 @@ use crate::proxy::direct::recv::ReceiveSlots;
 mod ready;
 mod entries;
 mod upload;
-use entries::Entries;
+use entries::{Entries, EntryKey};
 use upload::Uploads;
 pub(in crate::app::dispatcher::udp::association) mod session;
-use std::{collections::{BTreeMap, HashSet, VecDeque}, future::Future, io, pin::Pin,
+use std::{collections::VecDeque, future::Future, io, pin::Pin,
     sync::Arc, task::{Context, Poll}};
 use futures::{future::poll_fn, task::waker_ref};
 use tokio::{sync::mpsc, task::unconstrained};
@@ -27,7 +27,21 @@ const PENDING_FRAMES: usize = 512;
 const PENDING_BYTES: usize = 4 * 1024 * 1024;
 struct Entry {
     session: Session, ready: Arc<Ready>, output_queued: bool,
-    output_frames: usize, output_bytes: usize, upload_head: usize, upload_tail: usize, control_generation: Option<u64>, local_queued: bool, compact_queued: bool, serviced: u64,
+    output_frames: usize, output_bytes: usize, upload_head: usize, upload_tail: usize, control_generation: Option<u64>, local_queued: bool, compact_queued: bool, blocked_queued: bool, serviced: u64,
+}
+impl Entry {
+    fn schedule_local(&mut self, queue: &mut VecDeque<EntryKey>) {
+        if !self.local_queued {
+            self.local_queued = true;
+            queue.push_back(self.ready.key);
+        }
+    }
+    fn schedule_compact(&mut self, queue: &mut Vec<EntryKey>, shared_reply: bool) {
+        if !self.compact_queued && (shared_reply || self.session.has_buffered_upload()) {
+            self.compact_queued = true;
+            queue.push(self.ready.key);
+        }
+    }
 }
 pub(crate) struct Engine {
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -37,11 +51,10 @@ pub(crate) struct Engine {
     ingress: Uploads,
     ready: Arc<Queue>,
     external: VecDeque<Arc<Ready>>,
-    outputs: VecDeque<u64>,
-    local: VecDeque<u64>,
-    compact: VecDeque<u64>,
-    blocked: BTreeMap<u64, Arc<Ready>>,
-    pending_uploads: HashSet<u64>,
+    outputs: VecDeque<EntryKey>,
+    local: VecDeque<EntryKey>,
+    compact: Vec<EntryKey>,
+    blocked: VecDeque<EntryKey>,
     received: bool,
     output_blocked: bool,
     pending_bytes: usize,
@@ -54,7 +67,7 @@ pub(in crate::app::dispatcher::udp::association) struct Sender { channel: mpsc::
 pub(super) fn channel(mtu: Option<usize>) -> (Sender, Engine) {
     let (sender, incoming) = mpsc::unbounded_channel();
     (Sender { channel: sender, offload: mtu.is_some() }, Engine { #[cfg(any(target_os = "linux", target_os = "android"))] receive_slots: Default::default(), incoming, entries: Entries::default(), ingress: Uploads::new(), ready: Arc::default(),
-        external: VecDeque::new(), outputs: VecDeque::new(), local: VecDeque::new(), compact: VecDeque::new(), blocked: BTreeMap::new(), pending_uploads: HashSet::new(), received: false, output_blocked: false, pending_bytes: 0, pending_frames: 0, mtu })
+        external: VecDeque::new(), outputs: VecDeque::new(), local: VecDeque::new(), compact: Vec::new(), blocked: VecDeque::new(), received: false, output_blocked: false, pending_bytes: 0, pending_frames: 0, mtu })
 }
 impl Sender {
     // Each queued registration owns an association-capacity permit.
@@ -67,16 +80,6 @@ impl Engine {
     pub(crate) fn set_output_blocked(&mut self, blocked: bool) { self.output_blocked = blocked; }
     pub(crate) fn received_in_pass(&self) -> bool { self.received }
     pub(crate) fn has_reply(&self) -> bool { self.pending_frames > 0 }
-    fn track_upload(&mut self, id: u64) {
-        if self.entries.get(&id).is_some_and(|entry| entry.session.has_buffered_upload()) {
-            self.pending_uploads.insert(id);
-        } else { self.pending_uploads.remove(&id); }
-    }
-    fn schedule_local(&mut self, id: u64) {
-        if let Some(entry) = self.entries.get_mut(&id) && !entry.local_queued {
-            entry.local_queued = true; self.local.push_back(id);
-        }
-    }
     pub(crate) fn mtu(&self) -> Option<usize> { self.mtu }
     pub(crate) fn poll(&mut self, cx: &mut Context<'_>, now: Instant) -> bool {
         self.poll_with_mode(cx, now, None)
@@ -130,17 +133,19 @@ impl Engine {
                             continue;
                         }
                     };
-                    let ready = Ready::new(id, &self.ready);
-                    self.entries.insert(id, Entry { session, ready, output_queued: false, output_frames: 0, output_bytes: 0, upload_head: usize::MAX, upload_tail: usize::MAX, control_generation: None, local_queued: false, compact_queued: false, serviced: 0 });
-                    self.schedule_local(id);
+                    let entry = self.entries.insert(session, &self.ready);
+                    entry.schedule_local(&mut self.local);
                 },
                 _ => break,
             }
         }
         if self.receive_available() {
             for _ in 0..ASSOCIATIONS {
-                let Some((_, ready)) = self.blocked.pop_first() else { break; };
-                self.schedule_local(ready.id);
+                let Some(key) = self.blocked.pop_front() else { break; };
+                if let Some(entry) = self.entries.get_mut(key) {
+                    entry.blocked_queued = false;
+                    entry.schedule_local(&mut self.local);
+                }
             }
         }
         self.ready.drain_into(&mut self.external);
@@ -154,17 +159,17 @@ impl Engine {
         let mut queue_reply = |_: &[BorrowedUdpReply<'_>]| Ok(0);
         for index in 0..visits {
             if frames >= FRAMES || bytes >= BYTES { break; }
-            let (id, local) = if local_left > 0 && (index % 2 == 0 || self.external.is_empty()) {
+            let (key, local) = if local_left > 0 && (index % 2 == 0 || self.external.is_empty()) {
                 local_left -= 1;
                 (self.local.pop_front().expect("local UDP work"), true)
             } else if let Some(ready) = self.external.pop_front() {
                 ready.mark_dequeued();
-                (ready.id, false)
+                (ready.key, false)
             } else {
                 break;
             };
             let receive = !receive_paused && self.receive_available();
-            let Some(entry) = self.entries.get_mut(&id) else { continue; };
+            let Some(entry) = self.entries.get_mut(key) else { continue; };
             let generation = entry.ready.generation();
             if !local && (entry.local_queued || generation == entry.serviced) { continue; }
             // Events arriving after this snapshot remain eligible next pass.
@@ -196,21 +201,21 @@ impl Engine {
             entry.control_generation = Some(generation);
             self.received |= work.received;
             frames += work.frames; bytes += work.bytes; progress |= work.progress;
-            if work.close { self.remove(id); continue; }
+            if work.close { self.remove(key); continue; }
+            let mut shared_reply = false;
             for reply in entry.session.replies.iter().skip(before) {
-                if !reply.compact && !entry.compact_queued {
-                    entry.compact_queued = true; self.compact.push_back(id);
-                }
+                shared_reply |= !reply.compact;
                 self.pending_bytes += reply.group.packet.data.len(); self.pending_frames += 1;
             }
             if !entry.session.replies.is_empty() && !entry.output_queued {
-                self.outputs.push_back(id); entry.output_queued = true;
+                self.outputs.push_back(key); entry.output_queued = true;
             }
-            if !receive && entry.session.replies.is_empty() {
-                self.blocked.insert(id, entry.ready.clone());
+            if !receive && entry.session.replies.is_empty() && !entry.blocked_queued {
+                entry.blocked_queued = true;
+                self.blocked.push_back(key);
             }
-            self.track_upload(id);
-            if work.again { self.schedule_local(id); }
+            entry.schedule_compact(&mut self.compact, shared_reply);
+            if work.again { entry.schedule_local(&mut self.local); }
         }
         if !inline
             && (!self.local.is_empty()
@@ -223,8 +228,8 @@ impl Engine {
         progress
     }
     pub(crate) fn take_reply(&mut self) -> Option<DirectReply> {
-        while let Some(id) = self.outputs.pop_front() {
-            let Some(entry) = self.entries.get_mut(&id) else {
+        while let Some(key) = self.outputs.pop_front() {
+            let Some(entry) = self.entries.get_mut(key) else {
                 continue;
             };
             let reply = entry.session.replies.pop_front().expect("UDP reply frame");
@@ -233,13 +238,13 @@ impl Engine {
             entry.output_frames += 1; entry.output_bytes += len;
             if entry.session.replies.is_empty() {
                 entry.output_queued = false; entry.output_frames = 0; entry.output_bytes = 0;
-                self.schedule_local(id);
+                entry.schedule_local(&mut self.local);
             } else if entry.output_frames < MAX_BATCH_PACKETS && entry.output_bytes < MAX_BATCH_BYTES {
                 // Keep a transport batch contiguous so native TUN UDP GSO can
                 // coalesce it. Rotate at the frame/byte limit to preserve fairness.
-                self.outputs.push_front(id);
+                self.outputs.push_front(key);
             } else {
-                entry.output_frames = 0; entry.output_bytes = 0; self.outputs.push_back(id);
+                entry.output_frames = 0; entry.output_bytes = 0; self.outputs.push_back(key);
             }
             return Some(reply);
         }
@@ -252,12 +257,9 @@ impl Engine {
             || (self.receive_available() && !self.blocked.is_empty())
     }
     pub(crate) fn compact_pending(&mut self) {
-        for id in &self.pending_uploads {
-            if let Some(entry) = self.entries.get_mut(id) { entry.session.compact_pending(); }
-        }
-        // Only output owners are visited, bounded by the pending-frame budget.
-        while let Some(id) = self.compact.pop_front() {
-            if let Some(entry) = self.entries.get_mut(&id) {
+        for key in self.compact.drain(..) {
+            if let Some(entry) = self.entries.get_mut(key) {
+                entry.session.compact_pending();
                 entry.compact_queued = false;
                 for reply in &mut entry.session.replies {
                     let data = &mut reply.group.packet.data;
@@ -269,15 +271,18 @@ impl Engine {
             }
         }
     }
-    fn remove(&mut self, id: u64) {
-        if let Some(entry) = self.entries.remove(&id) {
+    fn remove(&mut self, key: EntryKey) {
+        if let Some(entry) = self.entries.remove(key) {
             entry.ready.close();
             for reply in &entry.session.replies {
                 self.pending_bytes -= reply.group.packet.data.len(); self.pending_frames -= 1;
             }
         }
-        self.pending_uploads.remove(&id);
-        self.blocked.remove(&id);
+        // A stalled device may never drain blocked. Reclaim stale keys
+        // only when at least half the queue is dead, keeping removal amortized O(1).
+        if self.blocked.len() > self.entries.len() * 2 {
+            self.blocked.retain(|key| self.entries.contains(*key));
+        }
     }
 }
 

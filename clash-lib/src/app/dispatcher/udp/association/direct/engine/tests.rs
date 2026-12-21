@@ -3,7 +3,7 @@ use std::{net::SocketAddr, sync::{Weak, atomic::{AtomicBool, AtomicUsize, Orderi
 use futures::{task::noop_waker};
 use tokio::{net::UdpSocket, sync::{Semaphore, oneshot}, time::timeout};
 use crate::{app::dispatcher::Manager, proxy::{AnyOutboundDatagram, direct::native::NativeDatagram, datagram::batch::MAX_BATCH_PACKETS}};
-use super::super::super::{AssociationConfig, DirectLifetime, Outgoing, WorkerGuard, state::AssociationState, task::Task};
+use super::super::super::{AssociationConfig, DirectLifetime, Outgoing, WorkerGuard, state::AssociationState, task::{DirectStatus, Task}};
 use super::super::super::super::replies;
 
 struct Fixture {
@@ -19,6 +19,12 @@ impl Fixture {
         let (sender, engine) = channel(None);
         Self { sender, engine, manager: Manager::new(), cold: Vec::new(), tasks: Vec::new(), polled: Arc::new(AtomicUsize::new(0)) }
     }
+    fn schedule_local(&mut self, id: u64) {
+        let key = self.engine.entries[&id].ready.key;
+        let entry = self.engine.entries.get_mut(key).unwrap();
+        entry.schedule_local(&mut self.engine.local);
+    }
+
     async fn socket(&mut self, id: u64) -> SocketAddr {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let address = socket.local_addr().unwrap();
@@ -184,7 +190,7 @@ async fn reply_backpressure_is_bounded_and_cancellation_releases_paused_owners()
         peer.send_to(&[0x5a; 64], address).await.unwrap();
         poll_fn(|cx| {
             fixture.engine.poll(cx, Instant::now());
-            if !fixture.engine.blocked.contains_key(&id) { return Poll::Pending; }
+            if !fixture.engine.blocked.iter().any(|key| key.id == id) { return Poll::Pending; }
             Poll::Ready(())
         }).await;
     }).await.unwrap();
@@ -194,7 +200,7 @@ async fn reply_backpressure_is_bounded_and_cancellation_releases_paused_owners()
     for task in &fixture.tasks { task.abort(); }
     timeout(Duration::from_secs(2), poll_fn(|cx| {
         fixture.engine.poll(cx, Instant::now());
-        if !fixture.engine.entries.is_empty() { cx.waker().wake_by_ref(); return Poll::Pending; }
+        if fixture.engine.entries.len() != 0 { cx.waker().wake_by_ref(); return Poll::Pending; }
         Poll::Ready(())
     })).await.unwrap();
     assert_eq!(fixture.engine.pending_frames, 0);
@@ -227,14 +233,14 @@ async fn replies_keep_one_native_batch_contiguous_then_rotate_to_the_next_flow()
         if fixture.engine.outputs.len() < 2 { return Poll::Pending; }
         Poll::Ready(())
     })).await.unwrap();
-    let first_id = *fixture.engine.outputs.front().unwrap();
+    let first_id = fixture.engine.outputs.front().unwrap().id;
     let first_count = fixture.engine.entries[&first_id].session.replies.len().min(MAX_BATCH_PACKETS);
     assert!(first_count > 0);
     let first = fixture.engine.take_reply().unwrap().group.packet.data[0];
     for _ in 1..first_count {
         assert_eq!(fixture.engine.take_reply().unwrap().group.packet.data[0], first);
     }
-    let second_id = *fixture.engine.outputs.front().unwrap();
+    let second_id = fixture.engine.outputs.front().unwrap().id;
     assert_ne!(first_id, second_id);
     let second_count = fixture.engine.entries[&second_id].session.replies.len().min(MAX_BATCH_PACKETS);
     assert!(second_count > 0);
@@ -251,7 +257,7 @@ async fn local_service_covers_an_already_queued_external_event() {
     fixture.engine.poll(&mut cx, Instant::now());
     fixture.polled.store(0, Ordering::Relaxed);
     fixture.engine.entries[&1].ready.schedule();
-    fixture.engine.schedule_local(1);
+    fixture.schedule_local(1);
     fixture.engine.poll(&mut cx, Instant::now());
     assert_eq!(fixture.polled.load(Ordering::Relaxed), 1);
     assert!(fixture.engine.local.is_empty());
@@ -265,14 +271,21 @@ async fn recycled_slot_rejects_the_previous_association() {
     let wake = noop_waker(); let mut cx = Context::from_waker(&wake);
     fixture.engine.poll(&mut cx, Instant::now());
     let direct = fixture.engine.entries[&1].session.direct.clone();
-    let slot = direct.location();
-    fixture.engine.remove(1);
-    assert_eq!(direct.location(), usize::MAX);
+    let old = fixture.engine.entries[&1].ready.key;
+    assert_eq!(direct.status(), DirectStatus::Active(old.slot));
+    fixture.engine.entries[&1].ready.schedule();
+    fixture.schedule_local(1);
+    fixture.engine.remove(old);
+    assert_eq!(direct.status(), DirectStatus::Finished);
     fixture.socket(2).await;
     fixture.engine.poll(&mut cx, Instant::now());
-    assert_eq!(fixture.engine.entries[&2].session.direct.location(), slot);
-    assert!(fixture.engine.entries.at_mut(slot, 1).is_none());
-    assert!(fixture.engine.entries.at_mut(slot, 2).is_some());
+    let current = fixture.engine.entries[&2].ready.key;
+    assert_eq!(current.slot, old.slot);
+    assert!(!fixture.engine.entries.contains(old));
+    assert!(fixture.engine.entries.contains(current));
+    assert!(fixture.engine.entries.get_mut(old).is_none());
+    assert!(fixture.engine.entries.remove(old).is_none());
+    assert!(fixture.engine.entries.get_mut(current).is_some());
 }
 
 #[tokio::test]
@@ -281,7 +294,7 @@ async fn control_is_rechecked_only_after_a_new_event() {
     let wake = noop_waker(); let mut cx = Context::from_waker(&wake);
     fixture.engine.poll(&mut cx, Instant::now());
     fixture.polled.store(0, Ordering::Relaxed);
-    fixture.engine.schedule_local(1);
+    fixture.schedule_local(1);
     fixture.engine.poll(&mut cx, Instant::now());
     assert_eq!(fixture.polled.load(Ordering::Relaxed), 0);
     fixture.engine.entries[&1].ready.schedule();
@@ -300,8 +313,8 @@ async fn remove_skips_stale_output_and_local_entries_without_scanning() {
         if fixture.engine.pending_frames == 0 { return Poll::Pending; }
         Poll::Ready(())
     })).await.unwrap();
-    fixture.engine.schedule_local(1);
-    fixture.engine.remove(1);
+    fixture.schedule_local(1);
+    fixture.engine.remove(fixture.engine.entries[&1].ready.key);
     assert!(!fixture.engine.outputs.is_empty());
     assert!(fixture.engine.take_reply().is_none());
     assert!(fixture.engine.outputs.is_empty());
@@ -309,4 +322,51 @@ async fn remove_skips_stale_output_and_local_entries_without_scanning() {
     let mut cx = Context::from_waker(&wake);
     assert!(!fixture.engine.poll(&mut cx, Instant::now()));
     assert!(fixture.engine.local.is_empty());
+}
+
+#[tokio::test]
+async fn blocked_queue_stays_bounded_during_churn_and_resumes_live_sessions() {
+    let mut fixture = Fixture::new();
+    let wake = noop_waker();
+    let mut cx = Context::from_waker(&wake);
+    fixture.engine.set_output_blocked(true);
+    fixture.socket(1).await;
+    for id in 2..=12 {
+        fixture.socket(id).await;
+        fixture.engine.poll(&mut cx, Instant::now());
+        let key = fixture.engine.entries[&id].ready.key;
+        assert!(fixture.engine.blocked.contains(&key));
+        fixture.engine.remove(key);
+        assert!(fixture.engine.blocked.len() <= 2);
+        fixture.schedule_local(1);
+    }
+    let live = fixture.engine.entries[&1].ready.key;
+    assert_eq!(fixture.engine.blocked.iter().filter(|&&key| key == live).count(), 1);
+    fixture.engine.set_output_blocked(false);
+    fixture.engine.poll(&mut cx, Instant::now());
+    assert!(fixture.engine.blocked.is_empty());
+    assert!(!fixture.engine.entries[&1].blocked_queued);
+    assert!(fixture.engine.local.is_empty());
+}
+
+#[tokio::test]
+async fn retained_uploads_are_compacted_once_per_wait_and_can_requeue() {
+    let mut fixture = Fixture::new();
+    fixture.socket(1).await;
+    let wake = noop_waker();
+    fixture.engine.poll(&mut Context::from_waker(&wake), Instant::now());
+    let engine = &mut fixture.engine;
+    let key = engine.entries[&1].ready.key;
+    for _ in 0..2 {
+        let slab = Bytes::from(vec![7; 4096]);
+        let entry = engine.entries.get_mut(key).unwrap();
+        entry.session.defer_upload(slab.slice(..64));
+        entry.schedule_compact(&mut engine.compact, false);
+        entry.schedule_compact(&mut engine.compact, false);
+        assert_eq!(engine.compact, [key]);
+        assert!(!slab.is_unique());
+        engine.compact_pending();
+        assert!(slab.is_unique());
+        assert!(engine.compact.is_empty());
+    }
 }
