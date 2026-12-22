@@ -41,7 +41,10 @@ use tokio::{
     net::{TcpStream, UdpSocket},
 };
 
-use crate::app::sniffer::{PrefixedStream, stream::join_prefixes};
+use crate::app::{
+    ecmp::EcmpTrackedStream,
+    sniffer::{PrefixedStream, stream::join_prefixes},
+};
 use tokio_boring::SslStream;
 use tokio_rustls::client::TlsStream;
 
@@ -128,6 +131,7 @@ type DynamicDatagram =
 
 define_transport!($, AnyStream, DynamicStream, [ProxyStream + Sync], dispatch_stream, [Tcp(TcpStream), Duplex(DuplexStream)], [
     Tfo(TfoStream),
+    EcmpTcp(EcmpTrackedStream),
     Hysteria2(HystStream),
     #[cfg(feature = "tuic")]
     Tuic(TuicStream),

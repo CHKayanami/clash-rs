@@ -7,6 +7,7 @@ use crate::{
     app::{
         dispatcher::{Dispatcher, StatisticsManager},
         dns::{ThreadSafeDNSResolver, config::DNSListenAddr},
+        ecmp::EcmpManager,
         inbound::manager::InboundManager,
         outbound::manager::ThreadSafeOutboundManager,
         profile::ThreadSafeCacheFile,
@@ -29,6 +30,7 @@ pub struct RuntimeContext {
     pub dns_listen_addr: DNSListenAddr,
     pub dns_enabled: bool,
     pub ebpf: EbpfInspectHandle,
+    pub ecmp_manager: Arc<EcmpManager>,
     pub restart: Option<Arc<RestartController>>,
 }
 
@@ -47,6 +49,7 @@ impl RuntimeContext {
         dns_listen_addr: DNSListenAddr,
         dns_enabled: bool,
         ebpf: EbpfInspectHandle,
+        ecmp_manager: Arc<EcmpManager>,
         restart: Option<Arc<RestartController>>,
     ) -> Self {
         Self {
@@ -62,6 +65,7 @@ impl RuntimeContext {
             dns_listen_addr,
             dns_enabled,
             ebpf,
+            ecmp_manager,
             restart,
         }
     }

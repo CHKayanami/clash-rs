@@ -11,6 +11,7 @@ import { Rules } from './pages/Rules';
 import { Logs } from './pages/Logs';
 import { DNS } from './pages/DNS';
 import { Ebpf } from './pages/Ebpf';
+import { Ecmp } from './pages/Ecmp';
 import { Settings } from './pages/Settings';
 
 const queryClient = new QueryClient({
@@ -43,6 +44,7 @@ export default function App() {
               <Route path="logs" element={<Logs />} />
               <Route path="dns" element={<DNS />} />
               <Route path="ebpf" element={<Ebpf />} />
+              <Route path="ecmp" element={<Ecmp />} />
               <Route path="settings" element={<Settings />} />
             </Route>
           </Routes>

@@ -744,6 +744,7 @@ pub struct Config {
     /// ```
     pub tun: Option<TunConfig>,
     pub ebpf: Option<EbpfConfig>,
+    pub ecmp: Option<crate::app::ecmp::GlobalEcmpConfig>,
 
     /// Explicit inbound listener definitions. Each entry must have a unique
     /// `name` and `type` (`http`, `socks`, `mixed`, `tproxy`, `redir`,

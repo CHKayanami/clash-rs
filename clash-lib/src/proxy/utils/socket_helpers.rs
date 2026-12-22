@@ -1,4 +1,7 @@
-use super::platform::must_bind_socket_on_interface;
+use super::{
+    platform::must_bind_socket_on_interface,
+    tcp_metrics::{TcpConnectMetrics, read_tcp_handshake_metrics},
+};
 #[cfg(target_os = "android")]
 use std::os::fd::AsRawFd;
 #[cfg(target_os = "android")]
@@ -18,8 +21,9 @@ use futures::io;
 use socket2::{Domain, Protocol, SockRef, Socket, TcpKeepalive, Type};
 
 use std::{
+    future::Future,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     net::{TcpListener, TcpSocket, TcpStream, UdpSocket},
@@ -96,11 +100,77 @@ fn configure_tcp_keepalive(
     socket.set_tcp_keepalive(&keepalive)
 }
 
-/// Create and configure a `TcpSocket` with interface binding, keepalive, and
-/// nodelay. The returned socket is ready to call `.connect()` on.
-pub fn prepare_tcp_socket(
+/// Returns true when binding a specific local port failed because the port or
+/// local address is currently in use or unavailable.
+pub fn is_local_bind_conflict(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::AddrInUse | std::io::ErrorKind::AddrNotAvailable
+    )
+}
+
+/// Discover the OS-selected local source IP for reaching `endpoint` without
+/// sending any network packets (UDP `connect()` route lookup).
+pub fn resolve_local_ip_for_target(
     endpoint: SocketAddr,
     iface: Option<&OutboundInterface>,
+    #[cfg(target_os = "linux")] so_mark: Option<u32>,
+) -> std::io::Result<IpAddr> {
+    let domain = Domain::for_address(endpoint);
+    let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+    #[cfg(target_os = "android")]
+    protect_socket(socket.as_raw_fd())?;
+    if !cfg!(target_os = "android")
+        && let Some(iface) = iface
+        && !endpoint.ip().is_loopback()
+    {
+        must_bind_socket_on_interface(&socket, iface, domain)?;
+    }
+    #[cfg(not(target_os = "android"))]
+    #[cfg(target_os = "linux")]
+    if let Some(so_mark) = resolve_so_mark(so_mark) {
+        socket.set_mark(so_mark)?;
+    }
+    socket.connect(&endpoint.into())?;
+    let local = socket
+        .local_addr()?
+        .as_socket()
+        .ok_or_else(|| std::io::Error::other("non-IP local address"))?;
+    Ok(local.ip())
+}
+
+/// Disable Linux automatic random IPv6 Flow Label generation on a socket so
+/// backbone IPv6 ECMP routers hash deterministically on the 4-tuple.
+#[cfg(target_os = "linux")]
+fn disable_ipv6_autoflowlabel_on_socket(socket: &Socket) {
+    use std::os::fd::AsRawFd;
+
+    let val: libc::c_int = 0;
+    // SAFETY: `socket.as_raw_fd()` is a live IPv6 socket fd for the duration
+    // of this call and `val` points to a valid `c_int` with matching length.
+    let ret = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::IPPROTO_IPV6,
+            libc::IPV6_AUTOFLOWLABEL,
+            (&val as *const libc::c_int).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if ret != 0 {
+        let err = std::io::Error::last_os_error();
+        debug!("failed to set IPV6_AUTOFLOWLABEL=0 on ECMP IPv6 socket: {err}");
+    }
+}
+
+/// Create and configure a `TcpSocket` with interface binding, optional local
+/// source address/port binding, keepalive, nodelay, and optional Linux
+/// `IPV6_AUTOFLOWLABEL=0`.
+pub fn prepare_tcp_socket_with_local_addr(
+    endpoint: SocketAddr,
+    local_addr: Option<SocketAddr>,
+    iface: Option<&OutboundInterface>,
+    disable_ipv6_autoflowlabel: bool,
     #[cfg(target_os = "linux")] so_mark: Option<u32>,
 ) -> std::io::Result<TcpSocket> {
     let (domain, protocol) = match endpoint {
@@ -127,6 +197,18 @@ pub fn prepare_tcp_socket(
         socket.set_mark(so_mark)?;
     }
 
+    #[cfg(target_os = "linux")]
+    if disable_ipv6_autoflowlabel && endpoint.is_ipv6() {
+        disable_ipv6_autoflowlabel_on_socket(&socket);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = disable_ipv6_autoflowlabel;
+
+    if let Some(local) = local_addr {
+        socket.set_reuse_address(true)?;
+        socket.bind(&local.into())?;
+    }
+
     let config = tcp_keepalive_config();
     configure_tcp_keepalive(&socket, config)?;
     socket.set_tcp_nodelay(true)?;
@@ -135,19 +217,19 @@ pub fn prepare_tcp_socket(
     Ok(TcpSocket::from_std_stream(socket.into()))
 }
 
-#[instrument(skip(so_mark))]
-pub async fn new_tcp_stream(
+async fn connect_tcp_socket(
+    tokio_socket: TcpSocket,
     endpoint: SocketAddr,
-    iface: Option<&OutboundInterface>,
     tfo: bool,
-    #[cfg(target_os = "linux")] so_mark: Option<u32>,
-) -> std::io::Result<AnyStream> {
-    let tokio_socket = prepare_tcp_socket(
-        endpoint,
-        iface,
-        #[cfg(target_os = "linux")]
-        so_mark,
-    )?;
+    connect_timeout: Duration,
+    collect_metrics: bool,
+) -> std::io::Result<(AnyStream, Option<TcpConnectMetrics>)> {
+    if connect_timeout.is_zero() {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "tcp connection timed out",
+        ));
+    }
 
     if tfo {
         trace!(
@@ -156,12 +238,12 @@ pub async fn new_tcp_stream(
         );
 
         match timeout(
-            Duration::from_secs(10),
+            connect_timeout,
             TfoStream::connect_with_socket(tokio_socket, endpoint),
         )
         .await
         {
-            Ok(Ok(tfo_stream)) => Ok(AnyStream::new(tfo_stream)),
+            Ok(Ok(tfo_stream)) => Ok((AnyStream::new(tfo_stream), None)),
             Ok(Err(e)) => Err(e),
             Err(_) => Err(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -174,9 +256,14 @@ pub async fn new_tcp_stream(
             endpoint
         );
 
-        match timeout(Duration::from_secs(10), tokio_socket.connect(endpoint)).await
-        {
-            Ok(Ok(tcp_stream)) => Ok(AnyStream::Tcp(tcp_stream)),
+        let started = collect_metrics.then(Instant::now);
+        match timeout(connect_timeout, tokio_socket.connect(endpoint)).await {
+            Ok(Ok(tcp_stream)) => {
+                let metrics = started.map(|s| {
+                    read_tcp_handshake_metrics(&tcp_stream, s.elapsed())
+                });
+                Ok((AnyStream::Tcp(tcp_stream), metrics))
+            }
             Ok(Err(e)) => Err(e),
             Err(_) => Err(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -186,11 +273,130 @@ pub async fn new_tcp_stream(
     }
 }
 
+/// Dial TCP with an optional local source address/port and collect TCP
+/// handshake RTT / retransmission metrics for ECMP probing and business paths.
+#[instrument(skip(so_mark))]
+pub async fn new_tcp_stream_with_metrics(
+    endpoint: SocketAddr,
+    local_addr: Option<SocketAddr>,
+    iface: Option<&OutboundInterface>,
+    tfo: bool,
+    connect_timeout: Duration,
+    disable_ipv6_autoflowlabel: bool,
+    #[cfg(target_os = "linux")] so_mark: Option<u32>,
+) -> std::io::Result<(AnyStream, Option<TcpConnectMetrics>)> {
+    let tokio_socket = prepare_tcp_socket_with_local_addr(
+        endpoint,
+        local_addr,
+        iface,
+        disable_ipv6_autoflowlabel,
+        #[cfg(target_os = "linux")]
+        so_mark,
+    )?;
+
+    connect_tcp_socket(tokio_socket, endpoint, tfo, connect_timeout, true).await
+}
+
+#[instrument(skip(so_mark))]
+pub async fn new_tcp_stream(
+    endpoint: SocketAddr,
+    iface: Option<&OutboundInterface>,
+    tfo: bool,
+    #[cfg(target_os = "linux")] so_mark: Option<u32>,
+) -> std::io::Result<AnyStream> {
+    let tokio_socket = prepare_tcp_socket_with_local_addr(
+        endpoint,
+        None,
+        iface,
+        false,
+        #[cfg(target_os = "linux")]
+        so_mark,
+    )?;
+
+    let (stream, _) =
+        connect_tcp_socket(tokio_socket, endpoint, tfo, Duration::from_secs(10), false)
+            .await?;
+    Ok(stream)
+}
+
+/// Generic Happy Eyeballs (RFC 8305) dual-stack racer returning an arbitrary
+/// success/error payload so callers (such as ECMP) can commit terminal metrics
+/// only once for the winning or final attempt.
+pub async fn race_happy_eyeballs_result<T, E, F, Fut>(
+    primary: SocketAddr,
+    secondary: Option<SocketAddr>,
+    mut dial_fn: F,
+) -> Result<T, E>
+where
+    E: std::fmt::Display,
+    F: FnMut(SocketAddr) -> Fut,
+    Fut: Future<Output = Result<T, E>>,
+{
+    let Some(secondary) = secondary else {
+        return dial_fn(primary).await;
+    };
+
+    let primary_dial = dial_fn(primary);
+    tokio::pin!(primary_dial);
+
+    tokio::select! {
+        res = &mut primary_dial => {
+            match res {
+                Ok(stream) => return Ok(stream),
+                Err(e) => {
+                    debug!("primary connect to {primary} failed ({e}), falling back to {secondary}");
+                    return dial_fn(secondary).await;
+                }
+            }
+        }
+        _ = tokio::time::sleep(HAPPY_EYEBALLS_DELAY) => {
+            debug!("primary connect to {primary} delayed past {HAPPY_EYEBALLS_DELAY:?}, racing {secondary}");
+        }
+    }
+
+    let secondary_dial = dial_fn(secondary);
+    tokio::pin!(secondary_dial);
+
+    tokio::select! {
+        res_primary = &mut primary_dial => {
+            match res_primary {
+                Ok(stream) => Ok(stream),
+                Err(err_primary) => {
+                    debug!("primary connect to {primary} failed ({err_primary}), waiting for {secondary}");
+                    secondary_dial.await
+                }
+            }
+        }
+        res_secondary = &mut secondary_dial => {
+            match res_secondary {
+                Ok(stream) => Ok(stream),
+                Err(err_secondary) => {
+                    debug!("secondary connect to {secondary} failed ({err_secondary}), waiting for {primary}");
+                    primary_dial.await
+                }
+            }
+        }
+    }
+}
+
+/// Generic Happy Eyeballs (RFC 8305) dual-stack racer for `AnyStream`.
+pub async fn race_happy_eyeballs<F, Fut>(
+    primary: SocketAddr,
+    secondary: Option<SocketAddr>,
+    dial_fn: F,
+) -> std::io::Result<AnyStream>
+where
+    F: FnMut(SocketAddr) -> Fut,
+    Fut: Future<Output = std::io::Result<AnyStream>>,
+{
+    race_happy_eyeballs_result(primary, secondary, dial_fn).await
+}
+
 /// Dial TCP with Happy Eyeballs (RFC 8305) dual-stack fast fallback.
 ///
 /// If `host` is an IP literal, dials directly.
 /// If `host` is a domain name, resolves both IPv6 and IPv4 in parallel.
-/// If both families are available, attempts IPv6 first with a 250ms Connection
+/// If both families are available, attempts IPv6 first with a Connection
 /// Attempt Delay, then races IPv4 concurrently, eliminating the 10s timeout
 /// stall when IPv6 has a routing black hole.
 pub async fn dial_tcp_with_happy_eyeballs(
@@ -220,95 +426,27 @@ pub async fn dial_tcp_with_happy_eyeballs(
     let v6_ip = v6_res.ok().flatten().map(IpAddr::V6);
     let v4_ip = v4_res.ok().flatten().map(IpAddr::V4);
 
-    match (v6_ip, v4_ip) {
+    let (primary, secondary) = match (v6_ip, v4_ip) {
         (Some(v6), Some(v4)) => {
-            let v6_addr = SocketAddr::new(v6, port);
-            let v4_addr = SocketAddr::new(v4, port);
-
-            let v6_dial = new_tcp_stream(
-                v6_addr,
-                iface,
-                tfo,
-                #[cfg(target_os = "linux")]
-                so_mark,
-            );
-            tokio::pin!(v6_dial);
-
-            tokio::select! {
-                res = &mut v6_dial => {
-                    match res {
-                        Ok(stream) => return Ok(stream),
-                        Err(e) => {
-                            debug!("IPv6 connect to {v6_addr} failed ({e}), falling back to IPv4 {v4_addr}");
-                            return new_tcp_stream(
-                                v4_addr,
-                                iface,
-                                tfo,
-                                #[cfg(target_os = "linux")]
-                                so_mark,
-                            ).await;
-                        }
-                    }
-                }
-                _ = tokio::time::sleep(HAPPY_EYEBALLS_DELAY) => {
-                    debug!("IPv6 connect to {v6_addr} delayed past {HAPPY_EYEBALLS_DELAY:?}, racing IPv4 {v4_addr}");
-                }
-            }
-
-            let v4_dial = new_tcp_stream(
-                v4_addr,
-                iface,
-                tfo,
-                #[cfg(target_os = "linux")]
-                so_mark,
-            );
-            tokio::pin!(v4_dial);
-
-            tokio::select! {
-                res_v6 = &mut v6_dial => {
-                    match res_v6 {
-                        Ok(stream) => Ok(stream),
-                        Err(err_v6) => {
-                            debug!("IPv6 connect to {v6_addr} failed ({err_v6}), waiting for IPv4");
-                            v4_dial.await
-                        }
-                    }
-                }
-                res_v4 = &mut v4_dial => {
-                    match res_v4 {
-                        Ok(stream) => Ok(stream),
-                        Err(err_v4) => {
-                            debug!("IPv4 connect to {v4_addr} failed ({err_v4}), waiting for IPv6");
-                            v6_dial.await
-                        }
-                    }
-                }
-            }
+            (SocketAddr::new(v6, port), Some(SocketAddr::new(v4, port)))
         }
-        (Some(v6), None) => {
-            new_tcp_stream(
-                SocketAddr::new(v6, port),
-                iface,
-                tfo,
-                #[cfg(target_os = "linux")]
-                so_mark,
-            )
-            .await
-        }
-        (None, Some(v4)) => {
-            new_tcp_stream(
-                SocketAddr::new(v4, port),
-                iface,
-                tfo,
-                #[cfg(target_os = "linux")]
-                so_mark,
-            )
-            .await
-        }
+        (Some(v6), None) => (SocketAddr::new(v6, port), None),
+        (None, Some(v4)) => (SocketAddr::new(v4, port), None),
         (None, None) => {
-            Err(std::io::Error::other(format!("no dns result for {host}")))
+            return Err(std::io::Error::other(format!("no dns result for {host}")));
         }
-    }
+    };
+
+    race_happy_eyeballs(primary, secondary, |addr| {
+        new_tcp_stream(
+            addr,
+            iface,
+            tfo,
+            #[cfg(target_os = "linux")]
+            so_mark,
+        )
+    })
+    .await
 }
 
 #[instrument(skip(so_mark))]

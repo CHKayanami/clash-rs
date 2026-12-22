@@ -2,6 +2,7 @@ pub mod config;
 pub mod connection;
 pub mod dns;
 pub mod ebpf;
+pub mod ecmp;
 pub mod flows;
 pub mod group;
 pub mod hello;

@@ -215,6 +215,14 @@ impl OutboundNode {
     pub fn dialer_dependency(&self) -> Option<OutboundNode> {
         match self { Self::Protocol(handler) => handler.dialer_dependency(), Self::Group(_) => None }
     }
+    pub fn ecmp_target(&self) -> Option<&Arc<crate::app::ecmp::EcmpTarget>> {
+        self.as_protocol()
+            .and_then(|handler| handler.dialer_connector())
+            .and_then(|connector| connector.ecmp_target())
+    }
+    pub fn ecmp_summary(&self) -> Option<crate::app::ecmp::EcmpProxySummary> {
+        self.ecmp_target().map(|target| target.proxy_summary())
+    }
     pub fn set_keep_idle(&self, keep: bool) {
         if let Self::Protocol(handler) = self {
             handler.set_keep_idle(keep);

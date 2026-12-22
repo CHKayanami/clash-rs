@@ -35,6 +35,7 @@ impl TransportSecurity {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PoolKey {
     connector: usize,
+    chained: bool,
     context: DialContext,
     resolver: usize,
     iface: Option<Arc<OutboundInterface>>,
@@ -47,10 +48,10 @@ pub(crate) struct PoolKey {
 impl PoolKey {
     #[cfg(test)]
     pub(super) fn chained_for_test() -> Self {
-        Self { connector: 1, ..Self::default() }
+        Self { connector: 1, chained: true, ..Self::default() }
     }
 
-    pub(super) fn chained(&self) -> bool { self.connector != 0 }
+    pub(super) fn chained(&self) -> bool { self.chained }
 
     pub(super) fn can_keep_idle(&self) -> bool { self.context.can_keep_idle() }
 }
@@ -140,6 +141,7 @@ impl TransportDialer<'_> {
         let server: Arc<str> = server.into();
         let key = PoolKey {
             connector: connector.pool_key(),
+            chained: connector.is_chained(),
             context: connector.pool_context(),
             resolver: Arc::as_ptr(&resolver) as *const () as usize,
             iface: self.session.iface.clone(),

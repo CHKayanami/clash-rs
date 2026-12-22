@@ -22,6 +22,7 @@ mod dial_context;
 pub(crate) use dial_context::DialContext;
 mod shared_handler;
 mod socket_helpers;
+mod tcp_metrics;
 #[cfg(all(target_os = "linux", any(feature = "tproxy", feature = "ebpf")))]
 pub(crate) mod transparent_reply;
 mod udp_send;
@@ -31,6 +32,7 @@ pub(crate) use udp_send::poll_send_to_vectored;
 pub use proxy_connector::*;
 pub use shared_handler::{OutboundNodeRegistry, ProviderRegistry, ProviderSnapshot};
 pub use socket_helpers::*;
+pub use tcp_metrics::TcpConnectMetrics;
 
 #[cfg(test)]
 pub(crate) mod dialer_proxy_tests;

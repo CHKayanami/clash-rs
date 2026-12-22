@@ -13,6 +13,7 @@ use crate::proxy::{socks::outbound::dialer_tests::RecordingConnector, anytls::te
 use crate::{
     app::{
         dns::ThreadSafeDNSResolver,
+        ecmp::{EcmpConnector, EcmpTarget},
         net::OutboundInterface,
     },
     proxy::{
@@ -26,6 +27,7 @@ use crate::{
 #[derive(Debug, Clone)]
 pub enum RemoteConnector {
     Direct,
+    Ecmp(EcmpConnector),
     DialerProxy(DialerProxyConnector),
     #[cfg(test)]
     Recording(Arc<RecordingConnector>),
@@ -47,6 +49,22 @@ impl RemoteConnector {
         }
     }
 
+    #[cfg(feature = "shadowsocks")]
+    pub fn is_direct_transport(&self) -> bool {
+        matches!(self, Self::Direct | Self::Ecmp(_))
+    }
+
+    pub fn is_chained(&self) -> bool {
+        matches!(self, Self::DialerProxy(_))
+    }
+
+    pub fn ecmp_target(&self) -> Option<&Arc<EcmpTarget>> {
+        match self {
+            Self::Ecmp(connector) => Some(connector.target()),
+            _ => None,
+        }
+    }
+
     pub fn outbound_dependency(&self) -> Option<OutboundNode> {
         match self { Self::DialerProxy(connector) => connector.outbound_dependency(), _ => None }
     }
@@ -54,6 +72,7 @@ impl RemoteConnector {
     pub fn clone_connector(&self) -> Arc<Self> {
         match self {
             Self::Direct => GLOBAL_DIRECT_CONNECTOR.clone(),
+            Self::Ecmp(connector) => Arc::new(Self::Ecmp(connector.clone())),
             Self::DialerProxy(connector) => connector.clone_connector(),
             #[cfg(test)]
             Self::Recording(_) | Self::Counting(_) => Arc::new(self.clone()),
@@ -63,6 +82,7 @@ impl RemoteConnector {
     pub fn pool_key(&self) -> usize {
         match self {
             Self::Direct => 0,
+            Self::Ecmp(connector) => connector.pool_key(),
             Self::DialerProxy(connector) => connector.pool_key(),
             #[cfg(test)]
             Self::Recording(connector) => Arc::as_ptr(connector) as usize,
@@ -82,6 +102,9 @@ impl RemoteConnector {
     ) -> io::Result<AnyStream> {
         match self {
             Self::Direct => DirectConnector.connect_stream(resolver, address, port, tfo, iface,
+                #[cfg(target_os = "linux")] packet_mark,
+            ).await,
+            Self::Ecmp(connector) => connector.connect_stream(resolver, address, port, tfo, iface,
                 #[cfg(target_os = "linux")] packet_mark,
             ).await,
             Self::DialerProxy(connector) => connector.connect_stream(resolver, address, port, tfo, iface,
@@ -105,6 +128,9 @@ impl RemoteConnector {
     ) -> io::Result<AnyOutboundDatagram> {
         match self {
             Self::Direct => DirectConnector.connect_datagram(resolver, src, destination, iface,
+                #[cfg(target_os = "linux")] packet_mark,
+            ).await,
+            Self::Ecmp(connector) => connector.connect_datagram(resolver, src, destination, iface,
                 #[cfg(target_os = "linux")] packet_mark,
             ).await,
             Self::DialerProxy(connector) => connector.connect_datagram(resolver, src, destination, iface,

@@ -48,6 +48,123 @@ export interface ClashConfig {
 /** Fields that can be patched via PATCH /configs */
 export type PatchableConfig = Omit<ClashConfig, 'listeners' | 'lan-ips' | 'dns-listen'>;
 
+export interface EcmpProxySummary {
+  enabled: boolean;
+  mode: 'live' | 'observe';
+  state: 'active' | 'warming' | 'cooling' | 'paused' | 'observe';
+  method: 'bands' | 'percentile';
+  available: number;
+  cooling: number;
+  in_use: number;
+  issued: number;
+  fallback: number;
+  boundary_ms: number;
+  gain_ms?: number | null;
+}
+
+export interface EcmpSampleReport {
+  attempted: number;
+  connected: number;
+  retransmit: number;
+  timeout: number;
+  bind_error: number;
+  failed: number;
+  valid: number;
+  low: number;
+  mean_ms: number;
+  median_ms: number;
+  p95_ms: number;
+  jitter_ms: number;
+}
+
+export interface EcmpPortEntry {
+  port: number;
+  rtt_ms: number;
+  status: 'ready' | 'cooling' | 'in_use' | 'probing';
+  measured_at: number;
+  cooldown_remaining_secs: number;
+}
+
+export interface EcmpTargetStats {
+  business: EcmpSampleReport;
+  ordinary: EcmpSampleReport;
+  control: EcmpSampleReport;
+  recheck: EcmpSampleReport;
+  explore: EcmpSampleReport;
+}
+
+export interface EcmpTarget {
+  id: string;
+  name: string;
+  provider: string;
+  server: string;
+  port: number;
+  resolved_addr?: string | null;
+  local_ip?: string | null;
+  iface?: string | null;
+  mode: 'live' | 'observe';
+  strategy: 'auto' | 'percentile';
+  ip_version: 'auto' | 'ipv4' | 'ipv6';
+  disable_ipv6_autoflowlabel: boolean;
+  selected: boolean;
+  state: 'active' | 'warming' | 'cooling' | 'paused' | 'observe';
+  pause_reason?: string | null;
+  method: 'bands' | 'percentile';
+  boundary_ms: number;
+  stock_target: number;
+  available: number;
+  cooling: number;
+  in_use: number;
+  candidates: number;
+  pending_probes: number;
+  batch_count: number;
+  preferred_attempted: number;
+  issued: number;
+  preferred_failed: number;
+  fallback_empty: number;
+  fallback_inactive: number;
+  fallback_bind_error: number;
+  fallback_connect_error: number;
+  checked: number;
+  kept: number;
+  gain_ms?: number | null;
+  last_measured_at: number;
+  next_probe_at: number;
+  port_range: string;
+  stats: EcmpTargetStats;
+  top_ports: EcmpPortEntry[];
+}
+
+export interface EcmpSummary {
+  total_targets: number;
+  selected_targets: number;
+  active_targets: number;
+  warming_targets: number;
+  cooling_targets: number;
+  paused_targets: number;
+  observe_targets: number;
+  total_available: number;
+  total_cooling: number;
+  total_in_use: number;
+  total_issued: number;
+  total_fallback: number;
+  total_preferred_failed: number;
+  hit_rate?: number | null;
+  avg_gain_ms?: number | null;
+  global_inflight: number;
+  global_rate_limit: number;
+  global_concurrency_limit: number;
+  selected_rate_limit: number;
+  selected_concurrency_limit: number;
+  recent_probe_rate_10s: number;
+}
+
+export interface EcmpStatusResponse {
+  enabled: boolean;
+  summary: EcmpSummary;
+  targets: EcmpTarget[];
+}
+
 export interface Proxy {
   id: string;
   'provider-name': string;
@@ -61,6 +178,7 @@ export interface Proxy {
   nowId?: string;
   alive?: boolean;
   extra?: Record<string, unknown>;
+  ecmp?: EcmpProxySummary;
 }
 
 export interface Rule {
@@ -426,6 +544,14 @@ export const queryEbpfDomain = (name: string) =>
 
 export const queryEbpfIp = (ip: string) =>
   request<EbpfIpQueryResponse>(`/ebpf/offload/ip?ip=${encodeURIComponent(ip)}`);
+
+// ECMP
+export const getEcmpStatus = () => request<EcmpStatusResponse>('/ecmp');
+
+export const triggerEcmpRetest = (id: string) =>
+  request<{ status: string; id: string; name: string }>(`/ecmp/${encodeURIComponent(id)}/retest`, {
+    method: 'POST',
+  });
 
 // Memory
 export const getMemory = () => request<MemoryData>('/memory');

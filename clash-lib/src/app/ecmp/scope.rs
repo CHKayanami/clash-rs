@@ -1,0 +1,361 @@
+use std::{
+    collections::HashMap,
+    io,
+    net::{IpAddr, SocketAddr},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use parking_lot::Mutex;
+use tokio::time::timeout;
+use tracing::warn;
+
+use super::{config::EcmpIpVersion, pool::EcmpTarget};
+use crate::{
+    app::{
+        dns::ThreadSafeDNSResolver,
+        net::{OutboundInterface, get_default_outbound_interface},
+    },
+    proxy::utils::resolve_local_ip_for_target,
+};
+
+pub const SCOPE_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
+pub const SCOPE_RESOLVE_TIMEOUT: Duration = Duration::from_secs(3);
+const LOCAL_IP_CACHE_TTL: Duration = Duration::from_secs(15);
+const LOCAL_IP_CACHE_MAX_ENTRIES: usize = 256;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PoolScope {
+    pub dst_addr: SocketAddr,
+    pub local_ip: IpAddr,
+    pub iface_name: Option<String>,
+    pub so_mark: Option<u32>,
+}
+
+/// Normalize `so_mark` to the exact mark applied to outbound sockets on this
+/// platform so probes and business connections always agree on `PoolScope`.
+#[inline]
+pub fn effective_so_mark(
+    #[cfg(target_os = "linux")] so_mark: Option<u32>,
+    #[cfg(not(target_os = "linux"))] _so_mark: Option<u32>,
+) -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        crate::proxy::utils::resolve_so_mark(so_mark)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Normalize the effective outbound interface name for a destination so that
+/// HTTP/SOCKS sessions (where `Session.iface` is `None`), TUN/eBPF sessions
+/// (where `Session.iface` is the default outbound interface), and background
+/// probes all resolve to the same `PoolScope` when using the default egress.
+pub fn effective_iface_name(
+    dst_addr: SocketAddr,
+    dial_iface: Option<&Arc<OutboundInterface>>,
+) -> Option<String> {
+    if dst_addr.ip().is_loopback() || cfg!(target_os = "android") {
+        return None;
+    }
+    if let Some(iface) = dial_iface {
+        return Some(iface.name.clone());
+    }
+    get_default_outbound_interface().map(|iface| iface.name.clone())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct LocalIpCacheKey {
+    dst_addr: SocketAddr,
+    dial_iface_name: Option<String>,
+    so_mark: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LocalIpCacheEntry {
+    local_ip: IpAddr,
+    net_gen: u64,
+    expires_at: Instant,
+}
+
+/// Process-local cache for OS route-lookup local IP (`UDP connect()`).
+/// Automatically invalidates entries when the network generation advances or
+/// TTL expires, avoiding per-connection UDP socket creation on the business
+/// hot path.
+#[derive(Debug)]
+pub struct LocalIpCache {
+    local_gen: AtomicU64,
+    entries: Mutex<HashMap<LocalIpCacheKey, LocalIpCacheEntry>>,
+}
+
+impl Default for LocalIpCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LocalIpCache {
+    pub fn new() -> Self {
+        Self {
+            local_gen: AtomicU64::new(0),
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+
+    #[inline]
+    fn current_generation(&self) -> u64 {
+        let local = self.local_gen.load(Ordering::Relaxed);
+        #[cfg(feature = "tun")]
+        {
+            local.wrapping_add(crate::app::net::network_generation())
+        }
+        #[cfg(not(feature = "tun"))]
+        {
+            local
+        }
+    }
+
+    pub fn invalidate_all(&self) {
+        self.local_gen.fetch_add(1, Ordering::Relaxed);
+        self.entries.lock().clear();
+    }
+
+    pub fn resolve(
+        &self,
+        dst_addr: SocketAddr,
+        dial_iface: Option<&OutboundInterface>,
+        #[cfg(target_os = "linux")] so_mark: Option<u32>,
+    ) -> io::Result<IpAddr> {
+        #[cfg(target_os = "linux")]
+        let norm_mark = effective_so_mark(so_mark);
+        #[cfg(not(target_os = "linux"))]
+        let norm_mark = effective_so_mark(None);
+
+        let key = LocalIpCacheKey {
+            dst_addr,
+            dial_iface_name: if dst_addr.ip().is_loopback() || cfg!(target_os = "android") {
+                None
+            } else {
+                dial_iface.map(|i| i.name.clone())
+            },
+            so_mark: norm_mark,
+        };
+
+        let now = Instant::now();
+        let net_gen = self.current_generation();
+        {
+            let guard = self.entries.lock();
+            if let Some(entry) = guard.get(&key)
+                && entry.net_gen == net_gen
+                && entry.expires_at > now
+            {
+                return Ok(entry.local_ip);
+            }
+        }
+
+        let local_ip = resolve_local_ip_for_target(
+            dst_addr,
+            dial_iface,
+            #[cfg(target_os = "linux")]
+            so_mark,
+        )?;
+
+        let mut guard = self.entries.lock();
+        if guard.len() >= LOCAL_IP_CACHE_MAX_ENTRIES {
+            guard.retain(|_, v| v.net_gen == net_gen && v.expires_at > now);
+            if guard.len() >= LOCAL_IP_CACHE_MAX_ENTRIES {
+                guard.clear();
+            }
+        }
+        guard.insert(
+            key,
+            LocalIpCacheEntry {
+                local_ip,
+                net_gen,
+                expires_at: now + LOCAL_IP_CACHE_TTL,
+            },
+        );
+        Ok(local_ip)
+    }
+}
+
+/// Construct the canonical `PoolScope` for a business connection attempt.
+pub fn resolve_business_scope(
+    cache: &LocalIpCache,
+    dst_addr: SocketAddr,
+    dial_iface: Option<&Arc<OutboundInterface>>,
+    #[cfg(target_os = "linux")] so_mark: Option<u32>,
+) -> io::Result<PoolScope> {
+    let local_ip = cache.resolve(
+        dst_addr,
+        dial_iface.map(Arc::as_ref),
+        #[cfg(target_os = "linux")]
+        so_mark,
+    )?;
+
+    #[cfg(target_os = "linux")]
+    let scope_mark = effective_so_mark(so_mark);
+    #[cfg(not(target_os = "linux"))]
+    let scope_mark = effective_so_mark(None);
+
+    Ok(PoolScope {
+        dst_addr,
+        local_ip,
+        iface_name: effective_iface_name(dst_addr, dial_iface),
+        so_mark: scope_mark,
+    })
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ResolvedIps {
+    pub v4: Option<IpAddr>,
+    pub v6: Option<IpAddr>,
+}
+
+/// Shared DNS / IP-literal resolution enforcing `EcmpIpVersion` identically
+/// across background probing and business connections.
+pub async fn resolve_target_ips(
+    resolver: &ThreadSafeDNSResolver,
+    server: &str,
+    version: EcmpIpVersion,
+) -> io::Result<ResolvedIps> {
+    if let Ok(ip) = server.parse::<IpAddr>() {
+        if !version.allows(ip.is_ipv6()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "ecmp ip-version '{}' disallows target address {ip}",
+                    version.as_str()
+                ),
+            ));
+        }
+        return Ok(if ip.is_ipv6() {
+            ResolvedIps {
+                v4: None,
+                v6: Some(ip),
+            }
+        } else {
+            ResolvedIps {
+                v4: Some(ip),
+                v6: None,
+            }
+        });
+    }
+
+    let resolved = match version {
+        EcmpIpVersion::Ipv4 => ResolvedIps {
+            v4: resolver
+                .resolve_v4(server, false)
+                .await
+                .ok()
+                .flatten()
+                .map(IpAddr::V4),
+            v6: None,
+        },
+        EcmpIpVersion::Ipv6 => ResolvedIps {
+            v4: None,
+            v6: resolver
+                .resolve_v6(server, false)
+                .await
+                .ok()
+                .flatten()
+                .map(IpAddr::V6),
+        },
+        EcmpIpVersion::Auto => {
+            let (r6, r4) = tokio::join!(
+                resolver.resolve_v6(server, false),
+                resolver.resolve_v4(server, false),
+            );
+            ResolvedIps {
+                v4: r4.ok().flatten().map(IpAddr::V4),
+                v6: r6.ok().flatten().map(IpAddr::V6),
+            }
+        }
+    };
+
+    if resolved.v4.is_none() && resolved.v6.is_none() {
+        return Err(io::Error::other(format!("no dns result for {server}")));
+    }
+    Ok(resolved)
+}
+
+/// Resolve destination IP and local egress IP for background probing with a
+/// bounded timeout so one stalled DNS lookup cannot block other targets.
+pub async fn resolve_probe_scope(
+    cache: &LocalIpCache,
+    target: &EcmpTarget,
+    resolver: &ThreadSafeDNSResolver,
+    default_so_mark: Option<u32>,
+) -> Option<(PoolScope, Option<Arc<OutboundInterface>>)> {
+    let resolved = match timeout(
+        SCOPE_RESOLVE_TIMEOUT,
+        resolve_target_ips(resolver, &target.server, target.config.ip_version),
+    )
+    .await
+    {
+        Ok(Ok(ips)) => ips,
+        Ok(Err(_)) => return None,
+        Err(_) => {
+            warn!(
+                proxy = %target.name,
+                server = %target.server,
+                "ECMP scope DNS resolution timed out"
+            );
+            return None;
+        }
+    };
+
+    let prefer_v6 = target
+        .current_scope()
+        .map(|s| s.dst_addr.is_ipv6())
+        .unwrap_or(false);
+    let mut candidates = Vec::with_capacity(2);
+    if prefer_v6 {
+        candidates.extend(resolved.v6);
+        candidates.extend(resolved.v4);
+    } else {
+        candidates.extend(resolved.v4);
+        candidates.extend(resolved.v6);
+    }
+
+    let default_iface = get_default_outbound_interface();
+    let scope_mark = effective_so_mark(default_so_mark);
+
+    for dst_ip in candidates {
+        let dst_addr = SocketAddr::new(dst_ip, target.port);
+        let dial_iface = if dst_addr.ip().is_loopback() || cfg!(target_os = "android") {
+            None
+        } else {
+            default_iface.clone()
+        };
+        match cache.resolve(
+            dst_addr,
+            dial_iface.as_deref(),
+            #[cfg(target_os = "linux")]
+            default_so_mark,
+        ) {
+            Ok(local_ip) => {
+                let scope = PoolScope {
+                    dst_addr,
+                    local_ip,
+                    iface_name: effective_iface_name(dst_addr, dial_iface.as_ref()),
+                    so_mark: scope_mark,
+                };
+                return Some((scope, dial_iface));
+            }
+            Err(err) => {
+                warn!(
+                    proxy = %target.name,
+                    dst = %dst_addr,
+                    "failed to resolve local egress IP for ECMP target: {err}"
+                );
+            }
+        }
+    }
+    None
+}

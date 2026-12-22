@@ -1,5 +1,6 @@
 use crate::{
     Error,
+    app::ecmp::{EcmpOption, GlobalEcmpConfig, ResolvedEcmpConfig},
     common::utils::default_bool_true,
     config::utils::{self, deserialize_opt_bandwidth_mbps},
 };
@@ -176,6 +177,96 @@ impl OutboundProxyProtocol {
             OutboundProxyProtocol::Tailscale(_) => None,
         }
     }
+
+    pub fn ecmp(&self) -> Option<&EcmpOption> {
+        let opt = match self {
+            OutboundProxyProtocol::Direct(_) | OutboundProxyProtocol::Reject(_) => None,
+            #[cfg(feature = "shadowsocks")]
+            OutboundProxyProtocol::Ss(ss) => ss.common_opts.ecmp.as_ref(),
+            OutboundProxyProtocol::Http(http) => http.common_opts.ecmp.as_ref(),
+            OutboundProxyProtocol::Socks5(socks5) => socks5.common_opts.ecmp.as_ref(),
+            OutboundProxyProtocol::Anytls(anytls) => anytls.common_opts.ecmp.as_ref(),
+            OutboundProxyProtocol::Trojan(trojan) => trojan.common_opts.ecmp.as_ref(),
+            OutboundProxyProtocol::Vmess(vmess) => vmess.common_opts.ecmp.as_ref(),
+            OutboundProxyProtocol::Vless(vless) => vless.common_opts.ecmp.as_ref(),
+            #[cfg(feature = "wireguard")]
+            OutboundProxyProtocol::Wireguard(wg) => wg.common_opts.ecmp.as_ref(),
+            #[cfg(feature = "onion")]
+            OutboundProxyProtocol::Tor(_) => None,
+            #[cfg(feature = "tuic")]
+            OutboundProxyProtocol::Tuic(tuic) => tuic.common_opts.ecmp.as_ref(),
+            OutboundProxyProtocol::Hysteria2(_) => None,
+            #[cfg(feature = "ssh")]
+            OutboundProxyProtocol::Ssh(ssh) => ssh.common_opts.ecmp.as_ref(),
+            #[cfg(feature = "shadowquic")]
+            OutboundProxyProtocol::ShadowQuic(sq) => sq.common_opts.ecmp.as_ref(),
+            #[cfg(feature = "tailscale")]
+            OutboundProxyProtocol::Tailscale(_) => None,
+        };
+        opt.filter(|o| o.enabled)
+    }
+
+    pub fn ecmp_tcp_endpoint(&self) -> Option<(&str, u16)> {
+        match self {
+            #[cfg(feature = "shadowsocks")]
+            OutboundProxyProtocol::Ss(ss) => {
+                Some((ss.common_opts.server.as_str(), ss.common_opts.port))
+            }
+            OutboundProxyProtocol::Http(http) => {
+                Some((http.common_opts.server.as_str(), http.common_opts.port))
+            }
+            OutboundProxyProtocol::Socks5(socks5) => {
+                Some((socks5.common_opts.server.as_str(), socks5.common_opts.port))
+            }
+            OutboundProxyProtocol::Anytls(anytls) => {
+                Some((anytls.common_opts.server.as_str(), anytls.common_opts.port))
+            }
+            OutboundProxyProtocol::Trojan(trojan) => {
+                Some((trojan.common_opts.server.as_str(), trojan.common_opts.port))
+            }
+            OutboundProxyProtocol::Vmess(vmess) => {
+                Some((vmess.common_opts.server.as_str(), vmess.common_opts.port))
+            }
+            OutboundProxyProtocol::Vless(vless) => {
+                Some((vless.common_opts.server.as_str(), vless.common_opts.port))
+            }
+            #[cfg(feature = "ssh")]
+            OutboundProxyProtocol::Ssh(ssh) => {
+                Some((ssh.common_opts.server.as_str(), ssh.common_opts.port))
+            }
+            _ => None,
+        }
+    }
+
+    /// Validate and resolve per-outbound ECMP settings against the global ECMP
+    /// config. Shared by static config validation (`-t`), static outbound
+    /// construction, and proxy provider parsing so all paths enforce identical
+    /// rules.
+    pub fn validate_ecmp(
+        &self,
+        global: &GlobalEcmpConfig,
+    ) -> Result<Option<(&str, u16, ResolvedEcmpConfig)>, Error> {
+        let Some(opt) = self.ecmp() else {
+            return Ok(None);
+        };
+        let name = self.name();
+        if self.dialer_proxy().is_some() {
+            return Err(Error::InvalidConfig(format!(
+                "ecmp cannot be combined with dialer-proxy on {name}; enable ecmp on the dialer-proxy outbound instead"
+            )));
+        }
+        let Some((server, port)) = self.ecmp_tcp_endpoint() else {
+            return Err(Error::InvalidConfig(format!(
+                "ecmp is only supported on TCP outbounds (unsupported for {name})"
+            )));
+        };
+        let resolved = opt.resolve_for_server(server, global).map_err(|e| {
+            Error::InvalidConfig(format!(
+                "invalid ecmp config on outbound '{name}': {e}"
+            ))
+        })?;
+        Ok(Some((server, port, resolved)))
+    }
 }
 
 impl TryFrom<HashMap<String, Value>> for OutboundProxyProtocol {
@@ -238,6 +329,8 @@ pub struct CommonConfigOptions {
     /// nothing
     #[serde(alias = "dialer-proxy")]
     pub connect_via: Option<String>,
+    #[serde(default)]
+    pub ecmp: Option<EcmpOption>,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize, Debug, Default)]

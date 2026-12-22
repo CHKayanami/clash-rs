@@ -1,9 +1,9 @@
 import { NavLink, Outlet } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
-import { getEbpfStatus, getVersion } from '../lib/api';
+import { getEbpfStatus, getEcmpStatus, getVersion } from '../lib/api';
 import {
   LayoutDashboard, Activity, Filter, Terminal,
-  Server, SlidersHorizontal, GitBranch, Shield, Cpu,
+  Server, SlidersHorizontal, GitBranch, Shield, Cpu, Zap,
   type LucideIcon,
 } from 'lucide-react';
 import logoUrl from '../assets/logo.png';
@@ -31,6 +31,7 @@ const baseNavItems: NavItem[] = [
 ];
 
 const ebpfNavItem: NavItem = { to: '/ebpf', labelKey: 'nav.ebpf', icon: Cpu };
+const ecmpNavItem: NavItem = { to: '/ecmp', labelKey: 'nav.ecmp', icon: Zap };
 
 export function Layout() {
   const { t } = useI18n();
@@ -46,9 +47,18 @@ export function Layout() {
     staleTime: 30000,
     retry: 0,
   });
+  const { data: ecmpStatus } = useQuery({
+    queryKey: ['ecmp-status'],
+    queryFn: getEcmpStatus,
+    staleTime: 30000,
+    retry: 0,
+  });
   const isConnected = !!version && !error;
-  const navItems = ebpfStatus?.enabled
-    ? [...baseNavItems.slice(0, 6), ebpfNavItem, ...baseNavItems.slice(6)]
+  const extraNavItems: NavItem[] = [];
+  if (ecmpStatus?.enabled) extraNavItems.push(ecmpNavItem);
+  if (ebpfStatus?.enabled) extraNavItems.push(ebpfNavItem);
+  const navItems = extraNavItems.length > 0
+    ? [...baseNavItems.slice(0, 6), ...extraNavItems, ...baseNavItems.slice(6)]
     : baseNavItems;
 
   return (

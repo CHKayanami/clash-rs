@@ -26,6 +26,7 @@ use crate::{
     Error,
     app::{
         dns::ThreadSafeDNSResolver,
+        ecmp::{EcmpConnector, EcmpManager, GlobalEcmpConfig},
         profile::ThreadSafeCacheFile,
         remote_content_manager::{
             ProxyManager,
@@ -78,6 +79,7 @@ pub struct OutboundManager {
     proxy_providers: HashMap<String, ArcProxyProvider>,
     proxy_manager: ProxyManager,
     selector_control: HashMap<String, ThreadSafeSelectorControl>,
+    ecmp_manager: Arc<EcmpManager>,
 }
 
 static DEFAULT_LATENCY_TEST_URL: &str = "http://www.gstatic.com/generate_204";
@@ -92,6 +94,7 @@ impl Drop for OutboundManager {
         // Publish the empty registry before releasing the old snapshot, since
         // cleanup may itself access shared runtime resources.
         let handlers = self.registry.swap(Arc::new(HashMap::new()));
+        self.ecmp_manager.remove_static_targets();
         drop(handlers);
     }
 }
@@ -125,6 +128,7 @@ impl OutboundManager {
         cwd: String,
         fw_mark: Option<u32>,
         registry: OutboundNodeRegistry,
+        ecmp_manager: Arc<EcmpManager>,
     ) -> Result<Self, Error> {
         // Build all handlers in a plain HashMap during initialization.
         // Once fully assembled it is written into the shared registry so that
@@ -139,6 +143,7 @@ impl OutboundManager {
             proxy_manager,
             selector_control,
             proxy_providers: provider_registry,
+            ecmp_manager,
         };
 
         debug!("initializing proxy providers");
@@ -158,8 +163,15 @@ impl OutboundManager {
 
         validate(&handlers, None)?;
 
+        let static_nodes: Vec<OutboundNode> = handlers
+            .values()
+            .filter(|node| node.as_protocol().is_some())
+            .cloned()
+            .collect();
+
         // Publish the complete generation, removing stale bootstrap entries.
         m.registry.store(Arc::new(handlers));
+        m.ecmp_manager.replace_static_targets(&static_nodes);
         // An overdue cache can trigger an immediate refresh. Only start it
         // after the complete, validated group graph is visible.
         for provider in providers { provider.start_polling(); }
@@ -251,6 +263,9 @@ impl OutboundManager {
             "extra".to_string(),
             Box::new(HashMap::<String, String>::new()),
         );
+        if let Some(ecmp) = proxy.ecmp_summary() {
+            m.insert("ecmp".to_string(), Box::new(ecmp));
+        }
     }
 
     /// a wrapper of proxy_manager.url_test so that proxy_manager is not exposed
@@ -450,6 +465,7 @@ impl OutboundManager {
             proxy_providers,
             proxy_manager,
             selector_control: HashMap::new(),
+            ecmp_manager: EcmpManager::new(GlobalEcmpConfig::default()),
         }
     }
 
@@ -611,17 +627,36 @@ impl OutboundManager {
         }
     }
 
+    #[cfg(test)]
     pub fn load_plain_outbounds(
         outbounds: Vec<OutboundProxyProtocol>,
         registry: &OutboundNodeRegistry,
     ) -> Result<Vec<OutboundNode>, Error> {
-        Self::load_provider_outbounds(outbounds, registry, None)
+        Self::load_provider_outbounds_with_ecmp(outbounds, registry, None, None)
     }
 
+    pub fn load_plain_outbounds_with_ecmp(
+        outbounds: Vec<OutboundProxyProtocol>,
+        registry: &OutboundNodeRegistry,
+        ecmp_manager: Option<&Arc<EcmpManager>>,
+    ) -> Result<Vec<OutboundNode>, Error> {
+        Self::load_provider_outbounds_with_ecmp(outbounds, registry, None, ecmp_manager)
+    }
+
+    #[cfg(test)]
     pub(crate) fn load_provider_outbounds(
         outbounds: Vec<OutboundProxyProtocol>,
         registry: &OutboundNodeRegistry,
         local: Option<&ProviderRegistry>,
+    ) -> Result<Vec<OutboundNode>, Error> {
+        Self::load_provider_outbounds_with_ecmp(outbounds, registry, local, None)
+    }
+
+    pub(crate) fn load_provider_outbounds_with_ecmp(
+        outbounds: Vec<OutboundProxyProtocol>,
+        registry: &OutboundNodeRegistry,
+        local: Option<&ProviderRegistry>,
+        ecmp_manager: Option<&Arc<EcmpManager>>,
     ) -> Result<Vec<OutboundNode>, Error> {
         validate_plain(&outbounds)?;
         let mut handlers = Vec::with_capacity(outbounds.len());
@@ -632,14 +667,37 @@ impl OutboundManager {
                 return Err(Error::InvalidConfig(format!("duplicate proxy name: {name}")));
             }
             let dialer = outbound.dialer_proxy().map(str::to_owned);
-            let connector = dialer.as_ref().map(|name| {
-                let connector = DialerProxyConnector::new(name.clone(), registry);
+            let default_ecmp_cfg;
+            let ecmp_global = match ecmp_manager {
+                Some(manager) => &manager.global_cfg,
+                None => {
+                    default_ecmp_cfg = GlobalEcmpConfig::default();
+                    &default_ecmp_cfg
+                }
+            };
+            let validated_ecmp = outbound.validate_ecmp(ecmp_global)?;
+            let connector = if let Some(ref dialer_name) = dialer {
+                let connector = DialerProxyConnector::new(dialer_name.clone(), registry);
                 let connector = match local {
                     Some(local) => connector.with_local(local),
                     None => connector,
                 };
-                Arc::new(RemoteConnector::DialerProxy(connector))
-            });
+                Some(Arc::new(RemoteConnector::DialerProxy(connector)))
+            } else if let Some((server, port, resolved)) = validated_ecmp {
+                if let Some(manager) = ecmp_manager {
+                    let target = manager.create_target_with_resolved(
+                        name.clone(),
+                        server.to_owned(),
+                        port,
+                        resolved,
+                    );
+                    Some(Arc::new(RemoteConnector::Ecmp(EcmpConnector::new(target))))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let handler = Self::load_single_plain_outbound(outbound, connector)
                 .ok_or_else(|| Error::InvalidConfig(format!("failed to construct outbound {name}")))?;
             if dialer.as_deref() != handler.support_dialer() {
@@ -1188,13 +1246,14 @@ impl OutboundManager {
 
             let hc = HealthCheck::for_provider(health_check, proxy_manager.clone());
 
-            let provider = ProxySetProvider::new(
+            let provider = ProxySetProvider::new_with_ecmp(
                 name.clone(),
                 Duration::from_secs(interval_secs),
                 vehicle,
                 hc,
                 Some((self.registry.clone(), publication.clone())),
                 PathBuf::from(&cwd),
+                Some(self.ecmp_manager.clone()),
             )
             .map(Arc::new)
             .map_err(|err| Error::InvalidConfig(format!("invalid provider config: {err}")))?;

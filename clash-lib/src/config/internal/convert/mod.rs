@@ -116,6 +116,7 @@ pub(super) fn convert(mut c: def::Config) -> Result<config::Config, Error> {
         experimental: c.experimental.take(),
         tun,
         ebpf: c.ebpf.take(),
+        ecmp: c.ecmp.take().unwrap_or_default(),
         profile: Profile {
 
             store_selected: c.profile.store_selected,

@@ -2,6 +2,7 @@ use crate::{
     Error,
     app::{
         dns,
+        ecmp::GlobalEcmpConfig,
         net::Interface,
         remote_content_manager::providers::rule_provider::{
             RuleSetBehavior, RuleSetFormat,
@@ -34,6 +35,7 @@ pub struct Config {
     pub(crate) dns: dns::Config,
     pub(crate) tun: TunConfig,
     pub(crate) ebpf: Option<def::EbpfConfig>,
+    pub(crate) ecmp: GlobalEcmpConfig,
     pub(crate) experimental: Option<def::Experimental>,
 
     pub(crate) profile: Profile,
@@ -62,6 +64,12 @@ impl Config {
                 if let Err(e) = ebpf.lan.validate() {
                     return Err(Error::InvalidConfig(format!("ebpf.lan.{e}")));
                 }
+            }
+        }
+        self.ecmp.validate()?;
+        for proxy in self.proxies.values() {
+            if let OutboundProxy::ProxyServer(proto) = proxy {
+                proto.validate_ecmp(&self.ecmp)?;
             }
         }
         let has_asn = self.general.asn_mmdb.is_some();
@@ -629,5 +637,89 @@ ebpf:
             }
             Ok(_) => panic!("expected exceeds 1024 error"),
         }
+    }
+
+    #[test]
+    fn test_validate_ecmp_outbound_configs() {
+        // 1. Literal IPv4 server with ip-version: ipv6 must fail static config validation.
+        let ip_conflict = r#"
+proxies:
+  - name: bad-v6
+    type: socks5
+    server: 127.0.0.1
+    port: 1080
+    ecmp:
+      enabled: true
+      ip-version: ipv6
+"#;
+        let def_cfg: def::Config = yaml_serde::from_str(ip_conflict).unwrap();
+        let err = TryInto::<super::Config>::try_into(def_cfg).err().unwrap();
+        assert!(err.to_string().contains("ip-version"), "{err}");
+
+        // 2. Combining dialer-proxy and ecmp must fail static config validation.
+        let dialer_conflict = r#"
+proxies:
+  - name: relay
+    type: socks5
+    server: 127.0.0.1
+    port: 1080
+  - name: chained
+    type: socks5
+    server: 127.0.0.1
+    port: 1081
+    dialer-proxy: relay
+    ecmp: true
+"#;
+        let def_cfg: def::Config = yaml_serde::from_str(dialer_conflict).unwrap();
+        let err = TryInto::<super::Config>::try_into(def_cfg).err().unwrap();
+        assert!(err.to_string().contains("dialer-proxy"), "{err}");
+
+        // 3. Out-of-range stock must fail static config validation.
+        let bad_stock = r#"
+proxies:
+  - name: bad-stock
+    type: socks5
+    server: 127.0.0.1
+    port: 1080
+    ecmp:
+      enabled: true
+      stock: 2
+"#;
+        let def_cfg: def::Config = yaml_serde::from_str(bad_stock).unwrap();
+        let err = TryInto::<super::Config>::try_into(def_cfg).err().unwrap();
+        assert!(err.to_string().contains("stock"), "{err}");
+
+        // 4. Merging global exclude-ports with node port-range leaving <64 usable ports must fail.
+        let excluded_range = r#"
+ecmp:
+  exclude-ports:
+    - "62000-62050"
+proxies:
+  - name: narrow-after-exclude
+    type: socks5
+    server: 127.0.0.1
+    port: 1080
+    ecmp:
+      enabled: true
+      port-range: "62000-62080"
+"#;
+        let def_cfg: def::Config = yaml_serde::from_str(excluded_range).unwrap();
+        let err = TryInto::<super::Config>::try_into(def_cfg).err().unwrap();
+        assert!(err.to_string().contains("usable ports"), "{err}");
+
+        // 5. Valid static ECMP outbound passes validation.
+        let valid = r#"
+proxies:
+  - name: ok-ecmp
+    type: socks5
+    server: 127.0.0.1
+    port: 1080
+    ecmp:
+      enabled: true
+      ip-version: ipv4
+      stock: 16
+"#;
+        let def_cfg: def::Config = yaml_serde::from_str(valid).unwrap();
+        assert!(TryInto::<super::Config>::try_into(def_cfg).is_ok());
     }
 }

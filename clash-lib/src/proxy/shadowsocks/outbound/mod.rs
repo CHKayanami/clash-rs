@@ -161,7 +161,7 @@ impl MuxOutbound for Handler {
                 self.opts.server
             )))?;
         let server_addr = SocketAddr::new(server_ip, self.opts.port);
-        if matches!(connector, RemoteConnector::Direct) {
+        if connector.is_direct_transport() {
             let socket = new_udp_socket(
                 None,
                 sess.iface.as_deref(),

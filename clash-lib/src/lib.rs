@@ -470,6 +470,7 @@ pub async fn start(
         components.dns_listen.clone(),
         components.dns_enabled,
         components.ebpf_inspect.clone(),
+        components.ecmp_manager.clone(),
         restart_controller,
     );
 
@@ -554,6 +555,8 @@ struct RuntimeComponents {
     dns_listen: DNSListenAddr,
     dns_enabled: bool,
     ebpf_inspect: app::api::EbpfInspectHandle,
+    ecmp_manager: Arc<app::ecmp::EcmpManager>,
+    routing_mark: Option<u32>,
     service_context: ServiceContext,
     inbound_providers: HashMap<String, InboundProviderDef>,
     cwd: String,
@@ -577,6 +580,7 @@ impl RuntimeComponents {
         let router = self.router.clone();
         let dispatcher = self.dispatcher.clone();
         let dns_resolver = self.dns_resolver.clone();
+        let ref_ecmp_manager = self.ecmp_manager.clone();
         let cancel = self.service_context.cancellation_token().clone();
         self.service_context.tracker().spawn(async move {
             app::outbound::reference::run_reference_tracker(
@@ -584,9 +588,19 @@ impl RuntimeComponents {
                 router,
                 dispatcher,
                 dns_resolver,
+                Some(ref_ecmp_manager),
                 cancel,
             )
             .await;
+        });
+        let ecmp_manager = self.ecmp_manager.clone();
+        let ecmp_resolver = self.dns_resolver.clone();
+        let ecmp_mark = self.routing_mark;
+        let ecmp_cancel = self.service_context.cancellation_token().clone();
+        self.service_context.tracker().spawn(async move {
+            ecmp_manager
+                .run_scheduler(ecmp_resolver, ecmp_mark, ecmp_cancel)
+                .await;
         });
         Ok(())
     }
@@ -655,8 +669,9 @@ async fn create_components(
     debug!("initializing bootstrap outbounds");
 
     let outbound_registry = Arc::new(ArcSwap::from_pointee(HashMap::new()));
+    let ecmp_manager = app::ecmp::EcmpManager::new(config.ecmp);
 
-    let plain_outbounds = OutboundManager::load_plain_outbounds(
+    let plain_outbounds = OutboundManager::load_plain_outbounds_with_ecmp(
         config
             .proxies
             .into_values()
@@ -666,6 +681,7 @@ async fn create_components(
             })
             .collect(),
         &outbound_registry,
+        Some(&ecmp_manager),
     )?;
 
     outbound_registry.store(Arc::new(
@@ -733,6 +749,7 @@ async fn create_components(
             cwd_str.clone(),
             config.general.routing_mask,
             outbound_registry.clone(),
+            ecmp_manager.clone(),
         )
         .await?,
     );
@@ -935,6 +952,8 @@ async fn create_components(
         dns_listen,
         dns_enabled: dns_enable,
         ebpf_inspect,
+        ecmp_manager,
+        routing_mark: config.general.routing_mask,
         service_context,
         inbound_providers: config.inbound_providers,
         cwd: cwd_str,

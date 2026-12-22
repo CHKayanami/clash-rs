@@ -26,6 +26,7 @@ use crate::{
     app::{
         dispatcher::Dispatcher,
         dns::ThreadSafeDNSResolver,
+        ecmp::EcmpManager,
         outbound::{OutboundSnapshots, manager::OutboundManager},
         router::Router,
     },
@@ -45,6 +46,10 @@ struct CachedRoots {
     direct: Vec<String>,
     global: Vec<String>,
     rule: Vec<String>,
+    /// Route-only roots (excluding DNS upstreams) used to identify which
+    /// outbounds are actively selected by proxy groups for ECMP priority.
+    global_selected: Vec<String>,
+    rule_selected: Vec<String>,
 }
 
 impl CachedRoots {
@@ -55,7 +60,10 @@ impl CachedRoots {
         global_set.insert(PROXY_GLOBAL.to_owned());
         let global: Vec<String> = global_set.into_iter().collect();
 
-        let mut rule_set = router.referenced_outbounds();
+        let router_outbounds = router.referenced_outbounds();
+        let rule_selected: Vec<String> = router_outbounds.iter().cloned().collect();
+
+        let mut rule_set = router_outbounds;
         rule_set.extend(dns_outbounds);
         let rule: Vec<String> = rule_set.into_iter().collect();
 
@@ -63,6 +71,8 @@ impl CachedRoots {
             direct,
             global,
             rule,
+            global_selected: vec![PROXY_GLOBAL.to_owned()],
+            rule_selected,
         }
     }
 
@@ -71,6 +81,14 @@ impl CachedRoots {
             RunMode::Direct => &self.direct,
             RunMode::Global => &self.global,
             RunMode::Rule => &self.rule,
+        }
+    }
+
+    fn selected_for_mode(&self, mode: RunMode) -> &[String] {
+        match mode {
+            RunMode::Direct => &[],
+            RunMode::Global => &self.global_selected,
+            RunMode::Rule => &self.rule_selected,
         }
     }
 }
@@ -243,6 +261,8 @@ struct IdleTrackerCache {
     /// awaiting the immediately following reachability pass).
     extra_protocols: HashMap<usize, OutboundNode>,
     active_protocols: HashSet<usize>,
+    ecmp_selected: HashSet<usize>,
+    ecmp_manager: Option<Arc<EcmpManager>>,
     pending_init: HashMap<usize, OutboundNode>,
     groups: HashMap<usize, GroupSnapshot>,
     source_to_groups: HashMap<usize, Vec<usize>>,
@@ -252,9 +272,18 @@ struct IdleTrackerCache {
     traversal_count: usize,
     #[cfg(test)]
     rebuilt_group_count: usize,
+    #[cfg(test)]
+    ecmp_traversal_count: usize,
 }
 
 impl IdleTrackerCache {
+    fn with_ecmp_manager(ecmp_manager: Option<Arc<EcmpManager>>) -> Self {
+        Self {
+            ecmp_manager,
+            ..Self::default()
+        }
+    }
+
     fn is_provider_source(&self, id: usize) -> bool {
         self.provider_ids.contains(&id)
     }
@@ -264,11 +293,11 @@ impl IdleTrackerCache {
         outbound_manager: &OutboundManager,
         mode_changes: &RouteChange,
         waits: &mut SourceWaitSet,
-        current_route: impl FnOnce() -> (&'a [String], RunMode),
+        current_route: impl FnOnce() -> (&'a [String], &'a [String], RunMode),
     ) {
         self.rebuild_topology(outbound_manager, mode_changes, waits);
-        let (roots, mode) = current_route();
-        self.apply_reachability(roots, mode);
+        let (roots, selected_roots, mode) = current_route();
+        self.apply_reachability_with_selected(roots, selected_roots, mode);
         outbound_manager.prune_health_states();
     }
 
@@ -405,7 +434,7 @@ impl IdleTrackerCache {
         let old_protocols = take(&mut self.protocols);
         let old_extra = take(&mut self.extra_protocols);
         let mut extra_protocols = HashMap::new();
-        for &id in &self.active_protocols {
+        for &id in self.active_protocols.iter().chain(self.ecmp_selected.iter()) {
             if !new_protocols.contains_key(&id)
                 && let Some(node) =
                     old_protocols.get(&id).or_else(|| old_extra.get(&id))
@@ -430,12 +459,72 @@ impl IdleTrackerCache {
         self.active_protocols.retain(|id| {
             self.protocols.contains_key(id) || self.extra_protocols.contains_key(id)
         });
+        self.ecmp_selected.retain(|id| {
+            self.protocols.contains_key(id) || self.extra_protocols.contains_key(id)
+        });
         self.groups = groups;
         self.source_to_groups = source_to_groups;
         self.provider_ids = provider_ids;
     }
 
+    /// Compute only protocol outbounds actively chosen through deterministic
+    /// proxy groups (`Selector` / `URL-Test` / `Fallback` / `GLOBAL`).
+    ///
+    /// Deliberately excludes:
+    /// - DNS upstream references (filtered out via `selected_roots`),
+    /// - Direct rule references to raw protocol nodes (roots must be groups),
+    /// - Load-balance groups (`!group.stable_selection()`), so every member of
+    ///   a load-balance pool is not elevated to top ECMP probe priority.
+    fn compute_ecmp_selected(&self, selected_roots: &[String]) -> HashSet<usize> {
+        let mut queue: Vec<OutboundNode> = selected_roots
+            .iter()
+            .filter_map(|name| self.registry.get(name).cloned())
+            .filter(|node| matches!(node, OutboundNode::Group(_)))
+            .collect();
+        let mut visited = HashSet::with_capacity(queue.len());
+        let mut selected = HashSet::new();
+
+        while let Some(node) = queue.pop() {
+            if !visited.insert(node.identity()) {
+                continue;
+            }
+            match &node {
+                OutboundNode::Protocol(_) => {
+                    selected.insert(node.identity());
+                    if let Some(dep) = node.dialer_dependency().or_else(|| {
+                        node.support_dialer()
+                            .and_then(|name| self.registry.get(name).cloned())
+                    }) {
+                        queue.push(dep);
+                    }
+                }
+                OutboundNode::Group(group) => {
+                    if !group.stable_selection() {
+                        continue;
+                    }
+                    let Some(entry) = self.groups.get(&node.identity()) else {
+                        continue;
+                    };
+                    if let Some(chosen) = entry.selected.clone() {
+                        queue.push(chosen);
+                    }
+                }
+            }
+        }
+        selected
+    }
+
+    #[cfg(test)]
     fn apply_reachability(&mut self, root_targets: &[String], mode: RunMode) {
+        self.apply_reachability_with_selected(root_targets, root_targets, mode);
+    }
+
+    fn apply_reachability_with_selected(
+        &mut self,
+        root_targets: &[String],
+        selected_roots: &[String],
+        mode: RunMode,
+    ) {
         self.last_mode = Some(mode);
         #[cfg(test)]
         {
@@ -537,18 +626,85 @@ impl IdleTrackerCache {
             }
         }
 
+        // Update ECMP selection priority independently of keep_idle so only
+        // actively selected group outbounds receive top probe priority.
+        // Skip the extra topology traversal entirely when no ECMP targets are
+        // registered and no previous ECMP selections need clearing.
+        let has_ecmp_work = self
+            .ecmp_manager
+            .as_ref()
+            .is_some_and(|mgr| mgr.has_registered_targets())
+            || !self.ecmp_selected.is_empty();
+        if has_ecmp_work {
+            #[cfg(test)]
+            {
+                self.ecmp_traversal_count += 1;
+            }
+            let new_ecmp_selected = self.compute_ecmp_selected(selected_roots);
+            let mut ecmp_priority_changed = false;
+
+            for id in new_ecmp_selected.difference(&self.ecmp_selected) {
+                if let Some(target) = self
+                    .protocols
+                    .get(id)
+                    .or_else(|| self.extra_protocols.get(id))
+                    .and_then(OutboundNode::ecmp_target)
+                    && target.set_selected(true)
+                {
+                    debug!(outbound = %target.name, "elevated ECMP priority for selected outbound");
+                    ecmp_priority_changed = true;
+                }
+            }
+            for id in self.ecmp_selected.difference(&new_ecmp_selected) {
+                if let Some(target) = self
+                    .protocols
+                    .get(id)
+                    .or_else(|| self.extra_protocols.get(id))
+                    .and_then(OutboundNode::ecmp_target)
+                    && target.set_selected(false)
+                {
+                    debug!(outbound = %target.name, "lowered ECMP priority for deselected outbound");
+                    ecmp_priority_changed = true;
+                }
+            }
+            if ecmp_priority_changed
+                && let Some(ecmp_mgr) = &self.ecmp_manager
+            {
+                ecmp_mgr.notify_priority_changed();
+            }
+
+            self.ecmp_selected = new_ecmp_selected;
+        }
+
         self.active_protocols = new_active;
-        self.extra_protocols
-            .retain(|id, _| self.active_protocols.contains(id));
+        self.extra_protocols.retain(|id, _| {
+            self.active_protocols.contains(id) || self.ecmp_selected.contains(id)
+        });
     }
 
     /// Recomputes selections only for groups impacted by `fired_sources` using
     /// the cached fixed snapshots, skipping full graph traversal when neither
     /// mode nor any dirty group's effective selection changed.
+    #[cfg(test)]
     fn handle_incremental_changes(
         &mut self,
         fired_sources: &HashSet<usize>,
         root_targets: &[String],
+        mode: RunMode,
+    ) -> bool {
+        self.handle_incremental_changes_with_selected(
+            fired_sources,
+            root_targets,
+            root_targets,
+            mode,
+        )
+    }
+
+    fn handle_incremental_changes_with_selected(
+        &mut self,
+        fired_sources: &HashSet<usize>,
+        root_targets: &[String],
+        selected_roots: &[String],
         mode: RunMode,
     ) -> bool {
         let mut dirty_groups = HashSet::new();
@@ -577,7 +733,7 @@ impl IdleTrackerCache {
 
         let mode_changed = self.last_mode != Some(mode);
         if selection_changed || mode_changed {
-            self.apply_reachability(root_targets, mode);
+            self.apply_reachability_with_selected(root_targets, selected_roots, mode);
             true
         } else {
             false
@@ -617,6 +773,7 @@ pub(crate) async fn run_reference_tracker(
     router: Arc<Router>,
     dispatcher: Arc<Dispatcher>,
     dns_resolver: ThreadSafeDNSResolver,
+    ecmp_manager: Option<Arc<EcmpManager>>,
     cancel: CancellationToken,
 ) {
     let cached_roots =
@@ -624,11 +781,15 @@ pub(crate) async fn run_reference_tracker(
     let mode_changes = dispatcher.mode_changes();
     let current_route = || {
         let mode = dispatcher.get_mode();
-        (cached_roots.for_mode(mode), mode)
+        (
+            cached_roots.for_mode(mode),
+            cached_roots.selected_for_mode(mode),
+            mode,
+        )
     };
 
     let mut waits = SourceWaitSet::default();
-    let mut cache = IdleTrackerCache::default();
+    let mut cache = IdleTrackerCache::with_ecmp_manager(ecmp_manager);
     cache.rebuild_and_prune_health_states(
         &outbound_manager, &mode_changes, &mut waits, current_route,
     );
@@ -669,8 +830,13 @@ pub(crate) async fn run_reference_tracker(
                 &outbound_manager, &mode_changes, &mut waits, current_route,
             );
         } else {
-            let (roots, mode) = current_route();
-            cache.handle_incremental_changes(&fired_sources, roots, mode);
+            let (roots, selected_roots, mode) = current_route();
+            cache.handle_incremental_changes_with_selected(
+                &fired_sources,
+                roots,
+                selected_roots,
+                mode,
+            );
             if maintenance_tick {
                 outbound_manager.prune_health_states();
             }
@@ -736,7 +902,7 @@ mod tests {
             &manager,
             &RouteChange::default(),
             &mut SourceWaitSet::default(),
-            || (&[], RunMode::Rule),
+            || (&[], &[], RunMode::Rule),
         );
 
         assert!(!proxy_manager.alive(&live));
@@ -986,6 +1152,7 @@ mod tests {
             router,
             dispatcher.clone(),
             Arc::new(NoopResolver),
+            None,
             cancel.clone(),
         ));
 
@@ -1565,5 +1732,198 @@ mod tests {
         );
         assert_eq!(calls_entry.load(Ordering::SeqCst), 2);
         assert!(cache.extra_protocols.is_empty());
+    }
+
+    #[tokio::test]
+    async fn ecmp_selected_priority_tracks_selector_and_excludes_direct_dns_and_lb() {
+        use arc_swap::ArcSwap;
+        use crate::{
+            app::ecmp::GlobalEcmpConfig,
+            config::internal::proxy::OutboundProxyProtocol,
+            proxy::group::loadbalance,
+        };
+
+        let ecmp_manager = EcmpManager::new(GlobalEcmpConfig::default());
+        let registry = Arc::new(ArcSwap::from_pointee(HashMap::new()));
+
+        let make_ecmp_node = |name: &str| {
+            let cfg: OutboundProxyProtocol = yaml_serde::from_str(&format!(
+                "type: socks5\nname: {name}\nserver: 127.0.0.1\nport: 1080\necmp: true\n"
+            ))
+            .unwrap();
+            let mut loaded = OutboundManager::load_plain_outbounds_with_ecmp(
+                vec![cfg],
+                &registry,
+                Some(&ecmp_manager),
+            )
+            .unwrap();
+            loaded.pop().unwrap()
+        };
+
+        let sel_a = make_ecmp_node("sel-a");
+        let sel_b = make_ecmp_node("sel-b");
+        let direct_rule = make_ecmp_node("direct-rule-node");
+        let dns_only = make_ecmp_node("dns-only-node");
+        let lb_a = make_ecmp_node("lb-a");
+        let lb_b = make_ecmp_node("lb-b");
+        ecmp_manager.replace_static_targets(&[
+            sel_a.clone(),
+            sel_b.clone(),
+            direct_rule.clone(),
+            dns_only.clone(),
+            lb_a.clone(),
+            lb_b.clone(),
+        ]);
+
+        let sel_members = Arc::new(vec![sel_a.clone(), sel_b.clone()]);
+        let mut sel_prov = MockDummyProxyProvider::new();
+        sel_prov.expect_proxies().returning(move || sel_members.clone());
+        sel_prov.expect_route_changes().returning(|| None);
+        let selector_group = Arc::new(
+            selector::Handler::new(
+                selector::HandlerOptions {
+                    name: "PROXY".to_owned(),
+                    ..Default::default()
+                },
+                vec![Arc::new(sel_prov)],
+                Some("sel-a".to_owned()),
+            )
+            .await,
+        );
+
+        let lb_members = Arc::new(vec![lb_a.clone(), lb_b.clone()]);
+        let mut lb_prov = MockDummyProxyProvider::new();
+        lb_prov.expect_proxies().returning(move || lb_members.clone());
+        lb_prov.expect_route_changes().returning(|| None);
+        let lb_group = Arc::new(loadbalance::Handler::new(
+            loadbalance::HandlerOptions {
+                name: "LB".to_owned(),
+                ..Default::default()
+            },
+            vec![Arc::new(lb_prov)],
+            ProxyManager::new(Arc::new(NoopResolver), None),
+        ));
+
+        let mut handlers = HashMap::new();
+        handlers.insert("PROXY".to_owned(), OutboundNode::group(selector_group.clone()));
+        handlers.insert("LB".to_owned(), OutboundNode::group(lb_group));
+        handlers.insert("sel-a".to_owned(), sel_a.clone());
+        handlers.insert("sel-b".to_owned(), sel_b.clone());
+        handlers.insert("direct-rule-node".to_owned(), direct_rule.clone());
+        handlers.insert("dns-only-node".to_owned(), dns_only.clone());
+        handlers.insert("lb-a".to_owned(), lb_a.clone());
+        handlers.insert("lb-b".to_owned(), lb_b.clone());
+
+        let manager = OutboundManager::new_for_test(handlers);
+        let mode_changes = RouteChange::default();
+        let mut waits = SourceWaitSet::default();
+        let mut cache = IdleTrackerCache::with_ecmp_manager(Some(ecmp_manager));
+
+        // Rule roots include Selector `PROXY`, LoadBalance `LB`, and direct protocol `direct-rule-node`.
+        // Full reachability roots also include `dns-only-node`.
+        let selected_roots = vec![
+            "PROXY".to_owned(),
+            "LB".to_owned(),
+            "direct-rule-node".to_owned(),
+        ];
+        let all_roots = vec![
+            "PROXY".to_owned(),
+            "LB".to_owned(),
+            "direct-rule-node".to_owned(),
+            "dns-only-node".to_owned(),
+        ];
+
+        cache.rebuild_topology(&manager, &mode_changes, &mut waits);
+        cache.apply_reachability_with_selected(&all_roots, &selected_roots, RunMode::Rule);
+
+        assert!(sel_a.ecmp_target().unwrap().is_selected());
+        assert!(!sel_b.ecmp_target().unwrap().is_selected());
+        assert!(
+            !direct_rule.ecmp_target().unwrap().is_selected(),
+            "direct rule protocol reference must not be elevated to selected ECMP priority"
+        );
+        assert!(
+            !dns_only.ecmp_target().unwrap().is_selected(),
+            "DNS upstream reference must not be elevated to selected ECMP priority"
+        );
+        assert!(
+            !lb_a.ecmp_target().unwrap().is_selected()
+                && !lb_b.ecmp_target().unwrap().is_selected(),
+            "load-balance members must not all be elevated to selected ECMP priority"
+        );
+
+        // Switching Selector from sel-a to sel-b transfers ECMP priority immediately.
+        SelectorControl::select(selector_group.as_ref(), "sel-b").unwrap();
+        let proxy_id = manager
+            .get_outbound("PROXY")
+            .unwrap()
+            .identity();
+        let group_sources: HashSet<usize> = cache
+            .groups
+            .get(&proxy_id)
+            .unwrap()
+            .route_changes
+            .iter()
+            .map(RouteChange::identity)
+            .collect();
+        assert!(cache.handle_incremental_changes_with_selected(
+            &group_sources,
+            &all_roots,
+            &selected_roots,
+            RunMode::Rule
+        ));
+        assert!(!sel_a.ecmp_target().unwrap().is_selected());
+        assert!(sel_b.ecmp_target().unwrap().is_selected());
+
+        // Switching to Direct mode clears all selected ECMP priorities.
+        cache.apply_reachability_with_selected(&all_roots, &[], RunMode::Direct);
+        assert!(!sel_a.ecmp_target().unwrap().is_selected());
+        assert!(!sel_b.ecmp_target().unwrap().is_selected());
+    }
+
+    #[tokio::test]
+    async fn ecmp_selection_traversal_skipped_when_no_ecmp_targets_registered() {
+        use crate::app::ecmp::GlobalEcmpConfig;
+
+        let ecmp_manager = EcmpManager::new(GlobalEcmpConfig::default());
+        assert!(!ecmp_manager.has_registered_targets());
+
+        let node_a = make_tracked_leaf("node-a", Arc::new(AtomicBool::new(false)));
+        let node_b = make_tracked_leaf("node-b", Arc::new(AtomicBool::new(false)));
+        let members = Arc::new(vec![node_a.clone(), node_b.clone()]);
+        let mut prov = MockDummyProxyProvider::new();
+        prov.expect_proxies().returning(move || members.clone());
+        prov.expect_route_changes().returning(|| None);
+        let selector_group = Arc::new(
+            selector::Handler::new(
+                selector::HandlerOptions {
+                    name: "PROXY".to_owned(),
+                    ..Default::default()
+                },
+                vec![Arc::new(prov)],
+                Some("node-a".to_owned()),
+            )
+            .await,
+        );
+
+        let mut handlers = HashMap::new();
+        handlers.insert("PROXY".to_owned(), OutboundNode::group(selector_group));
+        handlers.insert("node-a".to_owned(), node_a);
+        handlers.insert("node-b".to_owned(), node_b);
+
+        let manager = OutboundManager::new_for_test(handlers);
+        let mode_changes = RouteChange::default();
+        let mut waits = SourceWaitSet::default();
+        let mut cache = IdleTrackerCache::with_ecmp_manager(Some(ecmp_manager));
+
+        let roots = vec!["PROXY".to_owned()];
+        cache.rebuild_topology(&manager, &mode_changes, &mut waits);
+        cache.apply_reachability_with_selected(&roots, &roots, RunMode::Rule);
+
+        assert_eq!(
+            cache.ecmp_traversal_count, 0,
+            "ECMP selection traversal must be skipped when no ECMP targets exist"
+        );
+        assert!(cache.ecmp_selected.is_empty());
     }
 }

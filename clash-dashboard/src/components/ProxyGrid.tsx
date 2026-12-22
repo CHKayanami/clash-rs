@@ -1,8 +1,22 @@
 import { memo, useCallback, useLayoutEffect, useRef, useState } from 'react';
-import { Activity } from 'lucide-react';
+import { Activity, Zap } from 'lucide-react';
 import { useI18n } from '../hooks/useI18n';
-import type { Proxy } from '../lib/api';
+import type { EcmpProxySummary, Proxy } from '../lib/api';
 import { getLastDelay, getLatencyColor } from '../lib/proxies';
+
+function getEcmpBadgeStyle(state: EcmpProxySummary['state']): { background: string; color: string } {
+  switch (state) {
+    case 'active':
+      return { background: 'rgba(52,199,89,0.12)', color: '#34c759' };
+    case 'warming':
+    case 'cooling':
+      return { background: 'rgba(255,149,0,0.12)', color: '#ff9500' };
+    case 'observe':
+      return { background: 'rgba(175,82,222,0.12)', color: '#af52de' };
+    case 'paused':
+      return { background: 'rgba(255,59,48,0.12)', color: '#ff3b30' };
+  }
+}
 
 function getProxyTypeBadgeStyle(type: string): { background: string; color: string } {
   const t = type.toLowerCase();
@@ -50,6 +64,25 @@ const ProxyCard = memo(function ProxyCard({ proxy, onTest, testing, disabled }: 
           >
             {proxy.type}
           </span>
+          {proxy.ecmp?.enabled && (
+            <span
+              className="inline-flex items-center gap-0.5 text-[10px] font-semibold px-1.5 py-0.5 rounded-full flex-shrink-0"
+              style={getEcmpBadgeStyle(proxy.ecmp.state)}
+              title={t('ecmp.proxyBadgeTooltip', {
+                state: t(`ecmp.state.${proxy.ecmp.state}`),
+                available: proxy.ecmp.available,
+                cooling: proxy.ecmp.cooling,
+                inUse: proxy.ecmp.in_use,
+                issued: proxy.ecmp.issued,
+              })}
+            >
+              <Zap size={9} />
+              <span>
+                ECMP
+                {proxy.ecmp.available > 0 ? ` · ${proxy.ecmp.available}` : ''}
+              </span>
+            </span>
+          )}
           <div className="w-1.5 h-1.5 rounded-full flex-shrink-0" style={{ background: latencyColor }} />
           <span className="text-[11px] font-mono" style={{ color: latencyColor }}>
             {delay === undefined ? '—' : delay === 0 ? t('common.timeout') : `${delay}ms`}

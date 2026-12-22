@@ -170,6 +170,10 @@ impl AsyncService for ApiRunner {
                 "/ebpf",
                 handlers::ebpf::routes(current_ctx.ebpf.clone()),
             )
+            .nest(
+                "/ecmp",
+                handlers::ecmp::routes(current_ctx.ecmp_manager.clone()),
+            )
             .layer(middleware::from_fn(
                 middlewares::fix_json_content_type::fix_content_type,
             ))

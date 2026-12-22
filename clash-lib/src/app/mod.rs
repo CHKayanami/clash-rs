@@ -1,6 +1,7 @@
 pub(crate) mod api;
 pub(crate) mod dispatcher;
 pub(crate) mod dns;
+pub(crate) mod ecmp;
 pub(crate) mod inbound;
 pub mod logging;
 pub mod memory;
