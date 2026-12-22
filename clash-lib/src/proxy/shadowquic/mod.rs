@@ -10,10 +10,12 @@ use std::{
     fmt::Debug,
     io,
     net::SocketAddr,
+    time::Duration,
     str::FromStr,
     sync::Arc,
 };
-use tokio::sync::OnceCell;
+use quinn_jls::Connection;
+use tokio::{sync::OnceCell, time::Instant};
 use tokio_util::sync::CancellationToken;
 
 pub mod config;
@@ -35,6 +37,8 @@ use stream::ShadowQuicStream;
 use udp::{ClientConnection, ConnectionState, ShadowQuicLease};
 
 use crate::{
+    app::ecmp::quic::{self, QuicDial, QuicSocket},
+    proxy::utils::{HandshakeMetrics, RemoteConnector},
     app::dns::ThreadSafeDNSResolver,
     common::errors::new_io_error,
     proxy::{AnyOutboundDatagram, AnyStream, utils::DialEndpointGuard},
@@ -46,6 +50,7 @@ use super::{
     PlainProxyAPIResponse,
 };
 pub struct Handler {
+    pub(crate) connector: Option<Arc<RemoteConnector>>,
     name: String,
     opts: HandlerOptions,
     client_config: OnceCell<quinn_jls::ClientConfig>,
@@ -65,6 +70,7 @@ impl Handler {
         Self {
             name,
             opts,
+            connector: None,
             client_config: OnceCell::new(),
             cache: ConnectionCache::new(),
             #[cfg(test)]
@@ -95,7 +101,9 @@ impl Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<(ClientConnection, ShadowQuicLease)> {
-        let lease = self.cache.get_or_connect(self.dial(sess, resolver)).await?;
+        let lease = self.cache.get_or_connect(Duration::from_secs(10), |deadline| {
+            self.dial(sess, resolver, deadline)
+        }).await?;
         Ok((ClientConnection::from_state(lease.conn().clone()), lease))
     }
 
@@ -103,9 +111,22 @@ impl Handler {
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
+        deadline: Instant,
     ) -> io::Result<Arc<ConnectionState>> {
         // Resolve again after disconnects, retaining TLS/JLS tickets in
         // `client_config` across endpoint rebuilds.
+        if let Some(target) = self.ecmp_target() {
+            let ((mut ep, conn), mut lease) = Box::pin(quic::dial(
+                self, target, sess, &resolver, deadline,
+            )).await?;
+            if let Some(lease) = &mut lease {
+                lease.commit_quic(true);
+            }
+            ep._lease = lease;
+            return Ok(ClientConnection::new_managed(
+                conn, Some(Arc::new(ep)), self.cache.entry(),
+            ).into_state());
+        }
         let addr = self.resolve_server(resolver).await?;
         let config = self
             .client_config
@@ -119,9 +140,9 @@ impl Handler {
         );
         #[cfg(test)]
         {
-            *self.last_dial_local_addr.lock() = ep_guard.as_arc().local_addr().ok();
+            *self.last_dial_local_addr.lock() = ep_guard.endpoint().local_addr().ok();
         }
-        let quic_conn = ep_guard.as_arc().connect(&self.opts, addr).await?;
+        let quic_conn = ep_guard.endpoint().connect(&self.opts, addr).await?;
         let endpoint = ep_guard.disarm();
         Ok(ClientConnection::new_managed(
             quic_conn, Some(endpoint), self.cache.entry(),
@@ -149,7 +170,34 @@ impl Handler {
     }
 }
 
-impl DialWithConnector for Handler {}
+impl QuicDial for Handler {
+    type Transport = (ClientEndpoint, Connection);
+
+    async fn handshake(
+        &self, socket: QuicSocket, dst: SocketAddr,
+    ) -> io::Result<(Self::Transport, HandshakeMetrics)> {
+        let config = self.client_config
+            .get_or_try_init(|| async { client_config(&self.opts) }).await?;
+        let guard = DialEndpointGuard::new(
+            ClientEndpoint::from_socket(config.clone(), socket)?,
+            |ep| ep.close(b"dial aborted"),
+        );
+        let conn = guard.endpoint().handshake(dst, &self.opts.server_name).await?;
+        let metrics = quic::metrics(conn.rtt(), conn.stats().path.lost_packets);
+        Ok(((guard.disarm(), conn), metrics))
+    }
+
+    fn close_probe((ep, conn): Self::Transport) {
+        conn.close(0u8.into(), b"");
+        ep.close(b"");
+    }
+}
+
+impl DialWithConnector for Handler {
+    fn dialer_connector(&self) -> Option<&RemoteConnector> {
+        self.connector.as_deref()
+    }
+}
 
 impl OutboundHandler for Handler {
     /// The name of the outbound handler

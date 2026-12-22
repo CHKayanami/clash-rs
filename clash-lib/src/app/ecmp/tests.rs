@@ -34,7 +34,7 @@ use crate::{
         router::Router,
     },
     config::internal::proxy::OutboundProxyProtocol,
-    proxy::utils::{RemoteConnector, TcpConnectMetrics},
+    proxy::utils::{RemoteConnector, HandshakeMetrics},
 };
 
 /// Async test resolver that genuinely stalls for `stalled_host` (simulating a
@@ -205,7 +205,7 @@ async fn ecmp_connector_uses_preferred_source_port_even_when_tfo_requested() {
             server_addr.port(),
             &EcmpOption {
                 enabled: true,
-                stock: 8,
+                stock: Some(8),
                 ..Default::default()
             },
         )
@@ -230,7 +230,7 @@ async fn ecmp_connector_uses_preferred_source_port_even_when_tfo_requested() {
         target.finish_probe(
             &scope,
             job,
-            ProbeOutcome::Connected(TcpConnectMetrics {
+            ProbeOutcome::Connected(HandshakeMetrics {
                 rtt_ms,
                 retransmitted: false,
             }),
@@ -292,82 +292,41 @@ async fn ecmp_connector_uses_preferred_source_port_even_when_tfo_requested() {
 }
 
 #[tokio::test]
-async fn ecmp_bind_conflict_falls_back_without_double_counting_hit_rate() {
+async fn ecmp_bind_conflict_retries_one_preferred_port_then_falls_back() {
+    for blocked in [1, 2] {
+        check_bind_conflict(blocked).await;
+    }
+}
+
+async fn check_bind_conflict(blocked: usize) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let server_addr = listener.local_addr().unwrap();
-
-    let blocker = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let blocked_port = blocker.local_addr().unwrap().port();
-    let range_start = blocked_port.saturating_sub(32).max(1024);
-    let range_end = range_start.saturating_add(128).min(65535);
-    if !((range_start..=range_end).contains(&blocked_port)) {
-        return;
+    let mut sockets = Vec::new();
+    for port in 61000..=65535 {
+        if let Ok(socket) = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await {
+            sockets.push(socket);
+            if sockets.len() == 3 {
+                break;
+            }
+        }
     }
-
-    let accept_task = tokio::spawn(async move {
-        let (_stream, peer) = listener.accept().await.unwrap();
-        peer
-    });
-
-    let global = GlobalEcmpConfig {
-        port_range: format!("{range_start}-{range_end}"),
-        cooldown_secs: 0,
-        ..Default::default()
-    };
-    let manager = EcmpManager::new(global);
-    let target = manager
-        .register_target(
-            "fallback-node".to_string(),
-            "127.0.0.1".to_string(),
-            server_addr.port(),
-            &EcmpOption {
-                enabled: true,
-                stock: 8,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-
+    let ports: Vec<_> = sockets.iter().map(|s| s.local_addr().unwrap().port()).collect();
+    assert_eq!(ports.len(), 3);
+    let manager = EcmpManager::new(GlobalEcmpConfig::default());
+    let target = manager.register_target(
+        "fallback-node".into(), "127.0.0.1".into(), server_addr.port(),
+        &EcmpOption { enabled: true, ..Default::default() },
+    ).unwrap();
     let scope = resolve_business_scope(
-        target.local_ip_cache(),
-        server_addr,
-        None,
+        target.local_ip_cache(), server_addr, None,
         #[cfg(target_os = "linux")]
         None,
-    )
-    .unwrap();
-    target.ensure_scope(scope.clone());
-
-    let mut jobs = Vec::new();
-    while let Some((_, job)) = target.pop_next_probe(64) {
-        jobs.push(job);
+    ).unwrap();
+    target.ensure_scope(scope);
+    for (idx, port) in ports.iter().enumerate() {
+        target.seed_ready_port(*port, 10.0 + idx as f64);
     }
-    let has_blocked = jobs.iter().any(|j| j.port == blocked_port);
-    for (idx, mut job) in jobs.into_iter().enumerate() {
-        let is_blocked = if has_blocked {
-            job.port == blocked_port
-        } else if idx == 0 {
-            job.port = blocked_port;
-            true
-        } else {
-            false
-        };
-        let rtt_ms = if is_blocked {
-            10.0
-        } else if idx < 16 {
-            22.0
-        } else {
-            45.0
-        };
-        target.finish_probe(
-            &scope,
-            job,
-            ProbeOutcome::Connected(TcpConnectMetrics {
-                rtt_ms,
-                retransmitted: false,
-            }),
-        );
-    }
+    sockets.truncate(blocked);
 
     let connector = EcmpConnector::new(Arc::clone(&target));
     let resolver = Arc::new(MockClashResolver::new());
@@ -382,20 +341,19 @@ async fn ecmp_bind_conflict_falls_back_without_double_counting_hit_rate() {
             None,
         )
         .await
-        .expect("should transparently fallback to ephemeral port on bind conflict");
-
-    let peer = accept_task.await.unwrap();
-    assert_ne!(peer.port(), blocked_port);
-
-    let status = manager.status_snapshot();
-    assert_eq!(status.summary.total_issued, 0);
-    assert_eq!(status.summary.total_fallback, 1);
-    assert_eq!(status.summary.hit_rate, Some(0.0));
-    assert_eq!(status.targets[0].fallback_bind_error, 1);
-    assert_eq!(status.targets[0].issued, 0);
-
+        .unwrap();
+    let (_, peer) = listener.accept().await.unwrap();
+    let snap = target.snapshot();
+    assert_eq!(snap.preferred_attempted, 1);
+    assert_eq!(snap.stats.business.bind_error, blocked as u64);
+    assert_eq!(snap.cooling, blocked);
+    if blocked == 1 {
+        assert_eq!(peer.port(), ports[1]);
+        assert_eq!((snap.issued, snap.fallback_bind_error), (1, 0));
+    } else {
+        assert_eq!((snap.issued, snap.fallback_bind_error), (0, 1));
+    }
     drop(stream);
-    drop(blocker);
 }
 
 #[tokio::test]
@@ -421,7 +379,7 @@ async fn ecmp_real_preferred_timeout_eliminates_port_and_falls_back_to_ordinary(
             server_addr.port(),
             &EcmpOption {
                 enabled: true,
-                stock: 8,
+                stock: Some(8),
                 ..Default::default()
             },
         )
@@ -446,7 +404,7 @@ async fn ecmp_real_preferred_timeout_eliminates_port_and_falls_back_to_ordinary(
         target.finish_probe(
             &scope,
             job,
-            ProbeOutcome::Connected(TcpConnectMetrics {
+            ProbeOutcome::Connected(HandshakeMetrics {
                 rtt_ms,
                 retransmitted: false,
             }),
@@ -464,6 +422,7 @@ async fn ecmp_real_preferred_timeout_eliminates_port_and_falls_back_to_ordinary(
     };
     let top_port = cancelled.port();
     drop(cancelled);
+    assert_eq!(target.snapshot().preferred_attempted, 0);
     assert_eq!(target.snapshot().available, avail_before);
     assert_eq!(target.snapshot().fallback_connect_error, 0);
 
@@ -531,7 +490,7 @@ async fn ecmp_dual_stack_happy_eyeballs_commits_single_terminal_outcome() {
             v4_addr.port(),
             &EcmpOption {
                 enabled: true,
-                stock: 8,
+                stock: Some(8),
                 ip_version: EcmpIpVersion::Auto,
                 ..Default::default()
             },
@@ -558,7 +517,7 @@ async fn ecmp_dual_stack_happy_eyeballs_commits_single_terminal_outcome() {
         target.finish_probe(
             &scope_v4,
             job,
-            ProbeOutcome::Connected(TcpConnectMetrics {
+            ProbeOutcome::Connected(HandshakeMetrics {
                 rtt_ms: rtt,
                 retransmitted: false,
             }),
@@ -623,7 +582,7 @@ async fn ecmp_remote_connection_refused_does_not_retry_ordinary_fallback() {
             closed_addr.port(),
             &EcmpOption {
                 enabled: true,
-                stock: 8,
+                stock: Some(8),
                 ..Default::default()
             },
         )
@@ -648,7 +607,7 @@ async fn ecmp_remote_connection_refused_does_not_retry_ordinary_fallback() {
         target.finish_probe(
             &scope,
             job,
-            ProbeOutcome::Connected(TcpConnectMetrics {
+            ProbeOutcome::Connected(HandshakeMetrics {
                 rtt_ms,
                 retransmitted: false,
             }),
@@ -698,7 +657,7 @@ fn control_probes_strictly_respect_exclude_ports_everywhere() {
             443,
             &EcmpOption {
                 enabled: true,
-                stock: 8,
+                stock: Some(8),
                 ..Default::default()
             },
         )
@@ -730,7 +689,7 @@ fn control_probes_strictly_respect_exclude_ports_everywhere() {
             t0,
             &scope,
             job,
-            ProbeOutcome::Connected(TcpConnectMetrics {
+            ProbeOutcome::Connected(HandshakeMetrics {
                 rtt_ms,
                 retransmitted: false,
             }),
@@ -756,7 +715,7 @@ fn control_probes_strictly_respect_exclude_ports_everywhere() {
             maint_at,
             &scope,
             job,
-            ProbeOutcome::Connected(TcpConnectMetrics {
+            ProbeOutcome::Connected(HandshakeMetrics {
                 rtt_ms: 25.0,
                 retransmitted: false,
             }),
@@ -888,7 +847,7 @@ async fn genuinely_stalled_dns_target_does_not_block_healthy_target_in_scheduler
             443,
             &EcmpOption {
                 enabled: true,
-                stock: 8,
+                stock: Some(8),
                 ..Default::default()
             },
         )
@@ -900,7 +859,7 @@ async fn genuinely_stalled_dns_target_does_not_block_healthy_target_in_scheduler
             server_addr.port(),
             &EcmpOption {
                 enabled: true,
-                stock: 8,
+                stock: Some(8),
                 ..Default::default()
             },
         )
@@ -986,7 +945,7 @@ async fn ecmp_scheduler_eagerly_probes_registered_target_and_serves_api() {
             server_addr.port(),
             &EcmpOption {
                 enabled: true,
-                stock: 8,
+                stock: Some(8),
                 disable_ipv6_autoflowlabel: false,
                 ..Default::default()
             },
@@ -1135,7 +1094,7 @@ async fn selected_target_gets_priority_probe_budget_over_background_nodes() {
                     server_addr.port(),
                     &EcmpOption {
                         enabled: true,
-                        stock: 8,
+                        stock: Some(8),
                         ..Default::default()
                     },
                 )
@@ -1149,7 +1108,7 @@ async fn selected_target_gets_priority_probe_budget_over_background_nodes() {
             server_addr.port(),
             &EcmpOption {
                 enabled: true,
-                stock: 8,
+                stock: Some(8),
                 ..Default::default()
             },
         )
@@ -1257,7 +1216,7 @@ async fn mismatched_scope_ordinary_fallback_does_not_contaminate_ordinary_stats(
             server_addr.port(),
             &EcmpOption {
                 enabled: true,
-                stock: 8,
+                stock: Some(8),
                 ..Default::default()
             },
         )
@@ -1297,3 +1256,5 @@ async fn mismatched_scope_ordinary_fallback_does_not_contaminate_ordinary_stats(
     );
     assert_eq!(snap.stats.ordinary.connected, 0);
 }
+
+mod quic_dial;

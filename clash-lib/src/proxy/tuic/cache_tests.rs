@@ -1,5 +1,6 @@
 use std::sync::atomic::AtomicBool;
 use super::*;
+use tokio::time::timeout;
 use crate::common::tls::{client_config_builder, server_config_builder};
 use crate::app::dns::transport::quic_test_support;
 use crate::proxy::utils::test_utils::noop::NoopResolver;
@@ -17,7 +18,7 @@ fn options(port: u16) -> HandlerOptions {
         heartbeat_interval: Duration::from_secs(60),
         reduce_rtt: false,
         request_timeout: Duration::from_secs(2),
-        idle_timeout: Duration::from_secs(60),
+        idle_timeout: Duration::from_secs(60).try_into().unwrap(),
         congestion_controller: CongestionControl::Cubic,
         max_open_stream: VarInt::from_u32(16),
         gc_interval: Duration::from_secs(60),
@@ -1186,4 +1187,61 @@ fn packet_id_wraps() {
     let mut id = PacketId(u16::MAX);
     assert_eq!(id.take(), u16::MAX);
     assert_eq!(id.take(), 0);
+}
+
+#[tokio::test]
+async fn ecmp_tuic_cached_streams_share_one_port() {
+    let (server, _) = quic_test_support::server(b"tuic");
+    let dst = server.local_addr().unwrap();
+    let mut handler = Handler::new(options(dst.port()));
+    let (connector, port) = quic::test_connector(dst, 62000);
+    handler.connector = Some(connector);
+    let handler = quic::attach_quic_handler(handler);
+    let resolver: ThreadSafeDNSResolver = Arc::new(NoopResolver);
+    let sess = Session::default();
+    let (lease, peer) = timeout(Duration::from_secs(5), async {
+        tokio::join!(handler.get_conn(&resolver, &sess), async {
+            server.accept().await.unwrap().await.unwrap()
+        })
+    }).await.unwrap();
+    let lease = lease.unwrap();
+    let cached = handler.get_conn(&resolver, &sess).await.unwrap();
+    assert!(Arc::ptr_eq(lease.conn(), cached.conn()));
+    assert_eq!(peer.remote_address().port(), port);
+    let snapshot = handler.ecmp_target().unwrap().snapshot();
+    assert_eq!((snapshot.issued, snapshot.in_use), (1, 1));
+    peer.close(0u32.into(), b"done");
+}
+
+#[tokio::test]
+async fn ecmp_tuic_timeout_retries_once_on_an_ephemeral_port() {
+    let (server, _) = quic_test_support::server(b"tuic");
+    let dst = server.local_addr().unwrap();
+    let mut handler = Handler::new(options(dst.port()));
+    let (connector, port) = quic::test_connector(dst, 64000);
+    handler.connector = Some(connector);
+    let handler = quic::attach_quic_handler(handler);
+    let resolver: ThreadSafeDNSResolver = Arc::new(NoopResolver);
+    let sess = Session::default();
+    // Spend over half the request budget waiting for another reconnect.
+    // Restarting the inner deadline after the lock would now lose the retry.
+    let lock = handler.cache.reconnect_lock().lock().await;
+    let (lease, peer) = timeout(Duration::from_secs(5), async {
+        tokio::join!(handler.get_conn(&resolver, &sess), async {
+            sleep(Duration::from_millis(1100)).await;
+            drop(lock);
+            // Keep the first Initial pending. Accept only the retry.
+            let first = server.accept().await.unwrap();
+            assert_eq!(first.remote_address().port(), port);
+            let retry = server.accept().await.unwrap();
+            assert_ne!(retry.remote_address().port(), port);
+            retry.await.unwrap()
+        })
+    }).await.unwrap();
+    let _lease = lease.unwrap();
+    let snapshot = handler.ecmp_target().unwrap().snapshot();
+    assert_eq!(snapshot.fallback_connect_error, 1);
+    assert_eq!((snapshot.issued, snapshot.in_use, snapshot.available), (0, 0, 0));
+    assert!(snapshot.top_ports.is_empty());
+    peer.close(0u32.into(), b"done");
 }

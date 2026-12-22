@@ -355,11 +355,11 @@ export const zh: Record<TranslationKey, string> = {
   'ebpf.ip.lastSeen': '最近序号: #{seq}',
 
   'ecmp.title': 'ECMP 源端口优选',
-  'ecmp.subtitle': 'TCP 出站源端口路径探测与优选端口池状态',
+  'ecmp.subtitle': 'TCP 和 QUIC 出站源端口路径探测与优选端口池状态',
   'ecmp.loading': '正在加载 ECMP 状态…',
   'ecmp.loadError': '加载 ECMP 状态失败。',
   'ecmp.emptyTitle': '暂无启用 ECMP 的出站节点',
-  'ecmp.emptyDesc': '在配置文件的任意 TCP 代理节点下添加 `ecmp: true`，重启后即可自动开始 ECMP 源端口探测与优选。',
+  'ecmp.emptyDesc': '在支持的 TCP 或 QUIC 代理节点下添加 `ecmp: true`，重启后即可自动开始 ECMP 源端口探测与优选。',
   'ecmp.summary.targets': 'ECMP 节点',
   'ecmp.summary.targetsSub': '{active} 活跃 · {warming} 预热 · {cooling} 冷却',
   'ecmp.summary.availablePorts': '可用优选端口',
@@ -417,6 +417,7 @@ export const zh: Record<TranslationKey, string> = {
   'ecmp.portStatus.ready': '可用',
   'ecmp.portStatus.cooling': '冷却中',
   'ecmp.portStatus.in_use': '使用中',
+  'ecmp.portStatus.busy': '暂不可用',
   'ecmp.portStatus.probing': '复测中',
   'ecmp.proxyBadgeTooltip': 'ECMP ({state}) · 可用: {available}, 冷却: {cooling}, 在用: {inUse}, 命中: {issued}',
 

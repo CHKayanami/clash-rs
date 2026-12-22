@@ -9,6 +9,26 @@ export function formatPort(port?: number | string) {
   return Number(port) > 0 ? String(port) : undefined
 }
 
+export function isIpLiteral(host: string): boolean {
+  const normalized = host.trim().replace(/^\[|\]$/g, "")
+  if (normalized.includes(":")) {
+    return true
+  }
+  const parts = normalized.split(".")
+  return (
+    parts.length === 4 &&
+    parts.every((part) => /^\d{1,3}$/.test(part) && Number(part) <= 255)
+  )
+}
+
+export function formatEndpoint(host: string, port: number | string): string {
+  const trimmed = host.trim()
+  if (trimmed.includes(":") && !(trimmed.startsWith("[") && trimmed.endsWith("]"))) {
+    return `[${trimmed}]:${port}`
+  }
+  return `${trimmed}:${port}`
+}
+
 const byteFormats = {
   default: { gap: " ", maxUnit: "TB", mbDigits: 2 },
   compact: { gap: "", maxUnit: "GB", mbDigits: 2 },

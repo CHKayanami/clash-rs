@@ -1,6 +1,9 @@
 use crate::{
     Error,
-    app::ecmp::{EcmpOption, GlobalEcmpConfig, ResolvedEcmpConfig},
+    app::ecmp::{
+        EcmpOption, GlobalEcmpConfig, ResolvedEcmpConfig,
+        config::{ProbePlan, QUIC_PLAN, TCP_PLAN},
+    },
     common::utils::default_bool_true,
     config::utils::{self, deserialize_opt_bandwidth_mbps},
 };
@@ -15,6 +18,8 @@ use std::{
 };
 #[cfg(feature = "tailscale")]
 use std::path::PathBuf;
+#[cfg(feature = "tuic")]
+use std::net::IpAddr;
 use uuid::Uuid;
 
 pub const PROXY_DIRECT: &str = "DIRECT";
@@ -166,7 +171,7 @@ impl OutboundProxyProtocol {
             OutboundProxyProtocol::Tuic(tuic) => {
                 tuic.common_opts.connect_via.as_deref()
             }
-            OutboundProxyProtocol::Hysteria2(_) => None,
+            OutboundProxyProtocol::Hysteria2(h) => h.connect_via.as_deref(),
             #[cfg(feature = "ssh")]
             OutboundProxyProtocol::Ssh(ssh) => ssh.common_opts.connect_via.as_deref(),
             #[cfg(feature = "shadowquic")]
@@ -195,7 +200,7 @@ impl OutboundProxyProtocol {
             OutboundProxyProtocol::Tor(_) => None,
             #[cfg(feature = "tuic")]
             OutboundProxyProtocol::Tuic(tuic) => tuic.common_opts.ecmp.as_ref(),
-            OutboundProxyProtocol::Hysteria2(_) => None,
+            OutboundProxyProtocol::Hysteria2(h) => h.ecmp.as_ref(),
             #[cfg(feature = "ssh")]
             OutboundProxyProtocol::Ssh(ssh) => ssh.common_opts.ecmp.as_ref(),
             #[cfg(feature = "shadowquic")]
@@ -206,36 +211,32 @@ impl OutboundProxyProtocol {
         opt.filter(|o| o.enabled)
     }
 
-    pub fn ecmp_tcp_endpoint(&self) -> Option<(&str, u16)> {
-        match self {
+    fn ecmp_endpoint(&self) -> Option<(&str, u16, &'static ProbePlan)> {
+        let tcp = match self {
             #[cfg(feature = "shadowsocks")]
-            OutboundProxyProtocol::Ss(ss) => {
-                Some((ss.common_opts.server.as_str(), ss.common_opts.port))
-            }
-            OutboundProxyProtocol::Http(http) => {
-                Some((http.common_opts.server.as_str(), http.common_opts.port))
-            }
-            OutboundProxyProtocol::Socks5(socks5) => {
-                Some((socks5.common_opts.server.as_str(), socks5.common_opts.port))
-            }
-            OutboundProxyProtocol::Anytls(anytls) => {
-                Some((anytls.common_opts.server.as_str(), anytls.common_opts.port))
-            }
-            OutboundProxyProtocol::Trojan(trojan) => {
-                Some((trojan.common_opts.server.as_str(), trojan.common_opts.port))
-            }
-            OutboundProxyProtocol::Vmess(vmess) => {
-                Some((vmess.common_opts.server.as_str(), vmess.common_opts.port))
-            }
-            OutboundProxyProtocol::Vless(vless) => {
-                Some((vless.common_opts.server.as_str(), vless.common_opts.port))
-            }
+            Self::Ss(s) => &s.common_opts,
+            Self::Http(h) => &h.common_opts,
+            Self::Socks5(s) => &s.common_opts,
+            Self::Anytls(a) => &a.common_opts,
+            Self::Trojan(t) => &t.common_opts,
+            Self::Vmess(v) => &v.common_opts,
+            Self::Vless(v) => &v.common_opts,
             #[cfg(feature = "ssh")]
-            OutboundProxyProtocol::Ssh(ssh) => {
-                Some((ssh.common_opts.server.as_str(), ssh.common_opts.port))
+            Self::Ssh(s) => &s.common_opts,
+            Self::Hysteria2(h) => return Some((&h.server, h.port, QUIC_PLAN)),
+            #[cfg(feature = "tuic")]
+            Self::Tuic(t) => return Some((
+                t.ip.as_deref().unwrap_or(&t.common_opts.server),
+                t.common_opts.port,
+                QUIC_PLAN,
+            )),
+            #[cfg(feature = "shadowquic")]
+            Self::ShadowQuic(s) => {
+                return Some((&s.common_opts.server, s.common_opts.port, QUIC_PLAN));
             }
-            _ => None,
-        }
+            _ => return None,
+        };
+        Some((&tcp.server, tcp.port, TCP_PLAN))
     }
 
     /// Validate and resolve per-outbound ECMP settings against the global ECMP
@@ -255,12 +256,25 @@ impl OutboundProxyProtocol {
                 "ecmp cannot be combined with dialer-proxy on {name}; enable ecmp on the dialer-proxy outbound instead"
             )));
         }
-        let Some((server, port)) = self.ecmp_tcp_endpoint() else {
+        if let Self::Hysteria2(h) = self
+            && h.ports.as_deref().is_some_and(|ports| !ports.is_empty())
+        {
             return Err(Error::InvalidConfig(format!(
-                "ecmp is only supported on TCP outbounds (unsupported for {name})"
+                "ecmp requires a fixed Hysteria2 port on {name}, remove ports"
+            )));
+        }
+        #[cfg(feature = "tuic")]
+        if let Self::Tuic(t) = self
+            && t.ip.as_ref().is_some_and(|ip| ip.parse::<IpAddr>().is_err())
+        {
+            return Err(Error::InvalidConfig(format!("invalid TUIC ip on {name}")));
+        }
+        let Some((server, port, plan)) = self.ecmp_endpoint() else {
+            return Err(Error::InvalidConfig(format!(
+                "ecmp is unsupported for {name}"
             )));
         };
-        let resolved = opt.resolve_for_server(server, global).map_err(|e| {
+        let resolved = opt.resolve_for_server(server, plan, global).map_err(|e| {
             Error::InvalidConfig(format!(
                 "invalid ecmp config on outbound '{name}': {e}"
             ))
@@ -810,6 +824,9 @@ pub struct Totp {
 #[derive(Clone, serde::Serialize, serde::Deserialize, Debug, Default)]
 #[serde(rename_all = "kebab-case")]
 pub struct OutboundHysteria2 {
+    #[serde(alias = "dialer-proxy")]
+    pub connect_via: Option<String>,
+    pub ecmp: Option<EcmpOption>,
     pub name: String,
     pub server: String,
     pub port: u16,

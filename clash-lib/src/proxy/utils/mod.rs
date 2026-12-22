@@ -8,9 +8,7 @@ pub(crate) use platform::must_bind_socket_on_interface;
 
 pub mod provider_helper;
 mod proxy_connector;
-#[cfg(any(feature = "tuic", feature = "shadowquic"))]
 mod endpoint_guard;
-#[cfg(any(feature = "tuic", feature = "shadowquic"))]
 pub(crate) use endpoint_guard::DialEndpointGuard;
 pub(crate) mod quic_cache;
 pub(crate) mod quic_stream;
@@ -32,7 +30,7 @@ pub(crate) use udp_send::poll_send_to_vectored;
 pub use proxy_connector::*;
 pub use shared_handler::{OutboundNodeRegistry, ProviderRegistry, ProviderSnapshot};
 pub use socket_helpers::*;
-pub use tcp_metrics::TcpConnectMetrics;
+pub use tcp_metrics::HandshakeMetrics;
 
 #[cfg(test)]
 pub(crate) mod dialer_proxy_tests;

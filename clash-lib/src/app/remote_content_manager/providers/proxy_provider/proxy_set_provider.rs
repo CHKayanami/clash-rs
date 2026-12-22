@@ -616,7 +616,7 @@ proxies:
             },
             proxy::{
                 OutboundNode, selector,
-                utils::{TcpConnectMetrics, test_utils::noop::NoopResolver},
+                utils::{HandshakeMetrics, test_utils::noop::NoopResolver},
             },
         };
 
@@ -727,7 +727,7 @@ proxies:
             target_a.finish_probe(
                 &scope,
                 j,
-                ProbeOutcome::Connected(TcpConnectMetrics {
+                ProbeOutcome::Connected(HandshakeMetrics {
                     rtt_ms,
                     retransmitted: false,
                 }),

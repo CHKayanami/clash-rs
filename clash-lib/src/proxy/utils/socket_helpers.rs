@@ -1,6 +1,6 @@
 use super::{
     platform::must_bind_socket_on_interface,
-    tcp_metrics::{TcpConnectMetrics, read_tcp_handshake_metrics},
+    tcp_metrics::{HandshakeMetrics, read_tcp_handshake_metrics},
 };
 #[cfg(target_os = "android")]
 use std::os::fd::AsRawFd;
@@ -22,7 +22,7 @@ use socket2::{Domain, Protocol, SockRef, Socket, TcpKeepalive, Type};
 
 use std::{
     future::Future,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket as StdUdpSocket},
     time::{Duration, Instant},
 };
 use tokio::{
@@ -181,7 +181,7 @@ pub fn prepare_tcp_socket_with_local_addr(
     let socket = Socket::new(domain, Type::STREAM, Some(protocol))?;
     #[cfg(target_os = "android")]
     protect_socket(socket.as_raw_fd())?;
-    debug!("created tcp socket for {}", endpoint);
+    trace!("created tcp socket for {}", endpoint);
 
     // 接口绑定与策略路由
     if !cfg!(target_os = "android")
@@ -223,7 +223,7 @@ async fn connect_tcp_socket(
     tfo: bool,
     connect_timeout: Duration,
     collect_metrics: bool,
-) -> std::io::Result<(AnyStream, Option<TcpConnectMetrics>)> {
+) -> std::io::Result<(AnyStream, Option<HandshakeMetrics>)> {
     if connect_timeout.is_zero() {
         return Err(io::Error::new(
             io::ErrorKind::TimedOut,
@@ -275,7 +275,6 @@ async fn connect_tcp_socket(
 
 /// Dial TCP with an optional local source address/port and collect TCP
 /// handshake RTT / retransmission metrics for ECMP probing and business paths.
-#[instrument(skip(so_mark))]
 pub async fn new_tcp_stream_with_metrics(
     endpoint: SocketAddr,
     local_addr: Option<SocketAddr>,
@@ -284,7 +283,7 @@ pub async fn new_tcp_stream_with_metrics(
     connect_timeout: Duration,
     disable_ipv6_autoflowlabel: bool,
     #[cfg(target_os = "linux")] so_mark: Option<u32>,
-) -> std::io::Result<(AnyStream, Option<TcpConnectMetrics>)> {
+) -> std::io::Result<(AnyStream, Option<HandshakeMetrics>)> {
     let tokio_socket = prepare_tcp_socket_with_local_addr(
         endpoint,
         local_addr,
@@ -601,12 +600,46 @@ pub fn try_create_dualstack_socket(
     Ok((socket, dualstack))
 }
 
+/// ECMP needs both an interface and an explicit source port on every platform.
+pub(crate) fn bind_quic_socket(
+    addr: SocketAddr,
+    iface: Option<&OutboundInterface>,
+    _disable_autoflowlabel: bool,
+    #[cfg(target_os = "linux")] so_mark: Option<u32>,
+) -> io::Result<StdUdpSocket> {
+    let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, None)?;
+    #[cfg(target_os = "linux")]
+    if addr.is_ipv6() && _disable_autoflowlabel {
+        disable_ipv6_autoflowlabel_on_socket(&socket);
+    }
+    bind_std_udp_socket(
+        socket, addr, iface,
+        #[cfg(target_os = "linux")]
+        so_mark,
+    )
+}
+
 fn configure_and_bind_udp_socket(
     socket: Socket,
     bind_addr: SocketAddr,
     iface: Option<&OutboundInterface>,
     #[cfg(target_os = "linux")] so_mark: Option<u32>,
-) -> std::io::Result<UdpSocket> {
+) -> io::Result<UdpSocket> {
+    let socket = bind_std_udp_socket(
+        socket, bind_addr, iface,
+        #[cfg(target_os = "linux")]
+        so_mark,
+    )?;
+    socket.set_broadcast(true)?;
+    UdpSocket::from_std(socket)
+}
+
+fn bind_std_udp_socket(
+    socket: Socket,
+    bind_addr: SocketAddr,
+    iface: Option<&OutboundInterface>,
+    #[cfg(target_os = "linux")] so_mark: Option<u32>,
+) -> io::Result<StdUdpSocket> {
     #[cfg(target_os = "android")]
     protect_socket(socket.as_raw_fd())?;
 
@@ -627,9 +660,8 @@ fn configure_and_bind_udp_socket(
         socket.set_mark(so_mark)?;
     }
 
-    socket.set_broadcast(true)?;
     socket.set_nonblocking(true)?;
-    UdpSocket::from_std(socket.into())
+    Ok(socket.into())
 }
 
 /// Create an IPv4-only UDP socket bound to `0.0.0.0:0`.

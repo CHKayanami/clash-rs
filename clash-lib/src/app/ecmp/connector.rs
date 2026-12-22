@@ -35,13 +35,13 @@ const BUSINESS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Cap preferred-port handshake attempt so a blackholed ECMP path leaves
 /// ample budget for an immediate ordinary-port fallback within the shared 10s
 /// connection timeout.
-const PREFERRED_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const MIN_FALLBACK_BUDGET: Duration = Duration::from_millis(250);
+pub(super) const PREFERRED_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const MIN_FALLBACK_BUDGET: Duration = Duration::from_millis(250);
 
 /// Outbound TCP stream wrapped with an ECMP source port lease.
 ///
 /// Field declaration order guarantees `inner` is dropped (closing the OS socket
-/// fd) *before* `_lease` drops to release `LocalPortGuard` and begin cooldown.
+/// fd) *before* `_lease` drops to release `LocalPortGuard` and restore the port.
 /// Preferred-port dials always use a standard TCP handshake (not TFO) so the
 /// handshake is verified complete before committing `issued` or winning Happy
 /// Eyeballs racing.
@@ -121,7 +121,7 @@ impl ProxyStream for EcmpTrackedStream {
     }
 }
 
-fn is_remote_refused(err: &io::Error) -> bool {
+pub(super) fn is_remote_refused(err: &io::Error) -> bool {
     matches!(
         err.kind(),
         io::ErrorKind::ConnectionRefused
@@ -356,31 +356,46 @@ impl EcmpConnector {
             AcquireAttempt::Leased(lease) => lease,
         };
 
-        let local_addr = SocketAddr::new(scope.local_ip, lease.port());
-        let pref_timeout =
-            preferred_timeout.min(deadline.saturating_duration_since(Instant::now()));
+        // Retry only a local conflict, sharing the original preferred deadline.
+        let preferred_end = deadline.min(Instant::now() + preferred_timeout);
+        let mut retried = false;
+        let result = loop {
+            let local_addr = SocketAddr::new(scope.local_ip, lease.port());
+            let pref_timeout = preferred_end.saturating_duration_since(Instant::now());
 
-        trace!(
-            proxy = %self.target.name,
-            dst = %dst_addr,
-            src = %local_addr,
-            "dialing TCP outbound with ECMP preferred source port"
-        );
+            trace!(
+                proxy = %self.target.name,
+                dst = %dst_addr,
+                src = %local_addr,
+                "dialing TCP outbound with ECMP preferred source port"
+            );
 
-        // Always use a real TCP 3-way handshake (tfo=false) for preferred-port
-        // dials so handshake completion, RTT, and elimination are reliable.
-        match new_tcp_stream_with_metrics(
-            dst_addr,
-            Some(local_addr),
-            iface.map(Arc::as_ref),
-            false,
-            pref_timeout,
-            self.target.config.disable_ipv6_autoflowlabel,
-            #[cfg(target_os = "linux")]
-            so_mark,
-        )
-        .await
-        {
+            // Always use a real TCP 3-way handshake (tfo=false) for preferred-port
+            // dials so handshake completion, RTT, and elimination are reliable.
+            let result = new_tcp_stream_with_metrics(
+                dst_addr,
+                Some(local_addr),
+                iface.map(Arc::as_ref),
+                false,
+                pref_timeout,
+                self.target.config.disable_ipv6_autoflowlabel,
+                #[cfg(target_os = "linux")]
+                so_mark,
+            )
+            .await;
+            if !retried && result.as_ref().is_err_and(is_local_bind_conflict)
+                && preferred_end.saturating_duration_since(Instant::now()) >= MIN_FALLBACK_BUDGET
+                && let AcquireAttempt::Leased(next) =
+                    self.target.try_acquire_preferred_port(&scope)
+            {
+                lease.feedback(PortFeedback::BindConflict);
+                lease = next;
+                retried = true;
+                continue;
+            }
+            break result;
+        };
+        match result {
             Ok((stream, metrics)) => {
                 lease.feedback(PortFeedback::Connected(metrics));
                 PreferredDial::Connected(EndpointSuccess {

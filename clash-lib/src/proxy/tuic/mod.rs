@@ -15,8 +15,8 @@ use anyhow::Result;
 use futures::{StreamExt, stream::FuturesUnordered};
 
 use quinn::{
-    ClientConfig as QuinnConfig, Endpoint as QuinnEndpoint, EndpointConfig,
-    TokioRuntime, TransportConfig as QuinnTransportConfig, VarInt,
+    Connection, IdleTimeout, ClientConfig as QuinnConfig, Endpoint as QuinnEndpoint, EndpointConfig,
+    TransportConfig as QuinnTransportConfig, VarInt,
 };
 use quinn_proto::congestion::{BbrConfig, CubicConfig, NewRenoConfig};
 use tracing::debug;
@@ -24,7 +24,8 @@ use tracing::debug;
 use erased_serde::Serialize as ErasedSerialize;
 use std::{
     collections::HashMap,
-    net::{Ipv4Addr, Ipv6Addr},
+    io,
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     pin::Pin,
     sync::{
         Arc,
@@ -36,6 +37,8 @@ use std::{
 use uuid::Uuid;
 
 use crate::{
+    app::ecmp::{pool::EcmpPortLease, quic::{self, QuicDial, QuicSocket}},
+    proxy::utils::{HandshakeMetrics, RemoteConnector},
     app::dns::ThreadSafeDNSResolver,
     proxy::{
         AnyOutboundDatagram, AnyStream, DialWithConnector,
@@ -51,7 +54,7 @@ use tokio::{
         OnceCell,
         mpsc::{self, error::TryRecvError},
     },
-    time::{Instant, Sleep, sleep, sleep_until, timeout, timeout_at},
+    time::{Instant, Sleep, sleep, sleep_until, timeout_at},
 };
 use tokio_util::sync::{CancellationToken, PollSender};
 
@@ -81,7 +84,7 @@ pub struct HandlerOptions {
     pub heartbeat_interval: Duration,
     pub reduce_rtt: bool,
     pub request_timeout: Duration,
-    pub idle_timeout: Duration,
+    pub idle_timeout: IdleTimeout,
     pub congestion_controller: CongestionControl,
     pub max_open_stream: VarInt,
     pub gc_interval: Duration,
@@ -106,6 +109,7 @@ pub struct HandlerOptions {
 }
 
 pub struct Handler {
+    pub(crate) connector: Option<Arc<RemoteConnector>>,
     opts: HandlerOptions,
     client_config: OnceCell<QuinnConfig>,
     cache: ConnectionCache<TuicConnection>,
@@ -120,7 +124,37 @@ impl std::fmt::Debug for Handler {
     }
 }
 
-impl DialWithConnector for Handler {}
+impl QuicDial for Handler {
+    type Transport = (QuinnEndpoint, Connection);
+
+    async fn handshake(
+        &self, socket: QuicSocket, dst: SocketAddr,
+    ) -> io::Result<(Self::Transport, HandshakeMetrics)> {
+        let config = self.client_config
+            .get_or_try_init(|| async { Self::build_client_config(&self.opts) })
+            .await.map_err(io::Error::other)?;
+        let guard = DialEndpointGuard::new(Self::endpoint(socket, config.clone())?, |ep| {
+            ep.close(0u32.into(), b"dial aborted");
+        });
+        let name = self.opts.sni.as_deref().unwrap_or(&self.opts.server);
+        let conn = guard.endpoint().connect(dst, name)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?
+            .await.map_err(quic::connection_error)?;
+        let metrics = quic::metrics(conn.rtt(), conn.stats().path.lost_packets);
+        Ok(((guard.disarm(), conn), metrics))
+    }
+
+    fn close_probe((ep, conn): Self::Transport) {
+        conn.close(0u32.into(), b"");
+        ep.close(0u32.into(), b"");
+    }
+}
+
+impl DialWithConnector for Handler {
+    fn dialer_connector(&self) -> Option<&RemoteConnector> {
+        self.connector.as_deref()
+    }
+}
 
 impl OutboundHandler for Handler {
     fn name(&self) -> &str {
@@ -206,6 +240,7 @@ impl Handler {
     pub fn new(opts: HandlerOptions) -> Self {
         Self {
             opts,
+            connector: None,
             client_config: OnceCell::new(),
             cache: ConnectionCache::new(),
             next_assoc_id: AtomicU16::new(0),
@@ -219,7 +254,7 @@ impl Handler {
             .max_concurrent_uni_streams(opts.max_open_stream)
             .send_window(opts.send_window)
             .stream_receive_window(opts.receive_window)
-            .max_idle_timeout(Some(opts.idle_timeout.try_into().unwrap()));
+            .max_idle_timeout(Some(opts.idle_timeout));
         match opts.congestion_controller {
             CongestionControl::Cubic => transport_config
                 .congestion_controller_factory(Arc::new(CubicConfig::default())),
@@ -277,15 +312,26 @@ impl Handler {
 
         debug!("binding socket to: {:?}", socket.local_addr()?);
 
+        let endpoint = Self::endpoint(socket.into_std()?.into(), quinn_config)?;
+        Ok(Arc::new(self.wrap_endpoint(endpoint, None)))
+    }
+
+    fn endpoint(socket: QuicSocket, quinn_config: QuinnConfig) -> io::Result<QuinnEndpoint> {
         let mut endpoint = QuinnEndpoint::new(
             EndpointConfig::default(),
             None,
-            socket.into_std()?,
-            Arc::new(TokioRuntime),
+            socket.socket,
+            socket.runtime,
         )?;
 
         endpoint.set_default_client_config(quinn_config);
 
+        Ok(endpoint)
+    }
+
+    fn wrap_endpoint(
+        &self, endpoint: QuinnEndpoint, lease: Option<EcmpPortLease>,
+    ) -> TuicEndpoint {
         let ip_addr = self
             .opts
             .ip
@@ -293,7 +339,8 @@ impl Handler {
             .and_then(|ip_str| ip_str.parse().ok())
             .or_else(|| self.opts.server.parse().ok());
 
-        Ok(Arc::new(TuicEndpoint {
+        TuicEndpoint {
+            _lease: lease,
             ep: endpoint,
             server: ServerAddr::new(
                 self.opts.server.clone(),
@@ -308,7 +355,7 @@ impl Handler {
             heartbeat: self.opts.heartbeat_interval,
             gc_interval: self.opts.gc_interval,
             gc_lifetime: self.opts.gc_lifetime,
-        }))
+        }
     }
 
     async fn get_conn(
@@ -316,18 +363,27 @@ impl Handler {
         resolver: &ThreadSafeDNSResolver,
         sess: &Session,
     ) -> Result<TuicStreamLease> {
-        if let Some(lease) = self.cache.try_acquire() {
-            return Ok(lease);
-        }
-        let reconnect = self.cache.reconnect(self.dial(resolver, sess));
-        timeout(self.opts.request_timeout, reconnect).await?
+        self.cache.get_or_connect(self.opts.request_timeout, |deadline| {
+            self.dial(resolver, sess, deadline)
+        }).await
     }
 
     async fn dial(
         &self,
         resolver: &ThreadSafeDNSResolver,
         sess: &Session,
+        deadline: Instant,
     ) -> Result<Arc<TuicConnection>> {
+        if let Some(target) = self.ecmp_target() {
+            let ((ep, conn), mut lease) = Box::pin(quic::dial(
+                self, target, sess, resolver, deadline,
+            )).await?;
+            if let Some(lease) = &mut lease {
+                lease.commit_quic(true);
+            }
+            let endpoint = Arc::new(self.wrap_endpoint(ep, lease));
+            return Ok(endpoint.wrap_connection(conn, None, self.cache.entry()));
+        }
         let config = self.client_config
             .get_or_try_init(|| async { Self::build_client_config(&self.opts) })
             .await?
@@ -336,7 +392,7 @@ impl Handler {
             self.init_endpoint(config, resolver, sess).await?,
             |ep| ep.ep.close(0u32.into(), b"dial aborted"),
         );
-        let conn = guard.as_arc().connect(resolver, self.cache.entry()).await?;
+        let conn = guard.endpoint().connect(resolver, self.cache.entry()).await?;
         guard.disarm();
         Ok(conn)
     }

@@ -85,3 +85,28 @@ mod config;
 mod idle;
 mod tcp;
 mod udp;
+
+#[tokio::test]
+async fn ecmp_shadowquic_validates_jls_on_preferred_port() {
+    use crate::app::ecmp::quic::{self, QuicDial};
+    let server = server(true);
+    let mut opts = options(&server);
+    opts.zero_rtt = true;
+    let mut handler = Handler::new("local".into(), opts);
+    let (connector, port) = quic::test_connector(server.local_addr().unwrap(), 63000);
+    handler.connector = Some(connector);
+    let handler = quic::attach_quic_handler(handler);
+    let sess = Session::default();
+    let (client, peer) = timeout(DEADLINE, async {
+        tokio::join!(
+            handler.prepare_conn(&sess, Arc::new(MockClashResolver::new())),
+            async { server.accept().await.unwrap().await.unwrap() },
+        )
+    }).await.unwrap();
+    let (conn, _lease) = client.unwrap();
+    assert_eq!(conn.connection().is_jls(), Some(true));
+    assert_eq!(peer.remote_address().port(), port);
+    let snapshot = handler.ecmp_target().unwrap().snapshot();
+    assert_eq!((snapshot.issued, snapshot.in_use), (1, 1));
+    peer.close(0u8.into(), b"done");
+}

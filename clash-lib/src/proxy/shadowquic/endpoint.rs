@@ -6,8 +6,8 @@ use std::{
 };
 
 use quinn_jls::{
-    ClientConfig, Connection, Endpoint, EndpointConfig,
-    MtuDiscoveryConfig, TokioRuntime, TransportConfig,
+    ClientConfig, Connection, ConnectionError, Endpoint, EndpointConfig,
+    MtuDiscoveryConfig, TransportConfig,
     congestion::{BbrConfig, CubicConfig, NewRenoConfig},
     crypto::rustls::QuicClientConfig,
     rustls::{
@@ -19,13 +19,15 @@ use quinn_jls::{
 use tokio::time::timeout;
 
 use crate::{
+    app::ecmp::{pool::EcmpPortLease, quic::QuicSocket},
     common::errors::new_io_error, proxy::utils::new_udp_socket, session::Session,
 };
 
 use super::{brutal::BrutalConfig, config::{CongestionControl, HandlerOptions}};
 
-pub(super) struct ClientEndpoint {
+pub(crate) struct ClientEndpoint {
     endpoint: Endpoint,
+    pub(super) _lease: Option<EcmpPortLease>,
 }
 
 impl ClientEndpoint {
@@ -52,11 +54,25 @@ impl ClientEndpoint {
             sess.so_mark,
             Some(addr),
         ).await?;
+        Self::from_socket(config, socket.into_std()?.into())
+    }
+
+    pub(super) fn from_socket(config: ClientConfig, socket: QuicSocket) -> io::Result<Self> {
         let endpoint = Endpoint::new(
-            EndpointConfig::default(), None, socket.into_std()?, Arc::new(TokioRuntime),
+            EndpointConfig::default(), None, socket.socket, socket.runtime,
         )?;
         endpoint.set_default_client_config(config);
-        Ok(Self { endpoint })
+        Ok(Self { endpoint, _lease: None })
+    }
+
+    pub(super) async fn handshake(
+        &self, addr: SocketAddr, name: &str,
+    ) -> io::Result<Connection> {
+        let conn = self.endpoint.connect(addr, name)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?
+            .await.map_err(connection_error)?;
+        check_jls(&conn)?;
+        Ok(conn)
     }
 
     #[cfg(test)]
@@ -120,6 +136,19 @@ impl ClientEndpoint {
         };
         check_jls(&conn)?;
         Ok(conn)
+    }
+}
+
+fn connection_error(err: ConnectionError) -> io::Error {
+    match &err {
+        ConnectionError::JlsAuthFailed(_) =>
+            io::Error::new(io::ErrorKind::PermissionDenied, err),
+        ConnectionError::TransportError(e) if (0x100..=0x1ff).contains(&u64::from(e.code)) =>
+            io::Error::new(io::ErrorKind::PermissionDenied, err),
+        ConnectionError::TransportError(_) => io::Error::other(err),
+        ConnectionError::VersionMismatch =>
+            io::Error::new(io::ErrorKind::InvalidData, err),
+        _ => err.into(),
     }
 }
 
@@ -187,4 +216,21 @@ pub(super) fn client_config(opts: &HandlerOptions) -> io::Result<ClientConfig> {
     ));
     config.transport_config(Arc::new(transport));
     Ok(config)
+}
+
+#[cfg(test)]
+mod ecmp_tests {
+    use super::*;
+
+    #[test]
+    fn jls_preserves_timeout_and_reset() {
+        use quinn_jls::TransportErrorCode;
+        use quinn_proto_jls::TransportError;
+        let err = ConnectionError::TransportError(TransportError::new(
+            TransportErrorCode::INTERNAL_ERROR, String::new(),
+        ));
+        assert_eq!(connection_error(err).kind(), io::ErrorKind::Other);
+        assert_eq!(connection_error(ConnectionError::TimedOut).kind(), io::ErrorKind::TimedOut);
+        assert_eq!(connection_error(ConnectionError::Reset).kind(), io::ErrorKind::ConnectionReset);
+    }
 }

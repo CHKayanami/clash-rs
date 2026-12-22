@@ -9,10 +9,11 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, trace};
 
 use super::{
-    config::EffectiveEcmpBudgets,
+    config::{EcmpTransport, EffectiveEcmpBudgets},
     manager::EcmpManager,
     pool::{EcmpTarget, ScheduledProbe, TargetScheduleStatus, now_unix},
     probe::{ProbeOutcome, probe_tcp_port},
+    quic::probe_quic_port,
     scope::{PoolScope, SCOPE_REFRESH_INTERVAL, resolve_probe_scope},
 };
 use crate::app::{dns::ThreadSafeDNSResolver, net::OutboundInterface};
@@ -741,16 +742,22 @@ fn try_launch_from_group(
                 "launching ECMP probe"
             );
             tokio::spawn(async move {
-                let outcome = probe_tcp_port(
-                    scope.dst_addr,
-                    Some(scope.local_ip),
-                    job.port,
-                    dial_iface.as_ref(),
-                    disable_autoflowlabel,
-                    #[cfg(target_os = "linux")]
-                    mark,
-                )
-                .await;
+                let outcome = if target_clone.config.plan.transport == EcmpTransport::Quic {
+                    probe_quic_port(
+                        &target_clone, &scope, job.port, dial_iface.as_deref(),
+                        disable_autoflowlabel,
+                    ).await
+                } else {
+                    probe_tcp_port(
+                        scope.dst_addr,
+                        Some(scope.local_ip),
+                        job.port,
+                        dial_iface.as_ref(),
+                        disable_autoflowlabel,
+                        #[cfg(target_os = "linux")]
+                        mark,
+                    ).await
+                };
                 let _ = tx_clone
                     .send(ProbeCompletion {
                         target: target_clone,
@@ -776,7 +783,7 @@ mod tests {
     use super::*;
     use crate::{
         app::ecmp::config::{EcmpOption, GlobalEcmpConfig},
-        proxy::utils::TcpConnectMetrics,
+        proxy::utils::HandshakeMetrics,
     };
 
     #[test]
@@ -1048,7 +1055,7 @@ mod tests {
                 now_u,
                 &scope,
                 job,
-                ProbeOutcome::Connected(TcpConnectMetrics {
+                ProbeOutcome::Connected(HandshakeMetrics {
                     rtt_ms: 25.0,
                     retransmitted: false,
                 }),

@@ -80,7 +80,7 @@ export interface EcmpSampleReport {
 export interface EcmpPortEntry {
   port: number;
   rtt_ms: number;
-  status: 'ready' | 'cooling' | 'in_use' | 'probing';
+  status: 'ready' | 'cooling' | 'in_use' | 'probing' | 'busy';
   measured_at: number;
   cooldown_remaining_secs: number;
 }
@@ -99,6 +99,7 @@ export interface EcmpTarget {
   provider: string;
   server: string;
   port: number;
+  transport?: 'tcp' | 'quic';
   resolved_addr?: string | null;
   local_ip?: string | null;
   iface?: string | null;

@@ -26,12 +26,14 @@ use super::{
     DialWithConnector, OutboundHandler, OutboundType,
     PlainProxyAPIResponse, converters::hysteria2::PortGenerator,
     utils::{
-        new_udp_socket,
+        DialEndpointGuard, new_udp_socket,
         quic_cache::{CacheEntry, CachedConnection, ConnectionCache, ConnectionLease},
         quic_stream::{QuicBidiStream, UdpSessionTable, close_after_grace},
     },
 };
 use crate::{
+    app::ecmp::{pool::EcmpPortLease, quic::{self, QuicDial, QuicSocket}},
+    proxy::utils::{HandshakeMetrics, RemoteConnector},
     app::dns::ThreadSafeDNSResolver,
     common::quic::QuicTlsOptions,
     proxy::{AnyOutboundDatagram, AnyStream},
@@ -42,13 +44,14 @@ use bytes::Bytes;
 use codec::{Fragments, UdpDestination};
 use erased_serde::Serialize as ErasedSerialize;
 use parking_lot::Mutex as SyncMutex;
-use quinn::{ClientConfig, Connection, TokioRuntime};
+use quinn::{AsyncUdpSocket, ClientConfig, Connection, Endpoint, Runtime};
 use quinn_proto::{MtuDiscoveryConfig, TransportConfig};
 use std::{
     collections::HashMap,
     fmt::{Debug, Formatter},
     io::{self, Error as IoError, ErrorKind},
     net::SocketAddr,
+    time::Duration,
     num::ParseIntError,
     path::PathBuf,
     pin::Pin,
@@ -62,6 +65,7 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     runtime::Handle,
+    time::{Instant, timeout_at},
     sync::mpsc::{Sender, error::TrySendError},
 };
 
@@ -121,9 +125,17 @@ impl FromStr for CcRx {
     }
 }
 
+type GuardedEndpoint = DialEndpointGuard<Endpoint, fn(&Endpoint)>;
 type H3Preface = (quinn::SendStream, quinn::SendStream, quinn::SendStream);
 
+// These resources must survive the last stream through the drain grace period.
+struct H3Resources {
+    _streams: H3Preface,
+    _lease: Option<EcmpPortLease>,
+}
+
 pub struct Handler {
+    pub(crate) connector: Option<Arc<RemoteConnector>>,
     opts: HystOption,
     ep_config: quinn::EndpointConfig,
     client_config: ClientConfig,
@@ -247,6 +259,7 @@ impl Handler {
 
         Ok(Self {
             opts,
+            connector: None,
             ep_config,
             client_config,
             next_session_id: AtomicU32::new(0),
@@ -255,44 +268,9 @@ impl Handler {
         })
     }
 
-    // connect and auth
-    async fn new_authed_connection_inner(
-        &self,
-        sess: &Session,
-        resolver: ThreadSafeDNSResolver,
-    ) -> anyhow::Result<(Connection, H3Preface)> {
-        tracing::trace!(
-            "hysteria2 new_authed_connection_inner: starting connection to {:?}",
-            self.opts.addr
-        );
-        // Everytime we enstablish a new session, we should lookup the server
-        // address. maybe it changed since it use ddns
-        let server_socket_addr = match self.opts.addr.clone() {
-            SocksAddr::Ip(ip) => ip,
-            SocksAddr::Domain(d, port) => {
-                let ip = resolver
-                    .resolve(d.as_ref(), true)
-                    .await?
-                    .ok_or_else(|| anyhow!("resolve domain {} failed", d))?;
-                SocketAddr::new(ip, port)
-            }
-        };
-
-        // Here maybe we should use a AsyncUdpSocket which implement salamander obfs
-        // and port hopping
-        let create_socket = || async {
-            new_udp_socket(
-                None,
-                sess.iface.as_deref(),
-                #[cfg(target_os = "linux")]
-                sess.so_mark,
-                Some(server_socket_addr),
-            )
-            .await
-        };
-
-        let socket = create_socket().await?.into_std()?;
-
+    async fn connect_quic(
+        &self, socket: QuicSocket, server_socket_addr: SocketAddr,
+    ) -> io::Result<(GuardedEndpoint, Connection)> {
         let has_hop = self
             .opts
             .ports
@@ -302,9 +280,8 @@ impl Handler {
         let has_obfs = self.opts.obfs.is_some();
 
         let mut ep = if has_hop || has_obfs {
-            use quinn::Runtime;
-            let mut current: Arc<dyn quinn::AsyncUdpSocket> =
-                TokioRuntime.wrap_udp_socket(socket)?;
+            let mut current: Arc<dyn AsyncUdpSocket> =
+                socket.runtime.wrap_udp_socket(socket.socket)?;
 
             if let Some(port_gen) = self.opts.ports.as_ref() {
                 if port_gen.has_hopping() {
@@ -328,18 +305,18 @@ impl Handler {
                 }
             }
 
-            quinn::Endpoint::new_with_abstract_socket(
+            Endpoint::new_with_abstract_socket(
                 self.ep_config.clone(),
                 None,
                 current,
-                Arc::new(TokioRuntime),
+                socket.runtime,
             )?
         } else {
-            quinn::Endpoint::new(
+            Endpoint::new(
                 self.ep_config.clone(),
                 None,
-                socket,
-                Arc::new(TokioRuntime),
+                socket.socket,
+                socket.runtime,
             )?
         };
 
@@ -353,11 +330,63 @@ impl Handler {
             .as_deref()
             .filter(|s| !s.is_empty())
             .unwrap_or(&default_sni);
-        let session = ep.connect(server_socket_addr, sni)?.await?;
+        let guard: GuardedEndpoint = DialEndpointGuard::new(ep, |ep| {
+            ep.close(0u32.into(), b"dial aborted");
+        });
+        let conn = guard.endpoint().connect(server_socket_addr, sni)
+            .map_err(|e| IoError::new(ErrorKind::InvalidInput, e))?
+            .await.map_err(quic::connection_error)?;
+        Ok((guard, conn))
+    }
+
+    // connect and auth
+    async fn new_authed_connection_inner(
+        &self,
+        sess: &Session,
+        resolver: ThreadSafeDNSResolver,
+        deadline: Instant,
+    ) -> anyhow::Result<(Connection, H3Preface, Option<EcmpPortLease>)> {
+        tracing::trace!(
+            "hysteria2 new_authed_connection_inner: starting connection to {:?}",
+            self.opts.addr
+        );
+        let ((guard, session), mut lease) = if let Some(target) = self.ecmp_target() {
+            Box::pin(quic::dial(
+                self, target, sess, &resolver, deadline,
+            )).await?
+        } else {
+            let server_socket_addr = match self.opts.addr.clone() {
+                SocksAddr::Ip(ip) => ip,
+                SocksAddr::Domain(d, port) => {
+                    let ip = resolver
+                        .resolve(d.as_ref(), true)
+                        .await?
+                        .ok_or_else(|| anyhow!("resolve domain {} failed", d))?;
+                    SocketAddr::new(ip, port)
+                }
+            };
+
+            let socket = new_udp_socket(
+                None,
+                sess.iface.as_deref(),
+                #[cfg(target_os = "linux")]
+                sess.so_mark,
+                Some(server_socket_addr),
+            ).await?.into_std()?;
+
+            (self.connect_quic(socket.into(), server_socket_addr).await?, None)
+        };
         tracing::trace!("hysteria2 QUIC connection established");
         let down_bytes = self.opts.up_down.map(|(_, down)| down).unwrap_or(0);
-        let (preface, cc_rx, udp) =
-            Self::auth(&session, &self.opts.passwd, down_bytes).await?;
+        let auth = timeout_at(deadline, Self::auth(&session, &self.opts.passwd, down_bytes))
+            .await.unwrap_or_else(|_| Err(IoError::from(ErrorKind::TimedOut).into()));
+        if let Some(lease) = &mut lease {
+            lease.commit_quic(auth.is_ok());
+        }
+        let (preface, cc_rx, udp) = auth.inspect_err(|_| {
+            session.close(0u32.into(), b"authentication failed");
+        })?;
+        guard.disarm();
         tracing::trace!(
             "hysteria2 authentication successful, cc_rx={:?}, udp={}",
             cc_rx,
@@ -381,7 +410,7 @@ impl Handler {
             effective_up_bytes
         );
 
-        Ok((session, preface))
+        Ok((session, preface, lease))
     }
 
     async fn auth(
@@ -462,8 +491,9 @@ impl Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<(Arc<HysteriaConnection>, HystStreamLease)> {
-        let lease = self.cache
-            .get_or_connect(self.dial_authed(sess, resolver)).await?;
+        let lease = self.cache.get_or_connect(Duration::from_secs(10), |deadline| {
+            self.dial_authed(sess, resolver, deadline)
+        }).await?;
         Ok((lease.conn().clone(), lease))
     }
 
@@ -471,11 +501,15 @@ impl Handler {
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
+        deadline: Instant,
     ) -> io::Result<Arc<HysteriaConnection>> {
-        let (session, preface) = self
-            .new_authed_connection_inner(sess, resolver)
+        let (session, preface, lease) = self
+            .new_authed_connection_inner(sess, resolver, deadline)
             .await
             .map_err(|e| {
+                if let Some(err) = e.downcast_ref::<IoError>() {
+                    return IoError::new(err.kind(), e);
+                }
                 IoError::other(format!(
                     "connect to {} failed: {}",
                     self.opts.addr, e
@@ -483,14 +517,35 @@ impl Handler {
             })?;
         Ok(HysteriaConnection::new_managed(
             Arc::new(session),
-            Some(Arc::new(preface)),
+            Some(Arc::new(H3Resources { _streams: preface, _lease: lease })),
             self.opts.udp_mtu,
             self.cache.entry(),
         ))
     }
 }
 
-impl DialWithConnector for Handler {}
+impl QuicDial for Handler {
+    type Transport = (GuardedEndpoint, Connection);
+
+    async fn handshake(
+        &self, socket: QuicSocket, dst: SocketAddr,
+    ) -> io::Result<(Self::Transport, HandshakeMetrics)> {
+        let (guard, conn) = self.connect_quic(socket, dst).await?;
+        let metrics = quic::metrics(conn.rtt(), conn.stats().path.lost_packets);
+        Ok(((guard, conn), metrics))
+    }
+
+    fn close_probe((guard, conn): Self::Transport) {
+        conn.close(0u32.into(), b"");
+        guard.disarm().close(0u32.into(), b"");
+    }
+}
+
+impl DialWithConnector for Handler {
+    fn dialer_connector(&self) -> Option<&RemoteConnector> {
+        self.connector.as_deref()
+    }
+}
 
 impl OutboundHandler for Handler {
     fn name(&self) -> &str {
@@ -615,7 +670,7 @@ pub struct HysteriaConnection {
     /// the send half finishes the stream, and closing a critical H3 stream is
     /// a connection error.
     #[allow(dead_code)]
-    _preface: Option<Arc<H3Preface>>,
+    _preface: Option<Arc<H3Resources>>,
     pub(crate) udp_sessions: Arc<SyncMutex<UdpSessionTable<u32, HysUdpPacket>>>,
     entry: CacheEntry<HysteriaConnection>,
     runtime: Handle,
@@ -655,7 +710,7 @@ impl HysteriaConnection {
 
     fn new_managed(
         conn: Arc<Connection>,
-        preface: Option<Arc<H3Preface>>,
+        preface: Option<Arc<H3Resources>>,
         udp_mtu: Option<u32>,
         entry: CacheEntry<HysteriaConnection>,
     ) -> Arc<Self> {
@@ -980,6 +1035,17 @@ mod unit_tests {
     use rustls::RootCertStore;
     use std::time::Duration;
 
+    async fn test_preface(conn: &Connection) -> Arc<H3Resources> {
+        Arc::new(H3Resources {
+            _streams: (
+                conn.open_uni().await.unwrap(),
+                conn.open_uni().await.unwrap(),
+                conn.open_uni().await.unwrap(),
+            ),
+            _lease: None,
+        })
+    }
+
     #[tokio::test]
     async fn test_stale_failure_preserves_replacement_and_preface() {
         crate::setup_default_crypto_provider();
@@ -1004,11 +1070,7 @@ mod unit_tests {
             })
         }).await.unwrap();
         let connection = Arc::new(connection.unwrap());
-        let preface = Arc::new((
-            connection.open_uni().await.unwrap(),
-            connection.open_uni().await.unwrap(),
-            connection.open_uni().await.unwrap(),
-        ));
+        let preface = test_preface(&connection).await;
         let weak_preface = Arc::downgrade(&preface);
         let make_connection = |preface| Arc::new(HysteriaConnection {
             conn: connection.clone(),
@@ -1107,11 +1169,7 @@ mod unit_tests {
         .unwrap();
         let handler = Handler::try_from(options).unwrap();
 
-        let preface = Arc::new((
-            connection.open_uni().await.unwrap(),
-            connection.open_uni().await.unwrap(),
-            connection.open_uni().await.unwrap(),
-        ));
+        let preface = test_preface(&connection).await;
         let weak_preface = Arc::downgrade(&preface);
         let managed = Arc::new(HysteriaConnection {
             conn: connection.clone(),
@@ -1212,11 +1270,7 @@ mod unit_tests {
         )
         .unwrap();
         let handler = Handler::try_from(options).unwrap();
-        let preface = Arc::new((
-            connection.open_uni().await.unwrap(),
-            connection.open_uni().await.unwrap(),
-            connection.open_uni().await.unwrap(),
-        ));
+        let preface = test_preface(&connection).await;
         let weak_preface = Arc::downgrade(&preface);
         let managed = HysteriaConnection::new_managed(
             connection.clone(),
@@ -1569,11 +1623,7 @@ mod unit_tests {
         )
         .unwrap();
         let handler = Handler::try_from(options).unwrap();
-        let preface = Arc::new((
-            connection.open_uni().await.unwrap(),
-            connection.open_uni().await.unwrap(),
-            connection.open_uni().await.unwrap(),
-        ));
+        let preface = test_preface(&connection).await;
         let weak_preface = Arc::downgrade(&preface);
         let managed = Arc::new(HysteriaConnection {
             conn: connection.clone(),
@@ -1691,11 +1741,7 @@ mod unit_tests {
         )
         .unwrap();
         let idle_handler = Handler::try_from(options).unwrap();
-        let idle_preface = Arc::new((
-            idle_conn.open_uni().await.unwrap(),
-            idle_conn.open_uni().await.unwrap(),
-            idle_conn.open_uni().await.unwrap(),
-        ));
+        let idle_preface = test_preface(&idle_conn).await;
         let weak_idle_preface = Arc::downgrade(&idle_preface);
         let idle_managed = HysteriaConnection::new_managed(
             idle_conn.clone(),
@@ -1726,11 +1772,7 @@ mod unit_tests {
         )
         .unwrap();
         let active_handler = Handler::try_from(options).unwrap();
-        let active_preface = Arc::new((
-            active_conn.open_uni().await.unwrap(),
-            active_conn.open_uni().await.unwrap(),
-            active_conn.open_uni().await.unwrap(),
-        ));
+        let active_preface = test_preface(&active_conn).await;
         let weak_active_preface = Arc::downgrade(&active_preface);
         let active_managed = HysteriaConnection::new_managed(
             active_conn.clone(),

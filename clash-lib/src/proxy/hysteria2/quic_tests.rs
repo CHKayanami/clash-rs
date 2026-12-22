@@ -8,7 +8,7 @@ use bytes::Bytes;
 use futures::{SinkExt, StreamExt, future::poll_fn};
 use parking_lot::Mutex;
 use quinn::{Connection, Endpoint};
-use tokio::{runtime::Handle, time::timeout};
+use tokio::{runtime::Handle, time::{Instant, timeout}};
 
 use crate::proxy::datagram::{UdpPacket, batch::{DatagramBatch, PacketBatch, MAX_BATCH_PACKETS}};
 use crate::{
@@ -918,5 +918,72 @@ mod tuic {
             "stale fragment must also expire during continuous small-packet traffic"
         );
         assert!(!udp.has_gc_timer_for_test());
+    }
+}
+
+#[tokio::test]
+async fn ecmp_hysteria_only_issues_after_http3_auth() {
+    use std::io::ErrorKind;
+    use super::{Handler, h3::{h3_headers_frame, qpack_encode_request_fields}};
+    use crate::{
+        app::{dns::MockClashResolver, ecmp::quic::{self, QuicDial}},
+        config::internal::proxy::OutboundHysteria2,
+        session::Session,
+        setup_default_crypto_provider,
+    };
+
+    setup_default_crypto_provider();
+    for status in [Some("403"), Some("233"), None] {
+        let success = status == Some("233");
+        let (server, _) = quic_test_support::server(b"h3");
+        let dst = server.local_addr().unwrap();
+        let mut handler = Handler::try_from(OutboundHysteria2 {
+            name: "local".into(),
+            server: dst.ip().to_string(),
+            port: dst.port(),
+            password: "test".into(),
+            sni: Some("localhost".into()),
+            skip_cert_verify: true,
+            ..Default::default()
+        }).unwrap();
+        let (connector, port) = quic::test_connector(dst, 61500);
+        handler.connector = Some(connector);
+        let handler = quic::attach_quic_handler(handler);
+        let sess = Session::default();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let auth = handler.dial_authed(&sess, Arc::new(MockClashResolver::new()), deadline);
+        let (result, peer) = timeout(Duration::from_secs(5), async {
+            tokio::join!(auth, async {
+                let peer = server.accept().await.unwrap().await.unwrap();
+                assert_eq!(peer.remote_address().port(), port);
+                let (mut send, mut recv) = peer.accept_bi().await.unwrap();
+                recv.read_to_end(16384).await.unwrap();
+                assert_eq!(handler.ecmp_target().unwrap().snapshot().issued, 0);
+                let Some(status) = status else {
+                    // Hold the response stream open until the client times out.
+                    peer.closed().await;
+                    return peer;
+                };
+                let fields = qpack_encode_request_fields(&[
+                    (":status", status),
+                    ("hysteria-cc-rx", "auto"),
+                    ("hysteria-udp", "true"),
+                ]);
+                send.write_all(&h3_headers_frame(&fields)).await.unwrap();
+                send.finish().unwrap();
+                peer
+            })
+        }).await.unwrap();
+        if status.is_none() {
+            assert!(matches!(&result, Err(e) if e.kind() == ErrorKind::TimedOut));
+        }
+        assert_eq!(result.is_ok(), success, "auth error: {:?}", result.as_ref().err());
+        let snapshot = handler.ecmp_target().unwrap().snapshot();
+        assert_eq!(snapshot.issued, u64::from(success));
+        assert_eq!(snapshot.preferred_failed, u64::from(!success));
+        if !success {
+            assert_eq!(snapshot.in_use, 0);
+            timeout(Duration::from_secs(2), peer.closed()).await.unwrap();
+        }
     }
 }

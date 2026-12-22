@@ -18,6 +18,7 @@ import {
   type EcmpSampleReport,
   type EcmpTarget,
 } from '../lib/api';
+import { formatEndpoint, isIpLiteral } from '../lib/utils';
 import { useI18n } from '../hooks/useI18n';
 import type { TranslateFn } from '../i18n/translate';
 
@@ -82,6 +83,12 @@ function getPortStatusBadge(status: EcmpPortEntry['status'], t: TranslateFn): Ba
         background: 'rgba(0,113,227,0.12)',
         color: '#0071e3',
       };
+    case 'busy':
+      return {
+        label: t('ecmp.portStatus.busy'),
+        background: 'rgba(142,142,147,0.12)',
+        color: 'var(--color-text-secondary)',
+      };
     case 'probing':
       return {
         label: t('ecmp.portStatus.probing'),
@@ -132,6 +139,7 @@ function TargetCard({
 
   const stateBadge = getTargetStateBadge(target.state, t);
   const gain = formatGain(target.gain_ms);
+  const endpoint = formatEndpoint(target.server, target.port);
   const fallbackTotal =
     target.fallback_empty +
     target.fallback_inactive +
@@ -209,8 +217,10 @@ function TargetCard({
             style={{ color: 'var(--color-text-secondary)' }}
           >
             <span>
-              {target.server}:{target.port}
-              {target.resolved_addr && target.resolved_addr !== `${target.server}:${target.port}`
+              {target.transport === 'quic' ? 'QUIC' : 'TCP'} {endpoint}
+              {!isIpLiteral(target.server) &&
+              target.resolved_addr &&
+              target.resolved_addr !== endpoint
                 ? ` → ${target.resolved_addr}`
                 : ''}
             </span>

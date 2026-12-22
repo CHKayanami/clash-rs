@@ -1,3 +1,4 @@
+use crate::app::ecmp::pool::EcmpPortLease;
 use crate::proxy::utils::quic_cache::{CacheEntry, CachedConnection, ConnectionLease};
 use crate::{
     app::dns::ThreadSafeDNSResolver,
@@ -23,6 +24,7 @@ use super::proto::ParsedPacket;
 
 pub struct TuicEndpoint {
     pub ep: quinn::Endpoint,
+    pub(super) _lease: Option<EcmpPortLease>,
     pub server: ServerAddr,
     pub uuid: Uuid,
     pub password: Arc<[u8]>,
@@ -58,7 +60,16 @@ impl TuicEndpoint {
             (conn.await?, None)
         };
 
-        Ok(TuicConnection::new(
+        Ok(self.wrap_connection(conn, zero_rtt_accepted, entry))
+    }
+
+    pub(super) fn wrap_connection(
+        self: &Arc<Self>,
+        conn: quinn::Connection,
+        zero_rtt_accepted: Option<quinn::ZeroRttAccepted>,
+        entry: CacheEntry<TuicConnection>,
+    ) -> Arc<TuicConnection> {
+        TuicConnection::new(
             conn,
             zero_rtt_accepted,
             self.udp_relay_mode,
@@ -69,7 +80,7 @@ impl TuicEndpoint {
             self.gc_lifetime,
             entry,
             Some(self.clone()),
-        ))
+        )
     }
 }
 

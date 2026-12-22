@@ -717,3 +717,24 @@ async fn peer_close_after_udp_receive_task_started_evicts_cached_conn_and_endpoi
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn ecmp_cancelled_jls_dial_releases_socket_without_counting_failure() {
+    use crate::app::ecmp::quic::{self, QuicDial};
+
+    let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = silent.local_addr().unwrap();
+    let mut opts = options(&server(true));
+    opts.addr = addr.to_string();
+    let mut handler = Handler::new("local".into(), opts);
+    let (connector, port) = quic::test_connector(addr, 64500);
+    handler.connector = Some(connector);
+    let handler = quic::attach_quic_handler(handler);
+    let session = Session::default();
+    let dial = handler.prepare_conn(&session, Arc::new(NoopResolver));
+    assert!(timeout(Duration::from_millis(80), dial).await.is_err());
+    let snapshot = handler.ecmp_target().unwrap().snapshot();
+    assert_eq!(snapshot.preferred_attempted, 0);
+    assert_eq!((snapshot.issued, snapshot.preferred_failed, snapshot.in_use), (0, 0, 0));
+    assert_udp_port_rebindable(SocketAddr::new(addr.ip(), port)).await;
+}

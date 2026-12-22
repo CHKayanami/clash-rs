@@ -11,7 +11,51 @@ pub const DEFAULT_PORT_RANGE_START: u16 = 61000;
 pub const DEFAULT_PORT_RANGE_END: u16 = 65535;
 pub const MIN_ALLOWED_PORT: u16 = 1024;
 pub const MIN_USABLE_PORTS: usize = 64;
-pub const DEFAULT_STOCK: usize = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EcmpTransport {
+    Tcp,
+    Quic,
+}
+
+impl EcmpTransport {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Tcp => "tcp",
+            Self::Quic => "quic",
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ProbePlan {
+    pub transport: EcmpTransport,
+    pub default_stock: usize,
+    pub initial: usize,
+    pub cold_limit: usize,
+    pub explore: usize,
+    pub recheck: usize,
+}
+
+pub const TCP_PLAN: &ProbePlan = &ProbePlan {
+    transport: EcmpTransport::Tcp,
+    default_stock: 16,
+    initial: 48,
+    cold_limit: 128,
+    explore: 32,
+    recheck: 8,
+};
+
+// QUIC handshakes cost more, and multiplexing consumes fewer source ports.
+pub const QUIC_PLAN: &ProbePlan = &ProbePlan {
+    transport: EcmpTransport::Quic,
+    default_stock: 4,
+    initial: 16,
+    cold_limit: 64,
+    explore: 8,
+    recheck: 4,
+};
+
 pub const MIN_STOCK: usize = 4;
 pub const MAX_STOCK: usize = 128;
 pub const MIN_COOLDOWN_SECS: u64 = 10;
@@ -366,7 +410,8 @@ pub struct EcmpOption {
     pub enabled: bool,
     pub mode: EcmpMode,
     pub strategy: EcmpStrategy,
-    pub stock: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stock: Option<usize>,
     pub port_range: Option<String>,
     pub exclude_ports: Vec<String>,
     pub ip_version: EcmpIpVersion,
@@ -379,7 +424,7 @@ impl Default for EcmpOption {
             enabled: false,
             mode: EcmpMode::Live,
             strategy: EcmpStrategy::Auto,
-            stock: DEFAULT_STOCK,
+            stock: None,
             port_range: None,
             exclude_ports: Vec::new(),
             ip_version: EcmpIpVersion::Auto,
@@ -392,10 +437,6 @@ fn default_true() -> bool {
     true
 }
 
-fn default_stock() -> usize {
-    DEFAULT_STOCK
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 struct EcmpOptionMap {
@@ -405,8 +446,7 @@ struct EcmpOptionMap {
     mode: EcmpMode,
     #[serde(default)]
     strategy: EcmpStrategy,
-    #[serde(default = "default_stock")]
-    stock: usize,
+    stock: Option<usize>,
     #[serde(default)]
     port_range: Option<String>,
     #[serde(default)]
@@ -467,6 +507,7 @@ pub struct ResolvedEcmpConfig {
     pub mode: EcmpMode,
     pub strategy: EcmpStrategy,
     pub stock: usize,
+    pub plan: &'static ProbePlan,
     pub port_range: PortRange,
     pub exclusions: PortExclusions,
     pub usable_ports: usize,
@@ -480,10 +521,19 @@ impl EcmpOption {
         &self,
         global: &GlobalEcmpConfig,
     ) -> Result<ResolvedEcmpConfig, Error> {
-        if self.stock < MIN_STOCK || self.stock > MAX_STOCK {
+        self.resolve_with_plan(global, TCP_PLAN)
+    }
+
+    pub(crate) fn resolve_with_plan(
+        &self,
+        global: &GlobalEcmpConfig,
+        plan: &'static ProbePlan,
+    ) -> Result<ResolvedEcmpConfig, Error> {
+        let stock = self.stock.unwrap_or(plan.default_stock);
+        if !(MIN_STOCK..=MAX_STOCK).contains(&stock) {
             return Err(Error::InvalidConfig(format!(
                 "ecmp.stock ({}) must be between {MIN_STOCK} and {MAX_STOCK}",
-                self.stock
+                stock
             )));
         }
         let range_str = self
@@ -503,10 +553,17 @@ impl EcmpOption {
             )));
         }
 
+        if stock > usable_ports {
+            return Err(Error::InvalidConfig(format!(
+                "ecmp.stock ({stock}) exceeds usable ports ({usable_ports})"
+            )));
+        }
+
         Ok(ResolvedEcmpConfig {
             mode: self.mode,
             strategy: self.strategy,
-            stock: self.stock,
+            stock,
+            plan,
             port_range,
             exclusions,
             usable_ports,
@@ -519,6 +576,7 @@ impl EcmpOption {
     pub fn resolve_for_server(
         &self,
         server: &str,
+        plan: &'static ProbePlan,
         global: &GlobalEcmpConfig,
     ) -> Result<ResolvedEcmpConfig, Error> {
         if let Ok(ip) = server.parse::<IpAddr>()
@@ -529,7 +587,7 @@ impl EcmpOption {
                 self.ip_version.as_str()
             )));
         }
-        self.resolve(global)
+        self.resolve_with_plan(global, plan)
     }
 }
 
@@ -543,7 +601,7 @@ mod tests {
         assert!(on.enabled);
         assert_eq!(on.mode, EcmpMode::Live);
         assert_eq!(on.strategy, EcmpStrategy::Auto);
-        assert_eq!(on.stock, DEFAULT_STOCK);
+        assert_eq!(on.stock, None);
         assert!(on.disable_ipv6_autoflowlabel);
 
         let off: EcmpOption = yaml_serde::from_str("false").unwrap();
@@ -564,7 +622,7 @@ mod tests {
         assert!(map.enabled);
         assert_eq!(map.mode, EcmpMode::Observe);
         assert_eq!(map.strategy, EcmpStrategy::Percentile);
-        assert_eq!(map.stock, 32);
+        assert_eq!(map.stock, Some(32));
         assert_eq!(map.ip_version, EcmpIpVersion::Ipv6);
         assert!(!map.disable_ipv6_autoflowlabel);
 
@@ -584,9 +642,17 @@ mod tests {
     fn ecmp_config_rejects_invalid_ranges_stock_and_ip_version_conflict() {
         assert!(PortRange::parse("80-200").is_err());
         assert!(PortRange::parse("62000-61000").is_err());
+        let impossible = EcmpOption {
+            stock: Some(65),
+            port_range: Some("61000-61064".into()),
+            exclude_ports: vec!["61064".into()],
+            ..Default::default()
+        };
+        let err = impossible.resolve(&GlobalEcmpConfig::default()).unwrap_err();
+        assert!(err.to_string().contains("exceeds usable ports"));
         let opt = EcmpOption {
             enabled: true,
-            stock: 2,
+            stock: Some(2),
             ..Default::default()
         };
         assert!(opt.resolve(&GlobalEcmpConfig::default()).is_err());
@@ -605,12 +671,12 @@ mod tests {
         };
         assert!(
             v4_only
-                .resolve_for_server("2001:db8::1", &GlobalEcmpConfig::default())
+                .resolve_for_server("2001:db8::1", TCP_PLAN, &GlobalEcmpConfig::default())
                 .is_err()
         );
         assert!(
             v4_only
-                .resolve_for_server("1.2.3.4", &GlobalEcmpConfig::default())
+                .resolve_for_server("1.2.3.4", TCP_PLAN, &GlobalEcmpConfig::default())
                 .is_ok()
         );
 

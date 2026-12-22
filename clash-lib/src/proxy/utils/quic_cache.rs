@@ -7,7 +7,7 @@ use std::{
 };
 
 use arc_swap::ArcSwapOption;
-use tokio::sync::Mutex;
+use tokio::{sync::Mutex, time::{Instant, error::Elapsed, timeout_at}};
 
 use super::{
     lease::{LeaseState, Release},
@@ -148,34 +148,34 @@ impl<C: CachedConnection> ConnectionCache<C> {
         if conn.is_alive() { conn.try_acquire_lease() } else { None }
     }
 
-    pub async fn get_or_connect<E>(
+    /// Only cache misses pay for a timer. Queueing and dialing share one budget.
+    pub async fn get_or_connect<E: From<Elapsed>, F>(
         &self,
-        dial: impl Future<Output = Result<Arc<C>, E>>,
-    ) -> Result<ConnectionLease<C>, E> {
+        budget: Duration,
+        dial: impl FnOnce(Instant) -> F,
+    ) -> Result<ConnectionLease<C>, E>
+    where
+        F: Future<Output = Result<Arc<C>, E>>,
+    {
         if let Some(lease) = self.try_acquire() {
             return Ok(lease);
         }
-        self.reconnect(dial).await
-    }
-
-    // TUIC applies its request timeout to this entire slow path.
-    pub async fn reconnect<E>(
-        &self,
-        dial: impl Future<Output = Result<Arc<C>, E>>,
-    ) -> Result<ConnectionLease<C>, E> {
-        let _guard = self.reconnect.lock().await;
-        if let Some(lease) = self.try_acquire() {
-            return Ok(lease);
-        }
-        if let Some(old) = self.slot.swap(None) {
-            old.retire();
-        }
-        let conn = dial.await?;
-        // The first lease must exist before publishing to idle reclamation.
-        let lease = conn.try_acquire_lease()
-            .expect("fresh QUIC connection must accept an initial lease");
-        self.publish(&conn);
-        Ok(lease)
+        let deadline = Instant::now() + budget;
+        timeout_at(deadline, async {
+            let _guard = self.reconnect.lock().await;
+            if let Some(lease) = self.try_acquire() {
+                return Ok(lease);
+            }
+            if let Some(old) = self.slot.swap(None) {
+                old.retire();
+            }
+            let conn = dial(deadline).await?;
+            // The first lease must exist before publishing to idle reclamation.
+            let lease = conn.try_acquire_lease()
+                .expect("fresh QUIC connection must accept an initial lease");
+            self.publish(&conn);
+            Ok(lease)
+        }).await?
     }
 
     pub fn publish(&self, conn: &Arc<C>) {
@@ -240,12 +240,24 @@ impl<C: CachedConnection> Drop for ConnectionCache<C> {
 
 #[cfg(test)]
 mod tests {
-    use std::{future::pending, sync::atomic::AtomicUsize};
+    use std::{io, future::pending, sync::atomic::AtomicUsize};
 
     use futures::FutureExt;
     use tokio::task::yield_now;
 
     use super::*;
+
+    const BUDGET: Duration = Duration::from_secs(5);
+
+    #[tokio::test]
+    async fn reconnect_queue_consumes_budget() {
+        let cache = ConnectionCache::<TestConnection>::new();
+        let _lock = cache.reconnect.lock().await;
+        let result = cache.get_or_connect(Duration::from_millis(10), |_| async {
+            Ok::<_, io::Error>(TestConnection::new(&cache))
+        }).await;
+        assert_eq!(result.err().unwrap().kind(), io::ErrorKind::TimedOut);
+    }
 
     struct TestConnection {
         entry: CacheEntry<Self>,
@@ -291,20 +303,21 @@ mod tests {
     #[tokio::test]
     async fn cancelled_and_failed_dials_release_lock_and_waiters_share_retry() {
         let cache = ConnectionCache::<TestConnection>::new();
-        let cancelled = cache.get_or_connect(pending::<Result<_, ()>>());
+        let cancelled = cache.get_or_connect(BUDGET, |_| pending::<io::Result<_>>());
         assert!(cancelled.now_or_never().is_none());
-        assert!(cache.get_or_connect(async { Err(()) }).await.is_err());
+        let fail = |_| async { Err(io::Error::other("dial failed")) };
+        assert!(cache.get_or_connect(BUDGET, fail).await.is_err());
         assert!(cache.cached().is_none());
 
         let dial = async {
             yield_now().await;
-            Ok::<_, ()>(TestConnection::new(&cache))
+            Ok::<_, io::Error>(TestConnection::new(&cache))
         };
         // Any second dial would fail, so both leases must come from the first.
         let (first, second) = tokio::join!(
             biased;
-            cache.get_or_connect(dial),
-            cache.get_or_connect(async { Err(()) }),
+            cache.get_or_connect(BUDGET, |_| dial),
+            cache.get_or_connect(BUDGET, fail),
         );
         let (first, second) = (first.unwrap(), second.unwrap());
         assert!(Arc::ptr_eq(first.conn(), second.conn()));
@@ -319,8 +332,9 @@ mod tests {
     async fn retiring_active_connection_cannot_remove_replacement() {
         let cache = ConnectionCache::<TestConnection>::new();
         let old = TestConnection::new(&cache);
-        let lease = cache.get_or_connect(async { Ok::<_, ()>(old.clone()) })
-            .await.unwrap();
+        let lease = cache.get_or_connect(BUDGET, |_| async {
+            Ok::<_, io::Error>(old.clone())
+        }).await.unwrap();
         assert!(cache.invalidate(&old));
         let replacement = TestConnection::new(&cache);
         cache.publish(&replacement);

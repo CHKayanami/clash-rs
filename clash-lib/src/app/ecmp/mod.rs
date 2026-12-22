@@ -6,6 +6,8 @@ pub mod pool;
 pub mod port_guard;
 pub mod probe;
 pub mod quality;
+pub(crate) mod quic;
+mod quic_runtime;
 pub mod scheduler;
 pub mod scope;
 pub mod stats;

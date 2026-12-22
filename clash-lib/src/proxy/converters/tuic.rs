@@ -22,6 +22,10 @@ impl TryFrom<&OutboundTuic> for Handler {
     type Error = crate::Error;
 
     fn try_from(s: &OutboundTuic) -> Result<Self, Self::Error> {
+        let request_timeout = Duration::from_millis(s.request_timeout.unwrap_or(4000));
+        let idle_timeout = request_timeout.try_into().map_err(|_| {
+            crate::Error::InvalidConfig("TUIC request-timeout exceeds QUIC limits".into())
+        })?;
         Ok(Handler::new(HandlerOptions {
             name: s.common_opts.name.to_owned(),
             server: s.common_opts.server.to_owned(),
@@ -51,10 +55,8 @@ impl TryFrom<&OutboundTuic> for Handler {
             ),
             reduce_rtt: s.reduce_rtt.unwrap_or(false)
                 || s.fast_open.unwrap_or(false),
-            request_timeout: Duration::from_millis(
-                s.request_timeout.unwrap_or(4000),
-            ),
-            idle_timeout: Duration::from_millis(s.request_timeout.unwrap_or(4000)),
+            request_timeout,
+            idle_timeout,
             congestion_controller: s
                 .congestion_controller
                 .clone()

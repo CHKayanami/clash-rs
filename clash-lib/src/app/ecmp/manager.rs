@@ -15,7 +15,9 @@ const RECENT_PROBE_WINDOW: Duration = Duration::from_secs(10);
 const RECENT_PROBE_MAX_ENTRIES: usize = 4096;
 
 use super::{
-    config::{EcmpOption, GlobalEcmpConfig, ResolvedEcmpConfig},
+    config::{
+        EcmpOption, EcmpTransport, GlobalEcmpConfig, QUIC_PLAN, ResolvedEcmpConfig, TCP_PLAN,
+    },
     pool::EcmpTarget,
     port_guard::LocalPortGuard,
     quality::round_ms,
@@ -43,8 +45,9 @@ struct RegisteredEntry {
 
 pub struct EcmpManager {
     pub(crate) global_cfg: GlobalEcmpConfig,
-    default_resolved_cfg: Option<Arc<ResolvedEcmpConfig>>,
-    guard: Arc<LocalPortGuard>,
+    default_resolved_cfg: [Option<Arc<ResolvedEcmpConfig>>; 2],
+    tcp_guard: Arc<LocalPortGuard>,
+    quic_guard: Arc<LocalPortGuard>,
     local_ip_cache: Arc<LocalIpCache>,
     sources: Mutex<HashMap<TargetSource, Vec<RegisteredEntry>>>,
     target_count: AtomicUsize,
@@ -69,11 +72,14 @@ impl EcmpManager {
             enabled: true,
             ..Default::default()
         };
-        let default_resolved_cfg = default_opt.resolve(&global_cfg).ok().map(Arc::new);
+        let default_resolved_cfg = [TCP_PLAN, QUIC_PLAN].map(|plan| {
+            default_opt.resolve_with_plan(&global_cfg, plan).ok().map(Arc::new)
+        });
         Arc::new(Self {
             global_cfg,
             default_resolved_cfg,
-            guard: Arc::new(LocalPortGuard::new()),
+            tcp_guard: Arc::new(LocalPortGuard::new()),
+            quic_guard: Arc::new(LocalPortGuard::new()),
             local_ip_cache: Arc::new(LocalIpCache::new()),
             sources: Mutex::new(HashMap::new()),
             target_count: AtomicUsize::new(0),
@@ -150,16 +156,20 @@ impl EcmpManager {
         port: u16,
         resolved_raw: ResolvedEcmpConfig,
     ) -> Arc<EcmpTarget> {
-        let resolved = match &self.default_resolved_cfg {
-            Some(shared) if **shared == resolved_raw => Arc::clone(shared),
-            _ => Arc::new(resolved_raw),
+        let resolved = self.default_resolved_cfg.iter().flatten()
+            .find(|shared| shared.as_ref() == &resolved_raw)
+            .cloned()
+            .unwrap_or_else(|| Arc::new(resolved_raw));
+        let guard = match resolved.plan.transport {
+            EcmpTransport::Tcp => &self.tcp_guard,
+            EcmpTransport::Quic => &self.quic_guard,
         };
         EcmpTarget::new(
             name,
             server,
             port,
             resolved,
-            Arc::clone(&self.guard),
+            Arc::clone(guard),
             Arc::clone(&self.local_ip_cache),
         )
     }
@@ -260,7 +270,7 @@ impl EcmpManager {
         static TEST_ID_HASHER: LazyLock<RandomState> =
             LazyLock::new(RandomState::new);
 
-        let resolved_raw = opt.resolve_for_server(&server, &self.global_cfg)?;
+        let resolved_raw = opt.resolve_for_server(&server, TCP_PLAN, &self.global_cfg)?;
         let target = self.create_target_with_resolved(name, server, port, resolved_raw);
         let id = format!(
             "{:016x}",

@@ -8,7 +8,7 @@ use std::{
 use crate::{
     app::net::OutboundInterface,
     proxy::utils::{
-        TcpConnectMetrics, is_local_bind_conflict, new_tcp_stream_with_metrics,
+        HandshakeMetrics, is_local_bind_conflict, new_tcp_stream_with_metrics,
     },
 };
 
@@ -16,7 +16,7 @@ pub const PROBE_CONNECT_TIMEOUT: Duration = Duration::from_millis(2500);
 
 #[derive(Debug, Clone, Copy)]
 pub enum ProbeOutcome {
-    Connected(TcpConnectMetrics),
+    Connected(HandshakeMetrics),
     BindConflict,
     Timeout,
     Failed,
@@ -62,7 +62,7 @@ pub async fn probe_tcp_port(
     }
 }
 
-fn classify_probe_error(err: &io::Error) -> ProbeOutcome {
+pub(super) fn classify_probe_error(err: &io::Error) -> ProbeOutcome {
     if is_local_bind_conflict(err) {
         ProbeOutcome::BindConflict
     } else if err.kind() == io::ErrorKind::TimedOut {

@@ -47,8 +47,8 @@ impl SampleBucket {
         Some((self.rtt_sum / self.rtt.len() as f64).max(0.0))
     }
 
-    pub fn report(&self, cut: f64) -> SampleReport {
-        let mut v: Vec<f64> = self.rtt.iter().copied().collect();
+    pub fn report(mut self, cut: f64) -> SampleReport {
+        let v = self.rtt.make_contiguous();
         let n = v.len();
         let mut r = SampleReport {
             attempted: self.attempted,
@@ -69,7 +69,7 @@ impl SampleBucket {
         }
         v.sort_by(f64::total_cmp);
         let mut sum = 0.0;
-        for &x in &v {
+        for &x in v.iter() {
             if cut > 0.0 && x <= cut {
                 r.low += 1;
             }
@@ -140,22 +140,23 @@ impl ScopeQualityStats {
         *self = Self::default();
     }
 
-    /// Estimate RTT gain in milliseconds from two unambiguous sources:
-    /// 1. Live business gain: `Control mean - Preferred Business mean`.
-    /// 2. Probe-estimated gain when no business/control pair exists yet:
-    ///    `Explore mean - Recheck mean`.
+    /// Use an established probe estimate until there are enough business
+    /// samples. Bands may have no rechecks, so allow an early estimate there.
     pub fn estimate_gain_ms(&self) -> Option<f64> {
-        if let (Some(ctrl), Some(biz)) =
-            (self.control.mean_ms(), self.business.mean_ms())
+        const MIN_SAMPLES: usize = 4;
+        let explore = self.explore.mean_ms();
+        let probe = explore.zip(self.recheck.mean_ms())
+            .map(|(exp, rec)| round_ms(exp - rec));
+        if self.business.rtt.len() < MIN_SAMPLES
+            && self.recheck.rtt.len() >= MIN_SAMPLES
+            && probe.is_some()
         {
-            return Some(round_ms(ctrl - biz));
+            return probe;
         }
-        if let (Some(exp), Some(rec)) =
-            (self.explore.mean_ms(), self.recheck.mean_ms())
-        {
-            return Some(round_ms(exp - rec));
-        }
-        None
+        self.control.mean_ms().or(explore)
+            .zip(self.business.mean_ms())
+            .map(|(baseline, biz)| round_ms(baseline - biz))
+            .or(probe)
     }
 }
 
@@ -168,7 +169,6 @@ impl ScopeQualityStats {
 /// - `preferred_failed`: preferred source port handshake failed with no fallback.
 #[derive(Debug, Clone, Default)]
 pub struct BusinessCounters {
-    pub preferred_attempted: u64,
     pub issued: u64,
     pub preferred_failed: u64,
     pub fallback_empty: u64,
@@ -178,6 +178,13 @@ pub struct BusinessCounters {
 }
 
 impl BusinessCounters {
+    /// Count completed dials whose terminal branch tried a preferred port.
+    /// Retries within that branch and cancelled races do not add outcomes.
+    pub fn preferred_attempted(&self) -> u64 {
+        self.issued + self.preferred_failed + self.fallback_bind_error
+            + self.fallback_connect_error
+    }
+
     #[inline]
     pub fn total_fallback(&self) -> u64 {
         self.fallback_empty
@@ -212,6 +219,7 @@ pub struct EcmpTargetSnapshot {
     pub provider: String,
     pub server: String,
     pub port: u16,
+    pub transport: &'static str,
     pub resolved_addr: Option<String>,
     pub local_ip: Option<String>,
     pub iface: Option<String>,
@@ -293,4 +301,37 @@ pub struct EcmpStatusResponse {
     pub enabled: bool,
     pub summary: EcmpSummarySnapshot,
     pub targets: Vec<EcmpTargetSnapshot>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ScopeQualityStats;
+
+    #[test]
+    fn estimate_gain_ms_follows_priority_fallbacks() {
+        let mut stats = ScopeQualityStats::default();
+        assert_eq!(stats.estimate_gain_ms(), None);
+
+        // Priority 3: Explore - Recheck when no preferred business samples exist.
+        stats.explore.record_rtt(190.505);
+        stats.recheck.record_rtt(160.0);
+        assert_eq!(stats.estimate_gain_ms(), Some(30.505));
+
+        // Priority 2: Explore - Preferred Business before Control exists (e.g. QUIC bands).
+        stats.business.record_rtt(162.890);
+        assert_eq!(stats.estimate_gain_ms(), Some(27.615));
+
+        // Priority 1: Control - Preferred Business takes precedence once Control exists.
+        stats.control.record_rtt(195.0);
+        assert_eq!(stats.estimate_gain_ms(), Some(32.11));
+
+        for _ in 0..3 {
+            stats.recheck.record_rtt(160.0);
+        }
+        assert_eq!(stats.estimate_gain_ms(), Some(30.505));
+        for _ in 0..3 {
+            stats.business.record_rtt(162.890);
+        }
+        assert_eq!(stats.estimate_gain_ms(), Some(32.11));
+    }
 }

@@ -1,7 +1,7 @@
 import { useEffect, useRef } from 'react';
 import { X } from 'lucide-react';
 import { useI18n } from '../hooks/useI18n';
-import { formatBytes, formatPort } from '../lib/utils';
+import { formatBytes, formatEndpoint, formatPort } from '../lib/utils';
 import type { Connection } from '../lib/api';
 
 interface Props {
@@ -31,7 +31,9 @@ export function ConnectionDetails({ connection, duration, ended, onClose }: Prop
   const destinationPort = formatPort(m.destinationPort);
   const sourcePort = formatPort(m.sourcePort);
   const targetHost = m.host || m.destinationIP;
-  const subtitle = targetHost && destinationPort ? `${targetHost}:${destinationPort}` : targetHost;
+  const subtitle = targetHost && destinationPort
+    ? formatEndpoint(targetHost, destinationPort)
+    : targetHost;
 
   const uploadExact = `${connection.upload.toLocaleString(dateLocale)} B`;
   const downloadExact = `${connection.download.toLocaleString(dateLocale)} B`;

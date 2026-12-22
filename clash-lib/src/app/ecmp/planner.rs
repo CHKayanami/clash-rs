@@ -3,80 +3,94 @@ use std::collections::HashSet;
 use rand::{RngExt, seq::SliceRandom};
 
 use super::{
-    config::ResolvedEcmpConfig,
+    config::{EcmpTransport, ResolvedEcmpConfig},
     pool::{ScheduledProbe, TargetInner},
     port_guard::LocalPortGuard,
     quality::{MAINTENANCE_INTERVAL_SECS, PORT_TTL_SECS, ProbeKind},
 };
 
-pub(crate) const COLD_START_INITIAL_BATCH: usize = 48;
-pub(crate) const COLD_START_MAX_INITIAL: usize = 256;
-pub(crate) const EXPLORE_BATCH: usize = 32;
-pub(crate) const RECHECK_BATCH: usize = 8;
 pub(crate) const CONTROL_BATCH: usize = 8;
 
 const SMALL_RANGE_SCAN_THRESHOLD: usize = 512;
 
-/// Return the earliest unix timestamp when at least one port in
-/// `waiting_retest` has finished its individual cooldown (or `now` if one is
-/// already ready).
-pub(crate) fn earliest_waiting_retest_ready_at(
-    inner: &TargetInner,
-    now: i64,
-) -> Option<i64> {
-    let mut earliest: Option<i64> = None;
-    for &p in &inner.ports.waiting_retest {
-        if inner.ports.in_use.contains(&p) || inner.ports.reserved.contains(&p) {
-            continue;
-        }
-        let Some(&rec) = inner.ports.measured.get(&p) else {
-            continue;
-        };
-        if rec.measured_rel == 0
-            || now - rec.measured_at(inner.ports.epoch) >= PORT_TTL_SECS - 45
-        {
-            continue;
-        }
-        let ready_at = rec.hold_until(inner.ports.epoch);
-        let effective = ready_at.max(now);
-        earliest = Some(match earliest {
-            Some(prev) => prev.min(effective),
-            None => effective,
-        });
-        if effective == now {
-            break;
-        }
-    }
-    earliest
-}
-
-/// Unified earliest unix timestamp when a new batch is eligible to run
-/// (assuming no active queue, no inflight probes, not in retry backoff, and
-/// no pending manual retest).
-///
-/// Shared by both `next_schedule_at` and `schedule_if_needed` so wakeup
-/// computation and execution eligibility can never diverge.
-fn next_batch_due_at(
+fn waiting_retest_ready_at(
     inner: &TargetInner,
     cfg: &ResolvedEcmpConfig,
     now: i64,
-) -> i64 {
-    let base = inner.schedule.next_batch_at;
-    if inner.schedule.cold {
-        return base;
+    port: u16,
+) -> Option<i64> {
+    if inner.ports.in_use.contains(&port)
+        || inner.ports.reserved.contains(&port)
+        || !cfg.port_range.contains(port)
+        || cfg.exclusions.is_excluded(port)
+    {
+        return None;
     }
-    let free = inner.ports.free_inventory_count();
-    let goal = cfg.stock;
-    if free < (goal / 2).max(1) {
-        return base;
+    let rec = inner.ports.measured.get(&port)?;
+    if !rec.is_retest_candidate(inner.ports.epoch, now) {
+        return None;
+    }
+    Some(rec.hold_until(inner.ports.epoch).max(now))
+}
+
+// Stop once we can cover the shortfall and have an immediately usable
+// candidate. A zero shortfall requests just the earliest deadline.
+fn waiting_retests(
+    inner: &TargetInner,
+    cfg: &ResolvedEcmpConfig,
+    now: i64,
+    shortfall: usize,
+) -> (usize, Option<i64>) {
+    let mut count = 0;
+    let mut earliest = None;
+    for &port in &inner.ports.waiting_retest {
+        let Some(at) = waiting_retest_ready_at(inner, cfg, now, port) else {
+            continue;
+        };
+        count += 1;
+        earliest = Some(at.min(earliest.unwrap_or(at)));
+        if at == now && count >= shortfall {
+            break;
+        }
+    }
+    (count, earliest)
+}
+
+pub(super) fn earliest_waiting_retest_ready_at(
+    inner: &TargetInner,
+    cfg: &ResolvedEcmpConfig,
+    now: i64,
+) -> Option<i64> {
+    waiting_retests(inner, cfg, now, 0).1
+}
+
+// Compute the deadline and whether fresh exploration is needed together.
+fn next_batch(
+    inner: &TargetInner,
+    cfg: &ResolvedEcmpConfig,
+    now: i64,
+    stock: usize,
+) -> (i64, bool) {
+    let base = inner.schedule.next_batch_at;
+    let cold = inner.schedule.cold;
+    if cold && cfg.plan.transport == EcmpTransport::Tcp {
+        return (base, true);
     }
     let maint = inner.schedule.next_maintenance_at.max(base);
-    if free < goal
-        && let Some(wait_ready) = earliest_waiting_retest_ready_at(inner, now)
-    {
-        return wait_ready.max(base).min(maint);
+    if stock >= cfg.stock {
+        return (maint, false);
     }
-    maint
+    let gap = cfg.stock - stock;
+    let (count, ready) = waiting_retests(inner, cfg, now, gap);
+    let explore = count < gap;
+    // QUIC can pause cold exploration once it has enough candidates.
+    if cold {
+        return (if explore { base } else { ready.unwrap_or(base).max(base) }, explore);
+    }
+    if stock < cfg.stock / 2 && explore {
+        return (base, true);
+    }
+    (ready.unwrap_or(maint).max(base).min(maint), explore)
 }
 
 /// Return the earliest unix timestamp when this target might next need probe
@@ -99,13 +113,14 @@ pub(crate) fn next_schedule_at(
     if inner.schedule.retest_requested {
         return Some(now);
     }
-    Some(next_batch_due_at(inner, cfg, now).max(now))
+    let stock = inner.ports.qualified_count(now);
+    Some(next_batch(inner, cfg, now, stock).0.max(now))
 }
 
 /// Fast-path probe batch planner.
 ///
-/// Evaluates pause, manual retest, unified schedule deadline, and O(1)
-/// incremental inventory before allocating or touching `LocalPortGuard`.
+/// Evaluates pause, manual retest, unified schedule deadline, and
+/// bounded inventory before allocating or touching `LocalPortGuard`.
 pub(crate) fn schedule_if_needed(
     inner: &mut TargetInner,
     cfg: &ResolvedEcmpConfig,
@@ -129,57 +144,65 @@ pub(crate) fn schedule_if_needed(
     }
 
     inner.ports.drain_expired_cooling(now);
-    let free = inner.ports.free_inventory_count();
+    let stock = inner.ports.qualified_count(now);
     let goal = cfg.stock;
-    if inner.schedule.cold && free >= goal {
+    if inner.schedule.cold && stock >= goal {
         inner.schedule.cold = false;
     }
 
-    if now < next_batch_due_at(inner, cfg, now) {
+    let (due, mut needs_explore) = next_batch(inner, cfg, now, stock);
+    if now < due {
         return;
     }
 
     let is_v6 = inner.scope.as_ref().is_some_and(|s| s.dst_addr.is_ipv6());
-    let initial_batch = COLD_START_INITIAL_BATCH.min(cfg.usable_ports);
-    let max_initial = COLD_START_MAX_INITIAL.min(cfg.usable_ports);
-    let maintenance_due = !inner.schedule.cold && now >= inner.schedule.next_maintenance_at;
-
-    // Unified batch sizing across the four core regimes:
-    // 1. Cold-start initial:  48 Explore
-    // 2. Cold-start followup: 32 Explore + up to 8 Recheck
-    // 3. Maintenance due:     (32 Explore if free < stock) + up to 8 Recheck + 8 Control
-    // 4. Stock replenishment: (32 Explore if free < stock/2) + up to 8 Recheck
-    let (explore_limit, recheck_limit, control_limit) = if inner.schedule.cold {
-        if inner.schedule.initial_explored < initial_batch {
-            (initial_batch - inner.schedule.initial_explored, 0, 0)
-        } else {
-            (
-                EXPLORE_BATCH
-                    .min(max_initial.saturating_sub(inner.schedule.initial_explored)),
-                RECHECK_BATCH,
-                0,
-            )
+    // A busy, due candidate must not keep the next deadline at "now".
+    // Forget only its candidacy, preserving measurement and cooldown history.
+    let ports = &mut inner.ports;
+    let before = ports.waiting_retest.len();
+    if before > 0 && stock < goal {
+        {
+            let busy = guard.occupancy(is_v6);
+            ports.waiting_retest.retain(|p| {
+                ports.measured.get(p).is_some_and(|rec| {
+                    rec.is_retest_candidate(ports.epoch, now)
+                        && (rec.hold_until(ports.epoch) > now || !busy(*p))
+                })
+            });
         }
-    } else if maintenance_due {
-        let explore = if free < goal { EXPLORE_BATCH } else { 0 };
-        (explore, RECHECK_BATCH, CONTROL_BATCH)
-    } else if free < (goal / 2).max(1) {
-        (EXPLORE_BATCH, RECHECK_BATCH, 0)
+        if ports.waiting_retest.len() != before {
+            let (due, explore) = next_batch(inner, cfg, now, stock);
+            if now < due {
+                return;
+            }
+            needs_explore = explore;
+        }
+    }
+    let cold = inner.schedule.cold;
+    let maintenance_due = !cold && now >= inner.schedule.next_maintenance_at;
+    let control_limit = if maintenance_due { CONTROL_BATCH } else { 0 };
+    let explored = inner.schedule.initial_explored;
+    let initial = cfg.plan.initial.min(cfg.usable_ports);
+    let first = cold && explored < initial && needs_explore;
+    let retests = if first {
+        Vec::new()
     } else {
-        (0, RECHECK_BATCH, 0)
+        collect_retests(inner, cfg, guard, is_v6, now, cfg.plan.recheck, stock)
     };
 
-    let retests = if recheck_limit > 0 {
-        collect_retests(inner, cfg, guard, is_v6, now, recheck_limit, free)
+    let explore_limit = if first {
+        initial - explored
+    } else if needs_explore && (cold || maintenance_due || stock < goal / 2) {
+        if cold {
+            let cap = cfg.plan.cold_limit.min(cfg.usable_ports);
+            cfg.plan.explore.min(cap.saturating_sub(explored))
+        } else {
+            cfg.plan.explore
+        }
     } else {
-        Vec::new()
+        0
     };
-
-    let fresh = if explore_limit > 0 {
-        sample_fresh_ports(inner, cfg, guard, is_v6, now, explore_limit, &retests)
-    } else {
-        Vec::new()
-    };
+    let fresh = sample_fresh_ports(inner, cfg, guard, is_v6, now, explore_limit, &retests);
 
     if fresh.is_empty() && retests.is_empty() && control_limit == 0 {
         advance_deadline_when_no_jobs(inner, cfg, now, maintenance_due);
@@ -201,12 +224,12 @@ fn collect_retests(
     is_v6: bool,
     now: i64,
     limit: usize,
-    free: usize,
+    stock: usize,
 ) -> Vec<u16> {
     let mut retests = Vec::with_capacity(limit);
-    // Refresh the oldest qualified ports first. When stock is low, keep
-    // the remaining ready ports available for business connections.
-    if free >= (cfg.stock / 2).max(1) {
+    // Refresh oldest first, always leaving at least half ready for traffic.
+    let refresh = (inner.ports.ready_ports.len() / 2).min(limit);
+    if refresh > 0 {
         let mut due: Vec<_> = inner.ports.ready_ports.iter().filter_map(|e| {
             let rec = inner.ports.measured.get(&e.port)?;
             (rec.needs_refresh(inner.ports.epoch, now)
@@ -214,31 +237,20 @@ fn collect_retests(
                 .then_some((rec.measured_rel, e.port))
         }).collect();
         due.sort_unstable();
-        retests.extend(due.into_iter().take(limit).map(|(_, port)| port));
+        retests.extend(due.into_iter().take(refresh).map(|(_, port)| port));
     }
 
     // Refreshes replace existing stock. Only admit candidates for the
     // pre-batch shortfall, counting qualified cooling ports as inventory.
-    let vacancies = cfg.stock.saturating_sub(free).min(limit - retests.len());
+    let vacancies = cfg.stock.saturating_sub(stock).min(limit - retests.len());
     if vacancies == 0 {
         return retests;
     }
     let max_retests = retests.len() + vacancies;
     let mut waiting = std::mem::take(&mut inner.ports.waiting_retest);
     waiting.retain(|&p| {
-        let Some(rec) = inner.ports.measured.get(&p) else {
-            return false;
-        };
-        if rec.measured_rel == 0
-            || now - rec.measured_at(inner.ports.epoch) >= PORT_TTL_SECS - 45
-            || rec.is_good(inner.ports.epoch, now)
-            || cfg.exclusions.is_excluded(p)
-        {
-            return false;
-        }
         if retests.len() < max_retests
             && inner.ports.is_port_ready_local(cfg, now, p)
-            && !guard.is_busy(is_v6, p)
         {
             retests.push(p);
             return false;
@@ -261,7 +273,7 @@ fn advance_deadline_when_no_jobs(
         handle_exhausted_fresh(inner, cfg, now);
         return;
     }
-    if let Some(wait_ready) = earliest_waiting_retest_ready_at(inner, now)
+    if let Some(wait_ready) = earliest_waiting_retest_ready_at(inner, cfg, now)
         && wait_ready > now
     {
         inner.schedule.next_batch_at = inner.schedule.next_batch_at.max(wait_ready);
@@ -457,7 +469,8 @@ fn pick_control_port(
             if let Some(rec) = inner.ports.measured.get(&port)
                 && (rec.hold_until(inner.ports.epoch) > now
                     || (cfg.port_range.contains(port)
-                        && rec.is_good(inner.ports.epoch, now)))
+                        && (rec.is_good(inner.ports.epoch, now)
+                            || inner.ports.waiting_retest.contains(&port))))
             {
                 continue;
             }

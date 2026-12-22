@@ -353,11 +353,11 @@ export const en = {
   'ebpf.ip.lastSeen': 'Last Seen: #{seq}',
 
   'ecmp.title': 'ECMP Port Optimization',
-  'ecmp.subtitle': 'Source-port path probing and preferred port pool telemetry for TCP outbounds',
+  'ecmp.subtitle': 'Source-port path probing and preferred port pool telemetry for TCP and QUIC outbounds',
   'ecmp.loading': 'Loading ECMP status…',
   'ecmp.loadError': 'Failed to load ECMP status.',
   'ecmp.emptyTitle': 'No ECMP-Enabled Outbounds',
-  'ecmp.emptyDesc': 'Add `ecmp: true` to any TCP proxy outbound in your config to begin automatic ECMP source-port probing.',
+  'ecmp.emptyDesc': 'Add `ecmp: true` to a supported TCP or QUIC outbound in your config to begin automatic ECMP source-port probing.',
   'ecmp.summary.targets': 'ECMP Outbounds',
   'ecmp.summary.targetsSub': '{active} active · {warming} warming · {cooling} cooling',
   'ecmp.summary.availablePorts': 'Preferred Ports Ready',
@@ -415,6 +415,7 @@ export const en = {
   'ecmp.portStatus.ready': 'Ready',
   'ecmp.portStatus.cooling': 'Cooling',
   'ecmp.portStatus.in_use': 'In Use',
+  'ecmp.portStatus.busy': 'Busy',
   'ecmp.portStatus.probing': 'Probing',
   'ecmp.proxyBadgeTooltip': 'ECMP ({state}) · Ready: {available}, Cooling: {cooling}, In Use: {inUse}, Issued: {issued}',
 

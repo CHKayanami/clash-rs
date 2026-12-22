@@ -26,7 +26,7 @@ use crate::{
     Error,
     app::{
         dns::ThreadSafeDNSResolver,
-        ecmp::{EcmpConnector, EcmpManager, GlobalEcmpConfig},
+        ecmp::{EcmpConnector, EcmpManager, GlobalEcmpConfig, quic::attach_quic_handler},
         profile::ThreadSafeCacheFile,
         remote_content_manager::{
             ProxyManager,
@@ -556,7 +556,10 @@ impl OutboundManager {
             OutboundProxyProtocol::Hysteria2(h) => {
                 let name = h.name.clone();
                 h.try_into()
-                    .map(|x: hysteria2::Handler| OutboundNode::protocol(Arc::new(x)))
+                    .map(|mut x: hysteria2::Handler| {
+                        x.connector = connector;
+                        OutboundNode::protocol(attach_quic_handler(x))
+                    })
                     .inspect_err(|e| {
                         error!("failed to load hysteria2 outbound {}: {}", name, e);
                     })
@@ -596,7 +599,10 @@ impl OutboundManager {
             OutboundProxyProtocol::Tuic(tuic) => {
                 let name = tuic.common_opts.name.clone();
                 tuic.try_into()
-                    .map(|x: tuic::Handler| OutboundNode::protocol(Arc::new(x)))
+                    .map(|mut x: tuic::Handler| {
+                        x.connector = connector;
+                        OutboundNode::protocol(attach_quic_handler(x))
+                    })
                     .inspect_err(|e| {
                         error!("failed to load tuic outbound {}: {}", name, e);
                     })
@@ -607,7 +613,10 @@ impl OutboundManager {
                 let name = sqcfg.common_opts.name.clone();
                 sqcfg
                     .try_into()
-                    .map(|x: shadowquic::Handler| OutboundNode::protocol(Arc::new(x)))
+                    .map(|mut x: shadowquic::Handler| {
+                        x.connector = connector;
+                        OutboundNode::protocol(attach_quic_handler(x))
+                    })
                     .inspect_err(|e| {
                         error!("failed to load shadowquic outbound {}: {}", name, e);
                     })
