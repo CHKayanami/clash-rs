@@ -20,6 +20,7 @@
 > - ⚡ **性能与稳定性优化**：针对核心路径进行了大量重构与性能调优，重写了部分协议栈实现。
 > - 🚀 **新功能特性**：支持基于 BoringSSL 实现的浏览器 TLS 指纹、VLESS Encryption、VLESS XHTTP、Shadowsocks UOT (UDP-over-TCP)、域名嗅探（TLS SNI / HTTP Host / QUIC SNI）和 H2MUX。
 > - ⚡ **eBPF 内核透明代理**：新增基于 eBPF 的高性能透明代理入站，支持内核态直连快路径决策（Direct Fast-Path）（仅限 Linux）。
+> - 🎯 **ECMP 源端口优选**：支持为 TCP 与 QUIC 出站自动探测并筛选低延迟 ECMP 路径对应的本地源端口。
 > - 🌐 **FullCone NAT 支持**：重构 UDP NAT 机制，代理出站支持 FullCone。
 > - 🌐 **灵活的 DNS2 路由引擎**：新增两阶段 DNS 路由子系统，支持对上游 DNS 服务器池（直连 / 代理 Detour / Fake-IP）与分流规则进行更灵活精细的配置。
 > - 🪶 **Minimal 轻量版本**：`minimal` feature 在核心协议之外启用 Shadowsocks 和 TUIC；`standard` 进一步启用 SSH、WireGuard、Tailscale 和 Shadowquic；`plus` 再启用 Tor。默认 feature 仍会保留，除非显式指定 `--no-default-features`。

@@ -20,6 +20,7 @@ A custom protocol, rule based network proxy software.
 > - ⚡ **Performance & Stability**: Extensively refactored and performance-tuned with rewritten core protocol stacks.
 > - 🚀 **New Features**: BoringSSL-based browser TLS fingerprints, VLESS Encryption, VLESS XHTTP, Shadowsocks UOT (UDP-over-TCP), Domain Sniffing (TLS SNI / HTTP Host / QUIC SNI), and H2MUX.
 > - ⚡ **eBPF Kernel Transparent Proxy**: High-performance in-kernel transparent proxy inbound powered by eBPF with direct fast-path offload (Linux only).
+> - 🎯 **ECMP Preferred Source-Port Selection**: Automatically probes and selects low-latency local source ports across ECMP paths for TCP and QUIC outbounds.
 > - 🌐 **Full-Cone NAT Support**: Refactored UDP NAT mechanism with full-cone support for proxy outbounds.
 > - 🌐 **Flexible DNS2 Routing Engine**: Introduces a two-stage DNS routing subsystem, allowing flexible upstream steering (direct, proxy detour, Fake-IP) and fine-grained rule-based dispatching.
 > - 🪶 **Minimal Build**: The `minimal` feature adds Shadowsocks and TUIC to the core protocols; `standard` also adds SSH, WireGuard, Tailscale, and Shadowquic; `plus` adds Tor. Default features remain enabled unless `--no-default-features` is specified.
