@@ -42,6 +42,10 @@ pub(crate) trait QuicDial: DialWithConnector + Send + Sync + 'static {
     fn ecmp_target(&self) -> Option<&Arc<EcmpTarget>> {
         self.dialer_connector()?.ecmp_target()
     }
+
+    fn active_ecmp_target(&self) -> Option<&Arc<EcmpTarget>> {
+        self.ecmp_target().filter(|target| target.is_enabled())
+    }
 }
 
 #[async_trait]
@@ -183,6 +187,9 @@ async fn preferred<H: QuicDial>(
     use BusinessOutcome::Fallback;
     use Preferred::Ordinary;
 
+    if !target.is_enabled() {
+        return Ok(Ordinary(Fallback(FallbackReason::Inactive)));
+    }
     if target.config.mode == EcmpMode::Observe {
         return Ok(Ordinary(BusinessOutcome::ObserveOrdinary));
     }

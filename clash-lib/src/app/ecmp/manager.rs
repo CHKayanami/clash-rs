@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{
         Arc, Weak,
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -43,13 +43,28 @@ struct RegisteredEntry {
     target: Weak<EcmpTarget>,
 }
 
+#[derive(Default)]
+struct RegistryState {
+    sources: HashMap<TargetSource, Vec<RegisteredEntry>>,
+    /// `(provider, name)` keys manually disabled by the user so provider
+    /// refreshes keep those nodes disabled.
+    disabled_keys: HashSet<(String, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RetestOutcome {
+    Scheduled(String),
+    Disabled(String),
+    NotFound,
+}
+
 pub struct EcmpManager {
     pub(crate) global_cfg: GlobalEcmpConfig,
     default_resolved_cfg: [Option<Arc<ResolvedEcmpConfig>>; 2],
     tcp_guard: Arc<LocalPortGuard>,
     quic_guard: Arc<LocalPortGuard>,
     local_ip_cache: Arc<LocalIpCache>,
-    sources: Mutex<HashMap<TargetSource, Vec<RegisteredEntry>>>,
+    registry: Mutex<RegistryState>,
     target_count: AtomicUsize,
     registry_version: AtomicU64,
     recent_launches: Mutex<VecDeque<Instant>>,
@@ -81,7 +96,7 @@ impl EcmpManager {
             tcp_guard: Arc::new(LocalPortGuard::new()),
             quic_guard: Arc::new(LocalPortGuard::new()),
             local_ip_cache: Arc::new(LocalIpCache::new()),
-            sources: Mutex::new(HashMap::new()),
+            registry: Mutex::new(RegistryState::default()),
             target_count: AtomicUsize::new(0),
             registry_version: AtomicU64::new(1),
             recent_launches: Mutex::new(VecDeque::new()),
@@ -206,32 +221,47 @@ impl EcmpManager {
 
     fn replace_source_nodes(&self, source: TargetSource, nodes: &[OutboundNode]) {
         let mut entries = Vec::new();
+        let mut live_targets = Vec::new();
         for node in nodes {
             if let Some(target) = node.ecmp_target() {
+                let provider = node.provider_name().to_owned();
                 entries.push(RegisteredEntry {
                     id: node.api_id(),
-                    provider: node.provider_name().to_owned(),
+                    provider: provider.clone(),
                     target: Arc::downgrade(target),
                 });
+                live_targets.push((provider, Arc::clone(target)));
             }
         }
 
-        let should_wake = {
-            let mut sources = self.sources.lock();
-            let had_prev = sources.contains_key(&source);
+        let (should_wake, to_disable) = {
+            let mut reg = self.registry.lock();
+            let to_disable: Vec<Arc<EcmpTarget>> = live_targets
+                .into_iter()
+                .filter(|(provider, target)| {
+                    reg.disabled_keys
+                        .contains(&(provider.clone(), target.name.clone()))
+                })
+                .map(|(_, target)| target)
+                .collect();
+            let had_prev = reg.sources.contains_key(&source);
             let has_new = !entries.is_empty();
             if has_new {
-                sources.insert(source, entries);
+                reg.sources.insert(source, entries);
             } else {
-                sources.remove(&source);
+                reg.sources.remove(&source);
             }
-            let total: usize = sources.values().map(Vec::len).sum();
+            let total: usize = reg.sources.values().map(Vec::len).sum();
             self.target_count.store(total, Ordering::Relaxed);
             if had_prev || has_new {
                 self.bump_registry_version();
             }
-            had_prev || has_new
+            (had_prev || has_new, to_disable)
         };
+
+        for target in to_disable {
+            target.set_enabled(false);
+        }
 
         if should_wake {
             self.wake.notify_one();
@@ -240,10 +270,10 @@ impl EcmpManager {
 
     fn remove_source(&self, source: TargetSource) {
         let removed = {
-            let mut sources = self.sources.lock();
-            let removed = sources.remove(&source).is_some();
+            let mut reg = self.registry.lock();
+            let removed = reg.sources.remove(&source).is_some();
             if removed {
-                let total: usize = sources.values().map(Vec::len).sum();
+                let total: usize = reg.sources.values().map(Vec::len).sum();
                 self.target_count.store(total, Ordering::Relaxed);
                 self.bump_registry_version();
             }
@@ -277,8 +307,8 @@ impl EcmpManager {
             TEST_ID_HASHER.hash_one(Arc::as_ptr(&target) as usize)
         );
         {
-            let mut sources = self.sources.lock();
-            sources
+            let mut reg = self.registry.lock();
+            reg.sources
                 .entry(TargetSource::Manual)
                 .or_default()
                 .push(RegisteredEntry {
@@ -286,7 +316,7 @@ impl EcmpManager {
                     provider: String::new(),
                     target: Arc::downgrade(&target),
                 });
-            let total: usize = sources.values().map(Vec::len).sum();
+            let total: usize = reg.sources.values().map(Vec::len).sum();
             self.target_count.store(total, Ordering::Relaxed);
             self.bump_registry_version();
         }
@@ -295,10 +325,10 @@ impl EcmpManager {
     }
 
     pub fn live_targets(&self) -> Vec<Arc<EcmpTarget>> {
-        let mut sources = self.sources.lock();
+        let mut reg = self.registry.lock();
         let mut alive = Vec::with_capacity(self.target_count.load(Ordering::Relaxed));
         let mut pruned = false;
-        sources.retain(|_, list| {
+        reg.sources.retain(|_, list| {
             list.retain(|entry| match entry.target.upgrade() {
                 Some(t) => {
                     alive.push(t);
@@ -319,10 +349,10 @@ impl EcmpManager {
     }
 
     fn live_entries(&self) -> Vec<(String, String, Arc<EcmpTarget>)> {
-        let mut sources = self.sources.lock();
+        let mut reg = self.registry.lock();
         let mut alive = Vec::with_capacity(self.target_count.load(Ordering::Relaxed));
         let mut pruned = false;
-        sources.retain(|_, list| {
+        reg.sources.retain(|_, list| {
             list.retain(|entry| match entry.target.upgrade() {
                 Some(t) => {
                     alive.push((entry.id.clone(), entry.provider.clone(), t));
@@ -351,22 +381,56 @@ impl EcmpManager {
         self.wake.notify_one();
     }
 
+    /// Enable or disable ECMP probing and preferred-port dialing for the
+    /// published target matching `id` (the node's `OutboundNode::api_id()`).
+    /// Returns the target's display name when found.
+    pub fn set_target_enabled(&self, id: &str, enabled: bool) -> Option<String> {
+        let target = {
+            let mut reg = self.registry.lock();
+            let (provider, target) = reg
+                .sources
+                .values()
+                .flat_map(|list| list.iter())
+                .find(|entry| entry.id == id)
+                .and_then(|entry| {
+                    entry
+                        .target
+                        .upgrade()
+                        .map(|t| (entry.provider.clone(), t))
+                })?;
+            let key = (provider, target.name.clone());
+            if enabled {
+                reg.disabled_keys.remove(&key);
+            } else {
+                reg.disabled_keys.insert(key);
+            }
+            target
+        };
+        if target.set_enabled(enabled) {
+            self.wake.notify_one();
+        }
+        Some(target.name.clone())
+    }
+
     /// Trigger an immediate retest for the published ECMP target matching
-    /// `id` (the node's `OutboundNode::api_id()`). Returns the target's display
-    /// name when found.
-    pub fn trigger_retest(&self, id: &str) -> Option<String> {
+    /// `id` (the node's `OutboundNode::api_id()`).
+    pub fn trigger_retest(&self, id: &str) -> RetestOutcome {
         let found = {
-            let sources = self.sources.lock();
-            sources
+            let reg = self.registry.lock();
+            reg.sources
                 .values()
                 .flat_map(|list| list.iter())
                 .find(|entry| entry.id == id)
                 .and_then(|entry| entry.target.upgrade())
         };
-        let target = found?;
-        target.request_retest();
+        let Some(target) = found else {
+            return RetestOutcome::NotFound;
+        };
+        if !target.request_retest() {
+            return RetestOutcome::Disabled(target.name.clone());
+        }
         self.wake.notify_one();
-        Some(target.name.clone())
+        RetestOutcome::Scheduled(target.name.clone())
     }
 
     pub fn status_snapshot(&self) -> EcmpStatusResponse {
@@ -388,6 +452,7 @@ impl EcmpManager {
         let mut cooling_targets = 0usize;
         let mut paused_targets = 0usize;
         let mut observe_targets = 0usize;
+        let mut disabled_targets = 0usize;
         let mut total_available = 0usize;
         let mut total_cooling = 0usize;
         let mut total_in_use = 0usize;
@@ -398,7 +463,7 @@ impl EcmpManager {
         let mut gain_count = 0usize;
 
         for t in &targets {
-            if t.selected {
+            if t.enabled && t.selected {
                 selected_targets += 1;
             }
             match t.state {
@@ -407,10 +472,17 @@ impl EcmpManager {
                 "cooling" => cooling_targets += 1,
                 "paused" => paused_targets += 1,
                 "observe" => observe_targets += 1,
+                "disabled" => disabled_targets += 1,
                 _ => {}
             }
-            total_available += t.available;
-            total_cooling += t.cooling;
+            if t.enabled {
+                total_available += t.available;
+                total_cooling += t.cooling;
+                if let Some(g) = t.gain_ms {
+                    gain_sum += g;
+                    gain_count += 1;
+                }
+            }
             total_in_use += t.in_use;
             total_issued += t.issued;
             total_fallback += t.fallback_empty
@@ -418,10 +490,6 @@ impl EcmpManager {
                 + t.fallback_bind_error
                 + t.fallback_connect_error;
             total_preferred_failed += t.preferred_failed;
-            if let Some(g) = t.gain_ms {
-                gain_sum += g;
-                gain_count += 1;
-            }
         }
 
         let total_outcomes = total_issued + total_fallback + total_preferred_failed;
@@ -452,6 +520,7 @@ impl EcmpManager {
                 cooling_targets,
                 paused_targets,
                 observe_targets,
+                disabled_targets,
                 total_available,
                 total_cooling,
                 total_in_use,
@@ -557,9 +626,12 @@ mod tests {
         assert_ne!(entry_a.id, entry_b.id);
 
         // Retest by display name must not match; retest by opaque ID targets only Sub-B.
-        assert!(mgr.trigger_retest("HK 01").is_none());
-        assert!(mgr.trigger_retest("nonexistent-id").is_none());
-        assert_eq!(mgr.trigger_retest(&entry_b.id).as_deref(), Some("HK 01"));
+        assert_eq!(mgr.trigger_retest("HK 01"), RetestOutcome::NotFound);
+        assert_eq!(mgr.trigger_retest("nonexistent-id"), RetestOutcome::NotFound);
+        assert_eq!(
+            mgr.trigger_retest(&entry_b.id),
+            RetestOutcome::Scheduled("HK 01".to_string())
+        );
 
         let target_a = sub_a[0].ecmp_target().unwrap();
         let target_b = sub_b[0].ecmp_target().unwrap();
@@ -571,5 +643,76 @@ mod tests {
         let snap2 = mgr.status_snapshot();
         assert_eq!(snap2.targets.len(), 1);
         assert_eq!(snap2.targets[0].id, entry_b.id);
+    }
+
+    #[test]
+    fn disabled_state_persists_across_provider_refresh_and_updates_summary() {
+        use arc_swap::ArcSwap;
+        use crate::app::outbound::manager::OutboundManager;
+        use crate::config::internal::proxy::OutboundProxyProtocol;
+
+        let mgr = EcmpManager::new(GlobalEcmpConfig::default());
+        let registry = Arc::new(ArcSwap::from_pointee(HashMap::new()));
+        let make_node = |provider: &str, port: u16| {
+            let yaml = format!(
+                "type: socks5\nname: HK 01\nserver: 127.0.0.1\nport: {port}\necmp: true\n"
+            );
+            let proto: OutboundProxyProtocol = yaml_serde::from_str(&yaml).unwrap();
+            let mut nodes = OutboundManager::load_provider_outbounds_with_ecmp(
+                vec![proto],
+                &registry,
+                None,
+                Some(&mgr),
+            )
+            .unwrap();
+            OutboundNode::attach_provider(&mut nodes, provider);
+            nodes
+        };
+
+        let sub_a = make_node("Sub-A", 1080);
+        let sub_b = make_node("Sub-B", 1081);
+        sub_a[0].ecmp_target().unwrap().set_selected(true);
+        sub_a[0].ecmp_target().unwrap().seed_ready_port(61200, 18.0);
+        sub_b[0].ecmp_target().unwrap().seed_ready_port(61201, 20.0);
+
+        mgr.replace_provider_targets(1, &sub_a);
+        mgr.replace_provider_targets(2, &sub_b);
+
+        assert_eq!(
+            mgr.set_target_enabled(&sub_a[0].api_id(), false).as_deref(),
+            Some("HK 01")
+        );
+        assert!(!sub_a[0].ecmp_target().unwrap().is_enabled());
+        assert!(sub_b[0].ecmp_target().unwrap().is_enabled());
+        assert_eq!(
+            mgr.trigger_retest(&sub_a[0].api_id()),
+            RetestOutcome::Disabled("HK 01".to_string())
+        );
+
+        let snap = mgr.status_snapshot();
+        assert_eq!(snap.summary.disabled_targets, 1);
+        assert_eq!(snap.summary.selected_targets, 0);
+        assert_eq!(snap.summary.total_available, 1);
+        let a_snap = snap.targets.iter().find(|t| t.provider == "Sub-A").unwrap();
+        assert!(!a_snap.enabled);
+        assert_eq!(a_snap.state, "disabled");
+        assert_eq!(a_snap.next_probe_at, 0);
+
+        // Provider refresh replaces Sub-A with a new instance; disabled state must persist.
+        let sub_a_refreshed = make_node("Sub-A", 1080);
+        mgr.replace_provider_targets(1, &sub_a_refreshed);
+        assert!(!sub_a_refreshed[0].ecmp_target().unwrap().is_enabled());
+        assert!(!sub_a_refreshed[0].ecmp_summary().unwrap().enabled);
+        assert_eq!(sub_a_refreshed[0].ecmp_summary().unwrap().state, "disabled");
+
+        // Re-enabling updates live target and clears the persisted disabled key.
+        assert_eq!(
+            mgr.set_target_enabled(&sub_a_refreshed[0].api_id(), true).as_deref(),
+            Some("HK 01")
+        );
+        assert!(sub_a_refreshed[0].ecmp_target().unwrap().is_enabled());
+        let sub_a_refreshed2 = make_node("Sub-A", 1080);
+        mgr.replace_provider_targets(1, &sub_a_refreshed2);
+        assert!(sub_a_refreshed2[0].ecmp_target().unwrap().is_enabled());
     }
 }

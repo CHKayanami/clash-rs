@@ -179,9 +179,12 @@ impl EcmpConnector {
         iface: Option<&Arc<OutboundInterface>>,
         #[cfg(target_os = "linux")] so_mark: Option<u32>,
     ) -> io::Result<AnyStream> {
-        // If a protocol (e.g., XHTTP separate download server) dials a
-        // different endpoint than this target, bypass ECMP directly.
-        if port != self.target.port || address != self.target.server {
+        // Bypass ECMP directly when this target is disabled or when a protocol
+        // (e.g., XHTTP separate download server) dials a different endpoint.
+        if !self.target.is_enabled()
+            || port != self.target.port
+            || address != self.target.server
+        {
             return DirectConnector
                 .connect_stream(
                     resolver,
@@ -324,6 +327,12 @@ impl EcmpConnector {
         preferred_timeout: Duration,
         #[cfg(target_os = "linux")] so_mark: Option<u32>,
     ) -> PreferredDial {
+        if !self.target.is_enabled() {
+            return PreferredDial::Fallback(
+                BusinessOutcome::Fallback(FallbackReason::Inactive),
+                None,
+            );
+        }
         if self.target.config.mode == EcmpMode::Observe {
             return PreferredDial::Fallback(BusinessOutcome::ObserveOrdinary, None);
         }

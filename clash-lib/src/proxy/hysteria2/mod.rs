@@ -350,7 +350,8 @@ impl Handler {
             "hysteria2 new_authed_connection_inner: starting connection to {:?}",
             self.opts.addr
         );
-        let ((guard, session), mut lease) = if let Some(target) = self.ecmp_target() {
+        let ((guard, session), mut lease) =
+            if let Some(target) = self.active_ecmp_target() {
             Box::pin(quic::dial(
                 self, target, sess, &resolver, deadline,
             )).await?

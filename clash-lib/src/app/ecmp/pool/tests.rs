@@ -2037,3 +2037,272 @@ fn disqualification_removes_candidate_without_erasing_cooldown() {
     assert_eq!(ports.waiting_retest, [61002]);
     assert_eq!(ports.measured[&61001].hold_until(ports.epoch), now + 125);
 }
+
+#[test]
+fn disabling_mid_explore_batch_restores_ports_after_cooldown_in_small_range() {
+    let target = test_target(125, Some("61000-61063"));
+    let scope = PoolScope {
+        dst_addr: "127.0.0.1:443".parse().unwrap(),
+        local_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        iface_name: None,
+        so_mark: None,
+    };
+    target.ensure_scope(scope.clone());
+    let t0 = now_unix();
+
+    // Pop 20 probes from the 48-port cold-start batch: finish 16 into seed_round,
+    // leave 4 inflight, and leave the remaining 28 queued.
+    let mut popped = Vec::new();
+    for _ in 0..20 {
+        let (_, job) = target.pop_next_probe_at(t0, 64).unwrap();
+        assert_eq!(job.kind, ProbeKind::Explore);
+        popped.push(job);
+    }
+    let completed: Vec<_> = popped.drain(..16).collect();
+    let inflight = popped;
+    for job in &completed {
+        target.finish_probe_at(
+            t0,
+            &scope,
+            *job,
+            ProbeOutcome::Connected(HandshakeMetrics {
+                rtt_ms: 20.0,
+                retransmitted: false,
+            }),
+        );
+    }
+
+    // Disable mid-batch: completed seed_round measurements must be cleared while
+    // keeping cooldowns intact, and inflight probes must finish cleanly.
+    assert!(target.set_enabled_at(false, t0));
+    {
+        let inner = target.inner.lock();
+        assert!(!inner.batch.open);
+        assert!(inner.batch.queue.is_empty());
+        assert!(inner.batch.seed_round.is_empty());
+        for job in &completed {
+            let rec = inner.ports.measured[&job.port];
+            assert_eq!(rec.measured_rel, 0);
+            assert_eq!(rec.hold_until(inner.ports.epoch), t0 + 125);
+        }
+    }
+    for job in &inflight {
+        target.finish_probe_at(
+            t0,
+            &scope,
+            *job,
+            ProbeOutcome::Connected(HandshakeMetrics {
+                rtt_ms: 20.0,
+                retransmitted: false,
+            }),
+        );
+    }
+    {
+        let inner = target.inner.lock();
+        assert_eq!(inner.batch.inflight, 0);
+        assert_eq!(inner.schedule.initial_explored, 0);
+        for job in &inflight {
+            let rec = inner.ports.measured[&job.port];
+            assert_eq!(rec.measured_rel, 0);
+            assert_eq!(rec.hold_until(inner.ports.epoch), t0 + 125);
+        }
+    }
+
+    // Re-enable before cooldown expires: cooling ports must NOT be probed early.
+    assert!(target.set_enabled_at(true, t0 + 10));
+    let cooling_ports: HashSet<u16> = completed
+        .iter()
+        .chain(inflight.iter())
+        .map(|j| j.port)
+        .collect();
+    let mut during_cooldown = Vec::new();
+    while let Some((_, job)) = target.pop_next_probe_at(t0 + 10, 64) {
+        assert!(
+            !cooling_ports.contains(&job.port),
+            "port {} must respect cooldown after mid-batch disable",
+            job.port
+        );
+        during_cooldown.push(job);
+    }
+    assert_eq!(during_cooldown.len(), 64 - cooling_ports.len());
+    // Finish the 44 non-cooling ports with identical RTT so stock remains below
+    // target and the 20 interrupted ports are the only remaining fresh ports.
+    for job in during_cooldown {
+        target.finish_probe_at(
+            t0 + 10,
+            &scope,
+            job,
+            ProbeOutcome::Connected(HandshakeMetrics {
+                rtt_ms: 45.0,
+                retransmitted: false,
+            }),
+        );
+    }
+
+    // After cooldown expires (still well inside PORT_TTL_SECS), all 20
+    // previously interrupted ports (both seed_round and inflight) must be
+    // eligible for fresh exploration again across the remaining cold batches.
+    let mut explored_after_cooldown = HashSet::new();
+    for step in 0..2 {
+        let ts = t0 + 130 + step * COLD_START_BATCH_GAP_SECS;
+        while let Some((_, job)) = target.pop_next_probe_at(ts, 64) {
+            if job.kind == ProbeKind::Explore {
+                explored_after_cooldown.insert(job.port);
+            }
+            target.finish_probe_at(
+                ts,
+                &scope,
+                job,
+                ProbeOutcome::Connected(HandshakeMetrics {
+                    rtt_ms: 20.0,
+                    retransmitted: false,
+                }),
+            );
+        }
+    }
+    assert_eq!(
+        explored_after_cooldown, cooling_ports,
+        "all interrupted seed_round/inflight ports must be re-explorable once cooled"
+    );
+}
+
+#[test]
+fn disabling_mid_recheck_batch_preserves_qualified_and_waiting_retest_candidates() {
+    let target = test_target(125, Some("61000-61063"));
+    let scope = PoolScope {
+        dst_addr: "127.0.0.1:443".parse().unwrap(),
+        local_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        iface_name: None,
+        so_mark: None,
+    };
+    target.ensure_scope(scope.clone());
+    let t0 = now_unix();
+    let scope_gen = target.current_scope_gen();
+
+    // Seed 3 qualified ports (refresh) and 3 waiting_retest candidates.
+    // Assign one of each to: completed retest_round, inflight, and queued.
+    let qual_done = 61000;
+    let qual_inflight = 61001;
+    let qual_queued = 61002;
+    let wait_done = 61010;
+    let wait_inflight = 61011;
+    let wait_queued = 61012;
+
+    {
+        let mut inner = target.inner.lock();
+        inner.schedule.cold = false;
+        inner.schedule.next_batch_at = 0;
+        inner.schedule.next_maintenance_at = t0 + MAINTENANCE_INTERVAL_SECS;
+        for port in [qual_done, qual_inflight, qual_queued] {
+            inner.ports.qualify_port(&target.config, port, 18.0, t0 - 300, t0);
+            inner.ports.remove_ready(port);
+        }
+        let measured_rel = inner.ports.to_rel(t0 - 300);
+        for port in [wait_done, wait_inflight, wait_queued] {
+            inner.ports.measured.entry(port).or_default().measured_rel = measured_rel;
+        }
+        inner.batch.open = true;
+        for port in [
+            qual_done,
+            wait_done,
+            qual_inflight,
+            wait_inflight,
+            qual_queued,
+            wait_queued,
+        ] {
+            inner.ports.reserved.insert(port);
+            inner.batch.queue.push_back(ScheduledProbe {
+                port,
+                kind: ProbeKind::Recheck,
+                scope_gen,
+            });
+        }
+    }
+
+    let (_, j_qual_done) = target.pop_next_probe_at(t0, 64).unwrap();
+    let (_, j_wait_done) = target.pop_next_probe_at(t0, 64).unwrap();
+    let (_, j_qual_inflight) = target.pop_next_probe_at(t0, 64).unwrap();
+    let (_, j_wait_inflight) = target.pop_next_probe_at(t0, 64).unwrap();
+    assert_eq!(j_qual_done.port, qual_done);
+    assert_eq!(j_wait_done.port, wait_done);
+    assert_eq!(j_qual_inflight.port, qual_inflight);
+    assert_eq!(j_wait_inflight.port, wait_inflight);
+
+    for job in [j_qual_done, j_wait_done] {
+        target.finish_probe_at(
+            t0,
+            &scope,
+            job,
+            ProbeOutcome::Connected(HandshakeMetrics {
+                rtt_ms: 17.5,
+                retransmitted: false,
+            }),
+        );
+    }
+
+    // Disable mid-batch, then complete the two inflight probes.
+    assert!(target.set_enabled_at(false, t0));
+    for job in [j_qual_inflight, j_wait_inflight] {
+        target.finish_probe_at(
+            t0,
+            &scope,
+            job,
+            ProbeOutcome::Connected(HandshakeMetrics {
+                rtt_ms: 18.0,
+                retransmitted: false,
+            }),
+        );
+    }
+
+    {
+        let inner = target.inner.lock();
+        assert!(!inner.batch.open);
+        assert!(inner.batch.queue.is_empty());
+        assert!(inner.batch.retest_round.is_empty());
+        assert_eq!(inner.batch.inflight, 0);
+        // Queued qualified port returns directly to ready_ports.
+        assert!(inner.ports.ready_ports.iter().any(|e| e.port == qual_queued));
+        // Inflight qualified port enters cooling_good with cooldown preserved.
+        assert!(inner.ports.cooling_good.contains(&qual_inflight));
+        // Queued waiting_retest, inflight waiting_retest, and both completed
+        // retest_round ports are preserved in waiting_retest (with cooldowns on
+        // the probed ones).
+        for port in [qual_done, wait_done, wait_inflight, wait_queued] {
+            assert!(
+                inner.ports.waiting_retest.contains(&port),
+                "port {port} must be preserved in waiting_retest after disable"
+            );
+        }
+        for port in [qual_done, wait_done, qual_inflight, wait_inflight] {
+            assert_eq!(
+                inner.ports.measured[&port].hold_until(inner.ports.epoch),
+                t0 + 125
+            );
+        }
+    }
+
+    // Re-enable after cooldown: all preserved candidates are eligible for Recheck.
+    let t_resume = t0 + 130;
+    assert!(target.set_enabled_at(true, t_resume));
+    let mut rechecked = HashSet::new();
+    while let Some((_, job)) = target.pop_next_probe_at(t_resume, 64) {
+        if job.kind == ProbeKind::Recheck {
+            rechecked.insert(job.port);
+        }
+        target.finish_probe_at(
+            t_resume,
+            &scope,
+            job,
+            ProbeOutcome::Connected(HandshakeMetrics {
+                rtt_ms: 17.0,
+                retransmitted: false,
+            }),
+        );
+    }
+    for port in [qual_done, wait_done, wait_inflight, wait_queued] {
+        assert!(
+            rechecked.contains(&port),
+            "preserved candidate port {port} should be rechecked after re-enabling"
+        );
+    }
+}

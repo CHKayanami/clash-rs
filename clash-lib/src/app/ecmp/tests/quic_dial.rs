@@ -384,3 +384,23 @@ async fn cancelled_probe_holds_port_until_driver_releases_socket() {
     }).await.expect("QUIC driver retained the port");
     UdpSocket::bind((dst.ip(), port)).expect("reservation released before fd");
 }
+
+#[tokio::test]
+async fn disabled_quic_target_bypasses_preferred_port() {
+    let target = target(EcmpMode::Live);
+    assert!(target.set_enabled(false));
+    let dial = Dial::default();
+    let (_, lease) = quic::dial(
+        &dial,
+        &target,
+        &Session::default(),
+        &resolver(false),
+        Instant::now() + Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+    assert!(lease.is_none());
+    assert_eq!(dial.attempts.lock().len(), 1);
+    let s = target.snapshot();
+    assert_eq!((s.preferred_attempted, s.issued, s.available), (0, 0, 1));
+}

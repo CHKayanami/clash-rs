@@ -4,7 +4,9 @@ import { useI18n } from '../hooks/useI18n';
 import type { EcmpProxySummary, Proxy } from '../lib/api';
 import { getLastDelay, getLatencyColor } from '../lib/proxies';
 
-function getEcmpBadgeStyle(state: EcmpProxySummary['state']): { background: string; color: string } {
+function getEcmpBadgeStyle(
+  state: Exclude<EcmpProxySummary['state'], 'disabled'>
+): { background: string; color: string } {
   switch (state) {
     case 'active':
       return { background: 'rgba(52,199,89,0.12)', color: '#34c759' };
@@ -64,7 +66,7 @@ const ProxyCard = memo(function ProxyCard({ proxy, onTest, testing, disabled }: 
           >
             {proxy.type}
           </span>
-          {proxy.ecmp?.enabled && (
+          {proxy.ecmp?.enabled && proxy.ecmp.state !== 'disabled' && (
             <span
               className="inline-flex items-center gap-0.5 text-[10px] font-semibold px-1.5 py-0.5 rounded-full flex-shrink-0"
               style={getEcmpBadgeStyle(proxy.ecmp.state)}

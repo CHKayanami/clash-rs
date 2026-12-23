@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import {
   getEcmpStatus,
+  setEcmpTargetEnabled,
   triggerEcmpRetest,
   type EcmpPortEntry,
   type EcmpSampleReport,
@@ -59,6 +60,12 @@ function getTargetStateBadge(state: EcmpTarget['state'], t: TranslateFn): BadgeS
         label: t('ecmp.state.paused'),
         background: 'rgba(255,59,48,0.12)',
         color: '#ff3b30',
+      };
+    case 'disabled':
+      return {
+        label: t('ecmp.state.disabled'),
+        background: 'var(--color-fill-medium)',
+        color: 'var(--color-text-secondary)',
       };
   }
 }
@@ -129,10 +136,14 @@ function TargetCard({
   target,
   onRetest,
   retesting,
+  onToggle,
+  toggling,
 }: {
   target: EcmpTarget;
   onRetest: (id: string) => void;
   retesting: boolean;
+  onToggle: (id: string, enabled: boolean) => void;
+  toggling: boolean;
 }) {
   const { t, dateLocale } = useI18n();
   const [showPorts, setShowPorts] = useState(false);
@@ -236,23 +247,45 @@ function TargetCard({
           </div>
         </div>
 
-        <button
-          onClick={() => onRetest(target.id)}
-          disabled={retesting}
-          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[12px] font-medium border transition-opacity disabled:opacity-50"
-          style={{
-            background: 'var(--color-fill-light)',
-            borderColor: 'var(--color-separator)',
-            color: 'var(--color-text-primary)',
-          }}
-        >
-          <RotateCw size={12} className={retesting ? 'animate-spin' : ''} />
-          <span>{retesting ? t('ecmp.retesting') : t('ecmp.retest')}</span>
-        </button>
+        <div className="flex items-center gap-2.5">
+          <button
+            onClick={() => onRetest(target.id)}
+            disabled={!target.enabled || retesting || toggling}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[12px] font-medium border transition-opacity disabled:opacity-40"
+            style={{
+              background: 'var(--color-fill-light)',
+              borderColor: 'var(--color-separator)',
+              color: 'var(--color-text-primary)',
+            }}
+          >
+            <RotateCw size={12} className={retesting ? 'animate-spin' : ''} />
+            <span>{retesting ? t('ecmp.retesting') : t('ecmp.retest')}</span>
+          </button>
+
+          <button
+            type="button"
+            role="switch"
+            aria-checked={target.enabled}
+            aria-label={t('ecmp.toggleAria', { name: target.name })}
+            disabled={toggling}
+            onClick={() => onToggle(target.id, !target.enabled)}
+            className="w-10 h-6 rounded-full transition-colors flex-shrink-0 relative disabled:opacity-50"
+            style={{ background: target.enabled ? '#34c759' : 'var(--color-toggle-off)' }}
+          >
+            <span
+              className="absolute top-0.5 w-5 h-5 rounded-full bg-white shadow transition-all"
+              style={{ left: target.enabled ? '50%' : '2px' }}
+            />
+          </button>
+        </div>
       </div>
 
       {/* Key Metrics */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
+      <div
+        className={`grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 transition-opacity ${
+          target.enabled ? '' : 'opacity-60'
+        }`}
+      >
         <div
           className="rounded-xl p-2.5 border"
           style={{ background: 'var(--color-fill-light)', borderColor: 'var(--color-separator)' }}
@@ -332,7 +365,7 @@ function TargetCard({
       </div>
 
       {/* Latency Breakdown Table */}
-      <div className="overflow-x-auto">
+      <div className={`overflow-x-auto transition-opacity ${target.enabled ? '' : 'opacity-60'}`}>
         <table className="w-full text-[12px]">
           <thead>
             <tr
@@ -483,7 +516,8 @@ export function Ecmp() {
 
   const [manualRefreshing, setManualRefreshing] = useState(false);
   const [retestingMap, setRetestingMap] = useState<Record<string, boolean>>({});
-  const [retestError, setRetestError] = useState<string | null>(null);
+  const [togglingMap, setTogglingMap] = useState<Record<string, boolean>>({});
+  const [actionError, setActionError] = useState<string | null>(null);
 
   async function handleRefresh() {
     if (manualRefreshing || isFetching) return;
@@ -500,17 +534,31 @@ export function Ecmp() {
 
   async function handleRetest(id: string) {
     if (retestingMap[id]) return;
-    setRetestError(null);
+    setActionError(null);
     setRetestingMap((prev) => ({ ...prev, [id]: true }));
     try {
       await triggerEcmpRetest(id);
       await refetch();
     } catch (e) {
-      setRetestError(e instanceof Error ? e.message : t('ecmp.retestFailed'));
+      setActionError(e instanceof Error ? e.message : t('ecmp.retestFailed'));
     } finally {
       window.setTimeout(() => {
         setRetestingMap((prev) => ({ ...prev, [id]: false }));
       }, 600);
+    }
+  }
+
+  async function handleToggle(id: string, enabled: boolean) {
+    if (togglingMap[id]) return;
+    setActionError(null);
+    setTogglingMap((prev) => ({ ...prev, [id]: true }));
+    try {
+      await setEcmpTargetEnabled(id, enabled);
+      await refetch();
+    } catch (e) {
+      setActionError(e instanceof Error ? e.message : t('ecmp.toggleFailed'));
+    } finally {
+      setTogglingMap((prev) => ({ ...prev, [id]: false }));
     }
   }
 
@@ -556,7 +604,7 @@ export function Ecmp() {
         </button>
       </div>
 
-      {retestError && (
+      {actionError && (
         <div
           className="rounded-xl border px-4 py-3 text-[13px] flex items-center gap-2"
           style={{
@@ -566,7 +614,7 @@ export function Ecmp() {
           }}
         >
           <AlertCircle size={15} />
-          <span>{retestError}</span>
+          <span>{actionError}</span>
         </div>
       )}
 
@@ -631,6 +679,11 @@ export function Ecmp() {
                       warming: summary.warming_targets,
                       cooling: summary.cooling_targets,
                     })}
+                    {summary.disabled_targets > 0
+                      ? t('ecmp.summary.targetsDisabled', {
+                          disabled: summary.disabled_targets,
+                        })
+                      : ''}
                   </div>
                 </div>
 
@@ -750,6 +803,8 @@ export function Ecmp() {
                 target={target}
                 onRetest={handleRetest}
                 retesting={!!retestingMap[target.id]}
+                onToggle={handleToggle}
+                toggling={!!togglingMap[target.id]}
               />
             ))}
           </div>

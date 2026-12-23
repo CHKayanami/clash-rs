@@ -610,6 +610,7 @@ proxies:
         use crate::{
             app::ecmp::{
                 EcmpManager, GlobalEcmpConfig,
+                manager::RetestOutcome,
                 pool::AcquireAttempt,
                 probe::ProbeOutcome,
                 scope::PoolScope,
@@ -758,10 +759,13 @@ proxies:
         assert_eq!(ecmp_mgr.live_targets().len(), 1);
         assert_eq!(ecmp_mgr.live_targets()[0].name, "node-b");
         // Retired node-a ID cannot be retested anymore even though its lease holds Arc<EcmpTarget>.
-        assert!(ecmp_mgr.trigger_retest(&node_a.api_id()).is_none());
         assert_eq!(
-            ecmp_mgr.trigger_retest(&node_b.api_id()).as_deref(),
-            Some("node-b")
+            ecmp_mgr.trigger_retest(&node_a.api_id()),
+            RetestOutcome::NotFound
+        );
+        assert_eq!(
+            ecmp_mgr.trigger_retest(&node_b.api_id()),
+            RetestOutcome::Scheduled("node-b".to_string())
         );
 
         // Dropping the old lease releases cleanly after retirement.

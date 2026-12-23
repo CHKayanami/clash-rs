@@ -374,7 +374,7 @@ impl Handler {
         sess: &Session,
         deadline: Instant,
     ) -> Result<Arc<TuicConnection>> {
-        if let Some(target) = self.ecmp_target() {
+        if let Some(target) = self.active_ecmp_target() {
             let ((ep, conn), mut lease) = Box::pin(quic::dial(
                 self, target, sess, resolver, deadline,
             )).await?;

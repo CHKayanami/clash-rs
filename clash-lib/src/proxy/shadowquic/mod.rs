@@ -115,7 +115,7 @@ impl Handler {
     ) -> io::Result<Arc<ConnectionState>> {
         // Resolve again after disconnects, retaining TLS/JLS tickets in
         // `client_config` across endpoint rebuilds.
-        if let Some(target) = self.ecmp_target() {
+        if let Some(target) = self.active_ecmp_target() {
             let ((mut ep, conn), mut lease) = Box::pin(quic::dial(
                 self, target, sess, &resolver, deadline,
             )).await?;

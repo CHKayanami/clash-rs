@@ -239,8 +239,11 @@ impl PortInventory {
         let effective_until = rec.hold_until(self.epoch);
         if effective_until > now {
             self.remove_ready(port);
-            if is_good && !self.in_use.contains(&port) && !self.reserved.contains(&port) {
-                self.cooling_good.insert(port);
+            if is_good
+                && !self.in_use.contains(&port)
+                && !self.reserved.contains(&port)
+                && self.cooling_good.insert(port)
+            {
                 self.cooling_heap.push(Reverse((effective_until, port)));
             }
         }
@@ -299,8 +302,9 @@ impl PortInventory {
             let hold_until = rec.hold_until(self.epoch);
             if hold_until > now {
                 self.remove_ready(port);
-                self.cooling_good.insert(port);
-                self.cooling_heap.push(Reverse((hold_until, port)));
+                if self.cooling_good.insert(port) {
+                    self.cooling_heap.push(Reverse((hold_until, port)));
+                }
             } else {
                 self.cooling_good.remove(&port);
                 self.insert_ready(ReadyPortEntry {
@@ -309,6 +313,27 @@ impl PortInventory {
                     measured_rel: rec.measured_rel,
                 });
             }
+        }
+    }
+
+    /// Restore an interrupted `Recheck` port back to its prior pool role:
+    /// still-qualified ports return to `ready_ports`/`cooling_good`, while
+    /// retest candidates return to `waiting_retest` without losing cooldowns.
+    pub fn restore_recheck_port(&mut self, port: u16, now: i64) {
+        if self.in_use.contains(&port) || self.reserved.contains(&port) {
+            self.remove_ready(port);
+            self.cooling_good.remove(&port);
+            return;
+        }
+        let Some(&rec) = self.measured.get(&port) else {
+            return;
+        };
+        if rec.is_good(self.epoch, now) {
+            self.restore_ready_if_qualified(port, now);
+        } else if rec.is_retest_candidate(self.epoch, now)
+            && !self.waiting_retest.contains(&port)
+        {
+            self.waiting_retest.push(port);
         }
     }
 
@@ -522,6 +547,38 @@ impl TargetInner {
         self.ports.gc_stale_records(now);
     }
 
+    /// Abort an in-progress probe batch cleanly without stranding unevaluated
+    /// ports for `PORT_TTL_SECS` or erasing active `hold_rel` cooldowns.
+    pub(crate) fn abort_open_batch(&mut self, cfg: &ResolvedEcmpConfig, now: i64) {
+        let drained: Vec<_> = self.batch.queue.drain(..).collect();
+        for queued in drained {
+            self.ports.reserved.remove(&queued.port);
+            if queued.kind == ProbeKind::Recheck {
+                self.ports.restore_recheck_port(queued.port, now);
+            }
+        }
+        for obs in self.batch.seed_round.drain(..) {
+            if let Some(rec) = self.ports.measured.get_mut(&obs.port) {
+                rec.measured_rel = 0;
+                rec.rtt_us = 0;
+            }
+            if self.schedule.cold {
+                self.schedule.initial_explored =
+                    self.schedule.initial_explored.saturating_sub(1);
+            }
+        }
+        for obs in self.batch.retest_round.drain(..) {
+            if cfg.port_range.contains(obs.port)
+                && !cfg.exclusions.is_excluded(obs.port)
+            {
+                self.ports.restore_recheck_port(obs.port, now);
+            }
+        }
+        self.batch.control_round.clear();
+        self.batch.open = false;
+        self.ports.gc_stale_records(now);
+    }
+
     pub fn complete_batch(&mut self, cfg: &ResolvedEcmpConfig, now: i64) {
         self.ports.drain_expired_cooling(now);
 
@@ -637,8 +694,15 @@ impl TargetInner {
         available
     }
 
-    fn compute_state(&self, cfg: &ResolvedEcmpConfig, now: i64) -> &'static str {
-        if self.schedule.pause_reason.is_some() {
+    fn compute_state(
+        &self,
+        cfg: &ResolvedEcmpConfig,
+        enabled: bool,
+        now: i64,
+    ) -> &'static str {
+        if !enabled {
+            "disabled"
+        } else if self.schedule.pause_reason.is_some() {
             "paused"
         } else if cfg.mode == EcmpMode::Observe {
             "observe"
@@ -660,6 +724,7 @@ pub struct EcmpTarget {
     pub(super) guard: Arc<LocalPortGuard>,
     local_ip_cache: Arc<LocalIpCache>,
     pub(super) quic: OnceLock<Weak<dyn QuicProbe>>,
+    enabled: AtomicBool,
     selected: AtomicBool,
     scope_gen: AtomicU64,
     inner: Mutex<TargetInner>,
@@ -764,10 +829,42 @@ impl EcmpTarget {
             guard,
             local_ip_cache,
             quic: OnceLock::new(),
+            enabled: AtomicBool::new(true),
             selected: AtomicBool::new(false),
             scope_gen: AtomicU64::new(scope_gen),
             inner: Mutex::new(inner),
         })
+    }
+
+    /// Returns whether ECMP probing and preferred-port dialing are enabled for
+    /// this target.
+    #[inline]
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(AtomicOrdering::Acquire)
+    }
+
+    /// Enable or disable ECMP probing and preferred-port dialing for this
+    /// target. Returns `true` if the enabled flag changed.
+    pub fn set_enabled(&self, enabled: bool) -> bool {
+        self.set_enabled_at(enabled, now_unix())
+    }
+
+    pub(crate) fn set_enabled_at(&self, enabled: bool, now: i64) -> bool {
+        let mut inner = self.inner.lock();
+        let prev = self.enabled.swap(enabled, AtomicOrdering::AcqRel);
+        if prev == enabled {
+            return false;
+        }
+        if !enabled {
+            inner.abort_open_batch(&self.config, now);
+            inner.schedule.retest_requested = false;
+            inner.schedule.retry_after = 0;
+            inner.schedule.pause_reason = None;
+        } else {
+            inner.schedule.retry_after = 0;
+            inner.schedule.pause_reason = None;
+        }
+        true
     }
 
     /// Returns whether this outbound is currently selected by an active proxy
@@ -817,11 +914,15 @@ impl EcmpTarget {
             .store(inner.scope_gen, AtomicOrdering::Release);
     }
 
-    pub fn request_retest(&self) {
+    pub fn request_retest(&self) -> bool {
         let mut inner = self.inner.lock();
+        if !self.is_enabled() {
+            return false;
+        }
         inner.schedule.retest_requested = true;
         inner.schedule.retry_after = 0;
         inner.schedule.pause_reason = None;
+        true
     }
 
     #[cfg(test)]
@@ -845,7 +946,19 @@ impl EcmpTarget {
     /// Snapshot all scheduling-relevant fields under a single lock acquisition
     /// so the scheduler can make concurrency and wakeup decisions cleanly.
     pub(crate) fn schedule_status(&self, now: i64) -> TargetScheduleStatus {
+        const DISABLED: TargetScheduleStatus = TargetScheduleStatus {
+            has_scope: false,
+            inflight: 0,
+            has_queued_probes: false,
+            next_schedule_unix: None,
+        };
+        if !self.is_enabled() {
+            return DISABLED;
+        }
         let inner = self.inner.lock();
+        if !self.is_enabled() {
+            return DISABLED;
+        }
         let has_scope = inner.scope.is_some();
         TargetScheduleStatus {
             has_scope,
@@ -868,10 +981,14 @@ impl EcmpTarget {
         self: &Arc<Self>,
         scope: &PoolScope,
     ) -> AcquireAttempt {
+        if !self.is_enabled() {
+            return AcquireAttempt::NoPort(FallbackReason::Inactive);
+        }
         let now = now_unix();
         let mut inner = self.inner.lock();
 
-        if inner.scope.as_ref() != Some(scope)
+        if !self.is_enabled()
+            || inner.scope.as_ref() != Some(scope)
             || self.config.mode != EcmpMode::Live
             || inner.schedule.pause_reason.is_some()
         {
@@ -1062,7 +1179,13 @@ impl EcmpTarget {
         now: i64,
         per_target_max_inflight: usize,
     ) -> Option<(PoolScope, ScheduledProbe)> {
+        if !self.is_enabled() {
+            return None;
+        }
         let mut inner = self.inner.lock();
+        if !self.is_enabled() {
+            return None;
+        }
         planner::schedule_if_needed(&mut inner, &self.config, &self.guard, now);
 
         if inner.batch.inflight >= per_target_max_inflight {
@@ -1151,9 +1274,18 @@ impl EcmpTarget {
             inner.ports.mark_cooldown(job.port, now + cooldown, now);
         }
 
-        // A failure pause can close the batch while other probes are in flight.
-        // No subsequent batch opens until all of those probes have returned.
+        // A failure pause or manual disable can close the batch while other
+        // probes are in flight. Preserve cooldowns and restore interrupted
+        // candidacy so ports are neither reused prematurely nor stranded.
         if !inner.batch.open {
+            if job.kind == ProbeKind::Recheck
+                && self.config.port_range.contains(job.port)
+            {
+                inner.ports.restore_recheck_port(job.port, now);
+            } else if job.kind == ProbeKind::Explore && inner.schedule.cold {
+                inner.schedule.initial_explored =
+                    inner.schedule.initial_explored.saturating_sub(1);
+            }
             return;
         }
 
@@ -1276,8 +1408,12 @@ impl EcmpTarget {
         };
 
         let stats = inner.stats.clone();
-        let next_probe_at =
-            planner::next_schedule_at(&inner, &self.config, now).unwrap_or(0);
+        let enabled = self.is_enabled();
+        let next_probe_at = if enabled {
+            planner::next_schedule_at(&inner, &self.config, now).unwrap_or(0)
+        } else {
+            0
+        };
 
         let mut top_ports = Vec::with_capacity(self.config.stock);
         let ports = &inner.ports;
@@ -1303,9 +1439,13 @@ impl EcmpTarget {
         for &port in &ports.reserved {
             add_port(port, "probing");
         }
-        let state = inner.compute_state(&self.config, now);
+        let state = inner.compute_state(&self.config, enabled, now);
         let scope = inner.scope.clone();
-        let pause_reason = inner.schedule.pause_reason.clone();
+        let pause_reason = if enabled {
+            inner.schedule.pause_reason.clone()
+        } else {
+            None
+        };
         let in_use = inner.ports.in_use.len();
         let candidates = inner.ports.waiting_retest.len();
         let pending_probes = inner.batch.queue.len() + inner.batch.inflight;
@@ -1332,6 +1472,7 @@ impl EcmpTarget {
             strategy: self.config.strategy.as_str(),
             ip_version: self.config.ip_version.as_str(),
             disable_ipv6_autoflowlabel: self.config.disable_ipv6_autoflowlabel,
+            enabled,
             selected: self.is_selected(),
             state,
             pause_reason,
@@ -1368,18 +1509,40 @@ impl EcmpTarget {
         }
     }
 
+    fn disabled_proxy_summary(&self) -> EcmpProxySummary {
+        EcmpProxySummary {
+            enabled: false,
+            mode: self.config.mode.as_str(),
+            state: "disabled",
+            method: "percentile",
+            available: 0,
+            cooling: 0,
+            in_use: 0,
+            issued: 0,
+            fallback: 0,
+            boundary_ms: 0.0,
+            gain_ms: None,
+        }
+    }
+
     /// Lightweight summary for proxy cards (`GET /proxies`). Reads directly from
     /// the target mutex without scanning historical records, sorting RTTs or allocating.
     pub fn proxy_summary(&self) -> EcmpProxySummary {
+        if !self.is_enabled() {
+            return self.disabled_proxy_summary();
+        }
         let now = now_unix();
         let mut inner = self.inner.lock();
+        if !self.is_enabled() {
+            return self.disabled_proxy_summary();
+        }
         inner.ports.drain_expired_cooling(now);
         let available = inner.available_ports(&self.guard, |_, _| {});
         let cooling = inner.ports.cooling_good.len();
         EcmpProxySummary {
             enabled: true,
             mode: self.config.mode.as_str(),
-            state: inner.compute_state(&self.config, now),
+            state: inner.compute_state(&self.config, true, now),
             method: if inner.baseline.split {
                 "bands"
             } else {

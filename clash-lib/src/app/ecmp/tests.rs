@@ -1257,4 +1257,242 @@ async fn mismatched_scope_ordinary_fallback_does_not_contaminate_ordinary_stats(
     assert_eq!(snap.stats.ordinary.connected, 0);
 }
 
+#[tokio::test]
+async fn ecmp_target_disable_stops_probing_bypasses_preferred_port_and_api_toggles() {
+    use http::header::CONTENT_TYPE;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server_addr = listener.local_addr().unwrap();
+
+    let (peer_tx, mut peer_rx) = tokio::sync::mpsc::unbounded_channel();
+    let accept_cancel = CancellationToken::new();
+    let accept_token = accept_cancel.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = accept_token.cancelled() => break,
+                res = listener.accept() => {
+                    if let Ok((s, peer)) = res {
+                        let _ = peer_tx.send(peer);
+                        drop(s);
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let global = GlobalEcmpConfig {
+        port_range: "63500-63620".to_string(),
+        cooldown_secs: 0,
+        ..Default::default()
+    };
+    let manager = EcmpManager::new(global);
+    let target = manager
+        .register_target(
+            "toggle-ecmp-node".to_string(),
+            "127.0.0.1".to_string(),
+            server_addr.port(),
+            &EcmpOption {
+                enabled: true,
+                stock: Some(8),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let scope = resolve_business_scope(
+        target.local_ip_cache(),
+        server_addr,
+        None,
+        #[cfg(target_os = "linux")]
+        None,
+    )
+    .unwrap();
+    target.ensure_scope(scope.clone());
+
+    // Seed a qualified preferred port so the target is immediately active.
+    let mut jobs = Vec::new();
+    while let Some((_, job)) = target.pop_next_probe(64) {
+        jobs.push(job);
+    }
+    for job in jobs {
+        let rtt_ms = if job.port % 2 == 0 { 15.0 } else { 45.0 };
+        target.finish_probe(
+            &scope,
+            job,
+            ProbeOutcome::Connected(HandshakeMetrics {
+                rtt_ms,
+                retransmitted: false,
+            }),
+        );
+    }
+    assert_eq!(target.snapshot().state, "active");
+    assert!(target.snapshot().available > 0);
+
+    let (log_tx, _) = broadcast::channel(16);
+    let app_state = Arc::new(AppState {
+        instance_id: "test-toggle".to_string(),
+        log_source_tx: log_tx,
+        statistics_manager: StatisticsManager::new(),
+        samplers: Arc::new(StreamSamplers::new()),
+    });
+    let app = handlers::ecmp::routes(Arc::clone(&manager)).with_state(app_state);
+
+    let status_resp = app
+        .clone()
+        .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(status_resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(status_resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let target_id = json["targets"][0]["id"].as_str().unwrap().to_string();
+    assert_eq!(json["targets"][0]["enabled"], true);
+    assert_eq!(json["summary"]["disabled_targets"], 0);
+
+    // Disable target via PATCH /{id}.
+    let disable_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri(format!("/{target_id}"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"enabled":false}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(disable_resp.status(), StatusCode::OK);
+    assert!(!target.is_enabled());
+    assert!(target.pop_next_probe_at(now_unix() + 1000, 16).is_none());
+    let snap_disabled = target.snapshot();
+    assert!(!snap_disabled.enabled);
+    assert_eq!(snap_disabled.state, "disabled");
+    assert_eq!(snap_disabled.next_probe_at, 0);
+    assert_eq!(snap_disabled.pending_probes, 0);
+    assert!(!target.proxy_summary().enabled);
+    assert_eq!(target.proxy_summary().state, "disabled");
+
+    // Retest on a disabled target returns 409 Conflict.
+    let retest_disabled = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/{target_id}/retest"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(retest_disabled.status(), StatusCode::CONFLICT);
+
+    // PATCH on a nonexistent target returns 404 Not Found.
+    let missing_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri("/nonexistent-id")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"enabled":false}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+
+    // Running scheduler must not probe the disabled target.
+    let explore_before = target.snapshot().stats.explore.attempted;
+    let recheck_before = target.snapshot().stats.recheck.attempted;
+    let sched_cancel = CancellationToken::new();
+    let sched_handle = tokio::spawn(Arc::clone(&manager).run_scheduler(
+        Arc::new(MockClashResolver::new()),
+        None,
+        sched_cancel.clone(),
+    ));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(target.snapshot().stats.explore.attempted, explore_before);
+    assert_eq!(target.snapshot().stats.recheck.attempted, recheck_before);
+
+    // Business TCP dial must completely bypass ECMP preferred-port logic and counters.
+    let connector = RemoteConnector::Ecmp(EcmpConnector::new(Arc::clone(&target)));
+    let resolver = Arc::new(MockClashResolver::new());
+    let stream = connector
+        .connect_stream(
+            Arc::clone(&resolver) as _,
+            "127.0.0.1",
+            server_addr.port(),
+            false,
+            None,
+            #[cfg(target_os = "linux")]
+            None,
+        )
+        .await
+        .expect("direct bypass connection should succeed");
+    drop(stream);
+    let _ = tokio::time::timeout(Duration::from_secs(2), peer_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let snap_after_bypass = target.snapshot();
+    assert_eq!(snap_after_bypass.issued, 0);
+    assert_eq!(snap_after_bypass.preferred_attempted, 0);
+    assert_eq!(snap_after_bypass.fallback_inactive, 0);
+    assert_eq!(snap_after_bypass.fallback_empty, 0);
+    assert_eq!(snap_after_bypass.stats.business.attempted, 0);
+    assert_eq!(snap_after_bypass.stats.ordinary.attempted, 0);
+
+    // Re-enable target via PATCH /{id}: preferred-port dialing resumes.
+    let enable_resp = app
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri(format!("/{target_id}"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"enabled":true}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(enable_resp.status(), StatusCode::OK);
+    assert!(target.is_enabled());
+    assert_eq!(target.snapshot().state, "active");
+
+    let stream2 = connector
+        .connect_stream(
+            resolver as _,
+            "127.0.0.1",
+            server_addr.port(),
+            false,
+            None,
+            #[cfg(target_os = "linux")]
+            None,
+        )
+        .await
+        .expect("re-enabled ECMP connection should succeed");
+    let peer2 = tokio::time::timeout(Duration::from_secs(2), peer_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    drop(stream2);
+
+    assert!(
+        (63500..=63620).contains(&peer2.port()),
+        "expected preferred port in range after re-enabling, got {}",
+        peer2.port()
+    );
+    assert_eq!(target.snapshot().issued, 1);
+
+    sched_cancel.cancel();
+    accept_cancel.cancel();
+    let _ = sched_handle.await;
+}
+
 mod quic_dial;

@@ -183,7 +183,7 @@ fn pick_group_refresh(
     for offset in 0..len {
         let idx = (start + offset) % len;
         let target = &targets[idx];
-        if target.is_selected() != want_selected {
+        if !target.is_enabled() || target.is_selected() != want_selected {
             continue;
         }
         let Some(state) = target_states.get(&target_key(target)) else {
@@ -456,13 +456,16 @@ pub(crate) async fn run_scheduler(
             for (idx, t) in targets.iter().enumerate() {
                 let st = t.schedule_status(now_u_launch);
                 statuses.push(st);
+                if !st.has_scope {
+                    continue;
+                }
                 let selected = t.is_selected();
                 let target_conc = if selected {
                     budgets.selected_concurrency
                 } else {
                     budgets.per_target_concurrency
                 };
-                if !st.has_scope || st.inflight >= target_conc {
+                if st.inflight >= target_conc {
                     continue;
                 }
                 if !st.has_queued_probes
@@ -605,6 +608,9 @@ fn compute_next_wakeup(
     }
 
     for (idx, target) in targets.iter().enumerate() {
+        if !target.is_enabled() {
+            continue;
+        }
         let key = target_key(target);
         let Some(state) = target_states.get_mut(&key) else {
             continue;
@@ -1371,5 +1377,61 @@ mod tests {
             tail_refreshed > 0,
             "steady-state periodic DNS refreshes must rotate to tail nodes"
         );
+    }
+
+    #[test]
+    fn disabled_target_is_skipped_by_refresh_and_wakeup() {
+        let cfg = GlobalEcmpConfig::default();
+        let budgets = cfg.effective_budgets();
+        let mgr = EcmpManager::new(cfg);
+        let now = Instant::now();
+        let now_u = now_unix();
+
+        let target = mgr
+            .register_target(
+                "disabled-node".to_string(),
+                "127.0.0.1".to_string(),
+                443,
+                &EcmpOption {
+                    enabled: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        target.set_selected(true);
+        target.set_enabled(false);
+
+        let mut states = HashMap::new();
+        states.insert(
+            target_key(&target),
+            TargetScheduleState::new(now - Duration::from_secs(5), true, budgets),
+        );
+        let mut cursors = RefreshCursors::default();
+        assert_eq!(
+            pick_next_refresh_target(
+                slice::from_ref(&target),
+                &states,
+                &mut cursors,
+                1,
+                now,
+            ),
+            None
+        );
+
+        let mut global_bucket = TokenBucket::new(budgets.global_rate, GLOBAL_BUCKET_CAPACITY, now);
+        let wake = compute_next_wakeup(
+            slice::from_ref(&target),
+            &[],
+            &mut states,
+            1,
+            0,
+            budgets,
+            0,
+            false,
+            &mut global_bucket,
+            now,
+            now_u,
+        );
+        assert_eq!(wake, now + MAX_IDLE_SLEEP);
     }
 }

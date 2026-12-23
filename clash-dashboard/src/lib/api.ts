@@ -51,7 +51,7 @@ export type PatchableConfig = Omit<ClashConfig, 'listeners' | 'lan-ips' | 'dns-l
 export interface EcmpProxySummary {
   enabled: boolean;
   mode: 'live' | 'observe';
-  state: 'active' | 'warming' | 'cooling' | 'paused' | 'observe';
+  state: 'active' | 'warming' | 'cooling' | 'paused' | 'observe' | 'disabled';
   method: 'bands' | 'percentile';
   available: number;
   cooling: number;
@@ -107,8 +107,9 @@ export interface EcmpTarget {
   strategy: 'auto' | 'percentile';
   ip_version: 'auto' | 'ipv4' | 'ipv6';
   disable_ipv6_autoflowlabel: boolean;
+  enabled: boolean;
   selected: boolean;
-  state: 'active' | 'warming' | 'cooling' | 'paused' | 'observe';
+  state: 'active' | 'warming' | 'cooling' | 'paused' | 'observe' | 'disabled';
   pause_reason?: string | null;
   method: 'bands' | 'percentile';
   boundary_ms: number;
@@ -144,6 +145,7 @@ export interface EcmpSummary {
   cooling_targets: number;
   paused_targets: number;
   observe_targets: number;
+  disabled_targets: number;
   total_available: number;
   total_cooling: number;
   total_in_use: number;
@@ -548,6 +550,12 @@ export const queryEbpfIp = (ip: string) =>
 
 // ECMP
 export const getEcmpStatus = () => request<EcmpStatusResponse>('/ecmp');
+
+export const setEcmpTargetEnabled = (id: string, enabled: boolean) =>
+  request<{ id: string; name: string; enabled: boolean }>(`/ecmp/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    body: JSON.stringify({ enabled }),
+  });
 
 export const triggerEcmpRetest = (id: string) =>
   request<{ status: string; id: string; name: string }>(`/ecmp/${encodeURIComponent(id)}/retest`, {
