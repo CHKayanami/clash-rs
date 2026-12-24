@@ -4,7 +4,7 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc, OnceLock, Weak,
-        atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering as AtomicOrdering},
     },
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -24,9 +24,9 @@ use super::{
     quic::QuicProbe,
     scope::{LocalIpCache, PoolScope},
     stats::{
-        BusinessCounters, BusinessOutcome, EcmpPortEntrySnapshot, EcmpProxySummary,
-        EcmpTargetSnapshot, EcmpTargetStatsSnapshot, FallbackReason, SampleBucket,
-        ScopeQualityStats,
+        BusinessCounters, BusinessOutcome, EcmpPortEntrySnapshot,
+        EcmpProxySummary, EcmpTargetSnapshot, EcmpTargetStatsSnapshot,
+        FallbackReason, SampleBucket, ScopeQualityStats,
     },
 };
 use crate::proxy::utils::HandshakeMetrics;
@@ -35,6 +35,9 @@ pub(crate) const COLD_START_BATCH_GAP_SECS: i64 = 2;
 const MAX_CONSECUTIVE_FAILURES: u32 = 3;
 const TOP_PORTS_SNAPSHOT_LIMIT: usize = 32;
 const EPOCH_HEADROOM_SECS: i64 = 7200;
+const SCOPE_FAMILY_NONE: u8 = 0;
+const SCOPE_FAMILY_V4: u8 = 1;
+const SCOPE_FAMILY_V6: u8 = 2;
 
 #[inline]
 pub fn now_unix() -> i64 {
@@ -240,14 +243,15 @@ impl PortInventory {
     }
 
     pub fn remove_ready(&mut self, port: u16) {
-        if let Some(pos) = self.ready_ports.iter().position(|e| e.port == port) {
+        if let Some(pos) = self.ready_ports.iter().rposition(|e| e.port == port) {
             self.ready_ports.remove(pos);
         }
     }
 
+    // Stored worst-to-best so hot-path acquisition pops from the tail in O(1).
     pub fn insert_ready(&mut self, entry: ReadyPortEntry) {
         self.remove_ready(entry.port);
-        let pos = self.ready_ports.partition_point(|e| *e < entry);
+        let pos = self.ready_ports.partition_point(|e| *e > entry);
         self.ready_ports.insert(pos, entry);
     }
 
@@ -467,15 +471,15 @@ impl PortInventory {
         cfg: &ResolvedEcmpConfig,
         guard: &LocalPortGuard,
         is_v6: bool,
-        start: usize,
+        remaining: usize,
         now: i64,
     ) -> bool {
-        // The prefix was busy. Count only enough usable ports to rule out a wake.
+        // The suffix was busy. Count only enough usable ports to rule out a wake.
         let low = cfg.stock.div_ceil(4);
         let ready = {
             let busy = guard.occupancy(is_v6);
             let cutoff = now - PORT_TTL_SECS;
-            self.ready_ports[start..].iter().filter(|e| {
+            self.ready_ports[..remaining].iter().rev().filter(|e| {
                 self.epoch + i64::from(e.measured_rel) > cutoff && !busy(e.port)
             }).take(low).count()
         };
@@ -584,7 +588,6 @@ pub(crate) struct TargetInner {
     pub batch: ProbeBatch,
     pub baseline: BaselineLearner,
     pub schedule: ProbeSchedule,
-    pub counters: BusinessCounters,
     pub stats: ScopeQualityStats,
 }
 
@@ -597,7 +600,6 @@ impl TargetInner {
             batch: ProbeBatch::default(),
             baseline: BaselineLearner::default(),
             schedule: ProbeSchedule::default(),
-            counters: BusinessCounters::default(),
             stats: ScopeQualityStats::default(),
         }
     }
@@ -835,7 +837,9 @@ pub struct EcmpTarget {
     pub(super) quic: OnceLock<Weak<dyn QuicProbe>>,
     enabled: AtomicBool,
     selected: AtomicBool,
+    scope_family: AtomicU8,
     scope_gen: AtomicU64,
+    counters: BusinessCounters,
     inner: Mutex<TargetInner>,
 }
 
@@ -942,7 +946,9 @@ impl EcmpTarget {
             quic: OnceLock::new(),
             enabled: AtomicBool::new(true),
             selected: AtomicBool::new(false),
+            scope_family: AtomicU8::new(SCOPE_FAMILY_NONE),
             scope_gen: AtomicU64::new(scope_gen),
+            counters: BusinessCounters::default(),
             inner: Mutex::new(inner),
         })
     }
@@ -1002,6 +1008,19 @@ impl EcmpTarget {
         self.scope_gen.load(AtomicOrdering::Acquire)
     }
 
+    /// Lock-free check whether the active scope targets an IPv4 endpoint.
+    #[inline]
+    pub fn scope_is_ipv4(&self) -> bool {
+        self.scope_family.load(AtomicOrdering::Acquire) == SCOPE_FAMILY_V4
+    }
+
+    /// Lock-free check whether the active scope targets an IPv6 endpoint.
+    #[inline]
+    pub fn scope_is_ipv6(&self) -> bool {
+        self.scope_family.load(AtomicOrdering::Acquire) == SCOPE_FAMILY_V6
+    }
+
+    #[cfg(test)]
     pub fn current_scope(&self) -> Option<PoolScope> {
         self.inner.lock().scope.clone()
     }
@@ -1013,7 +1032,13 @@ impl EcmpTarget {
         if inner.scope.as_ref() == Some(&new_scope) {
             return false;
         }
+        let family = if new_scope.dst_addr.is_ipv6() {
+            SCOPE_FAMILY_V6
+        } else {
+            SCOPE_FAMILY_V4
+        };
         inner.reset_scope_data(Some(new_scope));
+        self.scope_family.store(family, AtomicOrdering::Release);
         self.scope_gen
             .store(inner.scope_gen, AtomicOrdering::Release);
         true
@@ -1022,6 +1047,8 @@ impl EcmpTarget {
     pub fn invalidate_for_network_change(&self) {
         let mut inner = self.inner.lock();
         inner.reset_scope_data(None);
+        self.scope_family
+            .store(SCOPE_FAMILY_NONE, AtomicOrdering::Release);
         self.scope_gen
             .store(inner.scope_gen, AtomicOrdering::Release);
     }
@@ -1109,7 +1136,7 @@ impl EcmpTarget {
         self: &Arc<Self>,
         scope: &PoolScope,
     ) -> AcquireAttempt {
-        if !self.is_enabled() {
+        if !self.is_enabled() || self.config.mode != EcmpMode::Live {
             return AcquireAttempt::NoPort(FallbackReason::Inactive);
         }
         let now = now_unix();
@@ -1117,7 +1144,6 @@ impl EcmpTarget {
 
         if !self.is_enabled()
             || inner.scope.as_ref() != Some(scope)
-            || self.config.mode != EcmpMode::Live
             || inner.schedule.pause_reason.is_some()
         {
             return AcquireAttempt::NoPort(FallbackReason::Inactive);
@@ -1129,19 +1155,19 @@ impl EcmpTarget {
         let scope_gen = inner.scope_gen;
 
         let mut picked: Option<u16> = None;
-        let mut idx = 0;
-        while idx < inner.ports.ready_ports.len() {
-            let entry = inner.ports.ready_ports[idx];
+        let mut remaining = inner.ports.ready_ports.len();
+        while remaining > 0 {
+            remaining -= 1;
+            let entry = inner.ports.ready_ports[remaining];
             if inner.ports.epoch + i64::from(entry.measured_rel) <= now - PORT_TTL_SECS {
-                inner.ports.ready_ports.remove(idx);
+                inner.ports.ready_ports.remove(remaining);
                 continue;
             }
             if self.guard.try_acquire(is_v6, entry.port) {
-                inner.ports.ready_ports.remove(idx);
+                inner.ports.ready_ports.remove(remaining);
                 picked = Some(entry.port);
                 break;
             }
-            idx += 1;
         }
 
         let cold = inner.schedule.cold;
@@ -1153,7 +1179,9 @@ impl EcmpTarget {
             && !cold
             && !inner.batch.open
             && !inner.schedule.refill_wake_pending
-            && inner.ports.needs_refill_wake(&self.config, &self.guard, is_v6, idx, now)
+            && inner.ports.needs_refill_wake(
+                &self.config, &self.guard, is_v6, remaining, now,
+            )
         {
             inner.schedule.refill_wake_pending = true;
             drop(inner);
@@ -1181,28 +1209,9 @@ impl EcmpTarget {
     /// Commit the single terminal business outcome for a completed connection
     /// attempt (called once per `EcmpConnector::connect_stream` after Happy
     /// Eyeballs racing settles).
+    #[inline]
     pub fn commit_business_outcome(&self, outcome: BusinessOutcome) {
-        if outcome == BusinessOutcome::ObserveOrdinary {
-            return;
-        }
-        let mut inner = self.inner.lock();
-        match outcome {
-            BusinessOutcome::PreferredConnected => inner.counters.issued += 1,
-            BusinessOutcome::PreferredFailed => inner.counters.preferred_failed += 1,
-            BusinessOutcome::Fallback(FallbackReason::Inactive) => {
-                inner.counters.fallback_inactive += 1;
-            }
-            BusinessOutcome::Fallback(FallbackReason::Empty) => {
-                inner.counters.fallback_empty += 1;
-            }
-            BusinessOutcome::Fallback(FallbackReason::BindError) => {
-                inner.counters.fallback_bind_error += 1;
-            }
-            BusinessOutcome::Fallback(FallbackReason::ConnectError) => {
-                inner.counters.fallback_connect_error += 1;
-            }
-            BusinessOutcome::ObserveOrdinary => {}
-        }
+        self.counters.record(outcome);
     }
 
     pub(super) fn record_tfo_fallback(&self, scope_gen: u64, scope: &PoolScope) {
@@ -1581,8 +1590,8 @@ impl EcmpTarget {
         let pending_probes = inner.batch.queue.len() + inner.batch.inflight;
         let batch_count = inner.batch.count;
         let last_measured_at = inner.schedule.last_measured_at;
-        let counters = inner.counters.clone();
         drop(inner);
+        let counters = self.counters.snapshot();
 
         let gain_ms = stats.measured_gain_ms();
         let estimated_gain_ms = if gain_ms.is_none() {
@@ -1680,6 +1689,7 @@ impl EcmpTarget {
         inner.stats.expire(now);
         let available = inner.available_ports(&self.guard, |_, _| {});
         let cooling = inner.ports.cooling_good.len();
+        let counters = self.counters.snapshot();
         EcmpProxySummary {
             enabled: true,
             mode: self.config.mode.as_str(),
@@ -1692,8 +1702,8 @@ impl EcmpTarget {
             available,
             cooling,
             in_use: inner.ports.in_use.len(),
-            issued: inner.counters.issued,
-            fallback: inner.counters.total_fallback(),
+            issued: counters.issued,
+            fallback: counters.total_fallback(),
             boundary_ms: round_ms(inner.baseline.cut),
             gain_ms: inner.stats.measured_gain_ms(),
         }

@@ -1,4 +1,4 @@
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use super::*;
 use futures::FutureExt;
@@ -3011,4 +3011,71 @@ fn observe_estimate_uses_all_ports_and_stays_out_of_global_gains() {
     assert_eq!(status.summary.avg_p95_gain_ms, None);
     target.invalidate_for_network_change();
     assert_eq!(target.snapshot().estimated_gain_ms, None);
+}
+
+#[test]
+fn atomic_scope_family_counters_and_best_port_order() {
+    let target = test_target(0, Some("61000-61100"));
+    assert!(!target.scope_is_ipv4());
+    assert!(!target.scope_is_ipv6());
+
+    let v4_scope = PoolScope {
+        dst_addr: "198.51.100.1:443".parse().unwrap(),
+        local_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+        iface_name: None,
+        so_mark: None,
+    };
+    assert!(target.ensure_scope(v4_scope.clone()));
+    assert!(target.scope_is_ipv4());
+    assert!(!target.scope_is_ipv6());
+
+    // Ready ports are stored worst-to-best internally, so acquisition must still
+    // pop the lowest-RTT port first.
+    target.seed_ready_port(61010, 40.0);
+    target.seed_ready_port(61011, 15.0);
+    target.seed_ready_port(61012, 25.0);
+
+    let lease1 = match target.try_acquire_preferred_port(&v4_scope) {
+        AcquireAttempt::Leased(l) => l,
+        AcquireAttempt::NoPort(reason) => panic!("expected lease, got {reason:?}"),
+    };
+    assert_eq!(lease1.port(), 61011);
+    let lease2 = match target.try_acquire_preferred_port(&v4_scope) {
+        AcquireAttempt::Leased(l) => l,
+        AcquireAttempt::NoPort(reason) => panic!("expected lease, got {reason:?}"),
+    };
+    assert_eq!(lease2.port(), 61012);
+    drop(lease1);
+    drop(lease2);
+
+    target.commit_business_outcome(BusinessOutcome::PreferredConnected);
+    target.commit_business_outcome(BusinessOutcome::PreferredFailed);
+    target.commit_business_outcome(BusinessOutcome::Fallback(FallbackReason::Empty));
+    target.commit_business_outcome(BusinessOutcome::Fallback(FallbackReason::BindError));
+    target.commit_business_outcome(BusinessOutcome::ObserveOrdinary);
+
+    let v6_scope = PoolScope {
+        dst_addr: "[2001:db8::1]:443".parse().unwrap(),
+        local_ip: IpAddr::V6(Ipv6Addr::LOCALHOST),
+        iface_name: None,
+        so_mark: None,
+    };
+    assert!(target.ensure_scope(v6_scope));
+    assert!(!target.scope_is_ipv4());
+    assert!(target.scope_is_ipv6());
+
+    // Cumulative business counters persist across scope changes and invalidation.
+    let snap = target.snapshot();
+    assert_eq!(snap.issued, 1);
+    assert_eq!(snap.preferred_failed, 1);
+    assert_eq!(snap.fallback_empty, 1);
+    assert_eq!(snap.fallback_bind_error, 1);
+    let summary = target.proxy_summary();
+    assert_eq!(summary.issued, 1);
+    assert_eq!(summary.fallback, 2);
+
+    target.invalidate_for_network_change();
+    assert!(!target.scope_is_ipv4());
+    assert!(!target.scope_is_ipv6());
+    assert_eq!(target.snapshot().issued, 1);
 }

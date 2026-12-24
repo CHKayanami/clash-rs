@@ -292,9 +292,9 @@ fn collect_retests(
         (inner.available_ports(guard, |_, _| {}) / 2).min(limit)
     };
     if refresh > 0 {
-        // Confirm first strikes even outside the normal refresh prefix.
+        // Confirm first strikes even outside the normal refresh suffix.
         let ready = &inner.ports.ready_ports;
-        let mut due: Vec<_> = ready.iter().enumerate().filter_map(|(i, e)| {
+        let mut due: Vec<_> = ready.iter().rev().enumerate().filter_map(|(i, e)| {
             let rec = inner.ports.measured.get(&e.port)?;
             ((i < goal || rec.over_limit)
                 && rec.needs_refresh(inner.ports.epoch, now)

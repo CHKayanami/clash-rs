@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    hash::{Hash, Hasher, RandomState},
     io,
     net::{IpAddr, SocketAddr},
     sync::{
@@ -9,7 +9,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use parking_lot::Mutex;
+use hashbrown::{Equivalent, HashMap};
+use parking_lot::RwLock;
 use tokio::time::timeout;
 use tracing::warn;
 
@@ -69,11 +70,42 @@ pub fn effective_iface_name(
     get_default_outbound_interface().map(|iface| iface.name.clone())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct LocalIpCacheKey {
     dst_addr: SocketAddr,
     dial_iface_name: Option<String>,
     so_mark: Option<u32>,
+}
+
+impl Hash for LocalIpCacheKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.dst_addr.hash(state);
+        self.dial_iface_name.as_deref().hash(state);
+        self.so_mark.hash(state);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct LocalIpCacheLookup<'a> {
+    dst_addr: SocketAddr,
+    dial_iface_name: Option<&'a str>,
+    so_mark: Option<u32>,
+}
+
+impl Hash for LocalIpCacheLookup<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.dst_addr.hash(state);
+        self.dial_iface_name.hash(state);
+        self.so_mark.hash(state);
+    }
+}
+
+impl Equivalent<LocalIpCacheKey> for LocalIpCacheLookup<'_> {
+    fn equivalent(&self, key: &LocalIpCacheKey) -> bool {
+        self.dst_addr == key.dst_addr
+            && self.dial_iface_name == key.dial_iface_name.as_deref()
+            && self.so_mark == key.so_mark
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -90,7 +122,7 @@ struct LocalIpCacheEntry {
 #[derive(Debug)]
 pub struct LocalIpCache {
     local_gen: AtomicU64,
-    entries: Mutex<HashMap<LocalIpCacheKey, LocalIpCacheEntry>>,
+    entries: RwLock<HashMap<LocalIpCacheKey, LocalIpCacheEntry, RandomState>>,
 }
 
 impl Default for LocalIpCache {
@@ -103,7 +135,7 @@ impl LocalIpCache {
     pub fn new() -> Self {
         Self {
             local_gen: AtomicU64::new(0),
-            entries: Mutex::new(HashMap::new()),
+            entries: RwLock::new(HashMap::with_hasher(RandomState::new())),
         }
     }
 
@@ -122,7 +154,7 @@ impl LocalIpCache {
 
     pub fn invalidate_all(&self) {
         self.local_gen.fetch_add(1, Ordering::Relaxed);
-        self.entries.lock().clear();
+        self.entries.write().clear();
     }
 
     pub fn resolve(
@@ -136,21 +168,22 @@ impl LocalIpCache {
         #[cfg(not(target_os = "linux"))]
         let norm_mark = effective_so_mark(None);
 
-        let key = LocalIpCacheKey {
+        let dial_iface_name = if dst_addr.ip().is_loopback() || cfg!(target_os = "android") {
+            None
+        } else {
+            dial_iface.map(|i| i.name.as_str())
+        };
+        let lookup = LocalIpCacheLookup {
             dst_addr,
-            dial_iface_name: if dst_addr.ip().is_loopback() || cfg!(target_os = "android") {
-                None
-            } else {
-                dial_iface.map(|i| i.name.clone())
-            },
+            dial_iface_name,
             so_mark: norm_mark,
         };
 
         let now = Instant::now();
         let net_gen = self.current_generation();
         {
-            let guard = self.entries.lock();
-            if let Some(entry) = guard.get(&key)
+            let guard = self.entries.read();
+            if let Some(entry) = guard.get(&lookup)
                 && entry.net_gen == net_gen
                 && entry.expires_at > now
             {
@@ -165,7 +198,7 @@ impl LocalIpCache {
             so_mark,
         )?;
 
-        let mut guard = self.entries.lock();
+        let mut guard = self.entries.write();
         if guard.len() >= LOCAL_IP_CACHE_MAX_ENTRIES {
             guard.retain(|_, v| v.net_gen == net_gen && v.expires_at > now);
             if guard.len() >= LOCAL_IP_CACHE_MAX_ENTRIES {
@@ -173,7 +206,11 @@ impl LocalIpCache {
             }
         }
         guard.insert(
-            key,
+            LocalIpCacheKey {
+                dst_addr,
+                dial_iface_name: dial_iface_name.map(str::to_owned),
+                so_mark: norm_mark,
+            },
             LocalIpCacheEntry {
                 local_ip,
                 net_gen,
@@ -310,10 +347,7 @@ pub async fn resolve_probe_scope(
         }
     };
 
-    let prefer_v6 = target
-        .current_scope()
-        .map(|s| s.dst_addr.is_ipv6())
-        .unwrap_or(false);
+    let prefer_v6 = target.scope_is_ipv6();
     let mut candidates = Vec::with_capacity(2);
     if prefer_v6 {
         candidates.extend(resolved.v6);
@@ -358,4 +392,41 @@ pub async fn resolve_probe_scope(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+
+    use super::*;
+
+    #[test]
+    fn local_ip_cache_hits_on_borrowed_lookup_and_invalidates() {
+        let cache = LocalIpCache::new();
+        let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443);
+
+        let first = cache
+            .resolve(
+                dst,
+                None,
+                #[cfg(target_os = "linux")]
+                None,
+            )
+            .unwrap();
+        assert_eq!(cache.entries.read().len(), 1);
+
+        let second = cache
+            .resolve(
+                dst,
+                None,
+                #[cfg(target_os = "linux")]
+                None,
+            )
+            .unwrap();
+        assert_eq!(first, second);
+        assert_eq!(cache.entries.read().len(), 1);
+
+        cache.invalidate_all();
+        assert!(cache.entries.read().is_empty());
+    }
 }

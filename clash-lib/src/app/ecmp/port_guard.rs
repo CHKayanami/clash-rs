@@ -1,23 +1,52 @@
-use std::sync::Arc;
+use std::{
+    array::from_fn,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
-use parking_lot::Mutex;
+type Bitmap = [AtomicU64; 1024];
+
+fn new_bitmap() -> Bitmap {
+    from_fn(|_| AtomicU64::new(0))
+}
+
+fn new_boxed_bitmap() -> Box<Bitmap> {
+    let mut vec = Vec::with_capacity(1024);
+    vec.resize_with(1024, || AtomicU64::new(0));
+    vec.into_boxed_slice()
+        .try_into()
+        .unwrap_or_else(|_| unreachable!())
+}
 
 #[derive(Debug)]
 struct Ports {
-    busy: [u64; 1024],
+    busy: Bitmap,
     // Allocated only for families that use QUIC. A driver can outlive the
     // lease or probe while the connection drains.
-    drivers: Option<Box<[u64; 1024]>>,
+    drivers: OnceLock<Box<Bitmap>>,
 }
 
 impl Ports {
     fn new() -> Self {
-        Self { busy: [0; 1024], drivers: None }
+        Self { busy: new_bitmap(), drivers: OnceLock::new() }
     }
 
+    #[inline]
+    fn driver_busy(&self, word: usize, mask: u64, order: Ordering) -> bool {
+        self.drivers
+            .get()
+            .is_some_and(|bits| bits[word].load(order) & mask != 0)
+    }
+
+    #[inline]
     fn occupied(&self, word: usize, mask: u64) -> bool {
-        self.busy[word] & mask != 0
-            || self.drivers.as_ref().is_some_and(|bits| bits[word] & mask != 0)
+        // Check `busy` before `drivers` with Acquire ordering: `pin_driver`
+        // (Release) happens-before `release` (Release), so observing `busy == 0`
+        // guarantees any live driver bit is visible on the subsequent check.
+        self.busy[word].load(Ordering::Acquire) & mask != 0
+            || self.driver_busy(word, mask, Ordering::Acquire)
     }
 }
 
@@ -30,20 +59,25 @@ pub(super) struct DriverPort {
 
 impl Drop for DriverPort {
     fn drop(&mut self) {
-        let mut ports = self.guard.table(self.is_v6).lock();
-        let bits = ports.drivers.as_mut().expect("driver bitmap initialized");
-        bits[usize::from(self.port >> 6)] &= !(1u64 << (self.port & 63));
+        let bits = self
+            .guard
+            .table(self.is_v6)
+            .drivers
+            .get()
+            .expect("driver bitmap initialized");
+        bits[usize::from(self.port >> 6)]
+            .fetch_and(!(1u64 << (self.port & 63)), Ordering::Release);
     }
 }
 
-/// Process-wide reservation bitmap for local ephemeral/preferred source ports.
-/// Prevents two ECMP targets (or a probe and a live connection) inside this
-/// process from binding the same `(transport, family, local_port)` simultaneously across
-/// Linux, macOS, and Windows.
+/// Lock-free process-wide reservation bitmap for local ephemeral/preferred
+/// source ports. Prevents two ECMP targets (or a probe and a live connection)
+/// inside this process from binding the same `(transport, family, local_port)`
+/// simultaneously across Linux, macOS, and Windows.
 #[derive(Debug)]
 pub struct LocalPortGuard {
-    v4: Mutex<Ports>,
-    v6: Mutex<Ports>,
+    v4: Ports,
+    v6: Ports,
 }
 
 impl Default for LocalPortGuard {
@@ -54,25 +88,21 @@ impl Default for LocalPortGuard {
 
 impl LocalPortGuard {
     pub fn new() -> Self {
-        Self {
-            v4: Mutex::new(Ports::new()),
-            v6: Mutex::new(Ports::new()),
-        }
+        Self { v4: Ports::new(), v6: Ports::new() }
     }
 
     #[inline]
-    fn table(&self, is_v6: bool) -> &Mutex<Ports> {
+    fn table(&self, is_v6: bool) -> &Ports {
         if is_v6 { &self.v6 } else { &self.v4 }
     }
 
     /// Called after binding a port already reserved by a probe or lease.
     pub(super) fn pin_driver(self: &Arc<Self>, is_v6: bool, port: u16) -> DriverPort {
-        let mut ports = self.table(is_v6).lock();
-        let bits = ports.drivers.get_or_insert_with(|| Box::new([0; 1024]));
+        let bits = self.table(is_v6).drivers.get_or_init(new_boxed_bitmap);
         let word = usize::from(port >> 6);
         let mask = 1u64 << (port & 63);
-        debug_assert_eq!(bits[word] & mask, 0);
-        bits[word] |= mask;
+        let prev = bits[word].fetch_or(mask, Ordering::Release);
+        debug_assert_eq!(prev & mask, 0);
         DriverPort { guard: self.clone(), is_v6, port }
     }
 
@@ -81,32 +111,60 @@ impl LocalPortGuard {
         if port == 0 {
             return false;
         }
-        let mut bits = self.table(is_v6).lock();
+        let ports = self.table(is_v6);
         let word = usize::from(port >> 6);
         let mask = 1u64 << (port & 63);
-        if bits.occupied(word, mask) {
-            return false;
+        let slot = &ports.busy[word];
+        let mut cur = slot.load(Ordering::Acquire);
+        loop {
+            if cur & mask != 0 || ports.driver_busy(word, mask, Ordering::Acquire) {
+                return false;
+            }
+            match slot.compare_exchange_weak(
+                cur,
+                cur | mask,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    // Re-check `drivers` after claiming `busy` to close the ABA
+                    // window where another thread acquired, pinned a QUIC driver,
+                    // and released `busy` between our initial check and CAS.
+                    // Because `pin_driver` happens-before `release` (Release) and
+                    // our CAS (AcqRel) synchronizes-with `release`, any live
+                    // driver bit is guaranteed visible here.
+                    if ports.driver_busy(word, mask, Ordering::Acquire) {
+                        slot.fetch_and(!mask, Ordering::Release);
+                        return false;
+                    }
+                    return true;
+                }
+                Err(actual) => cur = actual,
+            }
         }
-        bits.busy[word] |= mask;
-        true
     }
 
+    #[inline]
     pub fn release(&self, is_v6: bool, port: u16) {
         if port == 0 {
             return;
         }
-        let mut bits = self.table(is_v6).lock();
         let word = usize::from(port >> 6);
         let mask = 1u64 << (port & 63);
-        bits.busy[word] &= !mask;
+        self.table(is_v6).busy[word].fetch_and(!mask, Ordering::Release);
     }
 
-    /// Hold one family lock for a bounded scan. Drop before reserving a port.
+    /// Lock-free occupancy predicate for a bounded scan.
     pub(super) fn occupancy(&self, is_v6: bool) -> impl Fn(u16) -> bool + '_ {
-        let bits = self.table(is_v6).lock();
-        move |port| bits.occupied(usize::from(port >> 6), 1u64 << (port & 63))
+        let ports = self.table(is_v6);
+        move |port| {
+            let word = usize::from(port >> 6);
+            let mask = 1u64 << (port & 63);
+            ports.occupied(word, mask)
+        }
     }
 
+    #[inline]
     pub fn is_busy(&self, is_v6: bool, port: u16) -> bool {
         self.occupancy(is_v6)(port)
     }
@@ -114,6 +172,14 @@ impl LocalPortGuard {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        thread,
+    };
+
     use super::LocalPortGuard;
 
     #[test]
@@ -129,6 +195,45 @@ mod tests {
         assert!(!guard.is_busy(false, 61001));
         assert!(guard.is_busy(true, 61001));
         assert!(guard.try_acquire(false, 61001));
+    }
+
+    #[test]
+    fn concurrent_acquire_and_driver_pin_never_overlap() {
+        let guard = Arc::new(LocalPortGuard::new());
+        let active = Arc::new(AtomicBool::new(false));
+        let mut handles = Vec::new();
+        for tid in 0..4 {
+            let guard = guard.clone();
+            let active = active.clone();
+            handles.push(thread::spawn(move || {
+                for iter in 0..4_000 {
+                    if !guard.try_acquire(false, 61234) {
+                        continue;
+                    }
+                    assert!(
+                        !active.swap(true, Ordering::AcqRel),
+                        "port 61234 acquired while still occupied"
+                    );
+                    let pin = ((tid + iter) % 2 == 0)
+                        .then(|| guard.pin_driver(false, 61234));
+                    if (tid + iter) % 4 == 0 {
+                        // Release lease before driver finishes draining.
+                        guard.release(false, 61234);
+                        thread::yield_now();
+                        active.store(false, Ordering::Release);
+                        drop(pin);
+                    } else {
+                        active.store(false, Ordering::Release);
+                        drop(pin);
+                        guard.release(false, 61234);
+                    }
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        assert!(!guard.is_busy(false, 61234));
     }
 }
 

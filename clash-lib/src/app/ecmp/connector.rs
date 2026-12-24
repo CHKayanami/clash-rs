@@ -258,11 +258,8 @@ impl EcmpConnector {
         let resolved =
             resolve_target_ips(resolver, address, self.target.config.ip_version).await?;
 
-        let prefer_v4 = self.target.config.mode == EcmpMode::Live
-            && self
-                .target
-                .current_scope()
-                .is_some_and(|s| s.dst_addr.is_ipv4());
+        let prefer_v4 =
+            self.target.config.mode == EcmpMode::Live && self.target.scope_is_ipv4();
 
         match (prefer_v4, resolved.v4, resolved.v6) {
             (true, Some(v4), Some(v6)) => {

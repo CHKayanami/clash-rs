@@ -1,4 +1,7 @@
-use std::collections::VecDeque;
+use std::{
+    collections::VecDeque,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use serde::Serialize;
 
@@ -199,8 +202,18 @@ impl SampleReport {
 /// - `issued`: preferred source port handshake succeeded.
 /// - `fallback_*`: fell back to ordinary ephemeral port.
 /// - `preferred_failed`: preferred source port handshake failed with no fallback.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub struct BusinessCounters {
+    issued: AtomicU64,
+    preferred_failed: AtomicU64,
+    fallback_empty: AtomicU64,
+    fallback_inactive: AtomicU64,
+    fallback_bind_error: AtomicU64,
+    fallback_connect_error: AtomicU64,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct BusinessCountersSnapshot {
     pub issued: u64,
     pub preferred_failed: u64,
     pub fallback_empty: u64,
@@ -210,6 +223,44 @@ pub struct BusinessCounters {
 }
 
 impl BusinessCounters {
+    #[inline]
+    pub fn record(&self, outcome: BusinessOutcome) {
+        let counter = match outcome {
+            BusinessOutcome::PreferredConnected => &self.issued,
+            BusinessOutcome::PreferredFailed => &self.preferred_failed,
+            BusinessOutcome::Fallback(FallbackReason::Inactive) => {
+                &self.fallback_inactive
+            }
+            BusinessOutcome::Fallback(FallbackReason::Empty) => {
+                &self.fallback_empty
+            }
+            BusinessOutcome::Fallback(FallbackReason::BindError) => {
+                &self.fallback_bind_error
+            }
+            BusinessOutcome::Fallback(FallbackReason::ConnectError) => {
+                &self.fallback_connect_error
+            }
+            BusinessOutcome::ObserveOrdinary => return,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn snapshot(&self) -> BusinessCountersSnapshot {
+        BusinessCountersSnapshot {
+            issued: self.issued.load(Ordering::Relaxed),
+            preferred_failed: self.preferred_failed.load(Ordering::Relaxed),
+            fallback_empty: self.fallback_empty.load(Ordering::Relaxed),
+            fallback_inactive: self.fallback_inactive.load(Ordering::Relaxed),
+            fallback_bind_error: self.fallback_bind_error.load(Ordering::Relaxed),
+            fallback_connect_error: self
+                .fallback_connect_error
+                .load(Ordering::Relaxed),
+        }
+    }
+}
+
+impl BusinessCountersSnapshot {
     /// Count completed dials whose terminal branch tried a preferred port.
     /// Retries within that branch and cancelled races do not add outcomes.
     pub fn preferred_attempted(&self) -> u64 {

@@ -280,7 +280,7 @@ pub(crate) async fn dial<H: QuicDial>(
         deadline, resolve_target_ips(resolver, &target.server, target.config.ip_version),
     ).await??;
     let mut candidates = [ips.v4, ips.v6];
-    if target.current_scope().is_some_and(|s| s.dst_addr.is_ipv6()) {
+    if target.scope_is_ipv6() {
         candidates.swap(0, 1);
     }
     let mut routes = candidates.into_iter().flatten()
