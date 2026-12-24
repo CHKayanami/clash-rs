@@ -88,6 +88,7 @@ impl EcmpTarget {
             None
         };
         let in_use = inner.ports.in_use.len();
+        let stock = inner.ports.qualified_count(now);
         let candidates = inner.ports.waiting_retest.len();
         let pending_probes = inner.batch.queue.len() + inner.batch.inflight;
         let batch_count = inner.batch.count;
@@ -129,6 +130,7 @@ impl EcmpTarget {
             method,
             boundary_ms: round_ms(cut),
             stock_target: self.config.stock,
+            stock,
             available,
             cooling,
             in_use,

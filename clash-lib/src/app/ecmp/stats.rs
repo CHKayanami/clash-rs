@@ -317,6 +317,7 @@ pub struct EcmpTargetSnapshot {
     pub method: &'static str,
     pub boundary_ms: f64,
     pub stock_target: usize,
+    pub stock: usize,
     pub available: usize,
     pub cooling: usize,
     pub in_use: usize,

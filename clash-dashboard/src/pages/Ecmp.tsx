@@ -297,7 +297,7 @@ function TargetCard({
             {t('ecmp.metric.stock')}
           </div>
           <div className="text-[15px] font-semibold font-mono mt-0.5" style={{ color: 'var(--color-text-primary)' }}>
-            {target.available} / {target.stock_target}
+            {target.available} / {target.stock}
           </div>
         </div>
 

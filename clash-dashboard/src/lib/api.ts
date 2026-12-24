@@ -114,6 +114,7 @@ export interface EcmpTarget {
   method: 'bands' | 'percentile';
   boundary_ms: number;
   stock_target: number;
+  stock: number;
   available: number;
   cooling: number;
   in_use: number;

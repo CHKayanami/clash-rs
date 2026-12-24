@@ -390,7 +390,7 @@ export const zh: Record<TranslationKey, string> = {
   'ecmp.retestFailed': '触发重测失败',
   'ecmp.toggleAria': '切换 {name} 的 ECMP 开关',
   'ecmp.toggleFailed': '切换节点 ECMP 状态失败',
-  'ecmp.metric.stock': '可用 / 基础库存',
+  'ecmp.metric.stock': '可用 / 当前库存',
   'ecmp.metric.coolingInUse': '冷却 / 使用中',
   'ecmp.metric.boundary': '分界阈值',
   'ecmp.metric.gain': '平均延迟收益',

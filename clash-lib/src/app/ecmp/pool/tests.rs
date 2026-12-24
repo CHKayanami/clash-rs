@@ -3210,3 +3210,59 @@ fn business_scope_mismatch_triggers_same_family_refresh_only() {
     );
     assert!(!target.has_scope_refresh_requested());
 }
+
+#[test]
+fn snapshot_stock_tracks_qualified_inventory_across_states() {
+    let target = test_target(125, None);
+    let scope = PoolScope {
+        dst_addr: "198.51.100.1:443".parse().unwrap(),
+        local_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+        iface_name: None,
+        so_mark: None,
+    };
+    target.ensure_scope(scope.clone());
+
+    let now = now_mono();
+    {
+        let mut inner = target.inner.lock();
+        // Seed 11 qualified ports (exceeding base stock_target=8) to mirror TCP expansion.
+        for port in 61200..61211 {
+            inner.ports.qualify_port(&target.config, port, 15.0, now, now);
+        }
+        // Move one qualified port into cooling.
+        inner.ports.mark_cooldown(61210, now + 120, now);
+    }
+
+    // Lease two qualified ports, then disqualify one of them while still leased.
+    let lease_good = match target.try_acquire_preferred_port(&scope) {
+        AcquireAttempt::Leased(l) => l,
+        AcquireAttempt::NoPort(reason) => panic!("expected lease, got {reason:?}"),
+    };
+    let lease_bad = match target.try_acquire_preferred_port(&scope) {
+        AcquireAttempt::Leased(l) => l,
+        AcquireAttempt::NoPort(reason) => panic!("expected lease, got {reason:?}"),
+    };
+    {
+        let mut inner = target.inner.lock();
+        inner.ports.disqualify_port(lease_bad.port(), now);
+    }
+
+    let snap = target.snapshot();
+    assert_eq!(snap.stock_target, 8);
+    assert_eq!(snap.available, 8);
+    assert_eq!(snap.cooling, 1);
+    assert_eq!(snap.in_use, 2);
+    // 8 ready + 1 cooling + 1 still-qualified lease (disqualified lease excluded).
+    assert_eq!(snap.stock, 10);
+    assert!(snap.available <= snap.stock);
+
+    drop(lease_good);
+    drop(lease_bad);
+    let after_release = target.snapshot();
+    assert_eq!(after_release.available, 9);
+    assert_eq!(after_release.cooling, 1);
+    assert_eq!(after_release.in_use, 0);
+    assert_eq!(after_release.stock, 10);
+    assert!(after_release.available > after_release.stock_target);
+    assert!(after_release.available <= after_release.stock);
+}

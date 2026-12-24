@@ -388,7 +388,7 @@ export const en = {
   'ecmp.retestFailed': 'Retest failed',
   'ecmp.toggleAria': 'Toggle ECMP for {name}',
   'ecmp.toggleFailed': 'Failed to toggle ECMP target',
-  'ecmp.metric.stock': 'Ready / Base Stock',
+  'ecmp.metric.stock': 'Ready / Current Stock',
   'ecmp.metric.coolingInUse': 'Cooling / In Use',
   'ecmp.metric.boundary': 'Boundary',
   'ecmp.metric.gain': 'Mean RTT Gain',
