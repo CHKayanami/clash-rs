@@ -88,7 +88,7 @@ export interface EcmpPortEntry {
 export interface EcmpTargetStats {
   business: EcmpSampleReport;
   ordinary: EcmpSampleReport;
-  control: EcmpSampleReport;
+  recent_tfo_fallback: boolean;
   recheck: EcmpSampleReport;
   explore: EcmpSampleReport;
 }
@@ -130,6 +130,8 @@ export interface EcmpTarget {
   checked: number;
   kept: number;
   gain_ms?: number | null;
+  estimated_gain_ms?: number | null;
+  p95_gain_ms?: number | null;
   last_measured_at: number;
   next_probe_at: number;
   port_range: string;
@@ -154,6 +156,7 @@ export interface EcmpSummary {
   total_preferred_failed: number;
   hit_rate?: number | null;
   avg_gain_ms?: number | null;
+  avg_p95_gain_ms?: number | null;
   global_inflight: number;
   global_rate_limit: number;
   global_concurrency_limit: number;

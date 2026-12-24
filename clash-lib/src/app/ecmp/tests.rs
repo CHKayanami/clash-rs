@@ -183,14 +183,9 @@ fn outbound_loading_validates_ecmp_conflicts_and_supported_protocols() {
 }
 
 #[tokio::test]
-async fn ecmp_connector_uses_preferred_source_port_even_when_tfo_requested() {
+async fn ecmp_tfo_request_verifies_preferred_but_preserves_fast_open_on_fallback() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let server_addr = listener.local_addr().unwrap();
-
-    let accept_task = tokio::spawn(async move {
-        let (_stream, peer) = listener.accept().await.unwrap();
-        peer
-    });
 
     let global = GlobalEcmpConfig {
         port_range: "61200-61400".to_string(),
@@ -260,7 +255,7 @@ async fn ecmp_connector_uses_preferred_source_port_even_when_tfo_requested() {
         .await
         .expect("connect via ECMP should succeed");
 
-    let peer_addr = accept_task.await.unwrap();
+    let (_accepted, peer_addr) = listener.accept().await.unwrap();
     assert!(
         (61200..=61400).contains(&peer_addr.port()),
         "expected source port in preferred range, got {}",
@@ -285,6 +280,33 @@ async fn ecmp_connector_uses_preferred_source_port_even_when_tfo_requested() {
     let summary = target.proxy_summary();
     assert_eq!(summary.issued, 1);
     assert_eq!(summary.in_use, 1);
+
+    // Exhaust the remaining preferred ports while the first stream is live.
+    let mut leases = Vec::new();
+    while let AcquireAttempt::Leased(lease) = target.try_acquire_preferred_port(&scope) {
+        leases.push(lease);
+    }
+    let _fallback = connector
+        .connect_stream(
+            Arc::new(MockClashResolver::new()),
+            "127.0.0.1",
+            server_addr.port(),
+            true,
+            None,
+            #[cfg(target_os = "linux")]
+            None,
+        )
+        .await
+        .unwrap();
+    let snap = target.snapshot();
+    assert_eq!(snap.fallback_empty, 1);
+    // TFO may defer the handshake until the first write. Do not fabricate RTT.
+    assert_eq!(snap.stats.ordinary.valid, 0);
+    assert!(snap.stats.recent_tfo_fallback);
+    target.invalidate_for_network_change();
+    assert!(!target.snapshot().stats.recent_tfo_fallback);
+    assert_eq!(snap.stats.business.valid, 1);
+    drop(leases);
 
     drop(stream);
     let snap_after = target.snapshot();
@@ -639,12 +661,9 @@ async fn ecmp_remote_connection_refused_does_not_retry_ordinary_fallback() {
 }
 
 #[test]
-fn control_probes_strictly_respect_exclude_ports_everywhere() {
+fn maintenance_probes_strictly_respect_exclude_ports_everywhere() {
     let global = GlobalEcmpConfig {
         port_range: "1024-1200".to_string(),
-        // Exclude both a slice of `port_range` and the high-side out-of-range
-        // band so Control is forced to sample inside `1024-1200` and must
-        // strictly avoid both excluded regions.
         exclude_ports: vec!["1024-1100".to_string(), "10000-60999".to_string()],
         cooldown_secs: 0,
         ..Default::default()
@@ -671,7 +690,7 @@ fn control_probes_strictly_respect_exclude_ports_everywhere() {
     };
     target.ensure_scope(scope.clone());
 
-    let mut saw_control = false;
+    let mut saw_maintenance = false;
     let t0 = now_unix();
     let mut cold_jobs = Vec::new();
     while let Some((_, job)) = target.pop_next_probe_at(t0, 64) {
@@ -705,8 +724,8 @@ fn control_probes_strictly_respect_exclude_ports_everywhere() {
             job.port,
             job.kind
         );
-        if job.kind == ProbeKind::Control {
-            saw_control = true;
+        if job.kind == ProbeKind::Explore {
+            saw_maintenance = true;
         }
         maint_jobs.push(job);
     }
@@ -721,7 +740,7 @@ fn control_probes_strictly_respect_exclude_ports_everywhere() {
             }),
         );
     }
-    assert!(saw_control, "expected at least one control probe to be scheduled");
+    assert!(saw_maintenance, "expected at least one maintenance probe to be scheduled");
 }
 
 #[test]

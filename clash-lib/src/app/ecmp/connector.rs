@@ -521,6 +521,10 @@ impl EcmpConnector {
                         m.retransmitted,
                         true,
                     );
+                } else if tfo && matches!(fallback_outcome, BusinessOutcome::Fallback(_))
+                    && let Some(scope) = &ordinary_scope
+                {
+                    self.target.record_tfo_fallback(ordinary_scope_gen, scope);
                 }
                 Ok(EndpointSuccess {
                     stream,

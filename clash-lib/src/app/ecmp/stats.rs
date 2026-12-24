@@ -5,6 +5,11 @@ use serde::Serialize;
 use super::quality::round_ms;
 
 pub const SAMPLE_RTT_WINDOW: usize = 256;
+// At eight samples per 15 minutes this retains up to 128 maintenance samples.
+const SAMPLE_MAX_AGE_SECS: i64 = 4 * 60 * 60;
+const MIN_MEAN_SAMPLES: usize = 16;
+const MIN_ESTIMATE_PORTS: usize = 4;
+const MIN_P95_SAMPLES: u64 = 64;
 const RTT_SUM_RECOMPUTE_INTERVAL: u32 = 1024;
 
 #[derive(Debug, Clone, Default)]
@@ -15,40 +20,50 @@ pub struct SampleBucket {
     pub timeout: u64,
     pub bind_error: u64,
     pub failed: u64,
-    pub rtt: VecDeque<f64>,
+    rtt: VecDeque<(i64, f64)>,
     rtt_sum: f64,
     rtt_ops: u32,
 }
 
 impl SampleBucket {
-    pub fn record_rtt(&mut self, ms: f64) {
+    fn expire(&mut self, now: i64) {
+        while self.rtt.front().is_some_and(|&(at, _)| at <= now - SAMPLE_MAX_AGE_SECS) {
+            self.rtt_sum -= self.rtt.pop_front().unwrap().1;
+        }
+        if self.rtt.is_empty() {
+            self.rtt_sum = 0.0;
+        }
+    }
+
+    pub fn record_rtt(&mut self, now: i64, ms: f64) {
         if ms <= 0.0 || !ms.is_finite() {
             return;
         }
+        self.expire(now);
         if self.rtt.len() >= SAMPLE_RTT_WINDOW
-            && let Some(old) = self.rtt.pop_front()
+            && let Some((_, old)) = self.rtt.pop_front()
         {
             self.rtt_sum -= old;
         }
-        self.rtt.push_back(ms);
+        self.rtt.push_back((now, ms));
         self.rtt_sum += ms;
         self.rtt_ops = self.rtt_ops.wrapping_add(1);
         if self.rtt_ops % RTT_SUM_RECOMPUTE_INTERVAL == 0 {
-            self.rtt_sum = self.rtt.iter().copied().sum();
+            self.rtt_sum = self.rtt.iter().map(|&(_, ms)| ms).sum();
         }
     }
 
     /// O(1) incremental mean over the sliding RTT window.
     #[inline]
     pub fn mean_ms(&self) -> Option<f64> {
-        if self.rtt.is_empty() {
+        if self.rtt.len() < MIN_MEAN_SAMPLES {
             return None;
         }
         Some((self.rtt_sum / self.rtt.len() as f64).max(0.0))
     }
 
-    pub fn report(mut self, cut: f64) -> SampleReport {
-        let v = self.rtt.make_contiguous();
+    pub fn report(&self, cut: f64) -> SampleReport {
+        let mut v: Vec<_> = self.rtt.iter().map(|&(_, ms)| ms).collect();
         let n = v.len();
         let mut r = SampleReport {
             attempted: self.attempted,
@@ -130,7 +145,7 @@ pub struct ScopeQualityStats {
     pub kept: u64,
     pub business: SampleBucket,
     pub ordinary: SampleBucket,
-    pub control: SampleBucket,
+    pub last_tfo_fallback: Option<i64>,
     pub recheck: SampleBucket,
     pub explore: SampleBucket,
 }
@@ -140,23 +155,40 @@ impl ScopeQualityStats {
         *self = Self::default();
     }
 
-    /// Use an established probe estimate until there are enough business
-    /// samples. Bands may have no rechecks, so allow an early estimate there.
-    pub fn estimate_gain_ms(&self) -> Option<f64> {
-        const MIN_SAMPLES: usize = 4;
-        let explore = self.explore.mean_ms();
-        let probe = explore.zip(self.recheck.mean_ms())
-            .map(|(exp, rec)| round_ms(exp - rec));
-        if self.business.rtt.len() < MIN_SAMPLES
-            && self.recheck.rtt.len() >= MIN_SAMPLES
-            && probe.is_some()
-        {
-            return probe;
+    pub fn expire(&mut self, now: i64) {
+        self.business.expire(now);
+        self.explore.expire(now);
+        self.ordinary.expire(now);
+        if self.last_tfo_fallback.is_some_and(|at| at <= now - SAMPLE_MAX_AGE_SECS) {
+            self.last_tfo_fallback = None;
         }
-        self.control.mean_ms().or(explore)
-            .zip(self.business.mean_ms())
-            .map(|(baseline, biz)| round_ms(baseline - biz))
-            .or(probe)
+        self.recheck.expire(now);
+    }
+
+    /// Use the most recent RTT per eligible port, before the display list
+    /// is sorted and truncated. Never count this as a business measurement.
+    pub fn pool_gain_ms(&self, ports: &[EcmpPortEntrySnapshot]) -> Option<f64> {
+        let baseline = self.explore.mean_ms()?;
+        let mut sum = 0.0;
+        let mut count = 0;
+        for entry in ports {
+            if matches!(entry.status, "ready" | "cooling" | "in_use") {
+                sum += entry.rtt_ms;
+                count += 1;
+            }
+        }
+        (count >= MIN_ESTIMATE_PORTS).then(|| round_ms(baseline - sum / count as f64))
+    }
+
+    pub fn measured_gain_ms(&self) -> Option<f64> {
+        Some(round_ms(self.explore.mean_ms()? - self.business.mean_ms()?))
+    }
+}
+
+impl SampleReport {
+    pub fn p95_gain(&self, business: &Self) -> Option<f64> {
+        (self.valid >= MIN_P95_SAMPLES && business.valid >= MIN_P95_SAMPLES)
+            .then(|| round_ms(self.p95_ms - business.p95_ms))
     }
 }
 
@@ -207,7 +239,7 @@ pub struct EcmpPortEntrySnapshot {
 pub struct EcmpTargetStatsSnapshot {
     pub business: SampleReport,
     pub ordinary: SampleReport,
-    pub control: SampleReport,
+    pub recent_tfo_fallback: bool,
     pub recheck: SampleReport,
     pub explore: SampleReport,
 }
@@ -250,6 +282,8 @@ pub struct EcmpTargetSnapshot {
     pub checked: u64,
     pub kept: u64,
     pub gain_ms: Option<f64>,
+    pub estimated_gain_ms: Option<f64>,
+    pub p95_gain_ms: Option<f64>,
     pub last_measured_at: i64,
     pub next_probe_at: i64,
     pub port_range: String,
@@ -290,6 +324,7 @@ pub struct EcmpSummarySnapshot {
     pub total_preferred_failed: u64,
     pub hit_rate: Option<f64>,
     pub avg_gain_ms: Option<f64>,
+    pub avg_p95_gain_ms: Option<f64>,
     pub global_inflight: usize,
     pub global_rate_limit: usize,
     pub global_concurrency_limit: usize,
@@ -307,33 +342,40 @@ pub struct EcmpStatusResponse {
 
 #[cfg(test)]
 mod tests {
-    use super::ScopeQualityStats;
+    use super::*;
 
     #[test]
-    fn estimate_gain_ms_follows_priority_fallbacks() {
+    fn gains_require_recent_exploration_and_business_samples() {
         let mut stats = ScopeQualityStats::default();
-        assert_eq!(stats.estimate_gain_ms(), None);
-
-        // Priority 3: Explore - Recheck when no preferred business samples exist.
-        stats.explore.record_rtt(190.505);
-        stats.recheck.record_rtt(160.0);
-        assert_eq!(stats.estimate_gain_ms(), Some(30.505));
-
-        // Priority 2: Explore - Preferred Business before Control exists (e.g. QUIC bands).
-        stats.business.record_rtt(162.890);
-        assert_eq!(stats.estimate_gain_ms(), Some(27.615));
-
-        // Priority 1: Control - Preferred Business takes precedence once Control exists.
-        stats.control.record_rtt(195.0);
-        assert_eq!(stats.estimate_gain_ms(), Some(32.11));
-
-        for _ in 0..3 {
-            stats.recheck.record_rtt(160.0);
+        for i in 0..64 {
+            stats.explore.record_rtt(10, if i < 60 { 80.0 } else { 160.0 });
+            stats.recheck.record_rtt(10, 10.0);
         }
-        assert_eq!(stats.estimate_gain_ms(), Some(30.505));
-        for _ in 0..3 {
-            stats.business.record_rtt(162.890);
+        assert_eq!(stats.measured_gain_ms(), None);
+        for count in 1..=64 {
+            stats.business.record_rtt(20, 100.0);
+            assert_eq!(stats.measured_gain_ms(), (count >= 16).then_some(-15.0));
+            let exp = stats.explore.report(0.0);
+            let biz = stats.business.report(0.0);
+            assert_eq!(exp.p95_gain(&biz), (count >= 64).then_some(60.0));
         }
-        assert_eq!(stats.estimate_gain_ms(), Some(32.11));
+        stats.last_tfo_fallback = Some(10);
+        stats.expire(10 + SAMPLE_MAX_AGE_SECS);
+        assert!(stats.last_tfo_fallback.is_none());
+        assert_eq!(stats.measured_gain_ms(), None);
+        assert_eq!(stats.business.report(0.0).valid, 64);
+        assert_eq!(stats.explore.report(0.0).valid, 0);
+    }
+
+    #[test]
+    fn rolling_window_evicts_by_count_and_age() {
+        let mut bucket = SampleBucket::default();
+        bucket.record_rtt(1, 900.0);
+        for _ in 0..SAMPLE_RTT_WINDOW {
+            bucket.record_rtt(2, 20.0);
+        }
+        assert_eq!(bucket.mean_ms(), Some(20.0));
+        bucket.expire(2 + SAMPLE_MAX_AGE_SECS);
+        assert_eq!(bucket.mean_ms(), None);
     }
 }

@@ -11,7 +11,9 @@ pub const SEEN_WINDOW_SIZE: usize = 96;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProbeKind {
     Explore,
-    Control,
+    // Previously measured, non-qualified port. Eligible for selection but
+    // excluded from the fresh baseline because qualified ports were filtered.
+    Revisit,
     Recheck,
 }
 
@@ -20,6 +22,7 @@ pub struct Observation {
     pub port: u16,
     pub ms: f64,
     pub measured_at: i64,
+    pub kind: ProbeKind,
 }
 
 #[inline]
@@ -37,8 +40,7 @@ pub fn median_of(data: &[f64]) -> f64 {
     (v[(n - 1) / 2] + v[n / 2]) / 2.0
 }
 
-/// Detect a bimodal RTT split among unbiased observations (fresh explore +
-/// random controls). Mirrors ECMPilot's `boundary()` algorithm.
+/// Detect a bimodal RTT split among exploration samples.
 pub fn detect_boundary(data: &[f64]) -> Option<f64> {
     let n = data.len();
     if n < MIN_BAND_SAMPLES {
@@ -81,9 +83,7 @@ pub fn detect_boundary(data: &[f64]) -> Option<f64> {
     Some(cut)
 }
 
-/// Sliding-window RTT baseline learner fed strictly with unbiased observations
-/// (explore + control probes). Network / endpoint changes reset the learner via
-/// `PoolScope`; gradual same-scope RTT drift adapts through the 96-sample window.
+/// Rolling baseline of fresh exploration RTTs, reset on scope changes.
 #[derive(Debug, Clone, Default)]
 pub struct BaselineLearner {
     pub seen: Vec<f64>,
@@ -98,13 +98,12 @@ impl BaselineLearner {
         self.split = false;
     }
 
-    /// Update baseline using unbiased observations (explore + control).
-    pub fn learn(&mut self, unbiased: &[f64], strategy: EcmpStrategy) {
-        if unbiased.is_empty() {
+    pub fn learn(&mut self, samples: &[f64], strategy: EcmpStrategy) {
+        if samples.is_empty() {
             return;
         }
 
-        self.seen.extend_from_slice(unbiased);
+        self.seen.extend_from_slice(samples);
         if self.seen.len() > SEEN_WINDOW_SIZE {
             let drain = self.seen.len() - SEEN_WINDOW_SIZE;
             self.seen.drain(0..drain);

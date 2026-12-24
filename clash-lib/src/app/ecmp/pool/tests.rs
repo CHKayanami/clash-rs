@@ -1,9 +1,11 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use super::*;
+use futures::FutureExt;
+use crate::app::ecmp::{EcmpManager, config::EcmpStrategy};
 use crate::app::ecmp::{
     config::{EcmpOption, GlobalEcmpConfig, QUIC_PLAN, TCP_PLAN},
-    planner::CONTROL_BATCH,
+    planner::MAINTENANCE_EXPLORE,
 };
 
 fn test_target(cooldown_secs: u64, port_range: Option<&str>) -> Arc<EcmpTarget> {
@@ -23,6 +25,7 @@ fn test_target(cooldown_secs: u64, port_range: Option<&str>) -> Arc<EcmpTarget> 
         cfg,
         Arc::new(LocalPortGuard::new()),
         Arc::new(LocalIpCache::new()),
+        Arc::new(Notify::new()),
     )
 }
 
@@ -129,6 +132,7 @@ fn cold_exploration_stops_at_transport_limit_with_partial_last_batch() {
         let target = EcmpTarget::new(
             "local".into(), "127.0.0.1".into(), 443, Arc::new(cfg),
             Arc::new(LocalPortGuard::new()), Arc::new(LocalIpCache::new()),
+            Arc::new(Notify::new()),
         );
         let scope = PoolScope {
             dst_addr: "127.0.0.1:443".parse().unwrap(),
@@ -272,7 +276,7 @@ fn small_port_range_with_real_cooldown_converges_and_retest_respects_cooldown() 
 }
 
 #[test]
-fn out_of_range_control_port_records_cooldown_and_stale_ordinary_is_ignored() {
+fn exploration_port_records_cooldown_and_stale_ordinary_is_ignored() {
     let target = test_target(125, Some("61000-61100"));
     let scope = PoolScope {
         dst_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443),
@@ -284,11 +288,11 @@ fn out_of_range_control_port_records_cooldown_and_stale_ordinary_is_ignored() {
     let gen1 = target.current_scope_gen();
 
     let now = now_unix();
-    let ctrl_job = start_test_probe(&target, 15000, ProbeKind::Control);
+    let sample_job = start_test_probe(&target, 61005, ProbeKind::Explore);
     target.finish_probe_at(
         now,
         &scope,
-        ctrl_job,
+        sample_job,
         ProbeOutcome::Connected(HandshakeMetrics {
             rtt_ms: 42.0,
             retransmitted: false,
@@ -299,8 +303,8 @@ fn out_of_range_control_port_records_cooldown_and_stale_ordinary_is_ignored() {
         let rec = inner
             .ports
             .measured
-            .get(&15000)
-            .expect("out-of-range control port must record cooldown");
+            .get(&61005)
+            .expect("exploration port must record cooldown");
         assert!(rec.hold_until(inner.ports.epoch) >= now + 125);
     }
 
@@ -347,6 +351,7 @@ fn scope_change_resets_quality_stats_and_old_lease_releases_guard_cleanly() {
         cfg,
         Arc::clone(&guard),
         Arc::new(LocalIpCache::new()),
+        Arc::new(Notify::new()),
     );
     let scope1 = PoolScope {
         dst_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 443),
@@ -406,7 +411,7 @@ fn percentile_candidate_count_rounds_up_exactly_once() {
 }
 
 #[test]
-fn maintenance_with_full_stock_runs_control_and_advances_deadline_without_spinning() {
+fn maintenance_with_full_stock_runs_exploration_and_advances_deadline_without_spinning() {
     let target = test_target(125, Some("61000-61127"));
     let scope = PoolScope {
         dst_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443),
@@ -444,13 +449,13 @@ fn maintenance_with_full_stock_runs_control_and_advances_deadline_without_spinni
     };
 
     // At maintenance time (15m), ports are not yet old enough for 30m recheck.
-    // Planner still schedules Control baseline maintenance and advances deadline.
+    // Planner still schedules exploration baseline maintenance and advances deadline.
     let mut maint_jobs = Vec::new();
     while let Some((_, job)) = target.pop_next_probe_at(maint_at, 64) {
         maint_jobs.push(job);
     }
-    assert_eq!(maint_jobs.len(), CONTROL_BATCH);
-    assert!(maint_jobs.iter().all(|j| j.kind == ProbeKind::Control));
+    assert_eq!(maint_jobs.len(), MAINTENANCE_EXPLORE);
+    assert!(maint_jobs.iter().all(|j| j.kind == ProbeKind::Explore));
     for job in maint_jobs {
         target.finish_probe_at(
             maint_at,
@@ -467,9 +472,9 @@ fn maintenance_with_full_stock_runs_control_and_advances_deadline_without_spinni
         let inner = target.inner.lock();
         assert!(
             inner.schedule.next_maintenance_at > maint_at,
-            "next_maintenance_at must advance after control maintenance batch"
+            "next_maintenance_at must advance after exploration maintenance batch"
         );
-        planner::next_schedule_at(&inner, &target.config, maint_at)
+        planner::next_schedule_at(&inner, &target.guard, &target.config, maint_at)
     };
     assert!(
         next_after_maint.is_some_and(|ts| ts > maint_at),
@@ -500,6 +505,7 @@ fn maintenance_with_full_stock_runs_control_and_advances_deadline_without_spinni
         cfg,
         guard,
         Arc::new(LocalIpCache::new()),
+        Arc::new(Notify::new()),
     );
     constrained.ensure_scope(scope.clone());
     let t1 = t0 + 1000;
@@ -518,7 +524,7 @@ fn maintenance_with_full_stock_runs_control_and_advances_deadline_without_spinni
     assert!(constrained.pop_next_probe_at(t1, 64).is_none());
     let next_constrained = {
         let inner = constrained.inner.lock();
-        planner::next_schedule_at(&inner, &constrained.config, t1)
+        planner::next_schedule_at(&inner, &constrained.guard, &constrained.config, t1)
     };
     assert!(
         next_constrained.is_some_and(|ts| ts > t1),
@@ -527,7 +533,7 @@ fn maintenance_with_full_stock_runs_control_and_advances_deadline_without_spinni
 }
 
 #[test]
-fn low_stock_earliest_at_is_respected_and_control_maintenance_preserves_good_ports() {
+fn low_stock_earliest_at_is_respected_and_exploration_maintenance_preserves_good_ports() {
     let scope = PoolScope {
         dst_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443),
         local_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -545,12 +551,12 @@ fn low_stock_earliest_at_is_respected_and_control_maintenance_preserves_good_por
         inner.schedule.cold = false;
         inner.ports.waiting_retest.push(61010);
         inner.schedule.next_batch_at = t0 + 30;
-        let sched = planner::next_schedule_at(&inner, &low.config, t0);
+        let sched = planner::next_schedule_at(&inner, &low.guard, &low.config, t0);
         assert_eq!(sched, Some(t0 + 30));
     }
     assert!(low.pop_next_probe_at(t0, 16).is_none());
 
-    // 2. Custom low port range (8000-8100): Control samples outside preferred range
+    // 2. Custom low port range (8000-8100): exploration samples inside preferred range
     //    and never evicts qualified preferred ports.
     let guard = Arc::new(LocalPortGuard::new());
     let cfg = Arc::new(
@@ -567,12 +573,13 @@ fn low_stock_earliest_at_is_respected_and_control_maintenance_preserves_good_por
         .unwrap(),
     );
     let target = EcmpTarget::new(
-        "low-range-control".to_string(),
+        "low-range-exploration".to_string(),
         "127.0.0.1".to_string(),
         443,
         cfg,
         guard,
         Arc::new(LocalIpCache::new()),
+        Arc::new(Notify::new()),
     );
     target.ensure_scope(scope.clone());
 
@@ -599,17 +606,17 @@ fn low_stock_earliest_at_is_respected_and_control_maintenance_preserves_good_por
         (inner.schedule.next_maintenance_at, inner.ports.ready_ports.len())
     };
 
-    let mut ctrl_jobs = Vec::new();
+    let mut sample_jobs = Vec::new();
     while let Some((_, j)) = target.pop_next_probe_at(maint_at, 64) {
-        ctrl_jobs.push(j);
+        sample_jobs.push(j);
     }
-    assert_eq!(ctrl_jobs.len(), CONTROL_BATCH);
-    assert!(ctrl_jobs.iter().all(|j| j.kind == ProbeKind::Control));
+    assert_eq!(sample_jobs.len(), MAINTENANCE_EXPLORE);
+    assert!(sample_jobs.iter().all(|j| j.kind == ProbeKind::Explore));
     assert!(
-        ctrl_jobs.iter().all(|j| !(8000..=8100).contains(&j.port)),
-        "control probes for low port range should sample outside preferred range"
+        sample_jobs.iter().all(|j| (8000..=8100).contains(&j.port)),
+        "exploration probes for low port range should sample inside preferred range"
     );
-    for j in ctrl_jobs {
+    for j in sample_jobs {
         target.finish_probe_at(
             maint_at,
             &scope,
@@ -622,7 +629,7 @@ fn low_stock_earliest_at_is_respected_and_control_maintenance_preserves_good_por
     }
     assert_eq!(target.inner.lock().ports.ready_ports.len(), ready_before);
 
-    // 3. Wide port range (10000-61000) forcing in-range Control sampling must
+    // 3. Wide port range (10000-61000) forcing in-range exploration sampling must
     //    skip already-qualified preferred ports.
     let wide_guard = Arc::new(LocalPortGuard::new());
     let wide_cfg = Arc::new(
@@ -639,12 +646,13 @@ fn low_stock_earliest_at_is_respected_and_control_maintenance_preserves_good_por
         .unwrap(),
     );
     let wide = EcmpTarget::new(
-        "wide-range-control".to_string(),
+        "wide-range-exploration".to_string(),
         "127.0.0.1".to_string(),
         443,
         wide_cfg,
         wide_guard,
         Arc::new(LocalIpCache::new()),
+        Arc::new(Notify::new()),
     );
     wide.ensure_scope(scope.clone());
     let mut wide_cold = Vec::new();
@@ -669,15 +677,15 @@ fn low_stock_earliest_at_is_respected_and_control_maintenance_preserves_good_por
         assert!(good.len() >= 16);
         (inner.schedule.next_maintenance_at, good)
     };
-    let mut wide_ctrl = Vec::new();
+    let mut wide_sample = Vec::new();
     while let Some((_, j)) = wide.pop_next_probe_at(wide_maint_at, 64) {
-        wide_ctrl.push(j);
+        wide_sample.push(j);
     }
-    assert_eq!(wide_ctrl.len(), CONTROL_BATCH);
-    for j in wide_ctrl {
+    assert_eq!(wide_sample.len(), MAINTENANCE_EXPLORE);
+    for j in wide_sample {
         assert!(
             !wide_good_ports.contains(&j.port),
-            "in-range control probe must skip already-qualified preferred port {}",
+            "in-range exploration probe must skip already-qualified preferred port {}",
             j.port
         );
         wide.finish_probe_at(
@@ -740,10 +748,7 @@ fn frequent_replenishment_does_not_starve_periodic_maintenance() {
             replenish.push(j);
         }
         assert!(!replenish.is_empty());
-        assert!(
-            replenish.iter().all(|j| j.kind != ProbeKind::Control),
-            "non-maintenance replenishment should not run control"
-        );
+        assert_eq!(replenish.len(), TCP_PLAN.explore);
         for (idx, j) in replenish.into_iter().enumerate() {
             let rtt = if idx < 12 { 20.0 } else { 40.0 };
             target.finish_probe_at(
@@ -764,7 +769,7 @@ fn frequent_replenishment_does_not_starve_periodic_maintenance() {
     }
 
     // Also verify a replenishment batch started BEFORE initial_maint_at (14:55)
-    // that finishes AFTER initial_maint_at (15:12) still does not skip Control.
+    // that finishes AFTER initial_maint_at (15:12) still does not skip exploration.
     let t_straddle_start = initial_maint_at - 5;
     let t_straddle_end = initial_maint_at + 12;
     {
@@ -779,7 +784,7 @@ fn frequent_replenishment_does_not_starve_periodic_maintenance() {
         straddle.push(j);
     }
     assert!(!straddle.is_empty());
-    assert!(straddle.iter().all(|j| j.kind != ProbeKind::Control));
+    assert_eq!(straddle.len(), TCP_PLAN.explore);
     for (idx, j) in straddle.into_iter().enumerate() {
         let rtt = if idx < 12 { 20.0 } else { 40.0 };
         target.finish_probe_at(
@@ -798,17 +803,14 @@ fn frequent_replenishment_does_not_starve_periodic_maintenance() {
         "ordinary batch straddling maintenance deadline must not advance next_maintenance_at"
     );
 
-    // Immediately after the straddling batch finishes, Control maintenance fires
+    // Immediately after the straddling batch finishes, exploration maintenance fires
     // on the next scheduling opportunity and advances next_maintenance_at.
     let mut maint = Vec::new();
     while let Some((_, j)) = target.pop_next_probe_at(t_straddle_end, 64) {
         maint.push(j);
     }
-    assert_eq!(
-        maint.iter().filter(|j| j.kind == ProbeKind::Control).count(),
-        CONTROL_BATCH,
-        "periodic maintenance must run Control batch immediately after straddling replenishment"
-    );
+    let explored = maint.iter().filter(|j| j.kind == ProbeKind::Explore).count();
+    assert!(explored >= MAINTENANCE_EXPLORE);
     assert_eq!(
         target.inner.lock().schedule.next_maintenance_at,
         t_straddle_end + MAINTENANCE_INTERVAL_SECS,
@@ -865,12 +867,8 @@ fn maintenance_refreshes_before_candidates_and_respects_stock_gap() {
         planner::schedule_if_needed(&mut inner, &target.config, &target.guard, now);
         let queue = &inner.batch.queue;
         assert_eq!(
-            queue.iter().filter(|j| j.kind == ProbeKind::Control).count(),
-            CONTROL_BATCH,
-        );
-        assert_eq!(
-            queue.iter().any(|j| j.kind == ProbeKind::Explore),
-            expect_explore,
+            queue.iter().filter(|j| j.kind == ProbeKind::Explore).count(),
+            if expect_explore { TCP_PLAN.explore } else { MAINTENANCE_EXPLORE },
         );
         let rechecks: Vec<_> = queue.iter()
             .filter(|j| j.kind == ProbeKind::Recheck)
@@ -911,6 +909,7 @@ fn recheck_guard_contention_restores_qualified_port_to_ready_pool() {
         cfg,
         Arc::clone(&guard),
         Arc::new(LocalIpCache::new()),
+        Arc::new(Notify::new()),
     );
     let scope = PoolScope {
         dst_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443),
@@ -987,7 +986,7 @@ fn recheck_guard_contention_restores_qualified_port_to_ready_pool() {
 }
 
 #[test]
-fn control_sampling_falls_back_across_ranges_when_primary_range_excluded() {
+fn maintenance_exploration_stays_in_range_and_skips_qualified_ports() {
     let guard = Arc::new(LocalPortGuard::new());
     let cfg = Arc::new(
         EcmpOption {
@@ -1005,12 +1004,13 @@ fn control_sampling_falls_back_across_ranges_when_primary_range_excluded() {
         .unwrap(),
     );
     let target = EcmpTarget::new(
-        "ctrl-fallback".to_string(),
+        "sample-fallback".to_string(),
         "127.0.0.1".to_string(),
         443,
         cfg,
         guard,
         Arc::new(LocalIpCache::new()),
+        Arc::new(Notify::new()),
     );
     let scope = PoolScope {
         dst_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443),
@@ -1043,15 +1043,13 @@ fn control_sampling_falls_back_across_ranges_when_primary_range_excluded() {
         (inner.schedule.next_maintenance_at, good)
     };
 
-    // Low-side 10000-60999 is completely excluded; Control must fall back to
-    // in-range 61000-61127 while skipping already-qualified preferred ports.
-    let mut ctrl = Vec::new();
+    let mut sample = Vec::new();
     while let Some((_, j)) = target.pop_next_probe_at(maint_at, 64) {
-        ctrl.push(j);
+        sample.push(j);
     }
-    assert_eq!(ctrl.len(), CONTROL_BATCH);
-    for j in ctrl {
-        assert_eq!(j.kind, ProbeKind::Control);
+    assert_eq!(sample.len(), MAINTENANCE_EXPLORE);
+    for j in sample {
+        assert_eq!(j.kind, ProbeKind::Explore);
         assert!((61000..=61127).contains(&j.port));
         assert!(!good_ports.contains(&j.port));
         target.finish_probe_at(
@@ -1151,6 +1149,91 @@ fn retransmitted_probes_disqualify_port_without_pausing_target() {
             Some("probe_failures")
         );
         assert!(inner.ports.ready_ports.is_empty());
+    }
+}
+
+#[test]
+fn maintenance_percentile_rechecks_use_the_stricter_median() {
+    for (fresh, expected) in [(80.0, 2), (120.0, 3)] {
+        let target = test_target(0, None);
+        let scope = PoolScope {
+            dst_addr: "127.0.0.1:443".parse().unwrap(),
+            local_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            iface_name: None,
+            so_mark: None,
+        };
+        target.ensure_scope(scope.clone());
+        let now = now_unix() + PORT_REFRESH_SECS + 2;
+        {
+            let mut inner = target.inner.lock();
+            inner.schedule.cold = false;
+            inner.baseline.learn(&[100.0; 64], target.config.strategy);
+            for port in 61000..61008 {
+                inner.ports.qualify_port(
+                    &target.config, port, 70.0, now - PORT_REFRESH_SECS, now,
+                );
+            }
+        }
+        let mut jobs = Vec::new();
+        while let Some((_, job)) = target.pop_next_probe_at(now, 64) {
+            jobs.push(job);
+        }
+        let mut rechecks = [70.0, 80.0, 90.0, 110.0].into_iter();
+        for job in jobs {
+            let rtt_ms = match job.kind {
+                ProbeKind::Explore => fresh,
+                ProbeKind::Recheck => rechecks.next().unwrap(),
+                ProbeKind::Revisit => panic!("unexpected revisit"),
+            };
+            target.finish_probe_at(now, &scope, job, ProbeOutcome::Connected(
+                HandshakeMetrics { rtt_ms, retransmitted: false },
+            ));
+        }
+        let inner = target.inner.lock();
+        assert!(!inner.baseline.split);
+        assert_eq!(inner.baseline.cut, 100.0);
+        assert_eq!(inner.stats.checked, 4);
+        assert_eq!(inner.stats.kept, expected);
+    }
+}
+
+#[test]
+fn dynamic_limit_requires_four_fresh_maintenance_samples_in_percentile_mode() {
+    let now = now_unix();
+    // Only the last observation varies in kind and age. A revisit or expired
+    // observation must not turn three valid samples into a quorum of four.
+    for (count, maintenance, split, kind, age, kept) in [
+        (1, true, false, ProbeKind::Explore, 0, 1),
+        (2, true, false, ProbeKind::Explore, 0, 1),
+        (3, true, false, ProbeKind::Explore, 0, 1),
+        (4, true, false, ProbeKind::Explore, 0, 0),
+        (4, true, false, ProbeKind::Revisit, 0, 1),
+        (4, true, false, ProbeKind::Explore, PORT_TTL_SECS, 1),
+        (4, false, false, ProbeKind::Explore, 0, 1),
+        (4, true, true, ProbeKind::Explore, 0, 1),
+    ] {
+        let target = test_target(0, None);
+        let mut inner = target.inner.lock();
+        inner.baseline.learn(&[100.0; 32], target.config.strategy);
+        if split {
+            inner.baseline.learn(&[140.0; 32], target.config.strategy);
+        }
+        inner.batch.maintenance = maintenance;
+        for i in 0..count {
+            let last = i + 1 == count;
+            inner.batch.seed_round.push(Observation {
+                port: 61000 + i,
+                ms: 80.0,
+                measured_at: if last { now - age } else { now },
+                kind: if last { kind } else { ProbeKind::Explore },
+            });
+        }
+        inner.batch.retest_round.push(Observation {
+            port: 61010, ms: 90.0, measured_at: now, kind: ProbeKind::Recheck,
+        });
+        inner.complete_batch(&target.config, now);
+        assert_eq!(inner.baseline.split, split);
+        assert_eq!(inner.stats.kept, kept, "count={count}, kind={kind:?}, age={age}");
     }
 }
 
@@ -1500,6 +1583,7 @@ fn reserved_recheck_ports_report_probing_status_in_snapshot() {
         cfg,
         Arc::clone(&guard),
         Arc::new(LocalIpCache::new()),
+        Arc::new(Notify::new()),
     );
     let scope = PoolScope {
         dst_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443),
@@ -1570,6 +1654,7 @@ fn percentile_low_stock_waits_for_valid_candidates_before_exploring() {
         cfg,
         Arc::new(LocalPortGuard::new()),
         Arc::new(LocalIpCache::new()),
+        Arc::new(Notify::new()),
     );
     let scope = PoolScope {
         dst_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443),
@@ -1688,6 +1773,7 @@ fn bimodal_admission_keeps_fastest_ports_up_to_stock_shortfall() {
         cfg,
         Arc::new(LocalPortGuard::new()),
         Arc::new(LocalIpCache::new()),
+        Arc::new(Notify::new()),
     );
     let scope = PoolScope {
         dst_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443),
@@ -1794,6 +1880,7 @@ fn maintenance_counts_qualified_leases_and_preserves_ready_ports() {
         let target = EcmpTarget::new(
             "local".into(), "127.0.0.1".into(), 443, Arc::new(cfg.clone()),
             Arc::new(LocalPortGuard::new()), Arc::new(LocalIpCache::new()),
+            Arc::new(Notify::new()),
         );
         let scope = PoolScope {
             dst_addr: "127.0.0.1:443".parse().unwrap(),
@@ -1816,7 +1903,10 @@ fn maintenance_counts_qualified_leases_and_preserves_ready_ports() {
             let mut inner = target.inner.lock();
             inner.schedule.cold = false;
             planner::schedule_if_needed(&mut inner, &cfg, &target.guard, now);
-            assert!(!inner.batch.queue.iter().any(|job| job.kind == ProbeKind::Explore));
+            assert_eq!(
+                inner.batch.queue.iter().filter(|job| job.kind == ProbeKind::Explore).count(),
+                MAINTENANCE_EXPLORE,
+            );
             assert_eq!(inner.ports.ready_ports.len(), if leased == 0 { 2 } else { 1 });
         }
         if leased > 0 {
@@ -2305,4 +2395,392 @@ fn disabling_mid_recheck_batch_preserves_qualified_and_waiting_retest_candidates
             "preserved candidate port {port} should be rechecked after re-enabling"
         );
     }
+}
+
+#[test]
+fn tcp_reserve_expands_under_load_then_stops_and_respects_cap() {
+    let target = test_target(0, None);
+    let scope = PoolScope {
+        dst_addr: "127.0.0.1:443".parse().unwrap(),
+        local_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        iface_name: None,
+        so_mark: None,
+    };
+    target.ensure_scope(scope.clone());
+    let now = now_unix();
+    {
+        let mut inner = target.inner.lock();
+        inner.schedule.cold = false;
+        inner.schedule.next_maintenance_at = now + MAINTENANCE_INTERVAL_SECS;
+    }
+    for p in 61000..61008 {
+        target.seed_ready_port(p, 10.0);
+    }
+    let mut leases = Vec::new();
+    for expected in [12, 16] {
+        while let AcquireAttempt::Leased(lease) = target.try_acquire_preferred_port(&scope) {
+            leases.push(lease);
+        }
+        let mut jobs = Vec::new();
+        while let Some((_, j)) = target.pop_next_probe_at(now, 64) {
+            jobs.push(j);
+        }
+        assert_eq!(jobs.len(), TCP_PLAN.explore);
+        for (i, j) in jobs.into_iter().enumerate() {
+            target.finish_probe_at(now, &scope, j, ProbeOutcome::Connected(
+                HandshakeMetrics {
+                    rtt_ms: if i % 2 == 0 { 10.0 } else { 50.0 },
+                    retransmitted: false,
+                },
+            ));
+        }
+        assert_eq!(target.inner.lock().ports.qualified_count(now), expected);
+        assert_eq!(target.snapshot().available, 4);
+        assert!(target.pop_next_probe_at(now, 64).is_none());
+    }
+    while let AcquireAttempt::Leased(lease) = target.try_acquire_preferred_port(&scope) {
+        leases.push(lease);
+    }
+    assert_eq!(leases.len(), 16);
+    assert!(target.pop_next_probe_at(now, 64).is_none());
+    drop(leases);
+    assert_eq!(target.snapshot().available, 16);
+}
+
+#[test]
+fn maintenance_reuses_eligible_measurements_and_expires_excess_stock() {
+    let target = test_target(0, Some("61000-61063"));
+    let scope = PoolScope {
+        dst_addr: "127.0.0.1:443".parse().unwrap(),
+        local_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        iface_name: None,
+        so_mark: None,
+    };
+    target.ensure_scope(scope.clone());
+    let now = now_unix() + PORT_REFRESH_SECS + 2;
+    {
+        let mut inner = target.inner.lock();
+        inner.schedule.cold = false;
+        inner.baseline.cut = 30.0;
+        for port in 61000..61016 {
+            let ms = if port < 61008 { 10.0 } else { 20.0 };
+            inner.ports.qualify_port(&target.config, port, ms, now - PORT_REFRESH_SECS, now);
+        }
+        let measured = inner.ports.to_rel(now - 300);
+        for port in 61016..61063 {
+            inner.ports.measured.entry(port).or_default().measured_rel = measured;
+        }
+        inner.ports.waiting_retest.push(61016);
+        inner.ports.mark_cooldown(61017, now + 60, now);
+        // Leave exactly seven revisit candidates after shared reservations.
+        for port in 61018..61056 {
+            assert!(target.guard.try_acquire(false, port));
+        }
+    }
+    let mut jobs = Vec::new();
+    while let Some((_, j)) = target.pop_next_probe_at(now, 64) {
+        match j.kind {
+            ProbeKind::Recheck => assert!(j.port < 61008),
+            ProbeKind::Explore => assert_eq!(j.port, 61063),
+            ProbeKind::Revisit => assert!((61056..61063).contains(&j.port)),
+        }
+        jobs.push(j);
+    }
+    assert_eq!(jobs.len(), MAINTENANCE_EXPLORE + TCP_PLAN.recheck);
+    assert_eq!(jobs.iter().filter(|j| j.kind == ProbeKind::Revisit).count(), 7);
+    for job in jobs {
+        target.finish_probe_at(now, &scope, job, ProbeOutcome::Connected(
+            HandshakeMetrics { rtt_ms: 10.0, retransmitted: false },
+        ));
+    }
+    let mut inner = target.inner.lock();
+    assert_eq!(inner.stats.explore.report(0.0).valid, 1);
+    assert_eq!(inner.baseline.seen.len(), 1);
+    assert_eq!(inner.ports.qualified_count(now), 16);
+    let later = now + PORT_REFRESH_SECS + 1;
+    inner.ports.drain_expired_cooling(later);
+    assert_eq!(inner.ports.qualified_count(later), 8);
+}
+
+#[test]
+fn tcp_refresh_defers_to_refill_and_respects_shared_occupancy() {
+    // With stock 16, enter refill below four and exit at eight.
+    for (available, cooling, refilling, refresh, candidates) in [
+        (3, 0, false, 0, 5),
+        (4, 0, false, 2, 0),
+        (5, 0, true, 0, 3),
+        (8, 0, true, 4, 0),
+        (3, 5, true, 1, 0),
+        (1, 7, true, 0, 0),
+    ] {
+        let manager = EcmpManager::new(GlobalEcmpConfig::default());
+        let target = manager.register_target(
+            "refill".into(), "127.0.0.1".into(), 443,
+            &EcmpOption { enabled: true, ..Default::default() },
+        ).unwrap();
+        target.ensure_scope(PoolScope {
+            dst_addr: "127.0.0.1:443".parse().unwrap(),
+            local_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            iface_name: None,
+            so_mark: None,
+        });
+        let now = now_unix() + PORT_REFRESH_SECS + 2;
+        let mut inner = target.inner.lock();
+        inner.schedule.cold = false;
+        inner.schedule.refilling = refilling;
+        for port in 61000..61016 {
+            inner.ports.qualify_port(
+                &target.config, port, 10.0, now - PORT_REFRESH_SECS, now,
+            );
+            if port >= 61016 - cooling {
+                inner.ports.mark_cooldown(port, now + 60, now);
+            } else if port >= 61000 + available {
+                assert!(target.guard.try_acquire(false, port));
+            }
+        }
+        let measured = inner.ports.to_rel(now - 300);
+        for port in 61100..61108 {
+            inner.ports.measured.entry(port).or_default().measured_rel = measured;
+            inner.ports.waiting_retest.push(port);
+        }
+        planner::schedule_if_needed(&mut inner, &target.config, &target.guard, now);
+        let rechecks: Vec<_> = inner.batch.queue.iter()
+            .filter(|job| job.kind == ProbeKind::Recheck)
+            .map(|job| job.port)
+            .collect();
+        let expected: Vec<_> = (61000..61000 + refresh)
+            .chain(61100..61100 + candidates)
+            .collect();
+        assert_eq!(rechecks, expected);
+        assert_eq!(
+            inner.available_ports(&target.guard, |_, _| {}),
+            usize::from(available - refresh),
+        );
+    }
+}
+
+#[test]
+fn tcp_refresh_preserves_ready_inventory_with_long_lived_leases() {
+    for (stock, leased) in [(28, 12), (28, 16), (32, 26), (32, 30)] {
+        let manager = EcmpManager::new(GlobalEcmpConfig::default());
+        let target = manager.register_target(
+            "refresh".into(), "127.0.0.1".into(), 443,
+            &EcmpOption { enabled: true, ..Default::default() },
+        ).unwrap();
+        let scope = PoolScope {
+            dst_addr: "127.0.0.1:443".parse().unwrap(),
+            local_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            iface_name: None,
+            so_mark: None,
+        };
+        target.ensure_scope(scope.clone());
+        for port in 61000..61000 + stock {
+            target.seed_ready_port(port, 20.0);
+        }
+        let mut leases = Vec::new();
+        for _ in 0..leased {
+            let AcquireAttempt::Leased(lease) = target.try_acquire_preferred_port(&scope)
+            else { panic!("expected lease") };
+            leases.push(lease);
+        }
+        let at_cap = usize::from(stock) == target.config.stock * 2;
+        {
+            let mut inner = target.inner.lock();
+            inner.schedule.cold = false;
+            inner.schedule.refilling = at_cap;
+        }
+        let ready = usize::from(stock - leased);
+        let start = now_unix() + 2;
+        let mut refreshed = HashSet::new();
+        for offset in [PORT_REFRESH_SECS, PORT_REFRESH_SECS + MAINTENANCE_INTERVAL_SECS] {
+            let now = start + offset;
+            let mut jobs = Vec::new();
+            while let Some((_, job)) = target.pop_next_probe_at(now, 64) {
+                if job.kind == ProbeKind::Recheck {
+                    assert!(refreshed.insert(job.port));
+                }
+                jobs.push(job);
+            }
+            if at_cap {
+                let inner = target.inner.lock();
+                assert!(inner.schedule.refilling);
+                assert_eq!(inner.batch.goal, usize::from(stock));
+                assert_eq!(inner.ports.ready_ports.len(), ready / 2);
+            }
+            for job in jobs {
+                target.finish_probe_at(now, &scope, job, ProbeOutcome::Connected(
+                    HandshakeMetrics { rtt_ms: 20.0, retransmitted: false },
+                ));
+            }
+        }
+        assert_eq!(refreshed.len(), ready);
+        let mut inner = target.inner.lock();
+        inner.ports.drain_expired_cooling(start + PORT_TTL_SECS);
+        assert_eq!(inner.ports.ready_ports.len(), ready);
+    }
+}
+
+#[test]
+fn percentile_refill_wakes_once_and_counts_pending_cooling_supply() {
+    let manager = EcmpManager::new(GlobalEcmpConfig::default());
+    let target = manager.register_target(
+        "reserve".into(), "127.0.0.1".into(), 443,
+        &EcmpOption {
+            enabled: true, strategy: EcmpStrategy::Percentile, ..Default::default()
+        },
+    ).unwrap();
+    assert_eq!(target.config.cooldown_secs, 125);
+    assert!(manager.wake.notified().now_or_never().is_some());
+    let scope = PoolScope {
+        dst_addr: "127.0.0.1:443".parse().unwrap(),
+        local_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        iface_name: None,
+        so_mark: None,
+    };
+    target.ensure_scope(scope.clone());
+    let now = now_unix();
+    for port in 61000..61016 {
+        target.seed_ready_port(port, 10.0);
+    }
+    {
+        let mut inner = target.inner.lock();
+        inner.schedule.cold = false;
+        inner.schedule.next_maintenance_at = now + MAINTENANCE_INTERVAL_SECS;
+        inner.baseline.cut = 20.0;
+        let measured = inner.ports.to_rel(now - 200);
+        for p in 61100..61112 {
+            inner.ports.measured.entry(p).or_default().measured_rel = measured;
+            inner.ports.waiting_retest.push(p);
+        }
+    }
+    let mut leases = Vec::new();
+    for left in (0..16).rev() {
+        let AcquireAttempt::Leased(lease) = target.try_acquire_preferred_port(&scope)
+        else { panic!("expected lease") };
+        leases.push(lease);
+        assert_eq!(manager.wake.notified().now_or_never().is_some(), left == 3);
+    }
+    // Only half pass the first round. The second must request exactly four
+    // more, even though none of the first four has cooled down yet.
+    for expected in [8, 4] {
+        let mut jobs = Vec::new();
+        while let Some((_, job)) = target.pop_next_probe_at(now, 64) {
+            assert_eq!(job.kind, ProbeKind::Recheck);
+            jobs.push(job);
+        }
+        assert_eq!(jobs.len(), expected);
+        assert_eq!(target.inner.lock().batch.goal, 24);
+        for (i, job) in jobs.into_iter().enumerate() {
+            target.finish_probe_at(now, &scope, job, ProbeOutcome::Connected(
+                HandshakeMetrics {
+                    rtt_ms: if i < 4 { 10.0 } else { 40.0 },
+                    retransmitted: false,
+                },
+            ));
+        }
+        assert_eq!(target.inner.lock().batch.goal, 0);
+    }
+    assert_eq!(target.inner.lock().ports.cooling_good.len(), 8);
+    assert!(target.pop_next_probe_at(now + 130, 64).is_none());
+    assert_eq!(target.inner.lock().ports.ready_ports.len(), 8);
+}
+
+#[test]
+fn low_watermark_wake_excludes_shared_busy_ports() {
+    let target = test_target(0, None);
+    let scope = PoolScope {
+        dst_addr: "127.0.0.1:443".parse().unwrap(),
+        local_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        iface_name: None,
+        so_mark: None,
+    };
+    target.ensure_scope(scope.clone());
+    target.inner.lock().schedule.cold = false;
+    for port in 61000..61003 {
+        target.seed_ready_port(port, 10.0);
+    }
+    assert!(target.guard.try_acquire(false, 61002));
+    let AcquireAttempt::Leased(_first) = target.try_acquire_preferred_port(&scope)
+    else { panic!("expected lease") };
+    assert!(target.wake.notified().now_or_never().is_some());
+    let AcquireAttempt::Leased(_second) = target.try_acquire_preferred_port(&scope)
+    else { panic!("expected lease") };
+    assert!(target.wake.notified().now_or_never().is_none());
+    target.guard.release(false, 61002);
+}
+
+#[test]
+fn estimated_gain_requires_fresh_baseline_and_four_ports_then_yields_to_business() {
+    let target = test_target(125, None);
+    let scope = PoolScope {
+        dst_addr: "127.0.0.1:443".parse().unwrap(),
+        local_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        iface_name: None,
+        so_mark: None,
+    };
+    target.ensure_scope(scope.clone());
+    let now = now_unix();
+    for (i, ms) in [10.0, 20.0, 30.0, 40.0].into_iter().enumerate() {
+        target.seed_ready_port(61000 + i as u16, ms);
+    }
+    let AcquireAttempt::Leased(_lease) = target.try_acquire_preferred_port(&scope)
+    else { panic!("expected lease") };
+    {
+        let mut inner = target.inner.lock();
+        inner.ports.mark_cooldown(61001, now + 125, now);
+        for _ in 0..15 {
+            inner.stats.explore.record_rtt(now, 100.0);
+            inner.stats.business.record_rtt(now, 110.0);
+        }
+    }
+    assert_eq!(target.snapshot().estimated_gain_ms, None);
+    target.inner.lock().stats.explore.record_rtt(now, 100.0);
+    assert!(target.guard.try_acquire(false, 61003));
+    assert_eq!(target.snapshot().estimated_gain_ms, None);
+    target.guard.release(false, 61003);
+    let snap = target.snapshot();
+    assert_eq!((snap.available, snap.cooling, snap.in_use), (2, 1, 1));
+    assert_eq!(snap.estimated_gain_ms, Some(75.0));
+    assert_eq!(snap.gain_ms, None);
+    assert_eq!(snap.p95_gain_ms, None);
+
+    target.inner.lock().stats.business.record_rtt(now, 110.0);
+    let snap = target.snapshot();
+    assert_eq!(snap.gain_ms, Some(-10.0));
+    assert_eq!(snap.estimated_gain_ms, None);
+    assert_eq!(snap.p95_gain_ms, None);
+}
+
+#[test]
+fn observe_estimate_uses_all_ports_and_stays_out_of_global_gains() {
+    let manager = EcmpManager::new(GlobalEcmpConfig::default());
+    let target = manager.register_target(
+        "observe".into(), "127.0.0.1".into(), 443,
+        &EcmpOption {
+            enabled: true, mode: EcmpMode::Observe, stock: Some(40), ..Default::default()
+        },
+    ).unwrap();
+    target.ensure_scope(PoolScope {
+        dst_addr: "127.0.0.1:443".parse().unwrap(),
+        local_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        iface_name: None,
+        so_mark: None,
+    });
+    for p in 61000..61040 {
+        target.seed_ready_port(p, if p < 61032 { 10.0 } else { 60.0 });
+    }
+    let now = now_unix();
+    for _ in 0..64 {
+        target.inner.lock().stats.explore.record_rtt(now, 100.0);
+    }
+    let status = manager.status_snapshot();
+    let snap = &status.targets[0];
+    assert_eq!(snap.top_ports.len(), TOP_PORTS_SNAPSHOT_LIMIT);
+    assert_eq!(snap.estimated_gain_ms, Some(80.0));
+    assert_eq!(snap.gain_ms, None);
+    assert_eq!(snap.p95_gain_ms, None);
+    assert_eq!(status.summary.avg_gain_ms, None);
+    assert_eq!(status.summary.avg_p95_gain_ms, None);
+    target.invalidate_for_network_change();
+    assert_eq!(target.snapshot().estimated_gain_ms, None);
 }

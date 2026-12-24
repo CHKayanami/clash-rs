@@ -186,6 +186,7 @@ impl EcmpManager {
             resolved,
             Arc::clone(guard),
             Arc::clone(&self.local_ip_cache),
+            Arc::clone(&self.wake),
         )
     }
 
@@ -460,6 +461,8 @@ impl EcmpManager {
         let mut total_fallback = 0u64;
         let mut total_preferred_failed = 0u64;
         let mut gain_sum = 0.0f64;
+        let mut p95_sum = 0.0;
+        let mut p95_count = 0usize;
         let mut gain_count = 0usize;
 
         for t in &targets {
@@ -478,6 +481,10 @@ impl EcmpManager {
             if t.enabled {
                 total_available += t.available;
                 total_cooling += t.cooling;
+                if let Some(g) = t.p95_gain_ms {
+                    p95_sum += g;
+                    p95_count += 1;
+                }
                 if let Some(g) = t.gain_ms {
                     gain_sum += g;
                     gain_count += 1;
@@ -529,6 +536,8 @@ impl EcmpManager {
                 total_preferred_failed,
                 hit_rate,
                 avg_gain_ms,
+                avg_p95_gain_ms: (p95_count > 0)
+                    .then(|| round_ms(p95_sum / p95_count as f64)),
                 global_inflight: self.global_inflight.load(Ordering::Relaxed),
                 global_rate_limit: budgets.global_rate,
                 global_concurrency_limit: budgets.global_concurrency,

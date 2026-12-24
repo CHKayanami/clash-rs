@@ -110,6 +110,7 @@ function formatMs(val?: number | null): string {
   return `${val.toFixed(1)} ms`;
 }
 
+// The API reports time saved. Display the change in RTT relative to exploration.
 function formatGain(val?: number | null): { text: string; color: string } {
   if (val === undefined || val === null || Number.isNaN(val)) {
     return { text: '—', color: 'var(--color-text-secondary)' };
@@ -149,7 +150,9 @@ function TargetCard({
   const [showPorts, setShowPorts] = useState(false);
 
   const stateBadge = getTargetStateBadge(target.state, t);
-  const gain = formatGain(target.gain_ms);
+  const estimated = target.gain_ms == null && target.estimated_gain_ms != null;
+  const gain = formatGain(target.gain_ms ?? target.estimated_gain_ms);
+  const p95Gain = formatGain(target.p95_gain_ms);
   const endpoint = formatEndpoint(target.server, target.port);
   const fallbackTotal =
     target.fallback_empty +
@@ -157,12 +160,12 @@ function TargetCard({
     target.fallback_bind_error +
     target.fallback_connect_error;
 
+  const outcomes = target.issued + fallbackTotal + target.preferred_failed;
   const statRows: Array<{ key: string; label: string; report: EcmpSampleReport }> = [
     { key: 'business', label: t('ecmp.cat.business'), report: target.stats.business },
-    { key: 'control', label: t('ecmp.cat.control'), report: target.stats.control },
+    { key: 'explore', label: t('ecmp.cat.explore'), report: target.stats.explore },
     { key: 'recheck', label: t('ecmp.cat.recheck'), report: target.stats.recheck },
     { key: 'ordinary', label: t('ecmp.cat.ordinary'), report: target.stats.ordinary },
-    { key: 'explore', label: t('ecmp.cat.explore'), report: target.stats.explore },
   ];
 
   return (
@@ -282,7 +285,7 @@ function TargetCard({
 
       {/* Key Metrics */}
       <div
-        className={`grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 transition-opacity ${
+        className={`grid grid-cols-2 lg:grid-cols-4 gap-2.5 transition-opacity ${
           target.enabled ? '' : 'opacity-60'
         }`}
       >
@@ -328,6 +331,14 @@ function TargetCard({
         >
           <div className="text-[11px]" style={{ color: 'var(--color-text-secondary)' }}>
             {t('ecmp.metric.gain')}
+            {estimated && (
+              <span
+                className="ml-1.5 inline-block rounded px-1.5 py-0.5 text-[10px] font-medium"
+                style={{ background: 'var(--color-fill-medium)', color: 'var(--color-text-primary)' }}
+              >
+                {t('ecmp.estimated')}
+              </span>
+            )}
           </div>
           <div className="text-[15px] font-semibold font-mono mt-0.5" style={{ color: gain.color }}>
             {gain.text}
@@ -339,9 +350,33 @@ function TargetCard({
           style={{ background: 'var(--color-fill-light)', borderColor: 'var(--color-separator)' }}
         >
           <div className="text-[11px]" style={{ color: 'var(--color-text-secondary)' }}>
-            {t('ecmp.metric.issuedFallback')}
+            {t('ecmp.metric.p95Gain')}
+          </div>
+          <div className="text-[15px] font-semibold font-mono mt-0.5" style={{ color: p95Gain.color }}>
+            {p95Gain.text}
+          </div>
+        </div>
+
+        <div
+          className="rounded-xl p-2.5 border"
+          style={{ background: 'var(--color-fill-light)', borderColor: 'var(--color-separator)' }}
+        >
+          <div className="text-[11px]" style={{ color: 'var(--color-text-secondary)' }}>
+            {t('ecmp.metric.hitRate')}
           </div>
           <div className="text-[15px] font-semibold font-mono mt-0.5" style={{ color: 'var(--color-text-primary)' }}>
+            {outcomes ? `${((target.issued / outcomes) * 100).toFixed(1)}%` : '—'}
+          </div>
+        </div>
+
+        <div
+          className="rounded-xl p-2.5 border"
+          style={{ background: 'var(--color-fill-light)', borderColor: 'var(--color-separator)' }}
+        >
+          <div className="text-[11px]" style={{ color: 'var(--color-text-secondary)' }}>
+            {t('ecmp.metric.issuedFallback')}
+          </div>
+          <div className="text-[15px] font-semibold font-mono mt-0.5 break-words" style={{ color: 'var(--color-text-primary)' }}>
             {target.issued} / {fallbackTotal} /{' '}
             <span style={{ color: target.preferred_failed > 0 ? '#ff3b30' : 'inherit' }}>
               {target.preferred_failed}
@@ -417,6 +452,17 @@ function TargetCard({
             ))}
           </tbody>
         </table>
+      </div>
+
+      <div className="text-[11px] leading-relaxed" style={{ color: 'var(--color-text-secondary)' }}>
+        <p>{t(target.mode === 'observe' ? 'ecmp.observeHelp' : 'ecmp.gainHelp')}</p>
+        {target.gain_ms == null && <p>{t('ecmp.estimateHelp')}</p>}
+        {target.mode === 'live' && target.transport === 'quic' && target.p95_gain_ms == null && (
+          <p>{t('ecmp.quicHelp')}</p>
+        )}
+        {target.stats.recent_tfo_fallback && target.stats.ordinary.valid === 0 && (
+          <p>{t('ecmp.fallbackTfo')}</p>
+        )}
       </div>
 
       {/* Expandable Preferred Ports List */}
@@ -566,6 +612,7 @@ export function Ecmp() {
   const targets = [...(data?.targets ?? [])].sort(
     (a, b) => Number(b.selected) - Number(a.selected)
   );
+  const avgP95Gain = formatGain(summary?.avg_p95_gain_ms);
   const avgGain = formatGain(summary?.avg_gain_ms);
   const hitRateText =
     summary?.hit_rate !== undefined && summary?.hit_rate !== null
@@ -742,6 +789,10 @@ export function Ecmp() {
                   </div>
                   <div className="text-[24px] font-semibold font-mono mt-1" style={{ color: avgGain.color }}>
                     {avgGain.text}
+                  </div>
+                  <div className="text-[11px] mt-1" style={{ color: 'var(--color-text-secondary)' }}>
+                    {t('ecmp.summary.avgP95Gain')}{' '}
+                    <span className="font-mono" style={{ color: avgP95Gain.color }}>{avgP95Gain.text}</span>
                   </div>
                   <div className="text-[11px] mt-1" style={{ color: 'var(--color-text-secondary)' }}>
                     {t('ecmp.summary.probingSub', {

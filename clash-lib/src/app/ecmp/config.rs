@@ -183,8 +183,7 @@ impl PortRange {
 
 /// Compact sorted, merged list of forbidden local source port ranges.
 ///
-/// Applies uniformly to every probe kind (Explore, Control, Recheck) regardless
-/// of whether a port falls inside or outside the preferred `PortRange`.
+/// Applies to both exploration and rechecks.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PortExclusions {
     ranges: Vec<(u16, u16)>,
@@ -632,7 +631,7 @@ mod tests {
         assert_eq!(resolved.port_range.end, 63000);
         assert!(resolved.exclusions.is_excluded(62005));
         assert!(resolved.exclusions.is_excluded(62500));
-        // Exclusions outside preferred port_range are preserved for control probes.
+        // Exclusions outside preferred port_range remain in the parsed exclusion set.
         assert!(resolved.exclusions.is_excluded(15005));
         assert!(!resolved.exclusions.is_excluded(62501));
         assert_eq!(resolved.usable_ports, 1001 - 11 - 1);

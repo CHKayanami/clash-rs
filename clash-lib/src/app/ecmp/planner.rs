@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use rand::{RngExt, seq::SliceRandom};
+use rand::{RngExt, rng, seq::{IteratorRandom, SliceRandom}};
 
 use super::{
     config::{EcmpTransport, ResolvedEcmpConfig},
@@ -9,7 +9,7 @@ use super::{
     quality::{MAINTENANCE_INTERVAL_SECS, PORT_TTL_SECS, ProbeKind},
 };
 
-pub(crate) const CONTROL_BATCH: usize = 8;
+pub(crate) const MAINTENANCE_EXPLORE: usize = 8;
 
 const SMALL_RANGE_SCAN_THRESHOLD: usize = 512;
 
@@ -64,12 +64,43 @@ pub(super) fn earliest_waiting_retest_ready_at(
     waiting_retests(inner, cfg, now, 0).1
 }
 
+// Start replenishing below 25% ready and stop at 50%. Leases, cooldowns
+// and cross-target reservations still count towards the hard inventory cap.
+fn inventory_goal(
+    inner: &TargetInner,
+    cfg: &ResolvedEcmpConfig,
+    guard: &LocalPortGuard,
+    stock: usize,
+) -> (usize, bool) {
+    if inner.schedule.cold || cfg.plan.transport != EcmpTransport::Tcp {
+        return (cfg.stock, false);
+    }
+    let ready = inner.available_ports(guard, |_, _| {});
+    let reserve = cfg.stock.div_ceil(2);
+    let refill = ready < cfg.stock.div_ceil(4)
+        || (inner.schedule.refilling && ready < reserve);
+    // Qualified cooling ports are already in stock and will become usable
+    // without another probe. Count them once towards pending reserve.
+    let pending = inner.ports.cooling_good.len();
+    let goal = if refill {
+        (stock + reserve.saturating_sub(ready + pending))
+            .max(cfg.stock)
+            .min(cfg.stock * 2)
+            .min(cfg.usable_ports)
+    } else {
+        cfg.stock
+    };
+    (goal, refill)
+}
+
 // Compute the deadline and whether fresh exploration is needed together.
 fn next_batch(
     inner: &TargetInner,
     cfg: &ResolvedEcmpConfig,
     now: i64,
     stock: usize,
+    goal: usize,
+    refill: bool,
 ) -> (i64, bool) {
     let base = inner.schedule.next_batch_at;
     let cold = inner.schedule.cold;
@@ -77,17 +108,17 @@ fn next_batch(
         return (base, true);
     }
     let maint = inner.schedule.next_maintenance_at.max(base);
-    if stock >= cfg.stock {
+    if stock >= goal {
         return (maint, false);
     }
-    let gap = cfg.stock - stock;
+    let gap = goal - stock;
     let (count, ready) = waiting_retests(inner, cfg, now, gap);
     let explore = count < gap;
     // QUIC can pause cold exploration once it has enough candidates.
     if cold {
         return (if explore { base } else { ready.unwrap_or(base).max(base) }, explore);
     }
-    if stock < cfg.stock / 2 && explore {
+    if (refill || stock < cfg.stock / 2) && explore {
         return (base, true);
     }
     (ready.unwrap_or(maint).max(base).min(maint), explore)
@@ -97,6 +128,7 @@ fn next_batch(
 /// scheduling, or `None` if it has no scope or is waiting on inflight probes.
 pub(crate) fn next_schedule_at(
     inner: &TargetInner,
+    guard: &LocalPortGuard,
     cfg: &ResolvedEcmpConfig,
     now: i64,
 ) -> Option<i64> {
@@ -114,13 +146,11 @@ pub(crate) fn next_schedule_at(
         return Some(now);
     }
     let stock = inner.ports.qualified_count(now);
-    Some(next_batch(inner, cfg, now, stock).0.max(now))
+    let (goal, refill) = inventory_goal(inner, cfg, guard, stock);
+    Some(next_batch(inner, cfg, now, stock, goal, refill).0.max(now))
 }
 
 /// Fast-path probe batch planner.
-///
-/// Evaluates pause, manual retest, unified schedule deadline, and
-/// bounded inventory before allocating or touching `LocalPortGuard`.
 pub(crate) fn schedule_if_needed(
     inner: &mut TargetInner,
     cfg: &ResolvedEcmpConfig,
@@ -145,12 +175,13 @@ pub(crate) fn schedule_if_needed(
 
     inner.ports.drain_expired_cooling(now);
     let stock = inner.ports.qualified_count(now);
-    let goal = cfg.stock;
-    if inner.schedule.cold && stock >= goal {
+    if inner.schedule.cold && stock >= cfg.stock {
         inner.schedule.cold = false;
     }
 
-    let (due, mut needs_explore) = next_batch(inner, cfg, now, stock);
+    let (goal, refill) = inventory_goal(inner, cfg, guard, stock);
+    inner.schedule.refilling = refill;
+    let (due, mut needs_explore) = next_batch(inner, cfg, now, stock, goal, refill);
     if now < due {
         return;
     }
@@ -171,7 +202,7 @@ pub(crate) fn schedule_if_needed(
             });
         }
         if ports.waiting_retest.len() != before {
-            let (due, explore) = next_batch(inner, cfg, now, stock);
+            let (due, explore) = next_batch(inner, cfg, now, stock, goal, refill);
             if now < due {
                 return;
             }
@@ -180,39 +211,58 @@ pub(crate) fn schedule_if_needed(
     }
     let cold = inner.schedule.cold;
     let maintenance_due = !cold && now >= inner.schedule.next_maintenance_at;
-    let control_limit = if maintenance_due { CONTROL_BATCH } else { 0 };
     let explored = inner.schedule.initial_explored;
     let initial = cfg.plan.initial.min(cfg.usable_ports);
     let first = cold && explored < initial && needs_explore;
     let retests = if first {
         Vec::new()
     } else {
-        collect_retests(inner, cfg, guard, is_v6, now, cfg.plan.recheck, stock)
+        collect_retests(inner, cfg, guard, is_v6, now, stock, goal)
     };
 
     let explore_limit = if first {
         initial - explored
-    } else if needs_explore && (cold || maintenance_due || stock < goal / 2) {
+    } else if needs_explore && (cold || maintenance_due || refill || stock < cfg.stock / 2) {
         if cold {
             let cap = cfg.plan.cold_limit.min(cfg.usable_ports);
             cfg.plan.explore.min(cap.saturating_sub(explored))
         } else {
             cfg.plan.explore
         }
+    } else if maintenance_due {
+        MAINTENANCE_EXPLORE
     } else {
         0
     };
     let fresh = sample_fresh_ports(inner, cfg, guard, is_v6, now, explore_limit, &retests);
 
-    if fresh.is_empty() && retests.is_empty() && control_limit == 0 {
+    // Tiny ranges can run out of unseen ports. Revisit only ordinary,
+    // cooled measurements during maintenance, never qualified ports.
+    let revisits = if maintenance_due && fresh.len() < MAINTENANCE_EXPLORE {
+        // Only lock the shared guard for the final occupancy check. Fresh
+        // ports cannot be retest candidates within the same TTL window.
+        let ports = &inner.ports;
+        ports.measured.iter()
+            .filter_map(|(&p, rec)| {
+                (rec.is_retest_candidate(ports.epoch, now)
+                    && !retests.contains(&p)
+                    && !ports.waiting_retest.contains(&p)
+                    && ports.is_port_ready_local(cfg, now, p)
+                    && !guard.is_busy(is_v6, p)).then_some(p)
+            })
+            .sample(&mut rng(), MAINTENANCE_EXPLORE - fresh.len())
+    } else {
+        Vec::new()
+    };
+
+    let added = enqueue_batch(inner, retests, fresh, revisits);
+    if added == 0 {
         advance_deadline_when_no_jobs(inner, cfg, now, maintenance_due);
         return;
     }
-
-    let added = enqueue_batch(inner, cfg, guard, now, control_limit, retests, fresh);
-    if added == 0 {
-        advance_deadline_when_no_jobs(inner, cfg, now, maintenance_due);
-    } else if maintenance_due {
+    inner.batch.goal = goal;
+    inner.batch.maintenance = maintenance_due;
+    if maintenance_due {
         inner.schedule.next_maintenance_at = now + MAINTENANCE_INTERVAL_SECS;
     }
 }
@@ -223,14 +273,23 @@ fn collect_retests(
     guard: &LocalPortGuard,
     is_v6: bool,
     now: i64,
-    limit: usize,
     stock: usize,
+    goal: usize,
 ) -> Vec<u16> {
+    let limit = cfg.plan.recheck;
     let mut retests = Vec::with_capacity(limit);
-    // Refresh oldest first, always leaving at least half ready for traffic.
-    let refresh = (inner.ports.ready_ports.len() / 2).min(limit);
+    // The inventory cap or pending cooldowns can leave no vacancies even
+    // while refilling. Keep refreshing ready ports in that case.
+    let refresh = if inner.schedule.refilling && stock < goal {
+        0
+    } else {
+        (inner.available_ports(guard, |_, _| {}) / 2).min(limit)
+    };
     if refresh > 0 {
-        let mut due: Vec<_> = inner.ports.ready_ports.iter().filter_map(|e| {
+        // Keep excess ports usable until TTL without renewing the slowest ones.
+        let ready = &inner.ports.ready_ports;
+        let keep = ready.len().min(goal);
+        let mut due: Vec<_> = ready[..keep].iter().filter_map(|e| {
             let rec = inner.ports.measured.get(&e.port)?;
             (rec.needs_refresh(inner.ports.epoch, now)
                 && !guard.is_busy(is_v6, e.port))
@@ -242,7 +301,7 @@ fn collect_retests(
 
     // Refreshes replace existing stock. Only admit candidates for the
     // pre-batch shortfall, counting qualified cooling ports as inventory.
-    let vacancies = cfg.stock.saturating_sub(stock).min(limit - retests.len());
+    let vacancies = goal.saturating_sub(stock).min(limit - retests.len());
     if vacancies == 0 {
         return retests;
     }
@@ -367,7 +426,7 @@ fn sample_fresh_ports(
         return Vec::new();
     }
 
-    let mut rng = rand::rng();
+    let mut rng = rng();
     let range_len = cfg.port_range.len();
 
     if range_len <= SMALL_RANGE_SCAN_THRESHOLD {
@@ -424,115 +483,14 @@ fn sample_fresh_ports(
     picked
 }
 
-fn pick_control_port(
-    inner: &TargetInner,
-    cfg: &ResolvedEcmpConfig,
-    guard: &LocalPortGuard,
-    is_v6: bool,
-    now: i64,
-    excluded_batch: &HashSet<u16>,
-    rng: &mut impl rand::Rng,
-) -> Option<u16> {
-    // Try up to three candidate ranges in priority order:
-    // 1. Out-of-range below `port_range.start`
-    // 2. Out-of-range above `port_range.end`
-    // 3. Inside `port_range` (skipping already-qualified preferred ports)
-    let low_lo = 10000u16;
-    let low_hi = cfg.port_range.start.saturating_sub(1);
-    let high_lo = cfg.port_range.end.saturating_add(1).max(10000);
-    let high_hi = 60999u16;
-
-    let mut ranges = [(0u16, 0u16); 3];
-    let mut range_count = 0usize;
-    if low_hi > low_lo + 128 {
-        ranges[range_count] = (low_lo, low_hi);
-        range_count += 1;
-    }
-    if cfg.port_range.end < high_hi && high_hi > high_lo + 128 {
-        ranges[range_count] = (high_lo, high_hi);
-        range_count += 1;
-    }
-    ranges[range_count] = (cfg.port_range.start, cfg.port_range.end);
-    range_count += 1;
-
-    for &(lo, hi) in &ranges[..range_count] {
-        for _ in 0..64 {
-            let port = rng.random_range(lo..=hi);
-            if cfg.exclusions.is_excluded(port)
-                || excluded_batch.contains(&port)
-                || inner.ports.reserved.contains(&port)
-                || inner.ports.in_use.contains(&port)
-                || guard.is_busy(is_v6, port)
-            {
-                continue;
-            }
-            if let Some(rec) = inner.ports.measured.get(&port)
-                && (rec.hold_until(inner.ports.epoch) > now
-                    || (cfg.port_range.contains(port)
-                        && (rec.is_good(inner.ports.epoch, now)
-                            || inner.ports.waiting_retest.contains(&port))))
-            {
-                continue;
-            }
-            return Some(port);
-        }
-    }
-    None
-}
-
 fn enqueue_batch(
     inner: &mut TargetInner,
-    cfg: &ResolvedEcmpConfig,
-    guard: &LocalPortGuard,
-    now: i64,
-    control_limit: usize,
     retests: Vec<u16>,
     fresh: Vec<u16>,
+    revisits: Vec<u16>,
 ) -> usize {
-    let Some(scope) = inner.scope.as_ref() else {
-        return 0;
-    };
-    let is_v6 = scope.dst_addr.is_ipv6();
     let scope_gen = inner.scope_gen;
-    let mut rng = rand::rng();
-
-    let mut batch_ports: HashSet<u16> =
-        HashSet::with_capacity(retests.len() + fresh.len() + control_limit);
-    batch_ports.extend(retests.iter().copied());
-    batch_ports.extend(fresh.iter().copied());
-    let mut retests = retests.into_iter();
-
     let mut added = 0usize;
-    for _ in 0..control_limit {
-        let start = inner.batch.queue.len();
-        if let Some(ctrl_port) =
-            pick_control_port(inner, cfg, guard, is_v6, now, &batch_ports, &mut rng)
-        {
-            batch_ports.insert(ctrl_port);
-            inner.batch.queue.push_back(ScheduledProbe {
-                port: ctrl_port,
-                kind: ProbeKind::Control,
-                scope_gen,
-            });
-            inner.ports.reserved.insert(ctrl_port);
-            added += 1;
-        }
-        if let Some(rp) = retests.next() {
-            inner.ports.remove_ready(rp);
-            inner.batch.queue.push_back(ScheduledProbe {
-                port: rp,
-                kind: ProbeKind::Recheck,
-                scope_gen,
-            });
-            inner.ports.reserved.insert(rp);
-            added += 1;
-        }
-        if inner.batch.queue.len() - start == 2 && rng.random_bool(0.5) {
-            let last = inner.batch.queue.len() - 1;
-            inner.batch.queue.swap(start, last);
-        }
-    }
-
     for rp in retests {
         inner.ports.remove_ready(rp);
         inner.batch.queue.push_back(ScheduledProbe {
@@ -544,13 +502,15 @@ fn enqueue_batch(
         added += 1;
     }
 
-    for port in fresh {
+    let candidates = fresh.into_iter().map(|p| (p, ProbeKind::Explore))
+        .chain(revisits.into_iter().map(|p| (p, ProbeKind::Revisit)));
+    for (port, kind) in candidates {
         if inner.ports.reserved.contains(&port) {
             continue;
         }
         inner.batch.queue.push_back(ScheduledProbe {
             port,
-            kind: ProbeKind::Explore,
+            kind,
             scope_gen,
         });
         inner.ports.reserved.insert(port);
@@ -558,7 +518,6 @@ fn enqueue_batch(
     }
 
     if added > 0 {
-        inner.batch.control_round.clear();
         inner.batch.seed_round.clear();
         inner.batch.retest_round.clear();
         inner.batch.open = true;
