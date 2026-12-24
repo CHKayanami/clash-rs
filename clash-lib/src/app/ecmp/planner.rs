@@ -79,18 +79,23 @@ fn inventory_goal(
     let reserve = cfg.stock.div_ceil(2);
     let refill = ready < cfg.stock.div_ceil(4)
         || (inner.schedule.refilling && ready < reserve);
-    // Qualified cooling ports are already in stock and will become usable
-    // without another probe. Count them once towards pending reserve.
-    let pending = inner.ports.cooling_good.len();
     let goal = if refill {
-        (stock + reserve.saturating_sub(ready + pending))
-            .max(cfg.stock)
-            .min(cfg.stock * 2)
-            .min(cfg.usable_ports)
+        reserve_goal(cfg, stock, ready, inner.ports.cooling_good.len()).max(cfg.stock)
     } else {
         cfg.stock
     };
     (goal, refill)
+}
+
+// Cooling ports are already in stock and will replenish the ready reserve.
+pub(super) fn reserve_goal(
+    cfg: &ResolvedEcmpConfig,
+    stock: usize,
+    ready: usize,
+    cooling: usize,
+) -> usize {
+    let deficit = cfg.stock.div_ceil(2).saturating_sub(ready + cooling);
+    (stock + deficit).min(cfg.stock * 2).min(cfg.usable_ports)
 }
 
 // Compute the deadline and whether fresh exploration is needed together.
@@ -173,6 +178,7 @@ pub(crate) fn schedule_if_needed(
         apply_manual_retest(inner, now);
     }
 
+    inner.schedule.refill_wake_pending = false;
     inner.ports.drain_expired_cooling(now);
     let stock = inner.ports.qualified_count(now);
     if inner.schedule.cold && stock >= cfg.stock {
@@ -286,17 +292,17 @@ fn collect_retests(
         (inner.available_ports(guard, |_, _| {}) / 2).min(limit)
     };
     if refresh > 0 {
-        // Keep excess ports usable until TTL without renewing the slowest ones.
+        // Confirm first strikes even outside the normal refresh prefix.
         let ready = &inner.ports.ready_ports;
-        let keep = ready.len().min(goal);
-        let mut due: Vec<_> = ready[..keep].iter().filter_map(|e| {
+        let mut due: Vec<_> = ready.iter().enumerate().filter_map(|(i, e)| {
             let rec = inner.ports.measured.get(&e.port)?;
-            (rec.needs_refresh(inner.ports.epoch, now)
+            ((i < goal || rec.over_limit)
+                && rec.needs_refresh(inner.ports.epoch, now)
                 && !guard.is_busy(is_v6, e.port))
-                .then_some((rec.measured_rel, e.port))
+                .then_some((!rec.over_limit, rec.measured_rel, e.port))
         }).collect();
         due.sort_unstable();
-        retests.extend(due.into_iter().take(refresh).map(|(_, port)| port));
+        retests.extend(due.into_iter().take(refresh).map(|(_, _, port)| port));
     }
 
     // Refreshes replace existing stock. Only admit candidates for the

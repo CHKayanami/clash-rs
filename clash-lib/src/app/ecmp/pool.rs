@@ -57,7 +57,7 @@ pub(crate) fn us_to_ms(us: u32) -> f64 {
     us as f64 / 1000.0
 }
 
-/// Compact 12-byte per-port record stored sparsely only for measured/cooling
+/// Compact per-port record stored sparsely only for measured/cooling
 /// ports. Unmeasured ports consume zero memory.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct CompactPortRecord {
@@ -67,9 +67,30 @@ pub(crate) struct CompactPortRecord {
     pub hold_rel: u32,
     /// Qualified handshake RTT in microseconds (0 = not qualified / eliminated).
     pub rtt_us: u32,
+    pub(super) over_limit: bool,
 }
 
 impl CompactPortRecord {
+    // Business handshakes and refresh probes share one consecutive RTT streak.
+    fn renew(&mut self, rtt_ms: f64, limit: f64, measured_rel: u32) -> bool {
+        let rtt_us = ms_to_us(rtt_ms);
+        if rtt_us == 0 {
+            return false;
+        }
+        if limit > 0.0 && rtt_ms > limit {
+            // Keep the last accepted RTT and its original expiry until confirmed.
+            if self.over_limit {
+                return false;
+            }
+            self.over_limit = true;
+            return true;
+        }
+        self.over_limit = false;
+        self.measured_rel = measured_rel;
+        self.rtt_us = rtt_us;
+        true
+    }
+
     #[inline]
     pub fn measured_at(self, epoch: i64) -> i64 {
         if self.measured_rel == 0 {
@@ -101,7 +122,7 @@ impl CompactPortRecord {
 
     #[inline]
     pub fn needs_refresh(self, epoch: i64, now: i64) -> bool {
-        if !self.is_good(epoch, now) {
+        if self.over_limit || !self.is_good(epoch, now) {
             return true;
         }
         now - self.measured_at(epoch) >= PORT_REFRESH_SECS
@@ -250,6 +271,30 @@ impl PortInventory {
         }
     }
 
+    fn renew_port(
+        &mut self,
+        cfg: &ResolvedEcmpConfig,
+        obs: Observation,
+        mut previous: CompactPortRecord,
+        limit: f64,
+        now: i64,
+    ) -> bool {
+        if !cfg.port_range.contains(obs.port) || cfg.exclusions.is_excluded(obs.port)
+            || !previous.renew(obs.ms, limit, self.to_rel(obs.measured_at))
+            || !previous.is_good(self.epoch, now)
+        {
+            return false;
+        }
+        let Some(rec) = self.measured.get_mut(&obs.port) else {
+            return false;
+        };
+        previous.hold_rel = rec.hold_rel;
+        *rec = previous;
+        self.restore_ready_if_qualified(obs.port, now);
+        // A pending confirmation is not a successful quality check.
+        !previous.over_limit
+    }
+
     pub fn qualify_port(
         &mut self,
         cfg: &ResolvedEcmpConfig,
@@ -273,6 +318,7 @@ impl PortInventory {
         let rec = self.measured.entry(port).or_default();
         rec.measured_rel = measured_rel;
         rec.rtt_us = rtt_us;
+        rec.over_limit = false;
         self.restore_ready_if_qualified(port, now);
     }
 
@@ -280,6 +326,7 @@ impl PortInventory {
         let measured_rel = self.to_rel(now);
         if let Some(rec) = self.measured.get_mut(&port) {
             rec.rtt_us = 0;
+            rec.over_limit = false;
             rec.measured_rel = measured_rel;
         }
         self.remove_ready(port);
@@ -415,6 +462,38 @@ impl PortInventory {
             .is_none_or(|rec| rec.hold_until(self.epoch) <= now)
     }
 
+    fn needs_refill_wake(
+        &mut self,
+        cfg: &ResolvedEcmpConfig,
+        guard: &LocalPortGuard,
+        is_v6: bool,
+        start: usize,
+        now: i64,
+    ) -> bool {
+        // The prefix was busy. Count only enough usable ports to rule out a wake.
+        let low = cfg.stock.div_ceil(4);
+        let ready = {
+            let busy = guard.occupancy(is_v6);
+            let cutoff = now - PORT_TTL_SECS;
+            self.ready_ports[start..].iter().filter(|e| {
+                self.epoch + i64::from(e.measured_rel) > cutoff && !busy(e.port)
+            }).take(low).count()
+        };
+        if ready >= low {
+            return false;
+        }
+        // Avoid scanning leases when even the unfiltered inventory has room.
+        let cooling = self.cooling_good.len();
+        let upper = self.ready_ports.len() + self.in_use.len() + cooling;
+        if planner::reserve_goal(cfg, upper, ready, cooling) > upper {
+            return true;
+        }
+        // Stale entries must not mask a vacancy at the hard inventory cap.
+        self.drain_expired_cooling(now);
+        let stock = self.qualified_count(now);
+        planner::reserve_goal(cfg, stock, ready, self.cooling_good.len()) > stock
+    }
+
     #[inline]
     pub fn qualified_count(&self, now: i64) -> usize {
         // A live lease may survive a manual reset, disqualification or TTL.
@@ -435,7 +514,8 @@ pub(crate) struct ProbeBatch {
     pub goal: usize,
     pub maintenance: bool,
     pub seed_round: Vec<Observation>,
-    pub retest_round: Vec<Observation>,
+    // Keep prior quality out of the unqualified record while a batch is pending.
+    pub retest_round: Vec<(Observation, Option<CompactPortRecord>)>,
 }
 
 impl ProbeBatch {
@@ -453,6 +533,8 @@ impl ProbeBatch {
 pub(crate) struct ProbeSchedule {
     pub cold: bool,
     pub refilling: bool,
+    // A notification is pending or the scheduler already covers the earliest batch.
+    pub refill_wake_pending: bool,
     pub initial_explored: usize,
     pub next_batch_at: i64,
     pub next_maintenance_at: i64,
@@ -468,6 +550,7 @@ impl Default for ProbeSchedule {
         Self {
             cold: true,
             refilling: false,
+            refill_wake_pending: false,
             initial_explored: 0,
             next_batch_at: 0,
             next_maintenance_at: 0,
@@ -484,6 +567,7 @@ impl ProbeSchedule {
     fn reset_for_scope(&mut self) {
         self.cold = true;
         self.refilling = false;
+        self.refill_wake_pending = false;
         self.initial_explored = 0;
         self.next_batch_at = 0;
         self.next_maintenance_at = 0;
@@ -545,9 +629,11 @@ impl TargetInner {
         for rec in self.ports.measured.values_mut() {
             rec.measured_rel = 0;
             rec.rtt_us = 0;
+            rec.over_limit = false;
         }
         self.schedule.cold = true;
         self.schedule.refilling = false;
+        self.schedule.refill_wake_pending = false;
         self.schedule.initial_explored = 0;
         self.schedule.consecutive_failures = 0;
         self.schedule.next_batch_at = 0;
@@ -578,7 +664,7 @@ impl TargetInner {
                     self.schedule.initial_explored.saturating_sub(1);
             }
         }
-        for obs in self.batch.retest_round.drain(..) {
+        for (obs, _) in self.batch.retest_round.drain(..) {
             if cfg.port_range.contains(obs.port)
                 && !cfg.exclusions.is_excluded(obs.port)
             {
@@ -620,9 +706,17 @@ impl TargetInner {
 
         // Refreshes and previously selected candidates have priority.
         let retests = std::mem::take(&mut self.batch.retest_round);
-        for obs in retests {
+        let limit = self.baseline.retention_limit(retest_limit);
+        for (obs, previous) in retests {
             self.stats.checked += 1;
-            if retest_limit > 0.0 && obs.ms <= retest_limit && obs.measured_at > cutoff {
+            if retest_limit <= 0.0 || obs.measured_at <= cutoff {
+                continue;
+            }
+            if let Some(previous) = previous {
+                if self.ports.renew_port(cfg, obs, previous, limit, now) {
+                    self.stats.kept += 1;
+                }
+            } else if obs.ms <= retest_limit {
                 self.stats.kept += 1;
                 self.ports
                     .qualify_port(cfg, obs.port, obs.ms, obs.measured_at, now);
@@ -873,6 +967,7 @@ impl EcmpTarget {
             return false;
         }
         if !enabled {
+            inner.schedule.refill_wake_pending = false;
             inner.abort_open_batch(&self.config, now);
             inner.schedule.retest_requested = false;
             inner.schedule.retry_after = 0;
@@ -985,11 +1080,19 @@ impl EcmpTarget {
             }
         }
         let has_scope = inner.scope.is_some();
+        let next_schedule_unix =
+            planner::next_schedule_at(&inner, &self.guard, &self.config, now);
+        // A new deficit can advance a maintenance deadline, but cannot move
+        // a scheduled probe earlier than the per-target batch deadline.
+        inner.schedule.refill_wake_pending = !inner.batch.open
+            && next_schedule_unix.is_some_and(|due| {
+                due <= inner.schedule.next_batch_at.max(now)
+            });
         TargetScheduleStatus {
             has_scope,
             inflight: inner.batch.inflight,
             has_queued_probes: has_scope && !inner.batch.queue.is_empty(),
-            next_schedule_unix: planner::next_schedule_at(&inner, &self.guard, &self.config, now),
+            next_schedule_unix,
         }
     }
 
@@ -1041,28 +1144,23 @@ impl EcmpTarget {
             idx += 1;
         }
 
+        let cold = inner.schedule.cold;
         if let Some(port) = picked {
             inner.ports.in_use.insert(port);
-            // The prefix was busy. Count only enough of the suffix to detect
-            // a low-watermark crossing, skipping expired and shared ports.
-            let low = self.config.stock.div_ceil(4);
-            let remaining = &inner.ports.ready_ports[idx..];
-            if self.config.plan.transport == EcmpTransport::Tcp
-                && !inner.schedule.cold && remaining.len() >= low - 1
-            {
-                let crossed = {
-                    let busy = self.guard.occupancy(is_v6);
-                    let cutoff = now - PORT_TTL_SECS;
-                    remaining.iter().filter(|e| {
-                        inner.ports.epoch + i64::from(e.measured_rel) > cutoff
-                            && !busy(e.port)
-                    }).take(low).count() == low - 1
-                };
-                if crossed {
-                    drop(inner);
-                    self.wake.notify_one();
-                }
-            }
+        }
+
+        if self.config.plan.transport == EcmpTransport::Tcp
+            && !cold
+            && !inner.batch.open
+            && !inner.schedule.refill_wake_pending
+            && inner.ports.needs_refill_wake(&self.config, &self.guard, is_v6, idx, now)
+        {
+            inner.schedule.refill_wake_pending = true;
+            drop(inner);
+            self.wake.notify_one();
+        }
+
+        if let Some(port) = picked {
             return AcquireAttempt::Leased(EcmpPortLease {
                 target: Arc::clone(self),
                 scope_gen,
@@ -1073,7 +1171,7 @@ impl EcmpTarget {
             });
         }
 
-        if inner.schedule.cold {
+        if cold {
             AcquireAttempt::NoPort(FallbackReason::Inactive)
         } else {
             AcquireAttempt::NoPort(FallbackReason::Empty)
@@ -1167,18 +1265,14 @@ impl EcmpTarget {
                     if m.rtt_ms > 0.0 {
                         inner.stats.business.record_rtt(now, m.rtt_ms);
                     }
-                    let cut = inner.baseline.cut;
-                    if m.rtt_ms > 0.0 && (cut <= 0.0 || m.rtt_ms <= cut) {
-                        let measured_rel = inner.ports.to_rel(now);
-                        // A reset while the handshake was pending revoked this lease.
-                        let epoch = inner.ports.epoch;
-                        if let Some(rec) = inner.ports.measured.get_mut(&port)
-                            && rec.is_good(epoch, now)
-                        {
-                            rec.measured_rel = measured_rel;
-                            rec.rtt_us = ms_to_us(m.rtt_ms);
-                        }
-                    } else {
+                    let limit = inner.baseline.retention_limit(inner.baseline.cut);
+                    let measured_rel = inner.ports.to_rel(now);
+                    let epoch = inner.ports.epoch;
+                    // A reset while the handshake was pending revoked this lease.
+                    if let Some(rec) = inner.ports.measured.get_mut(&port)
+                        && rec.is_good(epoch, now)
+                        && !rec.renew(m.rtt_ms, limit, measured_rel)
+                    {
                         inner.ports.disqualify_port(port, now);
                     }
                 }
@@ -1368,9 +1462,13 @@ impl EcmpTarget {
                 // separate target liveness from per-port path quality.
                 inner.schedule.consecutive_failures = 0;
                 if !metrics.retransmitted && metrics.rtt_ms > 0.0 {
+                    let mut previous = None;
                     if self.config.port_range.contains(job.port) {
+                        let epoch = inner.ports.epoch;
                         let measured_rel = inner.ports.to_rel(now);
                         let rec = inner.ports.measured.entry(job.port).or_default();
+                        previous = rec.is_good(epoch, now).then_some(*rec);
+                        rec.over_limit = false;
                         rec.measured_rel = measured_rel;
                         rec.rtt_us = 0;
                         inner.ports.remove_ready(job.port);
@@ -1384,7 +1482,9 @@ impl EcmpTarget {
                     };
                     match job.kind {
                         ProbeKind::Explore | ProbeKind::Revisit => inner.batch.seed_round.push(obs),
-                        ProbeKind::Recheck => inner.batch.retest_round.push(obs),
+                        ProbeKind::Recheck => {
+                            inner.batch.retest_round.push((obs, previous));
+                        }
                     }
                 } else if self.config.port_range.contains(job.port) {
                     // Retransmitted or invalid-RTT handshake disqualifies only this port.

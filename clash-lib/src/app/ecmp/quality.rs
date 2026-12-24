@@ -92,6 +92,15 @@ pub struct BaselineLearner {
 }
 
 impl BaselineLearner {
+    // In split mode even a small margin can include the entire slow band.
+    pub fn retention_limit(&self, cut: f64) -> f64 {
+        if self.split || cut <= 0.0 {
+            cut
+        } else {
+            cut + (cut * 0.10).max(2.0)
+        }
+    }
+
     pub fn reset(&mut self) {
         self.seen.clear();
         self.cut = 0.0;
