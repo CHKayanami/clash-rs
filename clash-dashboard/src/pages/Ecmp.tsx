@@ -454,17 +454,6 @@ function TargetCard({
         </table>
       </div>
 
-      <div className="text-[11px] leading-relaxed" style={{ color: 'var(--color-text-secondary)' }}>
-        <p>{t(target.mode === 'observe' ? 'ecmp.observeHelp' : 'ecmp.gainHelp')}</p>
-        {target.gain_ms == null && <p>{t('ecmp.estimateHelp')}</p>}
-        {target.mode === 'live' && target.transport === 'quic' && target.p95_gain_ms == null && (
-          <p>{t('ecmp.quicHelp')}</p>
-        )}
-        {target.stats.recent_tfo_fallback && target.stats.ordinary.valid === 0 && (
-          <p>{t('ecmp.fallbackTfo')}</p>
-        )}
-      </div>
-
       {/* Expandable Preferred Ports List */}
       <div className="pt-1 border-t" style={{ borderColor: 'var(--color-separator)' }}>
         <button
