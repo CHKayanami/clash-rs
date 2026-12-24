@@ -1351,7 +1351,7 @@ checksum = "1c133bc6a41be0d194c306b5506d15e6feeea7b1d6604bd3f8310dfb2ca96486"
 
 [[package]]
 name = "clash-common"
-version = "0.20.30-alpha"
+version = "0.20.31-alpha"
 dependencies = [
  "bytes",
  "libc",
@@ -1361,7 +1361,7 @@ dependencies = [
 
 [[package]]
 name = "clash-dns"
-version = "0.20.30-alpha"
+version = "0.20.31-alpha"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -1390,14 +1390,14 @@ dependencies = [
 
 [[package]]
 name = "clash-doc"
-version = "0.20.30-alpha"
+version = "0.20.31-alpha"
 dependencies = [
  "clash-lib",
 ]
 
 [[package]]
 name = "clash-ebpf"
-version = "0.20.30-alpha"
+version = "0.20.31-alpha"
 dependencies = [
  "arc-swap",
  "aya",
@@ -1418,7 +1418,7 @@ dependencies = [
 
 [[package]]
 name = "clash-ebpf-common"
-version = "0.20.30-alpha"
+version = "0.20.31-alpha"
 dependencies = [
  "aya",
  "network-types",
@@ -1426,14 +1426,14 @@ dependencies = [
 
 [[package]]
 name = "clash-ffi"
-version = "0.20.30-alpha"
+version = "0.20.31-alpha"
 dependencies = [
  "clash-lib",
 ]
 
 [[package]]
 name = "clash-lib"
-version = "0.20.30-alpha"
+version = "0.20.31-alpha"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -1573,7 +1573,7 @@ dependencies = [
 
 [[package]]
 name = "clash-netstack"
-version = "0.20.30-alpha"
+version = "0.20.31-alpha"
 dependencies = [
  "bytes",
  "clash-common",
@@ -1596,7 +1596,7 @@ dependencies = [
 
 [[package]]
 name = "clash-rs"
-version = "0.20.30-alpha"
+version = "0.20.31-alpha"
 dependencies = [
  "anyhow",
  "clap",
@@ -1611,7 +1611,7 @@ dependencies = [
 
 [[package]]
 name = "clash-shadowsocks"
-version = "0.20.30-alpha"
+version = "0.20.31-alpha"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
