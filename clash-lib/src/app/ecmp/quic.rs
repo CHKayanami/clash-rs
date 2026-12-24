@@ -13,11 +13,17 @@ pub(crate) use super::quic_runtime::QuicSocket;
 use tokio::time::{Instant, timeout, timeout_at};
 
 use super::{
-    config::EcmpMode,
-    connector::{MIN_FALLBACK_BUDGET, PREFERRED_CONNECT_TIMEOUT, is_remote_refused},
-    pool::{AcquireAttempt, EcmpPortLease, EcmpTarget, PortFeedback},
+    connector::{MIN_FALLBACK_BUDGET, PREFERRED_CONNECT_TIMEOUT},
+    dial::{
+        PreferredLeaseOutcome, acquire_preferred_lease,
+        classify_path_error_feedback, is_remote_refused,
+        maybe_refresh_scope_for_resolved_ips, precheck_preferred_dial,
+    },
+    pool::{EcmpPortLease, EcmpTarget, PortFeedback},
     probe::{PROBE_CONNECT_TIMEOUT, ProbeOutcome, classify_probe_error},
-    scope::{PoolScope, resolve_business_scope, resolve_target_ips},
+    scope::{
+        BusinessScope, PoolScope, resolve_business_scope_ref, resolve_target_ips,
+    },
     stats::{BusinessOutcome, FallbackReason},
 };
 use crate::{
@@ -142,7 +148,7 @@ fn remaining(deadline: Instant) -> Duration {
 struct Route<'a> {
     dst: SocketAddr,
     iface: Option<&'a Arc<OutboundInterface>>,
-    scope: Option<PoolScope>,
+    scope: Option<BusinessScope>,
     #[cfg(target_os = "linux")]
     mark: Option<u32>,
 }
@@ -151,7 +157,7 @@ impl<'a> Route<'a> {
     fn new(target: &EcmpTarget, sess: &'a Session, dst: SocketAddr) -> Self {
         let iface = sess.iface.as_ref()
             .filter(|_| !dst.ip().is_loopback() && !cfg!(target_os = "android"));
-        let scope = resolve_business_scope(
+        let scope = resolve_business_scope_ref(
             target.local_ip_cache(), dst, iface,
             #[cfg(target_os = "linux")]
             sess.so_mark,
@@ -187,19 +193,16 @@ async fn preferred<H: QuicDial>(
     use BusinessOutcome::Fallback;
     use Preferred::Ordinary;
 
-    if !target.is_enabled() {
-        return Ok(Ordinary(Fallback(FallbackReason::Inactive)));
-    }
-    if target.config.mode == EcmpMode::Observe {
-        return Ok(Ordinary(BusinessOutcome::ObserveOrdinary));
+    if let Some(outcome) = precheck_preferred_dial(target, route.dst.is_ipv6()) {
+        return Ok(Ordinary(outcome));
     }
     let wait = (remaining(deadline) / 2).min(PREFERRED_CONNECT_TIMEOUT);
     let Some(scope) = route.scope.as_ref().filter(|_| wait >= MIN_FALLBACK_BUDGET) else {
         return Ok(Ordinary(Fallback(FallbackReason::Inactive)));
     };
-    let mut lease = match target.try_acquire_preferred_port(scope) {
-        AcquireAttempt::NoPort(reason) => return Ok(Ordinary(Fallback(reason))),
-        AcquireAttempt::Leased(lease) => lease,
+    let mut lease = match acquire_preferred_lease(target, scope) {
+        PreferredLeaseOutcome::Fallback(outcome) => return Ok(Ordinary(outcome)),
+        PreferredLeaseOutcome::Leased(lease) => lease,
     };
     let socket = match route.bind(target, SocketAddr::new(scope.local_ip, lease.port())) {
         Ok(socket) => socket,
@@ -229,11 +232,7 @@ async fn preferred<H: QuicDial>(
             Err(err)
         }
         Err(err) => {
-            lease.feedback(if err.kind() == io::ErrorKind::TimedOut {
-                PortFeedback::Timeout
-            } else {
-                PortFeedback::PathError
-            });
+            lease.feedback(classify_path_error_feedback(&err));
             if remaining(deadline) < MIN_FALLBACK_BUDGET {
                 lease.commit_quic(false);
                 return Err(err);
@@ -279,6 +278,7 @@ pub(crate) async fn dial<H: QuicDial>(
     let ips = timeout_at(
         deadline, resolve_target_ips(resolver, &target.server, target.config.ip_version),
     ).await??;
+    maybe_refresh_scope_for_resolved_ips(target, &ips);
     let mut candidates = [ips.v4, ips.v6];
     if target.scope_is_ipv6() {
         candidates.swap(0, 1);
@@ -328,7 +328,10 @@ pub(crate) async fn dial<H: QuicDial>(
 #[cfg(test)]
 pub(crate) fn test_connector(dst: SocketAddr, start: u16) -> (Arc<RemoteConnector>, u16) {
     use std::net::UdpSocket;
-    use super::{EcmpConnector, EcmpManager, EcmpOption, GlobalEcmpConfig};
+    use super::{
+        EcmpConnector, EcmpManager, EcmpOption, GlobalEcmpConfig,
+        scope::resolve_business_scope,
+    };
 
     let manager = EcmpManager::new(GlobalEcmpConfig::default());
     use super::config::QUIC_PLAN;

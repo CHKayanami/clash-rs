@@ -30,24 +30,30 @@ pub fn round_ms(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
 }
 
+#[inline]
+fn median_of_sorted(sorted: &[f64]) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let n = sorted.len();
+    (sorted[(n - 1) / 2] + sorted[n / 2]) / 2.0
+}
+
 pub fn median_of(data: &[f64]) -> f64 {
     if data.is_empty() {
         return 0.0;
     }
     let mut v = data.to_vec();
     v.sort_by(f64::total_cmp);
-    let n = v.len();
-    (v[(n - 1) / 2] + v[n / 2]) / 2.0
+    median_of_sorted(&v)
 }
 
-/// Detect a bimodal RTT split among exploration samples.
-pub fn detect_boundary(data: &[f64]) -> Option<f64> {
-    let n = data.len();
+/// Detect a bimodal RTT split among pre-sorted exploration samples.
+fn detect_boundary_sorted(v: &[f64]) -> Option<f64> {
+    let n = v.len();
     if n < MIN_BAND_SAMPLES {
         return None;
     }
-    let mut v = data.to_vec();
-    v.sort_by(f64::total_cmp);
 
     let margin = (n / 6).max(4);
     if margin >= n || n - margin < margin {
@@ -81,6 +87,17 @@ pub fn detect_boundary(data: &[f64]) -> Option<f64> {
     }
 
     Some(cut)
+}
+
+/// Detect a bimodal RTT split among exploration samples.
+#[cfg(test)]
+pub fn detect_boundary(data: &[f64]) -> Option<f64> {
+    if data.len() < MIN_BAND_SAMPLES {
+        return None;
+    }
+    let mut v = data.to_vec();
+    v.sort_by(f64::total_cmp);
+    detect_boundary_sorted(&v)
 }
 
 /// Rolling baseline of fresh exploration RTTs, reset on scope changes.
@@ -118,8 +135,11 @@ impl BaselineLearner {
             self.seen.drain(0..drain);
         }
 
+        let mut sorted = self.seen.clone();
+        sorted.sort_by(f64::total_cmp);
+
         let detected = match strategy {
-            EcmpStrategy::Auto => detect_boundary(&self.seen),
+            EcmpStrategy::Auto => detect_boundary_sorted(&sorted),
             EcmpStrategy::Percentile => None,
         };
         if let Some(cut) = detected {
@@ -127,7 +147,7 @@ impl BaselineLearner {
             self.cut = cut;
         } else {
             self.split = false;
-            self.cut = median_of(&self.seen);
+            self.cut = median_of_sorted(&sorted);
         }
     }
 }

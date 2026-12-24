@@ -149,6 +149,9 @@ impl ClashResolver for RouterResolver {
         if host.is_empty() {
             return Ok(None);
         }
+        if let Some(ip) = parse_ip_literal(host) {
+            return Ok(Some(ip));
+        }
         if let Some(v4) = self.resolve_v4(host, enhanced).await? {
             return Ok(Some(net::IpAddr::V4(v4)));
         }
@@ -190,14 +193,14 @@ impl ClashResolver for RouterResolver {
         host: &str,
         enhanced: bool,
     ) -> anyhow::Result<Option<net::Ipv6Addr>> {
-        if host.is_empty() || !self.ipv6() {
-            return Ok(None);
-        }
         if let Some(ip) = parse_ip_literal(host) {
             return Ok(match ip {
                 net::IpAddr::V6(v6) => Some(v6),
                 net::IpAddr::V4(_) => None,
             });
+        }
+        if host.is_empty() || !self.ipv6() {
+            return Ok(None);
         }
 
         let name = DnsName::from_domain(host)

@@ -195,25 +195,14 @@ pub(crate) fn schedule_if_needed(
     let is_v6 = inner.scope.as_ref().is_some_and(|s| s.dst_addr.is_ipv6());
     // A busy, due candidate must not keep the next deadline at "now".
     // Forget only its candidacy, preserving measurement and cooldown history.
-    let ports = &mut inner.ports;
-    let before = ports.waiting_retest.len();
-    if before > 0 && stock < goal {
-        {
-            let busy = guard.occupancy(is_v6);
-            ports.waiting_retest.retain(|p| {
-                ports.measured.get(p).is_some_and(|rec| {
-                    rec.is_retest_candidate(ports.epoch, now)
-                        && (rec.hold_until(ports.epoch) > now || !busy(*p))
-                })
-            });
+    if stock < goal
+        && inner.ports.prune_busy_waiting_retests(guard, is_v6, now)
+    {
+        let (due, explore) = next_batch(inner, cfg, now, stock, goal, refill);
+        if now < due {
+            return;
         }
-        if ports.waiting_retest.len() != before {
-            let (due, explore) = next_batch(inner, cfg, now, stock, goal, refill);
-            if now < due {
-                return;
-            }
-            needs_explore = explore;
-        }
+        needs_explore = explore;
     }
     let cold = inner.schedule.cold;
     let maintenance_due = !cold && now >= inner.schedule.next_maintenance_at;
@@ -311,18 +300,9 @@ fn collect_retests(
     if vacancies == 0 {
         return retests;
     }
-    let max_retests = retests.len() + vacancies;
-    let mut waiting = std::mem::take(&mut inner.ports.waiting_retest);
-    waiting.retain(|&p| {
-        if retests.len() < max_retests
-            && inner.ports.is_port_ready_local(cfg, now, p)
-        {
-            retests.push(p);
-            return false;
-        }
-        true
-    });
-    inner.ports.waiting_retest = waiting;
+    inner
+        .ports
+        .drain_ready_waiting_retests(cfg, now, vacancies, &mut retests);
     retests
 }
 
@@ -498,20 +478,21 @@ fn enqueue_batch(
     let scope_gen = inner.scope_gen;
     let mut added = 0usize;
     for rp in retests {
-        inner.ports.remove_ready(rp);
+        inner.ports.reserve_probe(rp, true);
         inner.batch.queue.push_back(ScheduledProbe {
             port: rp,
             kind: ProbeKind::Recheck,
             scope_gen,
         });
-        inner.ports.reserved.insert(rp);
         added += 1;
     }
 
-    let candidates = fresh.into_iter().map(|p| (p, ProbeKind::Explore))
+    let candidates = fresh
+        .into_iter()
+        .map(|p| (p, ProbeKind::Explore))
         .chain(revisits.into_iter().map(|p| (p, ProbeKind::Revisit)));
     for (port, kind) in candidates {
-        if inner.ports.reserved.contains(&port) {
+        if !inner.ports.reserve_probe(port, false) {
             continue;
         }
         inner.batch.queue.push_back(ScheduledProbe {
@@ -519,7 +500,6 @@ fn enqueue_batch(
             kind,
             scope_gen,
         });
-        inner.ports.reserved.insert(port);
         added += 1;
     }
 

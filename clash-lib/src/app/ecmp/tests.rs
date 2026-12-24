@@ -20,8 +20,9 @@ use crate::{
         dns::{ClashResolver, MockClashResolver, ResolverKind, query::QueryContext},
         ecmp::{
             EcmpConnector, EcmpManager, EcmpOption, GlobalEcmpConfig,
+            clock::now_mono,
             config::EcmpIpVersion,
-            pool::{AcquireAttempt, now_unix},
+            pool::AcquireAttempt,
             probe::ProbeOutcome,
             quality::{MAINTENANCE_INTERVAL_SECS, ProbeKind},
             scope::{
@@ -691,7 +692,7 @@ fn maintenance_probes_strictly_respect_exclude_ports_everywhere() {
     target.ensure_scope(scope.clone());
 
     let mut saw_maintenance = false;
-    let t0 = now_unix();
+    let t0 = now_mono();
     let mut cold_jobs = Vec::new();
     while let Some((_, job)) = target.pop_next_probe_at(t0, 64) {
         assert!(
@@ -1388,7 +1389,7 @@ async fn ecmp_target_disable_stops_probing_bypasses_preferred_port_and_api_toggl
         .unwrap();
     assert_eq!(disable_resp.status(), StatusCode::OK);
     assert!(!target.is_enabled());
-    assert!(target.pop_next_probe_at(now_unix() + 1000, 16).is_none());
+    assert!(target.pop_next_probe_at(now_mono() + 1000, 16).is_none());
     let snap_disabled = target.snapshot();
     assert!(!snap_disabled.enabled);
     assert_eq!(snap_disabled.state, "disabled");

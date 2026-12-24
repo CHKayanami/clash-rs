@@ -69,6 +69,8 @@ pub trait ClashResolver: Sync + Send {
         host: &str,
         enhanced: bool,
     ) -> anyhow::Result<Option<std::net::Ipv4Addr>>;
+    /// Explicit IP literals bypass DNS filtering. For hostnames, disabled
+    /// IPv6 or no eligible AAAA record yields Ok(None), not a lookup error.
     async fn resolve_v6(
         &self,
         host: &str,

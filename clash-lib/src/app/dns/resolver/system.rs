@@ -1,4 +1,5 @@
 use crate::app::dns::query::QueryContext;
+use std::net::IpAddr;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
@@ -8,7 +9,6 @@ use tracing::{debug, warn};
 
 use crate::app::dns::{ClashResolver, ResolverKind, parse_ip_literal};
 use crate::app::router::Router;
-use crate::Error;
 
 pub(crate) struct SystemResolver {
     ipv6: AtomicBool,
@@ -59,6 +59,12 @@ impl ClashResolver for SystemResolver {
         host: &str,
         _: bool,
     ) -> anyhow::Result<Option<std::net::Ipv4Addr>> {
+        if let Some(ip) = parse_ip_literal(host) {
+            return Ok(match ip {
+                IpAddr::V4(ip) => Some(ip),
+                IpAddr::V6(_) => None,
+            });
+        }
         let response = tokio::net::lookup_host(format!("{host}:0"))
             .await?
             .filter_map(|ip| match ip.ip() {
@@ -74,8 +80,14 @@ impl ClashResolver for SystemResolver {
         host: &str,
         _: bool,
     ) -> anyhow::Result<Option<std::net::Ipv6Addr>> {
-        if !self.ipv6() {
-            return Err(Error::DNSError("ipv6 disabled".into()).into());
+        if let Some(ip) = parse_ip_literal(host) {
+            return Ok(match ip {
+                IpAddr::V6(ip) => Some(ip),
+                IpAddr::V4(_) => None,
+            });
+        }
+        if host.is_empty() || !self.ipv6() {
+            return Ok(None);
         }
         let response = tokio::net::lookup_host(format!("{host}:0"))
             .await?
@@ -132,6 +144,20 @@ impl ClashResolver for SystemResolver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn disabled_ipv6_skips_aaaa_but_accepts_literals() {
+        let resolver = SystemResolver::new(false).unwrap();
+        let ip = "::1".parse().unwrap();
+        assert_eq!(resolver.resolve_v6("example.test", false).await.unwrap(), None);
+        assert_eq!(resolver.resolve_v6("::1", false).await.unwrap(), Some(ip));
+        assert_eq!(
+            resolver.resolve("::1", false).await.unwrap(),
+            Some(IpAddr::V6(ip)),
+        );
+        assert_eq!(resolver.resolve_v4("::1", false).await.unwrap(), None);
+        assert_eq!(resolver.resolve_v6("127.0.0.1", false).await.unwrap(), None);
+    }
 
     #[tokio::test]
     async fn test_system_resolver_default_config() {

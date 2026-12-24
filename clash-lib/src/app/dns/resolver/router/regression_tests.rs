@@ -229,6 +229,26 @@ async fn resolver(cfg: RouterConfig) -> RouterResolver {
 }
 
 #[tokio::test]
+async fn disabled_ipv6_skips_aaaa_but_accepts_literals() {
+    let mut cfg = RouterConfig::default();
+    cfg.ipv6 = false;
+    cfg.upstreams.push(upstream("fake", None));
+    cfg.request_fallback = RequestAction::Route("fake".into());
+    let resolver = resolver(cfg).await;
+    let ip = "::1".parse().unwrap();
+    for enhanced in [false, true] {
+        let result = resolver.resolve_v6("example.test", enhanced).await.unwrap();
+        assert_eq!(result, None);
+        assert_eq!(resolver.resolve_v6("::1", enhanced).await.unwrap(), Some(ip));
+        assert_eq!(
+            resolver.resolve("::1", enhanced).await.unwrap(),
+            Some(IpAddr::V6(ip)),
+        );
+        assert_eq!(resolver.resolve_v4("::1", enhanced).await.unwrap(), None);
+    }
+}
+
+#[tokio::test]
 async fn response_rcode_requeries_after_empty_nxdomain() {
     let mut primary = TestServer::new(vec![]).await;
     let ip = "192.0.2.9".parse().unwrap();

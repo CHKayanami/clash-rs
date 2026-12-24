@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::{
-        Arc, Weak,
+        Arc, OnceLock, Weak,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -61,8 +61,8 @@ pub enum RetestOutcome {
 pub struct EcmpManager {
     pub(crate) global_cfg: GlobalEcmpConfig,
     default_resolved_cfg: [Option<Arc<ResolvedEcmpConfig>>; 2],
-    tcp_guard: Arc<LocalPortGuard>,
-    quic_guard: Arc<LocalPortGuard>,
+    tcp_guard: OnceLock<Arc<LocalPortGuard>>,
+    quic_guard: OnceLock<Arc<LocalPortGuard>>,
     local_ip_cache: Arc<LocalIpCache>,
     registry: Mutex<RegistryState>,
     target_count: AtomicUsize,
@@ -93,8 +93,8 @@ impl EcmpManager {
         Arc::new(Self {
             global_cfg,
             default_resolved_cfg,
-            tcp_guard: Arc::new(LocalPortGuard::new()),
-            quic_guard: Arc::new(LocalPortGuard::new()),
+            tcp_guard: OnceLock::new(),
+            quic_guard: OnceLock::new(),
             local_ip_cache: Arc::new(LocalIpCache::new()),
             registry: Mutex::new(RegistryState::default()),
             target_count: AtomicUsize::new(0),
@@ -103,6 +103,14 @@ impl EcmpManager {
             global_inflight: Arc::new(AtomicUsize::new(0)),
             wake: Arc::new(Notify::new()),
         })
+    }
+
+    fn guard_for(&self, transport: EcmpTransport) -> &Arc<LocalPortGuard> {
+        let slot = match transport {
+            EcmpTransport::Tcp => &self.tcp_guard,
+            EcmpTransport::Quic => &self.quic_guard,
+        };
+        slot.get_or_init(|| Arc::new(LocalPortGuard::new()))
     }
 
     pub fn local_ip_cache(&self) -> &Arc<LocalIpCache> {
@@ -175,10 +183,7 @@ impl EcmpManager {
             .find(|shared| shared.as_ref() == &resolved_raw)
             .cloned()
             .unwrap_or_else(|| Arc::new(resolved_raw));
-        let guard = match resolved.plan.transport {
-            EcmpTransport::Tcp => &self.tcp_guard,
-            EcmpTransport::Quic => &self.quic_guard,
-        };
+        let guard = self.guard_for(resolved.plan.transport);
         EcmpTarget::new(
             name,
             server,
@@ -237,14 +242,18 @@ impl EcmpManager {
 
         let (should_wake, to_disable) = {
             let mut reg = self.registry.lock();
-            let to_disable: Vec<Arc<EcmpTarget>> = live_targets
-                .into_iter()
-                .filter(|(provider, target)| {
-                    reg.disabled_keys
-                        .contains(&(provider.clone(), target.name.clone()))
-                })
-                .map(|(_, target)| target)
-                .collect();
+            let to_disable: Vec<Arc<EcmpTarget>> = if reg.disabled_keys.is_empty() {
+                Vec::new()
+            } else {
+                live_targets
+                    .into_iter()
+                    .filter(|(provider, target)| {
+                        reg.disabled_keys
+                            .contains(&(provider.clone(), target.name.clone()))
+                    })
+                    .map(|(_, target)| target)
+                    .collect()
+            };
             let had_prev = reg.sources.contains_key(&source);
             let has_new = !entries.is_empty();
             if has_new {
@@ -325,14 +334,17 @@ impl EcmpManager {
         Ok(target)
     }
 
-    pub fn live_targets(&self) -> Vec<Arc<EcmpTarget>> {
+    fn collect_live<T>(
+        &self,
+        mut map: impl FnMut(&RegisteredEntry, Arc<EcmpTarget>) -> T,
+    ) -> Vec<T> {
         let mut reg = self.registry.lock();
         let mut alive = Vec::with_capacity(self.target_count.load(Ordering::Relaxed));
         let mut pruned = false;
         reg.sources.retain(|_, list| {
             list.retain(|entry| match entry.target.upgrade() {
                 Some(t) => {
-                    alive.push(t);
+                    alive.push(map(entry, t));
                     true
                 }
                 None => {
@@ -349,28 +361,14 @@ impl EcmpManager {
         alive
     }
 
+    pub fn live_targets(&self) -> Vec<Arc<EcmpTarget>> {
+        self.collect_live(|_, target| target)
+    }
+
     fn live_entries(&self) -> Vec<(String, String, Arc<EcmpTarget>)> {
-        let mut reg = self.registry.lock();
-        let mut alive = Vec::with_capacity(self.target_count.load(Ordering::Relaxed));
-        let mut pruned = false;
-        reg.sources.retain(|_, list| {
-            list.retain(|entry| match entry.target.upgrade() {
-                Some(t) => {
-                    alive.push((entry.id.clone(), entry.provider.clone(), t));
-                    true
-                }
-                None => {
-                    pruned = true;
-                    false
-                }
-            });
-            !list.is_empty()
-        });
-        self.target_count.store(alive.len(), Ordering::Relaxed);
-        if pruned {
-            self.bump_registry_version();
-        }
-        alive
+        self.collect_live(|entry, target| {
+            (entry.id.clone(), entry.provider.clone(), target)
+        })
     }
 
     #[cfg(test)]
@@ -723,5 +721,41 @@ mod tests {
         let sub_a_refreshed2 = make_node("Sub-A", 1080);
         mgr.replace_provider_targets(1, &sub_a_refreshed2);
         assert!(sub_a_refreshed2[0].ecmp_target().unwrap().is_enabled());
+    }
+
+    #[test]
+    fn port_guards_initialize_lazily_per_transport() {
+        let mgr = EcmpManager::new(GlobalEcmpConfig::default());
+        assert!(mgr.tcp_guard.get().is_none());
+        assert!(mgr.quic_guard.get().is_none());
+
+        let tcp_cfg = EcmpOption {
+            enabled: true,
+            ..Default::default()
+        }
+        .resolve_with_plan(&mgr.global_cfg, TCP_PLAN)
+        .unwrap();
+        let _tcp = mgr.create_target_with_resolved(
+            "tcp-node".to_owned(),
+            "127.0.0.1".to_owned(),
+            443,
+            tcp_cfg,
+        );
+        assert!(mgr.tcp_guard.get().is_some());
+        assert!(mgr.quic_guard.get().is_none());
+
+        let quic_cfg = EcmpOption {
+            enabled: true,
+            ..Default::default()
+        }
+        .resolve_with_plan(&mgr.global_cfg, QUIC_PLAN)
+        .unwrap();
+        let _quic = mgr.create_target_with_resolved(
+            "quic-node".to_owned(),
+            "127.0.0.1".to_owned(),
+            443,
+            quic_cfg,
+        );
+        assert!(mgr.quic_guard.get().is_some());
     }
 }

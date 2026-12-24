@@ -1,5 +1,7 @@
+pub mod clock;
 pub mod config;
 pub mod connector;
+pub(crate) mod dial;
 pub mod manager;
 pub mod planner;
 pub mod pool;

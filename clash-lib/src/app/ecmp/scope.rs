@@ -23,7 +23,6 @@ use crate::{
     proxy::utils::resolve_local_ip_for_target,
 };
 
-pub const SCOPE_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
 pub const SCOPE_RESOLVE_TIMEOUT: Duration = Duration::from_secs(3);
 const LOCAL_IP_CACHE_TTL: Duration = Duration::from_secs(15);
 const LOCAL_IP_CACHE_MAX_ENTRIES: usize = 256;
@@ -34,6 +33,84 @@ pub struct PoolScope {
     pub local_ip: IpAddr,
     pub iface_name: Option<String>,
     pub so_mark: Option<u32>,
+}
+
+/// Lightweight business-path scope holding an `Arc<OutboundInterface>` instead
+/// of cloning the interface name `String` on every connection attempt.
+#[derive(Debug, Clone)]
+pub struct BusinessScope {
+    pub dst_addr: SocketAddr,
+    pub local_ip: IpAddr,
+    iface: Option<Arc<OutboundInterface>>,
+    pub so_mark: Option<u32>,
+}
+
+impl BusinessScope {
+    #[inline]
+    pub fn iface_name(&self) -> Option<&str> {
+        self.iface.as_deref().map(|i| i.name.as_str())
+    }
+}
+
+/// Borrowed view over a routing scope so hot-path callers can match against a
+/// stored `PoolScope` without cloning interface names.
+pub trait ScopeView {
+    fn dst_addr(&self) -> SocketAddr;
+    fn local_ip(&self) -> IpAddr;
+    fn iface_name(&self) -> Option<&str>;
+    fn so_mark(&self) -> Option<u32>;
+
+    #[inline]
+    fn matches(&self, pool_scope: &PoolScope) -> bool {
+        self.dst_addr() == pool_scope.dst_addr
+            && self.local_ip() == pool_scope.local_ip
+            && self.iface_name() == pool_scope.iface_name.as_deref()
+            && self.so_mark() == pool_scope.so_mark
+    }
+}
+
+impl ScopeView for PoolScope {
+    #[inline]
+    fn dst_addr(&self) -> SocketAddr {
+        self.dst_addr
+    }
+
+    #[inline]
+    fn local_ip(&self) -> IpAddr {
+        self.local_ip
+    }
+
+    #[inline]
+    fn iface_name(&self) -> Option<&str> {
+        self.iface_name.as_deref()
+    }
+
+    #[inline]
+    fn so_mark(&self) -> Option<u32> {
+        self.so_mark
+    }
+}
+
+impl ScopeView for BusinessScope {
+    #[inline]
+    fn dst_addr(&self) -> SocketAddr {
+        self.dst_addr
+    }
+
+    #[inline]
+    fn local_ip(&self) -> IpAddr {
+        self.local_ip
+    }
+
+    #[inline]
+    fn iface_name(&self) -> Option<&str> {
+        BusinessScope::iface_name(self)
+    }
+
+    #[inline]
+    fn so_mark(&self) -> Option<u32> {
+        self.so_mark
+    }
 }
 
 /// Normalize `so_mark` to the exact mark applied to outbound sockets on this
@@ -53,6 +130,19 @@ pub fn effective_so_mark(
     }
 }
 
+fn effective_iface_arc(
+    dst_addr: SocketAddr,
+    dial_iface: Option<&Arc<OutboundInterface>>,
+) -> Option<Arc<OutboundInterface>> {
+    if dst_addr.ip().is_loopback() || cfg!(target_os = "android") {
+        return None;
+    }
+    if let Some(iface) = dial_iface {
+        return Some(Arc::clone(iface));
+    }
+    get_default_outbound_interface()
+}
+
 /// Normalize the effective outbound interface name for a destination so that
 /// HTTP/SOCKS sessions (where `Session.iface` is `None`), TUN/eBPF sessions
 /// (where `Session.iface` is the default outbound interface), and background
@@ -61,13 +151,7 @@ pub fn effective_iface_name(
     dst_addr: SocketAddr,
     dial_iface: Option<&Arc<OutboundInterface>>,
 ) -> Option<String> {
-    if dst_addr.ip().is_loopback() || cfg!(target_os = "android") {
-        return None;
-    }
-    if let Some(iface) = dial_iface {
-        return Some(iface.name.clone());
-    }
-    get_default_outbound_interface().map(|iface| iface.name.clone())
+    effective_iface_arc(dst_addr, dial_iface).map(|iface| iface.name.clone())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -221,13 +305,13 @@ impl LocalIpCache {
     }
 }
 
-/// Construct the canonical `PoolScope` for a business connection attempt.
-pub fn resolve_business_scope(
+/// Construct a zero-allocation `BusinessScope` for a business connection attempt.
+pub fn resolve_business_scope_ref(
     cache: &LocalIpCache,
     dst_addr: SocketAddr,
     dial_iface: Option<&Arc<OutboundInterface>>,
     #[cfg(target_os = "linux")] so_mark: Option<u32>,
-) -> io::Result<PoolScope> {
+) -> io::Result<BusinessScope> {
     let local_ip = cache.resolve(
         dst_addr,
         dial_iface.map(Arc::as_ref),
@@ -240,11 +324,34 @@ pub fn resolve_business_scope(
     #[cfg(not(target_os = "linux"))]
     let scope_mark = effective_so_mark(None);
 
-    Ok(PoolScope {
+    Ok(BusinessScope {
         dst_addr,
         local_ip,
-        iface_name: effective_iface_name(dst_addr, dial_iface),
+        iface: effective_iface_arc(dst_addr, dial_iface),
         so_mark: scope_mark,
+    })
+}
+
+/// Construct the canonical `PoolScope` for a business connection attempt.
+#[cfg(test)]
+pub fn resolve_business_scope(
+    cache: &LocalIpCache,
+    dst_addr: SocketAddr,
+    dial_iface: Option<&Arc<OutboundInterface>>,
+    #[cfg(target_os = "linux")] so_mark: Option<u32>,
+) -> io::Result<PoolScope> {
+    let scope = resolve_business_scope_ref(
+        cache,
+        dst_addr,
+        dial_iface,
+        #[cfg(target_os = "linux")]
+        so_mark,
+    )?;
+    Ok(PoolScope {
+        dst_addr: scope.dst_addr,
+        local_ip: scope.local_ip,
+        iface_name: scope.iface.map(|iface| iface.name.clone()),
+        so_mark: scope.so_mark,
     })
 }
 
@@ -252,6 +359,8 @@ pub fn resolve_business_scope(
 pub struct ResolvedIps {
     pub v4: Option<IpAddr>,
     pub v6: Option<IpAddr>,
+    pub v4_failed: bool,
+    pub v6_failed: bool,
 }
 
 /// Shared DNS / IP-literal resolution enforcing `EcmpIpVersion` identically
@@ -275,42 +384,48 @@ pub async fn resolve_target_ips(
             ResolvedIps {
                 v4: None,
                 v6: Some(ip),
+                v4_failed: false,
+                v6_failed: false,
             }
         } else {
             ResolvedIps {
                 v4: Some(ip),
                 v6: None,
+                v4_failed: false,
+                v6_failed: false,
             }
         });
     }
 
     let resolved = match version {
-        EcmpIpVersion::Ipv4 => ResolvedIps {
-            v4: resolver
-                .resolve_v4(server, false)
-                .await
-                .ok()
-                .flatten()
-                .map(IpAddr::V4),
-            v6: None,
-        },
-        EcmpIpVersion::Ipv6 => ResolvedIps {
-            v4: None,
-            v6: resolver
-                .resolve_v6(server, false)
-                .await
-                .ok()
-                .flatten()
-                .map(IpAddr::V6),
-        },
+        EcmpIpVersion::Ipv4 => {
+            let r4 = resolver.resolve_v4(server, false).await;
+            ResolvedIps {
+                v4: r4.as_ref().ok().and_then(|ip| *ip).map(IpAddr::V4),
+                v6: None,
+                v4_failed: r4.is_err(),
+                v6_failed: false,
+            }
+        }
+        EcmpIpVersion::Ipv6 => {
+            let r6 = resolver.resolve_v6(server, false).await;
+            ResolvedIps {
+                v4: None,
+                v6: r6.as_ref().ok().and_then(|ip| *ip).map(IpAddr::V6),
+                v4_failed: false,
+                v6_failed: r6.is_err(),
+            }
+        }
         EcmpIpVersion::Auto => {
             let (r6, r4) = tokio::join!(
                 resolver.resolve_v6(server, false),
                 resolver.resolve_v4(server, false),
             );
             ResolvedIps {
-                v4: r4.ok().flatten().map(IpAddr::V4),
-                v6: r6.ok().flatten().map(IpAddr::V6),
+                v4: r4.as_ref().ok().and_then(|ip| *ip).map(IpAddr::V4),
+                v6: r6.as_ref().ok().and_then(|ip| *ip).map(IpAddr::V6),
+                v4_failed: r4.is_err(),
+                v6_failed: r6.is_err(),
             }
         }
     };
@@ -347,7 +462,14 @@ pub async fn resolve_probe_scope(
         }
     };
 
+    // A failed lookup does not establish that the active family disappeared.
+    // Keep its pool and let the scheduler retry. Cold starts can use either family.
     let prefer_v6 = target.scope_is_ipv6();
+    if (prefer_v6 && resolved.v6_failed)
+        || (target.scope_is_ipv4() && resolved.v4_failed)
+    {
+        return None;
+    }
     let mut candidates = Vec::with_capacity(2);
     if prefer_v6 {
         candidates.extend(resolved.v6);
@@ -396,9 +518,66 @@ pub async fn resolve_probe_scope(
 
 #[cfg(test)]
 mod tests {
-    use std::net::Ipv4Addr;
+    use std::net::{Ipv4Addr, Ipv6Addr};
 
     use super::*;
+    use crate::app::{
+        dns::MockClashResolver,
+        ecmp::{EcmpManager, EcmpOption, GlobalEcmpConfig},
+    };
+
+    #[tokio::test]
+    async fn probe_scope_distinguishes_failed_family_from_missing_records() {
+        let manager = EcmpManager::new(GlobalEcmpConfig::default());
+        let target = manager.register_target(
+            "dual".into(), "dual.test".into(), 443,
+            &EcmpOption { enabled: true, ..Default::default() },
+        ).unwrap();
+        let cache = manager.local_ip_cache();
+        let v4 = Ipv4Addr::LOCALHOST;
+        let v6 = Ipv6Addr::LOCALHOST;
+        for active_v6 in [true, false] {
+            let mut dns = MockClashResolver::new();
+            dns.expect_resolve_v4().returning(move |_, _| {
+                if active_v6 {
+                    Ok(Some(v4))
+                } else {
+                    Err(io::Error::from(io::ErrorKind::TimedOut).into())
+                }
+            });
+            dns.expect_resolve_v6().returning(move |_, _| {
+                if !active_v6 {
+                    Ok(Some(v6))
+                } else {
+                    Err(io::Error::from(io::ErrorKind::TimedOut).into())
+                }
+            });
+            let dns: ThreadSafeDNSResolver = Arc::new(dns);
+            target.invalidate_for_network_change();
+            let (initial, _) = resolve_probe_scope(cache, &target, &dns, None)
+                .await.unwrap();
+            assert_ne!(initial.dst_addr.is_ipv6(), active_v6);
+
+            let ip = if active_v6 { IpAddr::V6(v6) } else { IpAddr::V4(v4) };
+            target.ensure_scope(PoolScope {
+                dst_addr: SocketAddr::new(ip, 443),
+                local_ip: ip,
+                iface_name: None,
+                so_mark: None,
+            });
+            assert!(resolve_probe_scope(cache, &target, &dns, None).await.is_none());
+
+            let mut dns = MockClashResolver::new();
+            dns.expect_resolve_v4()
+                .returning(move |_, _| Ok(active_v6.then_some(v4)));
+            dns.expect_resolve_v6()
+                .returning(move |_, _| Ok((!active_v6).then_some(v6)));
+            let dns: ThreadSafeDNSResolver = Arc::new(dns);
+            let (replacement, _) = resolve_probe_scope(cache, &target, &dns, None)
+                .await.unwrap();
+            assert_eq!(replacement, initial);
+        }
+    }
 
     #[test]
     fn local_ip_cache_hits_on_borrowed_lookup_and_invalidates() {
@@ -428,5 +607,43 @@ mod tests {
 
         cache.invalidate_all();
         assert!(cache.entries.read().is_empty());
+    }
+
+    #[test]
+    fn business_scope_matches_pool_scope_without_cloning_iface_name() {
+        let iface = Arc::new(OutboundInterface {
+            name: "en0".to_owned(),
+            addr_v4: None,
+            netmask_v4: None,
+            broadcast_v4: None,
+            addr_v6: None,
+            netmask_v6: None,
+            broadcast_v6: None,
+            index: 1,
+            mac_addr: None,
+        });
+        let dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)), 443);
+        let local_ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
+        let pool_scope = PoolScope {
+            dst_addr: dst,
+            local_ip,
+            iface_name: Some("en0".to_owned()),
+            so_mark: Some(7),
+        };
+        let biz_match = BusinessScope {
+            dst_addr: dst,
+            local_ip,
+            iface: Some(Arc::clone(&iface)),
+            so_mark: Some(7),
+        };
+        let biz_diff_iface = BusinessScope {
+            dst_addr: dst,
+            local_ip,
+            iface: None,
+            so_mark: Some(7),
+        };
+        assert!(biz_match.matches(&pool_scope));
+        assert!(!biz_diff_iface.matches(&pool_scope));
+        assert_eq!(biz_match.iface_name(), Some("en0"));
     }
 }

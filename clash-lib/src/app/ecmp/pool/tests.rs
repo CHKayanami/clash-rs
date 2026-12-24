@@ -1,11 +1,22 @@
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::{
+    collections::HashSet,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+};
 
-use super::*;
+use super::{
+    *,
+    inventory::{PortInventory, ms_to_us},
+    snapshot::TOP_PORTS_SNAPSHOT_LIMIT,
+};
 use futures::FutureExt;
-use crate::app::ecmp::{EcmpManager, config::EcmpStrategy};
-use crate::app::ecmp::{
-    config::{EcmpOption, GlobalEcmpConfig, QUIC_PLAN, TCP_PLAN},
-    planner::MAINTENANCE_EXPLORE,
+use crate::{
+    app::ecmp::{
+        EcmpManager,
+        config::{EcmpOption, EcmpStrategy, GlobalEcmpConfig, QUIC_PLAN, TCP_PLAN},
+        planner::MAINTENANCE_EXPLORE,
+        quality::PORT_REFRESH_SECS,
+    },
+    proxy::utils::HandshakeMetrics,
 };
 
 fn test_target(cooldown_secs: u64, port_range: Option<&str>) -> Arc<EcmpTarget> {
@@ -141,7 +152,7 @@ fn cold_exploration_stops_at_transport_limit_with_partial_last_batch() {
             so_mark: None,
         };
         target.ensure_scope(scope.clone());
-        let mut now = now_unix();
+        let mut now = now_mono();
         for &size in batches {
             assert!(target.is_warming());
             let mut jobs = Vec::new();
@@ -173,7 +184,7 @@ fn small_port_range_with_real_cooldown_converges_and_retest_respects_cooldown() 
     };
     target.ensure_scope(scope.clone());
 
-    let t0 = now_unix();
+    let t0 = now_mono();
     // Round 1: initial 48 fresh probes with continuous RTTs (no bimodal split).
     let mut r1 = Vec::new();
     while let Some((_, job)) = target.pop_next_probe_at(t0, 64) {
@@ -287,7 +298,7 @@ fn exploration_port_records_cooldown_and_stale_ordinary_is_ignored() {
     target.ensure_scope(scope.clone());
     let gen1 = target.current_scope_gen();
 
-    let now = now_unix();
+    let now = now_mono();
     let sample_job = start_test_probe(&target, 61005, ProbeKind::Explore);
     target.finish_probe_at(
         now,
@@ -421,7 +432,7 @@ fn maintenance_with_full_stock_runs_exploration_and_advances_deadline_without_sp
     };
     target.ensure_scope(scope.clone());
 
-    let t0 = now_unix();
+    let t0 = now_mono();
     // Cold start round with bimodal RTTs so 24 fast ports exceed target stock (8).
     let mut jobs = Vec::new();
     while let Some((_, job)) = target.pop_next_probe_at(t0, 64) {
@@ -540,7 +551,7 @@ fn low_stock_earliest_at_is_respected_and_exploration_maintenance_preserves_good
         iface_name: None,
         so_mark: None,
     };
-    let t0 = now_unix();
+    let t0 = now_mono();
 
     // 1. Low stock with an expired-cooldown waiting_retest port must still obey
     //    `next_batch_at` so next_schedule_at and schedule_if_needed never diverge.
@@ -712,7 +723,7 @@ fn frequent_replenishment_does_not_starve_periodic_maintenance() {
     };
     target.ensure_scope(scope.clone());
 
-    let t0 = now_unix();
+    let t0 = now_mono();
     let mut cold = Vec::new();
     while let Some((_, j)) = target.pop_next_probe_at(t0, 64) {
         cold.push(j);
@@ -850,7 +861,7 @@ fn maintenance_refreshes_before_candidates_and_respects_stock_gap() {
             iface_name: None,
             so_mark: None,
         });
-        let now = now_unix() + PORT_REFRESH_SECS;
+        let now = now_mono() + PORT_REFRESH_SECS;
         let mut inner = target.inner.lock();
         inner.schedule.cold = false;
         for i in 0..stock {
@@ -919,7 +930,7 @@ fn recheck_guard_contention_restores_qualified_port_to_ready_pool() {
     };
     target.ensure_scope(scope.clone());
 
-    let t0 = now_unix();
+    let t0 = now_mono();
     let mut cold = Vec::new();
     while let Some((_, j)) = target.pop_next_probe_at(t0, 64) {
         cold.push(j);
@@ -1020,7 +1031,7 @@ fn maintenance_exploration_stays_in_range_and_skips_qualified_ports() {
     };
     target.ensure_scope(scope.clone());
 
-    let t0 = now_unix();
+    let t0 = now_mono();
     let mut cold = Vec::new();
     while let Some((_, j)) = target.pop_next_probe_at(t0, 64) {
         cold.push(j);
@@ -1076,7 +1087,7 @@ fn retransmitted_probes_disqualify_port_without_pausing_target() {
     };
     target.ensure_scope(scope.clone());
 
-    let t0 = now_unix();
+    let t0 = now_mono();
     let mut cold = Vec::new();
     while let Some((_, j)) = target.pop_next_probe_at(t0, 64) {
         cold.push(j);
@@ -1204,7 +1215,7 @@ fn slow_band_is_rejected_after_two_refreshes_or_business_samples() {
     for (fast, slow) in [(100.0, 115.0), (160.0, 180.0), (5.0, 7.0)] {
         for refresh in [true, false] {
             let (target, scope) = quality_target();
-            let now = now_unix();
+            let now = now_mono();
             {
                 let mut inner = target.inner.lock();
                 inner.baseline.learn(&[fast, slow].repeat(16), EcmpStrategy::Auto);
@@ -1256,7 +1267,7 @@ fn maintenance_prioritizes_first_strike_outside_stock_prefix() {
     target.inner.lock().baseline.cut = 50.0;
     target.seed_ready_port(61000, 40.0);
     business_sample(&target, &scope, 300.0);
-    let now = now_unix();
+    let now = now_mono();
     {
         let mut inner = target.inner.lock();
         for port in 61001..61009 {
@@ -1274,7 +1285,7 @@ fn maintenance_prioritizes_first_strike_outside_stock_prefix() {
 fn maintenance_percentile_rechecks_use_the_stricter_median() {
     for (fresh, expected) in [(80.0, 2), (120.0, 3)] {
         let (target, scope) = quality_target();
-        let now = now_unix();
+        let now = now_mono();
         {
             let mut inner = target.inner.lock();
             inner.baseline.learn(&[100.0; 64], target.config.strategy);
@@ -1310,7 +1321,7 @@ fn maintenance_percentile_rechecks_use_the_stricter_median() {
 
 #[test]
 fn dynamic_limit_requires_four_fresh_maintenance_samples_in_percentile_mode() {
-    let now = now_unix();
+    let now = now_mono();
     // Only the last observation varies in kind and age. A revisit or expired
     // observation must not turn three valid samples into a quorum of four.
     for (count, maintenance, split, kind, age, kept) in [
@@ -1359,7 +1370,7 @@ fn complete_batch_preserves_probe_measured_at_and_skips_expired_samples() {
     };
     target.ensure_scope(scope.clone());
 
-    let t0 = now_unix();
+    let t0 = now_mono();
     let mut jobs = Vec::new();
     while let Some((_, j)) = target.pop_next_probe_at(t0, 64) {
         jobs.push(j);
@@ -1421,7 +1432,7 @@ fn expired_batch_samples_do_not_contaminate_baseline_learning() {
     };
     target.ensure_scope(scope.clone());
 
-    let t0 = now_unix();
+    let t0 = now_mono();
     let mut jobs = Vec::new();
     while let Some((_, j)) = target.pop_next_probe_at(t0, 64) {
         jobs.push(j);
@@ -1476,7 +1487,7 @@ fn failure_pause_recovery_allows_small_port_range_to_reprobe_immediately() {
     };
     target.ensure_scope(scope.clone());
 
-    let t0 = now_unix();
+    let t0 = now_mono();
     // Measure all 64 ports in the small range.
     let mut r1 = Vec::new();
     while let Some((_, j)) = target.pop_next_probe_at(t0, 64) {
@@ -1575,7 +1586,7 @@ fn manual_retest_starts_a_new_failure_streak() {
         so_mark: None,
     };
     target.ensure_scope(scope.clone());
-    let now = now_unix();
+    let now = now_mono();
     for port in [61000, 61001] {
         let job = start_test_probe(&target, port, ProbeKind::Explore);
         target.finish_probe_at(now, &scope, job, ProbeOutcome::Timeout);
@@ -1599,7 +1610,7 @@ fn expired_waiting_retest_is_dropped_and_dequeue_enforces_cooldown() {
     };
     target.ensure_scope(scope.clone());
 
-    let t0 = now_unix();
+    let t0 = now_mono();
     // 1. Stale waiting_retest whose measured record was GC'd must be dropped
     //    instead of being scheduled as both Recheck and Explore.
     {
@@ -1704,7 +1715,7 @@ fn reserved_recheck_ports_report_probing_status_in_snapshot() {
     };
     target.ensure_scope(scope.clone());
 
-    let t0 = now_unix();
+    let t0 = now_mono();
     let mut cold = Vec::new();
     while let Some((_, j)) = target.pop_next_probe_at(t0, 64) {
         cold.push(j);
@@ -1733,7 +1744,7 @@ fn reserved_recheck_ports_report_probing_status_in_snapshot() {
         );
     }
 
-    // Snapshot runs at `now_unix()` (which is ~t0); reserved ports must be
+    // Snapshot runs at `now_mono()` (which is ~t0); reserved ports must be
     // reported as "probing" rather than "ready", keeping ready count == available.
     let snap = target.snapshot();
     let probing_count = snap
@@ -1775,7 +1786,7 @@ fn percentile_low_stock_waits_for_valid_candidates_before_exploring() {
     };
     target.ensure_scope(scope.clone());
 
-    let t0 = now_unix();
+    let t0 = now_mono();
     let mut now = t0;
     for expected in [48, 32, 32, 16] {
         let mut batch = Vec::new();
@@ -1830,7 +1841,7 @@ fn percentile_low_stock_waits_for_valid_candidates_before_exploring() {
                 }),
             );
         }
-        if target.inner.lock().ports.qualified_count(now_unix()) >= 16 {
+        if target.inner.lock().ports.qualified_count(now_mono()) >= 16 {
             break;
         }
         recheck_at += COLD_START_BATCH_GAP_SECS;
@@ -1838,7 +1849,7 @@ fn percentile_low_stock_waits_for_valid_candidates_before_exploring() {
     let snap = target.snapshot();
     assert_eq!(snap.stats.explore.attempted, 128);
     assert_eq!(snap.stats.recheck.attempted, 16);
-    assert_eq!(target.inner.lock().ports.qualified_count(now_unix()), 16);
+    assert_eq!(target.inner.lock().ports.qualified_count(now_mono()), 16);
 
     // If inventory and remaining candidates both drop below target stock
     // and free < stock/2, Explore resumes to replenish.
@@ -1894,7 +1905,7 @@ fn bimodal_admission_keeps_fastest_ports_up_to_stock_shortfall() {
     };
     target.ensure_scope(scope.clone());
 
-    let t0 = now_unix();
+    let t0 = now_mono();
     let mut jobs = Vec::new();
     while let Some((_, job)) = target.pop_next_probe_at(t0, 64) {
         jobs.push(job);
@@ -1926,7 +1937,7 @@ fn bimodal_admission_keeps_fastest_ports_up_to_stock_shortfall() {
     {
         let inner = target.inner.lock();
         assert!(inner.baseline.split);
-        assert_eq!(inner.ports.qualified_count(now_unix()), 4);
+        assert_eq!(inner.ports.qualified_count(now_mono()), 4);
         let admitted: HashSet<u16> =
             inner.ports.ready_ports.iter().map(|e| e.port).collect();
         for p in &fastest_four {
@@ -1974,7 +1985,7 @@ fn bimodal_admission_keeps_fastest_ports_up_to_stock_shortfall() {
         );
     }
     let inner = target.inner.lock();
-    assert_eq!(inner.ports.qualified_count(now_unix()), 4);
+    assert_eq!(inner.ports.qualified_count(now_mono()), 4);
     let admitted: HashSet<u16> =
         inner.ports.ready_ports.iter().map(|e| e.port).collect();
     assert!(admitted.contains(&fastest_four[0]));
@@ -2009,7 +2020,7 @@ fn maintenance_counts_qualified_leases_and_preserves_ready_ports() {
             else { panic!("expected lease") };
             leases.push(lease);
         }
-        let now = now_unix() + PORT_REFRESH_SECS + 2;
+        let now = now_mono() + PORT_REFRESH_SECS + 2;
         {
             let mut inner = target.inner.lock();
             inner.schedule.cold = false;
@@ -2094,7 +2105,7 @@ fn business_lease_release_restores_immediately_while_bind_conflict_cools() {
     {
         let inner = target.inner.lock();
         let rec = inner.ports.measured.get(&61010).expect("cooled port record");
-        assert!(rec.hold_until(inner.ports.epoch) >= now_unix() + 120);
+        assert!(rec.hold_until(inner.ports.epoch) >= now_mono() + 120);
     }
 
     // 5. Timeout / PathError disqualifies instead of restoring or cooling.
@@ -2127,7 +2138,7 @@ fn quic_waits_for_candidates_and_explores_when_blocked() {
         so_mark: None,
     };
     quic.ensure_scope(scope.clone());
-    let now = now_unix();
+    let now = now_mono();
     for _ in 0..16 {
         let (_, job) = quic.pop_next_probe_at(now, 1).unwrap();
         assert_eq!(job.kind, ProbeKind::Explore);
@@ -2136,7 +2147,7 @@ fn quic_waits_for_candidates_and_explores_when_blocked() {
         ));
     }
     let due = now + quic.config.cooldown_secs as i64;
-    assert_eq!(quic.schedule_status(now).next_schedule_unix, Some(due));
+    assert_eq!(quic.schedule_status(now).next_schedule_at, Some(due));
     assert!(quic.pop_next_probe_at(due - 1, 1).is_none());
     let candidates = quic.inner.lock().ports.waiting_retest.clone();
     assert_eq!(candidates.len(), 4);
@@ -2157,7 +2168,7 @@ fn quic_waits_for_candidates_and_explores_when_blocked() {
         }
     }
     let wake = due + quic.config.cooldown_secs as i64;
-    assert_eq!(quic.schedule_status(due + 5).next_schedule_unix, Some(wake));
+    assert_eq!(quic.schedule_status(due + 5).next_schedule_at, Some(wake));
     assert!(quic.pop_next_probe_at(wake - 1, 1).is_none());
     for port in candidates {
         other.guard.release(false, port);
@@ -2177,7 +2188,7 @@ fn snapshot_excludes_draining_socket_without_removing_qualification() {
     assert_eq!(snapshot.state, "active");
     let summary = target.proxy_summary();
     assert_eq!((summary.available, summary.state), (0, snapshot.state));
-    assert_eq!(target.inner.lock().ports.qualified_count(now_unix()), 1);
+    assert_eq!(target.inner.lock().ports.qualified_count(now_mono()), 1);
     drop(driver);
     assert_eq!(target.snapshot().available, 1);
 }
@@ -2193,7 +2204,7 @@ fn steady_busy_candidate_cannot_retrigger_exploration() {
             so_mark: None,
         };
         target.ensure_scope(scope.clone());
-        let now = now_unix();
+        let now = now_mono();
         {
             let mut inner = target.inner.lock();
             inner.schedule.cold = false;
@@ -2217,7 +2228,7 @@ fn steady_busy_candidate_cannot_retrigger_exploration() {
             ));
         }
         assert!(target.pop_next_probe_at(now, 1).is_none());
-        assert_eq!(target.schedule_status(now).next_schedule_unix, Some(now + 60));
+        assert_eq!(target.schedule_status(now).next_schedule_at, Some(now + 60));
         assert!(target.pop_next_probe_at(now + 59, 1).is_none());
         let (_, job) = target.pop_next_probe_at(now + 60, 1).unwrap();
         assert_eq!(job.kind, ProbeKind::Recheck);
@@ -2231,7 +2242,7 @@ fn steady_busy_candidate_cannot_retrigger_exploration() {
 #[test]
 fn disqualification_removes_candidate_without_erasing_cooldown() {
     let mut ports = PortInventory::new();
-    let now = now_unix();
+    let now = now_mono();
     ports.mark_cooldown(61001, now + 125, now);
     ports.waiting_retest.extend([61001, 61002]);
     ports.disqualify_port(61001, now);
@@ -2249,7 +2260,7 @@ fn disabling_mid_explore_batch_restores_ports_after_cooldown_in_small_range() {
         so_mark: None,
     };
     target.ensure_scope(scope.clone());
-    let t0 = now_unix();
+    let t0 = now_mono();
 
     // Pop 20 probes from the 48-port cold-start batch: finish 16 into seed_round,
     // leave 4 inflight, and leave the remaining 28 queued.
@@ -2377,7 +2388,7 @@ fn disabling_mid_recheck_batch_preserves_qualified_and_waiting_retest_candidates
         so_mark: None,
     };
     target.ensure_scope(scope.clone());
-    let t0 = now_unix();
+    let t0 = now_mono();
     let scope_gen = target.current_scope_gen();
 
     // Seed 3 qualified ports (refresh) and 3 waiting_retest candidates.
@@ -2520,7 +2531,7 @@ fn tcp_reserve_expands_under_load_then_stops_and_respects_cap() {
         so_mark: None,
     };
     target.ensure_scope(scope.clone());
-    let now = now_unix();
+    let now = now_mono();
     {
         let mut inner = target.inner.lock();
         inner.schedule.cold = false;
@@ -2570,7 +2581,7 @@ fn maintenance_reuses_eligible_measurements_and_expires_excess_stock() {
         so_mark: None,
     };
     target.ensure_scope(scope.clone());
-    let now = now_unix() + PORT_REFRESH_SECS + 2;
+    let now = now_mono() + PORT_REFRESH_SECS + 2;
     {
         let mut inner = target.inner.lock();
         inner.schedule.cold = false;
@@ -2637,7 +2648,7 @@ fn tcp_refresh_defers_to_refill_and_respects_shared_occupancy() {
             iface_name: None,
             so_mark: None,
         });
-        let now = now_unix() + PORT_REFRESH_SECS + 2;
+        let now = now_mono() + PORT_REFRESH_SECS + 2;
         let mut inner = target.inner.lock();
         inner.schedule.cold = false;
         inner.schedule.refilling = refilling;
@@ -2703,7 +2714,7 @@ fn tcp_refresh_preserves_ready_inventory_with_long_lived_leases() {
             inner.schedule.refilling = at_cap;
         }
         let ready = usize::from(stock - leased);
-        let start = now_unix() + 2;
+        let start = now_mono() + 2;
         let mut refreshed = HashSet::new();
         for offset in [PORT_REFRESH_SECS, PORT_REFRESH_SECS + MAINTENANCE_INTERVAL_SECS] {
             let now = start + offset;
@@ -2751,7 +2762,7 @@ fn percentile_refill_wakes_once_and_counts_pending_cooling_supply() {
         so_mark: None,
     };
     target.ensure_scope(scope.clone());
-    let now = now_unix();
+    let now = now_mono();
     for port in 61000..61016 {
         target.seed_ready_port(port, 10.0);
     }
@@ -2801,7 +2812,7 @@ fn percentile_refill_wakes_once_and_counts_pending_cooling_supply() {
 #[test]
 fn refill_wakes_again_after_cooling_supply_is_consumed() {
     let (target, scope) = quality_target();
-    let now = now_unix();
+    let now = now_mono();
     let before = now - 125;
     let maintenance = before + MAINTENANCE_INTERVAL_SECS;
     {
@@ -2830,7 +2841,7 @@ fn refill_wakes_again_after_cooling_supply_is_consumed() {
             inner.ports.mark_cooldown(port, now, before);
         }
     }
-    assert_eq!(target.schedule_status(before).next_schedule_unix, Some(maintenance));
+    assert_eq!(target.schedule_status(before).next_schedule_at, Some(maintenance));
     assert!(target.inner.lock().schedule.refilling);
 
     // No scheduler pass between cooldown expiry and the new low watermark.
@@ -2846,7 +2857,7 @@ fn refill_wakes_again_after_cooling_supply_is_consumed() {
 #[test]
 fn low_watermark_does_not_repeat_a_wake_for_an_already_scheduled_batch() {
     let (target, scope) = quality_target();
-    let now = now_unix();
+    let now = now_mono();
     {
         let mut inner = target.inner.lock();
         inner.schedule.next_batch_at = now + 60;
@@ -2854,7 +2865,7 @@ fn low_watermark_does_not_repeat_a_wake_for_an_already_scheduled_batch() {
     }
     let _ = target.try_acquire_preferred_port(&scope);
     assert!(target.wake.notified().now_or_never().is_some());
-    assert_eq!(target.schedule_status(now).next_schedule_unix, Some(now + 60));
+    assert_eq!(target.schedule_status(now).next_schedule_at, Some(now + 60));
     let _ = target.try_acquire_preferred_port(&scope);
     assert!(target.wake.notified().now_or_never().is_none());
 }
@@ -2862,7 +2873,7 @@ fn low_watermark_does_not_repeat_a_wake_for_an_already_scheduled_batch() {
 #[test]
 fn refill_wakes_after_a_lease_fails_at_the_inventory_cap() {
     let (target, scope) = quality_target();
-    let now = now_unix();
+    let now = now_mono();
     let maintenance = now + MAINTENANCE_INTERVAL_SECS;
     target.inner.lock().schedule.next_maintenance_at = maintenance;
     for port in 61000..61016 {
@@ -2877,7 +2888,7 @@ fn refill_wakes_after_a_lease_fails_at_the_inventory_cap() {
     assert!(target.wake.notified().now_or_never().is_none());
     assert!(target.pop_next_probe_at(now, 64).is_none());
     assert!(target.inner.lock().schedule.refilling);
-    assert_eq!(target.schedule_status(now).next_schedule_unix, Some(maintenance));
+    assert_eq!(target.schedule_status(now).next_schedule_at, Some(maintenance));
 
     leases[0].feedback(PortFeedback::Timeout);
     assert!(matches!(
@@ -2885,7 +2896,7 @@ fn refill_wakes_after_a_lease_fails_at_the_inventory_cap() {
         AcquireAttempt::NoPort(FallbackReason::Empty)
     ));
     assert!(target.wake.notified().now_or_never().is_some());
-    assert_eq!(target.schedule_status(now).next_schedule_unix, Some(now));
+    assert_eq!(target.schedule_status(now).next_schedule_at, Some(now));
 }
 
 #[test]
@@ -2947,7 +2958,7 @@ fn estimated_gain_requires_fresh_baseline_and_four_ports_then_yields_to_business
         so_mark: None,
     };
     target.ensure_scope(scope.clone());
-    let now = now_unix();
+    let now = now_mono();
     for (i, ms) in [10.0, 20.0, 30.0, 40.0].into_iter().enumerate() {
         target.seed_ready_port(61000 + i as u16, ms);
     }
@@ -2997,7 +3008,7 @@ fn observe_estimate_uses_all_ports_and_stays_out_of_global_gains() {
     for p in 61000..61040 {
         target.seed_ready_port(p, if p < 61032 { 10.0 } else { 60.0 });
     }
-    let now = now_unix();
+    let now = now_mono();
     for _ in 0..64 {
         target.inner.lock().stats.explore.record_rtt(now, 100.0);
     }
@@ -3078,4 +3089,124 @@ fn atomic_scope_family_counters_and_best_port_order() {
     assert!(!target.scope_is_ipv4());
     assert!(!target.scope_is_ipv6());
     assert_eq!(target.snapshot().issued, 1);
+}
+
+#[test]
+fn extending_port_cooldown_repromotes_after_extended_deadline_without_losing_port() {
+    let target = test_target(125, None);
+    let scope = PoolScope {
+        dst_addr: "198.51.100.1:443".parse().unwrap(),
+        local_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+        iface_name: None,
+        so_mark: None,
+    };
+    target.ensure_scope(scope);
+
+    let t0 = now_mono();
+    {
+        let mut inner = target.inner.lock();
+        inner.ports.qualify_port(&target.config, 61100, 18.0, t0, t0);
+        inner.ports.mark_cooldown(61100, t0 + 100, t0);
+        assert!(inner.ports.cooling_good.contains(&61100));
+        assert!(inner.ports.ready_ports.is_empty());
+
+        // Extend cooldown while the port is already in cooling_good.
+        inner.ports.mark_cooldown(61100, t0 + 200, t0 + 50);
+
+        // At the original expiry, stale heap entry must be skipped without
+        // prematurely restoring the port or removing it from cooling_good.
+        inner.ports.drain_expired_cooling(t0 + 100);
+        assert!(inner.ports.cooling_good.contains(&61100));
+        assert!(inner.ports.ready_ports.is_empty());
+
+        // At the extended expiry, the newer heap entry restores the port.
+        inner.ports.drain_expired_cooling(t0 + 200);
+        assert!(!inner.ports.cooling_good.contains(&61100));
+        assert!(inner.ports.ready_ports.iter().any(|e| e.port == 61100));
+
+        // Disqualifying while a stale heap entry remains must never resurrect it.
+        inner.ports.mark_cooldown(61100, t0 + 300, t0 + 200);
+        inner.ports.mark_cooldown(61100, t0 + 400, t0 + 210);
+        inner.ports.disqualify_port(61100, t0 + 220);
+        inner.ports.drain_expired_cooling(t0 + 450);
+        assert!(inner.ports.ready_ports.is_empty());
+        assert!(!inner.ports.cooling_good.contains(&61100));
+    }
+}
+
+#[test]
+fn pop_next_probe_with_status_returns_consistent_status() {
+    let target = test_target(125, None);
+    let scope = PoolScope {
+        dst_addr: "198.51.100.1:443".parse().unwrap(),
+        local_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+        iface_name: None,
+        so_mark: None,
+    };
+    target.ensure_scope(scope.clone());
+
+    let t0 = now_mono();
+    let pop = target.pop_next_probe_with_status(t0, 2, false);
+    assert!(!pop.deferred_for_manual_refresh);
+    let (_, job) = pop.job.expect("first cold-start probe must pop");
+    assert!(pop.status.has_scope);
+    assert_eq!(pop.status.inflight, 1);
+    assert!(pop.status.has_queued_probes);
+    assert!(pop.status.cold_or_refilling);
+
+    target.finish_probe_at(t0, &scope, job, ProbeOutcome::Failed);
+}
+
+#[test]
+fn business_scope_mismatch_triggers_same_family_refresh_only() {
+    let target = test_target(125, None);
+    let v4_a = PoolScope {
+        dst_addr: "198.51.100.1:443".parse().unwrap(),
+        local_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+        iface_name: None,
+        so_mark: None,
+    };
+    let v4_b = PoolScope {
+        dst_addr: "198.51.100.2:443".parse().unwrap(),
+        local_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+        iface_name: None,
+        so_mark: None,
+    };
+    let v6 = PoolScope {
+        dst_addr: "[2001:db8::1]:443".parse().unwrap(),
+        local_ip: IpAddr::V6(Ipv6Addr::LOCALHOST),
+        iface_name: None,
+        so_mark: None,
+    };
+
+    // No scope yet: business attempt requests on-demand refresh.
+    assert!(matches!(
+        target.try_acquire_preferred_port(&v4_a),
+        AcquireAttempt::NoPort(FallbackReason::Inactive)
+    ));
+    assert_eq!(
+        target.take_all_scope_refresh_requests(),
+        SCOPE_REFRESH_ON_DEMAND
+    );
+
+    target.ensure_scope(v4_a);
+    assert!(!target.has_scope_refresh_requested());
+
+    // Cross-family mismatch (e.g. Happy Eyeballs v6 branch) must NOT request refresh.
+    assert!(matches!(
+        target.try_acquire_preferred_port(&v6),
+        AcquireAttempt::NoPort(FallbackReason::Inactive)
+    ));
+    assert!(!target.has_scope_refresh_requested());
+
+    // Same-family mismatch (e.g. rotated DNS IP or egress IP) requests refresh once.
+    assert!(matches!(
+        target.try_acquire_preferred_port(&v4_b),
+        AcquireAttempt::NoPort(FallbackReason::Inactive)
+    ));
+    assert_eq!(
+        target.take_all_scope_refresh_requests(),
+        SCOPE_REFRESH_ON_DEMAND
+    );
+    assert!(!target.has_scope_refresh_requested());
 }

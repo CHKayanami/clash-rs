@@ -15,8 +15,13 @@ use tracing::{debug, trace};
 
 use super::{
     config::EcmpMode,
+    dial::{
+        PreferredLeaseOutcome, acquire_preferred_lease,
+        classify_path_error_feedback, is_remote_refused,
+        maybe_refresh_scope_for_resolved_ips, precheck_preferred_dial,
+    },
     pool::{AcquireAttempt, EcmpPortLease, EcmpTarget, PortFeedback},
-    scope::{PoolScope, resolve_business_scope, resolve_target_ips},
+    scope::{BusinessScope, resolve_business_scope_ref, resolve_target_ips},
     stats::{BusinessOutcome, FallbackReason},
 };
 use crate::{
@@ -121,15 +126,6 @@ impl ProxyStream for EcmpTrackedStream {
     }
 }
 
-pub(super) fn is_remote_refused(err: &io::Error) -> bool {
-    matches!(
-        err.kind(),
-        io::ErrorKind::ConnectionRefused
-            | io::ErrorKind::HostUnreachable
-            | io::ErrorKind::NetworkUnreachable
-    )
-}
-
 struct EndpointSuccess {
     stream: AnyStream,
     outcome: BusinessOutcome,
@@ -149,7 +145,7 @@ impl fmt::Display for EndpointError {
 enum PreferredDial {
     Connected(EndpointSuccess),
     TerminalError(EndpointError),
-    Fallback(BusinessOutcome, Option<PoolScope>),
+    Fallback(BusinessOutcome, Option<BusinessScope>),
 }
 
 #[derive(Debug, Clone)]
@@ -257,6 +253,7 @@ impl EcmpConnector {
     ) -> io::Result<(SocketAddr, Option<SocketAddr>)> {
         let resolved =
             resolve_target_ips(resolver, address, self.target.config.ip_version).await?;
+        maybe_refresh_scope_for_resolved_ips(&self.target, &resolved);
 
         let prefer_v4 =
             self.target.config.mode == EcmpMode::Live && self.target.scope_is_ipv4();
@@ -324,22 +321,12 @@ impl EcmpConnector {
         preferred_timeout: Duration,
         #[cfg(target_os = "linux")] so_mark: Option<u32>,
     ) -> PreferredDial {
-        if !self.target.is_enabled() {
-            return PreferredDial::Fallback(
-                BusinessOutcome::Fallback(FallbackReason::Inactive),
-                None,
-            );
+        if let Some(outcome) =
+            precheck_preferred_dial(&self.target, dst_addr.is_ipv6())
+        {
+            return PreferredDial::Fallback(outcome, None);
         }
-        if self.target.config.mode == EcmpMode::Observe {
-            return PreferredDial::Fallback(BusinessOutcome::ObserveOrdinary, None);
-        }
-        if !self.target.config.ip_version.allows(dst_addr.is_ipv6()) {
-            return PreferredDial::Fallback(
-                BusinessOutcome::Fallback(FallbackReason::Inactive),
-                None,
-            );
-        }
-        let Ok(scope) = resolve_business_scope(
+        let Ok(scope) = resolve_business_scope_ref(
             self.target.local_ip_cache(),
             dst_addr,
             iface,
@@ -352,14 +339,11 @@ impl EcmpConnector {
             );
         };
 
-        let mut lease = match self.target.try_acquire_preferred_port(&scope) {
-            AcquireAttempt::NoPort(reason) => {
-                return PreferredDial::Fallback(
-                    BusinessOutcome::Fallback(reason),
-                    Some(scope),
-                );
+        let mut lease = match acquire_preferred_lease(&self.target, &scope) {
+            PreferredLeaseOutcome::Fallback(outcome) => {
+                return PreferredDial::Fallback(outcome, Some(scope));
             }
-            AcquireAttempt::Leased(lease) => lease,
+            PreferredLeaseOutcome::Leased(lease) => lease,
         };
 
         // Retry only a local conflict, sharing the original preferred deadline.
@@ -435,11 +419,7 @@ impl EcmpConnector {
             }
             Err(err) => {
                 let is_timeout = err.kind() == io::ErrorKind::TimedOut;
-                let feedback = if is_timeout {
-                    PortFeedback::Timeout
-                } else {
-                    PortFeedback::PathError
-                };
+                let feedback = classify_path_error_feedback(&err);
                 let can_fallback =
                     deadline.saturating_duration_since(Instant::now()) >= MIN_FALLBACK_BUDGET;
                 debug!(
@@ -472,7 +452,7 @@ impl EcmpConnector {
         iface: Option<&Arc<OutboundInterface>>,
         deadline: Instant,
         fallback_outcome: BusinessOutcome,
-        resolved_scope: Option<PoolScope>,
+        resolved_scope: Option<BusinessScope>,
         #[cfg(target_os = "linux")] so_mark: Option<u32>,
     ) -> Result<EndpointSuccess, EndpointError> {
         let fallback_timeout = deadline.saturating_duration_since(Instant::now());
@@ -487,7 +467,7 @@ impl EcmpConnector {
         }
 
         let ordinary_scope = resolved_scope.or_else(|| {
-            resolve_business_scope(
+            resolve_business_scope_ref(
                 self.target.local_ip_cache(),
                 dst_addr,
                 iface,
