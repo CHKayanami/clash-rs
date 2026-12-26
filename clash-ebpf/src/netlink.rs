@@ -4,8 +4,6 @@
 //! veth pair creation, netns moving, IP addressing, policy routing,
 //! local routing tables, and static neighbours.
 
-#![allow(dead_code)]
-
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 
@@ -34,7 +32,6 @@ const RTM_NEWADDR: u16 = 20;
 const RTM_DELADDR: u16 = 21;
 const RTM_NEWROUTE: u16 = 24;
 const RTM_NEWRULE: u16 = 32;
-const RTM_DELRULE: u16 = 33;
 const RTM_NEWNEIGH: u16 = 28;
 
 const ARPHRD_ETHER: u16 = 1;
@@ -48,13 +45,9 @@ const IFLA_INFO_KIND: u16 = 1;
 const IFLA_INFO_DATA: u16 = 2;
 const VETH_INFO_PEER: u16 = 1;
 const IFLA_NETKIT_PEER_INFO: u16 = 1;
-const IFLA_NETKIT_PRIMARY: u16 = 2;
-const IFLA_NETKIT_POLICY: u16 = 3;
-const IFLA_NETKIT_PEER_POLICY: u16 = 4;
 const IFLA_NETKIT_MODE: u16 = 5;
 const IFLA_NETKIT_SCRUB: u16 = 6;
 const IFLA_NETKIT_PEER_SCRUB: u16 = 7;
-const NETKIT_PASS: u32 = 0;
 const NETKIT_L2: u32 = 0;
 const NETKIT_SCRUB_NONE: u32 = 0;
 
@@ -607,10 +600,9 @@ impl NlSock {
         )
     }
 
-    /// Add or delete a fwmark -> table rule.
-    fn rule_fwmark(
+    /// Add a fwmark -> table rule.
+    pub fn add_rule_fwmark(
         &mut self,
-        add: bool,
         family: u8,
         fwmark: u32,
         table: u32,
@@ -636,30 +628,8 @@ impl NlSock {
         if table > 255 {
             attrs.push((FRA_TABLE, Attr::U32(table)));
         }
-        let (ty, flags) = if add {
-            (RTM_NEWRULE, NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE)
-        } else {
-            (RTM_DELRULE, NLM_F_REQUEST | NLM_F_ACK)
-        };
-        self.request(ty, flags, &header, &attrs)
-    }
-
-    pub fn add_rule_fwmark(
-        &mut self,
-        family: u8,
-        fwmark: u32,
-        table: u32,
-    ) -> io::Result<()> {
-        self.rule_fwmark(true, family, fwmark, table)
-    }
-
-    pub fn del_rule_fwmark(
-        &mut self,
-        family: u8,
-        fwmark: u32,
-        table: u32,
-    ) -> io::Result<()> {
-        self.rule_fwmark(false, family, fwmark, table)
+        self.request(RTM_NEWRULE, NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE,
+            &header, &attrs)
     }
 
     /// Replace a static neighbour entry (IP -> MAC).
@@ -901,9 +871,6 @@ mod tests {
     #[test]
     fn netkit_uapi_constants() {
         assert_eq!(IFLA_NETKIT_PEER_INFO, 1);
-        assert_eq!(IFLA_NETKIT_PRIMARY, 2);
-        assert_eq!(IFLA_NETKIT_POLICY, 3);
-        assert_eq!(IFLA_NETKIT_PEER_POLICY, 4);
         assert_eq!(IFLA_NETKIT_MODE, 5);
         assert_eq!(IFLA_NETKIT_SCRUB, 6);
         assert_eq!(IFLA_NETKIT_PEER_SCRUB, 7);

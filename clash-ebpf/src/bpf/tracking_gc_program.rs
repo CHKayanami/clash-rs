@@ -6,6 +6,7 @@ use clash_ebpf_common::{TrackingGcBatch, TrackingGcRequest, GC_BATCH_SIZE};
 pub(super) struct GcProgram {
     request: Array<MapData, TrackingGcBatch>,
     program: ProgramFd,
+    batch: Box<TrackingGcBatch>,
     #[cfg(test)]
     pub(super) runs: usize,
 }
@@ -42,6 +43,10 @@ impl GcProgram {
             .map_err(|e| e.to_string())?;
         let mut collector = Self {
             request, program,
+            batch: Box::new(TrackingGcBatch {
+                count: 0, _pad: 0,
+                requests: [TrackingGcRequest::default(); GC_BATCH_SIZE],
+            }),
             #[cfg(test)]
             runs: 0,
         };
@@ -51,13 +56,13 @@ impl GcProgram {
         Ok(collector)
     }
 
-    /// Returns one bit per successfully deleted candidate. There is still
-    /// exactly one request-slot owner and one synchronous execution at a time.
+    /// Only the initialized prefix selected by count is processed. Reuse the
+    /// fully initialized map value across synchronous calls by the sole owner.
     pub(super) fn run(&mut self, requests: &[TrackingGcRequest]) -> Result<u32, String> {
         if requests.len() > GC_BATCH_SIZE { return Err("tracking GC batch too large".to_string()); }
-        let mut batch = TrackingGcBatch { count: requests.len() as u32, ..TrackingGcBatch::default() };
-        batch.requests[..requests.len()].copy_from_slice(requests);
-        self.request.set(0, &batch, 0).map_err(|e| e.to_string())?;
+        self.batch.count = requests.len() as u32;
+        self.batch.requests[..requests.len()].copy_from_slice(requests);
+        self.request.set(0, self.batch.as_ref(), 0).map_err(|e| e.to_string())?;
         let data = [0u8; 14];
         let mut attr = TestRunAttr { prog_fd: self.program.as_fd().as_raw_fd() as u32,
             data_size_in: data.len() as u32, data_in: data.as_ptr() as u64,
@@ -67,8 +72,9 @@ impl GcProgram {
         let result = unsafe { libc::syscall(libc::SYS_bpf, BPF_PROG_TEST_RUN,
             &mut attr as *mut TestRunAttr, size_of::<TestRunAttr>()) };
         if result < 0 { return Err(format!("tracking_gc test run: {}", io::Error::last_os_error())); }
-        let valid = (1u32 << requests.len()) - 1;
-        if attr.retval & !valid != 0 { return Err("invalid tracking GC result mask".to_string()); }
+        if attr.retval > self.batch.count {
+            return Err(format!("invalid GC deletion count {}", attr.retval));
+        }
         Ok(attr.retval)
     }
 }

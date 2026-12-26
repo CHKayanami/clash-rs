@@ -20,6 +20,24 @@ fn tuple(index: u16, proto: u8) -> RedirectTuple {
 
 #[test]
 #[ignore = "requires freshly built BPF bytecode and root; attaches no hooks"]
+fn full_batch_returns_the_number_of_deletions() {
+    let mut bpf = EbpfLoader::new().load(BYTECODE).unwrap();
+    let mut gc = Collector::new(&mut bpf).unwrap();
+    let entry = FlowTrackEntry {
+        last_seen_seconds: old_stamp(), state: 1, ..FlowTrackEntry::default()
+    };
+    let mut requests = Vec::with_capacity(GC_BATCH_SIZE);
+    for port in 0..GC_BATCH_SIZE {
+        let key = tuple(port as u16, 17);
+        gc.flows.map.insert(&key, &entry, 0).unwrap();
+        requests.push(entry.request(&key));
+    }
+    assert_eq!(gc.program.run(&requests).unwrap(), GC_BATCH_SIZE as u32);
+    assert_eq!(gc.program.run(&requests).unwrap(), 0);
+}
+
+#[test]
+#[ignore = "requires freshly built BPF bytecode and root; attaches no hooks"]
 fn bounded_batches_reclaim_expired_records_and_preserve_active_tcp() {
     let mut bpf = EbpfLoader::new().load(BYTECODE).unwrap();
     let mut collector = Collector::new(&mut bpf).unwrap();
@@ -171,15 +189,13 @@ fn budget_preserves_cursor_while_pressured_peer_starts_new_sweeps() {
     assert!(collector.flows.cursor.is_none());
     assert_eq!(collector.flows.entries, 1025, "resume without double counting");
     assert_eq!(collector.flows.next_at, now + 7 * second);
-    assert_eq!(collector.replies.next_at, now + 3 * second);
-    // Third low reply sweep exits pressure. Flows keep their own deadline.
-    assert_eq!(collector.step(now + 3 * second, Duration::MAX), Duration::from_secs(4));
-    assert_eq!(collector.replies.next_at, now + 8 * second);
+    // The first low sweep exits pressure at t+1. Only replies back off.
+    assert_eq!(collector.replies.next_at, now + 6 * second);
+    assert_eq!(collector.step(now + 6 * second, Duration::MAX), Duration::from_secs(1));
+    assert_eq!(collector.replies.next_at, now + 16 * second);
     assert_eq!(collector.flows.next_at, now + 7 * second);
     collector.step(now + 7 * second, Duration::MAX);
-    assert_eq!(collector.replies.next_at, now + 8 * second);
-    collector.step(now + 8 * second, Duration::MAX);
-    assert_eq!(collector.replies.next_at, now + 18 * second, "independent idle backoff");
+    assert_eq!(collector.replies.next_at, now + 16 * second, "independent idle backoff");
 }
 
 #[test]
@@ -214,17 +230,16 @@ fn batch_results_distinguish_deleted_refreshed_replaced_and_busy_candidates() {
     assert_ne!(busy, reply_bucket(&expired_key));
     let mut gates = Array::<_, u64>::try_from(bpf.map_mut("TRACKING_GATES").unwrap()).unwrap();
     gates.set(busy, &3, 0).unwrap();
-    let reply_bit = if expired_stamp.is_some() { 1 << 4 } else { 0 };
-    assert_eq!(gc.run(&requests).unwrap(), (1 << 0) | reply_bit);
+    assert_eq!(gc.run(&requests).unwrap(), 1 + u32::from(expired_stamp.is_some()));
     assert!(flows.map.get(&tuple(1, 17), 0).is_err());
     assert_eq!(flows.map.get(&tuple(2, 17), 0).unwrap(), fresh);
     assert_eq!(flows.map.get(&tuple(3, 17), 0).unwrap(), replacement);
     assert_eq!(flows.map.get(&tuple(4, 17), 0).unwrap(), old);
     assert_eq!(replies.map.get(&expired_key, 0).is_err(), expired_stamp.is_some());
     assert!(replies.map.get(&fresh_key, 0).is_ok());
-    assert_eq!(gc.run(&requests[..6]).unwrap(), 0, "partial batch cannot reuse stale result bits");
+    assert_eq!(gc.run(&requests[..6]).unwrap(), 0, "partial batch cannot reuse stale requests");
     gates.set(busy, &4, 0).unwrap();
-    assert_eq!(gc.run(&requests[3..4]).unwrap(), 1, "result bits are relative to this batch");
+    assert_eq!(gc.run(&requests[3..4]).unwrap(), 1, "only one deletion in this batch");
     assert!(gc.run(&[TrackingGcRequest::default(); GC_BATCH_SIZE + 1]).is_err());
     assert_eq!(gc.run(&[]).unwrap(), 0);
 }
@@ -359,9 +374,9 @@ fn full_sweep_preserves_live_tcp_during_owner_churn() {
 #[ignore = "requires root and freshly built BPF bytecode; fills an isolated flow map"]
 fn mixed_sweep_batches_udp_among_live_tcp() {
     let runs = full_sweep_with_churn(17, 10);
-    // 9,831 UDP candidates need 615 full runs plus at most one tail per
+    // 9,831 UDP candidates need 154 runs plus at most one tail per
     // lookup chunk. Leave room for partially filled kernel hash batches.
-    assert!(runs < 900, "live TCP fragmented the UDP batches: {runs} runs");
+    assert!(runs < 400, "live TCP fragmented the UDP batches: {runs} runs");
 }
 
 fn full_sweep_with_churn(expired_proto: u8, expire_every: u32) -> usize {
@@ -421,4 +436,14 @@ fn full_sweep_with_churn(expired_proto: u8, expire_every: u32) -> usize {
     });
     assert_eq!(gc.flows.map.keys().count(), live.len());
     gc.program.runs - before
+}
+
+#[test]
+#[ignore = "requires freshly built BPF bytecode and root; attaches no hooks"]
+fn worker_shutdown_interrupts_idle_sleep() {
+    let mut bpf = EbpfLoader::new().load(BYTECODE).unwrap();
+    let worker = start(Collector::new(&mut bpf).unwrap(), TcpOwners::default()).unwrap();
+    let before = Instant::now();
+    drop(worker);
+    assert!(before.elapsed() < Duration::from_secs(2));
 }

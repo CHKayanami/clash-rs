@@ -10,7 +10,6 @@ pub struct PIDName {
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DaeEventType {
-    Blocked = 0,
     Redirected = 1,
     UdpConnOverflow = 2,
     TcpConnOverflow = 3,
@@ -25,9 +24,10 @@ pub struct DaeEvent {
     pub pname: [u8; 16],
     pub outbound: u8,
     pub l4proto: u8,
-    pub pad: [u8; 2],
-    pub sip: [u32; 4],
-    pub dip: [u32; 4],
+    pub ip_version: u8,
+    pub pad: u8,
+    pub sip: [u8; 16],
+    pub dip: [u8; 16],
     pub sport: u16,
     pub dport: u16,
 }
@@ -50,7 +50,8 @@ const _: () = {
     assert_field!(pname, 16, 16);
     assert_field!(outbound, 32, 1);
     assert_field!(l4proto, 33, 1);
-    assert_field!(pad, 34, 2);
+    assert_field!(ip_version, 34, 1);
+    assert_field!(pad, 35, 1);
     assert_field!(sip, 36, 16);
     assert_field!(dip, 52, 16);
     assert_field!(sport, 68, 2);

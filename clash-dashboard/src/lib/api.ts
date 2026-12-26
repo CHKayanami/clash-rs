@@ -483,6 +483,7 @@ export interface EbpfOffloadCounts {
   desired: number;
   applied: number;
   dirty: number;
+  dns_dropped?: number;
 }
 
 export interface EbpfStatusResponse {

@@ -59,11 +59,9 @@ impl Config {
                 "TUN and eBPF cannot be enabled at the same time".to_string(),
             ));
         }
-        if let Some(ebpf) = &self.ebpf {
-            if ebpf.enable {
-                if let Err(e) = ebpf.lan.validate() {
-                    return Err(Error::InvalidConfig(format!("ebpf.lan.{e}")));
-                }
+        if let Some(ebpf) = self.ebpf.as_ref().filter(|e| e.enable) {
+            for mac in &ebpf.lan.proxy_src_macs {
+                mac.address().map_err(|e| Error::InvalidConfig(format!("ebpf.lan.{e}")))?;
             }
         }
         self.ecmp.validate()?;
@@ -616,10 +614,11 @@ ebpf:
         assert!(res.is_ok(), "disabled eBPF should not reject configuration due to MAC error");
 
         let mut macs = String::new();
-        for _ in 0..1025 {
-            macs.push_str("      - \"00:11:22:33:44:55\"\n");
+        for i in 0..1025u16 {
+            macs.push_str(&format!("      - \"02:00:00:00:{:02x}:{:02x}\"\n",
+                i >> 8, i & 255));
         }
-        let too_many_yaml = format!(
+        let large_mac_list_yaml = format!(
             r#"
 ebpf:
   enable: true
@@ -628,15 +627,8 @@ ebpf:
 {macs}
 "#
         );
-        let def_cfg: def::Config = yaml_serde::from_str(&too_many_yaml).unwrap();
-        let res: Result<super::Config, _> = def_cfg.try_into();
-        match res {
-            Err(e) => {
-                let err_msg = e.to_string();
-                assert!(err_msg.contains("exceeds maximum allowed limit of 1024"));
-            }
-            Ok(_) => panic!("expected exceeds 1024 error"),
-        }
+        let def_cfg: def::Config = yaml_serde::from_str(&large_mac_list_yaml).unwrap();
+        super::Config::try_from(def_cfg).unwrap();
     }
 
     #[test]

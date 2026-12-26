@@ -186,7 +186,7 @@ fn concurrent_metadata_publication_keeps_one_complete_route() {
 #[ignore = "requires freshly built BPF bytecode and root"]
 fn client_socket_reply_route_refreshes_without_a_flow_and_expires() {
     let mut bpf = EbpfLoader::new().load(BYTECODE).unwrap();
-    for name in ["lan_ingress_l2", "dae0_ingress_l2"] {
+    for name in ["lan_ingress_l2", "dae0_ingress"] {
         let program: &mut SchedClassifier = bpf.program_mut(name).unwrap().try_into().unwrap();
         program.load().unwrap();
     }
@@ -207,7 +207,7 @@ fn client_socket_reply_route_refreshes_without_a_flow_and_expires() {
         .remove(&tuple).unwrap();
 
     let reply = reply_packet([198, 51, 100, 9], 9999);
-    let program: &mut SchedClassifier = bpf.program_mut("dae0_ingress_l2").unwrap().try_into().unwrap();
+    let program: &mut SchedClassifier = bpf.program_mut("dae0_ingress").unwrap().try_into().unwrap();
     assert_eq!(program.test_run(TestRunOptions { data_in: Some(&reply), ..TestRunOptions::new() })
         .unwrap().return_value, 7, "client-socket binding redirects the reply");
     let routes = HashMap::<_, UdpReplyKey, UdpReplyEntry>::try_from(bpf.map_mut("UDP_REPLY_TRACK").unwrap()).unwrap();
@@ -216,7 +216,7 @@ fn client_socket_reply_route_refreshes_without_a_flow_and_expires() {
     let bucket = reply_bucket(&key);
     let gates = Array::<_, u64>::try_from(bpf.map("TRACKING_GATES").unwrap()).unwrap();
     let version = gates.get(&bucket, 0).unwrap();
-    let program: &mut SchedClassifier = bpf.program_mut("dae0_ingress_l2").unwrap().try_into().unwrap();
+    let program: &mut SchedClassifier = bpf.program_mut("dae0_ingress").unwrap().try_into().unwrap();
     assert_eq!(program.test_run(TestRunOptions { data_in: Some(&reply), ..TestRunOptions::new() })
         .unwrap().return_value, 7);
     let gates = Array::<_, u64>::try_from(bpf.map("TRACKING_GATES").unwrap()).unwrap();
@@ -225,7 +225,7 @@ fn client_socket_reply_route_refreshes_without_a_flow_and_expires() {
     let mut routes = HashMap::<_, UdpReplyKey, UdpReplyEntry>::try_from(bpf.map_mut("UDP_REPLY_TRACK").unwrap()).unwrap();
     entry.last_seen_ns = now.saturating_sub(123_000_000_000);
     routes.insert(&key, &entry, 0).unwrap();
-    let program: &mut SchedClassifier = bpf.program_mut("dae0_ingress_l2").unwrap().try_into().unwrap();
+    let program: &mut SchedClassifier = bpf.program_mut("dae0_ingress").unwrap().try_into().unwrap();
     assert_eq!(program.test_run(TestRunOptions { data_in: Some(&reply), ..TestRunOptions::new() })
         .unwrap().return_value, 0, "expired client socket cannot restore the reply");
     let routes = HashMap::<_, UdpReplyKey, UdpReplyEntry>::try_from(bpf.map("UDP_REPLY_TRACK").unwrap()).unwrap();
@@ -246,7 +246,7 @@ fn client_socket_reply_route_refreshes_without_a_flow_and_expires() {
 #[ignore = "requires freshly built BPF bytecode and root"]
 fn udp_replies_use_client_socket_without_touching_flow_state() {
     let mut bpf = EbpfLoader::new().load(BYTECODE).unwrap();
-    for name in ["lan_ingress_l2", "dae0_ingress_l2"] {
+    for name in ["lan_ingress_l2", "dae0_ingress"] {
         let program: &mut SchedClassifier = bpf.program_mut(name).unwrap().try_into().unwrap();
         program.load().unwrap();
     }
@@ -268,7 +268,7 @@ fn udp_replies_use_client_socket_without_touching_flow_state() {
     let old_stamp = client.last_seen_ns;
     routes.insert(&key, &client, 0).unwrap();
     let reply = reply_packet([198, 51, 100, 9], 3478);
-    let program: &mut SchedClassifier = bpf.program_mut("dae0_ingress_l2").unwrap().try_into().unwrap();
+    let program: &mut SchedClassifier = bpf.program_mut("dae0_ingress").unwrap().try_into().unwrap();
     assert_eq!(program.test_run(TestRunOptions { data_in: Some(&reply), ..TestRunOptions::new() })
         .unwrap().return_value, 7);
     let routes = HashMap::<_, UdpReplyKey, UdpReplyEntry>::try_from(bpf.map("UDP_REPLY_TRACK").unwrap()).unwrap();
@@ -277,7 +277,7 @@ fn udp_replies_use_client_socket_without_touching_flow_state() {
     let mut states = HashMap::<_, RedirectTuple, FlowTrackEntry>::try_from(bpf.map_mut("FLOW_TRACK").unwrap()).unwrap();
     flow.last_seen_seconds = (clock.tv_sec as u32).wrapping_sub(2);
     states.insert(&tuple, &flow, 0).unwrap();
-    let program: &mut SchedClassifier = bpf.program_mut("dae0_ingress_l2").unwrap().try_into().unwrap();
+    let program: &mut SchedClassifier = bpf.program_mut("dae0_ingress").unwrap().try_into().unwrap();
     assert_eq!(program.test_run(TestRunOptions { data_in: Some(&reply), ..TestRunOptions::new() })
         .unwrap().return_value, 7);
     let routes = HashMap::<_, UdpReplyKey, UdpReplyEntry>::try_from(bpf.map("UDP_REPLY_TRACK").unwrap()).unwrap();
@@ -293,7 +293,7 @@ fn udp_replies_use_client_socket_without_touching_flow_state() {
 fn full_cone_reply_routes_ignore_remote_and_isolate_client_ports() {
     for ipv6 in [false, true] {
         let mut bpf = EbpfLoader::new().load(BYTECODE).unwrap();
-        for name in ["lan_ingress_l2", "dae0_ingress_l2"] {
+        for name in ["lan_ingress_l2", "dae0_ingress"] {
             let program: &mut SchedClassifier = bpf.program_mut(name).unwrap().try_into().unwrap();
             program.load().unwrap();
         }
@@ -335,15 +335,15 @@ fn full_cone_reply_routes_ignore_remote_and_isolate_client_ports() {
         } else { reply = reply_packet([198, 51, 100, 9], 7777).to_vec(); }
         reply[ports..ports + 2].copy_from_slice(&7777u16.to_be_bytes());
         reply[ports + 2..ports + 4].copy_from_slice(&40000u16.to_be_bytes());
-        let program: &mut SchedClassifier = bpf.program_mut("dae0_ingress_l2").unwrap().try_into().unwrap();
+        let program: &mut SchedClassifier = bpf.program_mut("dae0_ingress").unwrap().try_into().unwrap();
         assert_eq!(program.test_run(TestRunOptions { data_in: Some(&reply), ..TestRunOptions::new() })
             .unwrap().return_value, 7, "flow retirement does not affect the client route");
         reply[if ipv6 { 37 } else { 29 }] = 8;
-        let program: &mut SchedClassifier = bpf.program_mut("dae0_ingress_l2").unwrap().try_into().unwrap();
+        let program: &mut SchedClassifier = bpf.program_mut("dae0_ingress").unwrap().try_into().unwrap();
         assert_eq!(program.test_run(TestRunOptions { data_in: Some(&reply), ..TestRunOptions::new() })
             .unwrap().return_value, 7, "unsolicited Full-Cone peer needs no forward flow");
         reply[ports + 2..ports + 4].copy_from_slice(&40002u16.to_be_bytes());
-        let program: &mut SchedClassifier = bpf.program_mut("dae0_ingress_l2").unwrap().try_into().unwrap();
+        let program: &mut SchedClassifier = bpf.program_mut("dae0_ingress").unwrap().try_into().unwrap();
         assert_eq!(program.test_run(TestRunOptions { data_in: Some(&reply), ..TestRunOptions::new() })
             .unwrap().return_value, 0, "unpublished client port cannot borrow another socket route");
         request[ports..ports + 2].copy_from_slice(&40002u16.to_be_bytes());

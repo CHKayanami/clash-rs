@@ -69,20 +69,7 @@ pub fn apply_tcp_options(s: &TcpStream) -> std::io::Result<()> {
 #[cfg(target_os = "linux")]
 #[inline]
 pub(crate) fn resolve_so_mark(so_mark: Option<u32>) -> Option<u32> {
-    if let Some(mark) = so_mark {
-        return Some(mark);
-    }
-    if let Some(mark) = get_tun_somark() {
-        return Some(mark);
-    }
-    #[cfg(all(target_os = "linux", feature = "ebpf"))]
-    {
-        return Some(clash_ebpf::DAE_BYPASS_MARK);
-    }
-    #[cfg(not(all(target_os = "linux", feature = "ebpf")))]
-    {
-        None
-    }
+    so_mark.or_else(get_tun_somark)
 }
 
 fn configure_tcp_keepalive(
@@ -964,6 +951,13 @@ mod tests {
         assert_eq!(peer, echo_addr);
         assert_eq!(&buf[..n], b"v4-ping");
         recv_task.await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_resolve_so_mark_respects_runtime_configuration() {
+        assert_eq!(resolve_so_mark(Some(0x1234)), Some(0x1234));
+        assert_eq!(resolve_so_mark(None), get_tun_somark());
     }
 }
 

@@ -17,17 +17,14 @@ tracing = "0.1"
 socket2 = { version = "0.6", features = ["all"] }
 libc = "0.2"
 ipnet = "2"
-serde = { version = "1", features = ["derive"] }
 network-interface = "2"
 clash-ebpf-common = { path = "../clash-ebpf-common", features = ["user"] }
 clash-common = { path = "../clash-common" }
 nix = { version = "0.32", default-features = false, features = ["net", "socket", "fs"] }
 aya = { version = "0.16", default-features = false }
-arc-swap = "1"
 
 [dev-dependencies]
 aya-obj = "0.6"
-yaml_serde = "0.10"
 
 [lints]
 workspace = true

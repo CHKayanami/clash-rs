@@ -3,6 +3,7 @@ compile_error!("clash-ebpf is supported only on Linux");
 
 mod bpf;
 mod config;
+mod interfaces;
 mod listener;
 mod manager;
 
@@ -13,9 +14,8 @@ mod tcp_owners;
 mod session;
 
 pub use clash_ebpf_common::DAE_BYPASS_MARK;
-pub use config::{
-    EbpfConfig, EbpfHostConfig, EbpfLanConfig, EbpfTargetConfig,
-};
+pub use config::{EbpfConfig, StaticRules};
+pub use clash_ebpf_common::bypass;
 pub use listener::EbpfListener;
 pub use manager::{EbpfError, EbpfManager};
-pub use session::{EbpfSession, TransportProtocol};
+pub use session::EbpfSession;

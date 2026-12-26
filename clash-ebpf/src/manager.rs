@@ -2,16 +2,20 @@ use crate::config::EbpfConfig;
 use crate::redirect_peer;
 use crate::listener::{EbpfListener, ListenerError};
 use crate::netns::{DaeNs, NetNsError};
-use network_interface::NetworkInterfaceConfig;
+use crate::interfaces::Interfaces;
+use clash_ebpf_common::{DAE_BYPASS_MARK, DaeParam};
+use ipnet::IpNet;
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{self, Write};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::os::fd::{AsRawFd, BorrowedFd};
+use std::process::id;
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
-use tracing::{Level, enabled, info};
+use tokio::task::spawn_blocking;
+use tracing::{Level, enabled, error, info, warn};
 
-use crate::bpf::{BpfProgramManager, EMBEDDED_BPF_OBJECT};
+use crate::bpf::BpfProgramManager;
 use crate::netlink::{
     self, FAM_V4, FAM_V6, NlSock, PROTO_STATIC, ROUTE_LOCAL, ROUTE_UNICAST,
     SCOPE_HOST, SCOPE_LINK, SCOPE_UNIVERSE,
@@ -33,26 +37,26 @@ fn lock_instance() -> Result<File, EbpfError> {
     // The lock stays open for the entire lifetime of the datapath, including startup.
     let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     if result != 0 {
-        let error = std::io::Error::last_os_error();
-        if error.kind() == std::io::ErrorKind::WouldBlock {
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::WouldBlock {
             return Err(EbpfError::Bpf("another clash-rs eBPF instance is running".to_string()));
         }
         return Err(error.into());
     }
     file.set_len(0)?;
-    writeln!(file, "{}", std::process::id())?;
+    writeln!(file, "{}", id())?;
     Ok(file)
 }
 
-fn link_already_removed(error: &std::io::Error) -> bool {
+fn link_already_removed(error: &io::Error) -> bool {
     matches!(error.raw_os_error(), Some(libc::ENODEV | libc::ENOENT))
 }
 
-fn cleanup_stale_links(nl: &mut crate::netlink::NlSock) -> std::io::Result<()> {
+fn cleanup_stale_links(nl: &mut NlSock) -> io::Result<()> {
     for name in ["dae0", "dae0peer"] {
-        let ifindex = match crate::netlink::ifindex_of(name) {
+        let ifindex = match netlink::ifindex_of(name) {
             Ok(ifindex) => ifindex,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error),
         };
         match nl.del_link(ifindex) {
@@ -71,7 +75,7 @@ pub enum EbpfError {
     #[error("Listener failure: {0}")]
     Listener(#[from] ListenerError),
     #[error("IO error: {0}")]
-    Io(#[from] std::io::Error),
+    Io(#[from] io::Error),
     #[error("eBPF datapath failure: {0}")]
     Bpf(String),
 }
@@ -96,7 +100,7 @@ impl Drop for OwnedHostLink {
                 match nl.del_link(self.ifindex) {
                     Ok(()) => {}
                     Err(error) if link_already_removed(&error) => {}
-                    Err(error) => tracing::warn!("Failed to remove owned dae0 interface: {error}"),
+                    Err(error) => warn!("Failed to remove owned dae0 interface: {error}"),
                 }
             }
         }
@@ -112,13 +116,15 @@ impl Drop for EbpfRunningState {
 
 pub struct EbpfManager {
     state: Mutex<Option<EbpfRunningState>>,
+    local_ips: Vec<IpNet>,
 }
 
 impl EbpfManager {
     /// Initializes the eBPF datapath, veth topology, and transparent listener.
-    pub async fn start(config: EbpfConfig) -> Result<(Self, Arc<EbpfListener>), EbpfError> {
-        config.lan.validate().map_err(EbpfError::Bpf)?;
-
+    pub async fn start(mut config: EbpfConfig) -> Result<(Self, Arc<EbpfListener>), EbpfError> {
+        if config.tproxy_port == 0 {
+            return Err(EbpfError::Bpf("tproxy_port must be non-zero".to_string()));
+        }
         info!("Starting clash-ebpf datapath and isolation netns...");
         let instance_lock = lock_instance()?;
         let mut host_nl = NlSock::new()?;
@@ -168,7 +174,7 @@ impl EbpfManager {
         host_nl.set_link_netns_fd(peer_idx, &owned_fd)?;
 
         // Configure within daens
-        let dae0peer_mac = ns.with_daens(|| -> std::io::Result<[u8; 6]> {
+        let dae0peer_mac = ns.with_daens(|| -> io::Result<[u8; 6]> {
             let mut n = NlSock::new()?;
             let (lo_idx, _) = n.get_link("lo")?;
             let (dae0peer_idx, mac) = n.get_link("dae0peer")?;
@@ -272,146 +278,22 @@ impl EbpfManager {
         // Bind transparent listener inside daens
         let listener = Arc::new(EbpfListener::bind(&ns, config.tproxy_port)?);
 
-        // Resolve effective WAN interface (handling "auto", OpenWrt PPPoE/VLAN, multi-metric routes)
-        let effective_wan = match config.wan_interface.as_deref() {
-            Some("auto") | None | Some("") => {
-                detect_default_wan_interface(&config.lan_interface)
-            }
-            Some(w) => Some(w.to_string()),
-        };
-
-        // Resolve effective LAN interfaces (handling "auto", OpenWrt br-lan, multi-NIC and single-NIC setups)
-        let effective_lan = detect_lan_interfaces(
-            &config.lan_interface,
-            effective_wan.as_deref(),
-        );
-
-        info!(
-            "Resolved network topology -> LAN interfaces: {:?}, WAN interface: {:?}",
-            effective_lan, effective_wan
-        );
-
-        let mut all_dst_ips = config.target.bypass_dst_ips.clone();
-        let detected_ips =
-            detect_interface_ips(&effective_lan, effective_wan.as_deref());
-        let mut local_ip_u32 = 0u32;
-        for ip in &detected_ips {
-            if !all_dst_ips.contains(ip) {
-                info!(
-                    "Auto-detected host interface IP: {}, injected into bypass whitelist",
-                    ip
-                );
-                all_dst_ips.push(ip.clone());
-            }
-            if local_ip_u32 == 0 {
-                if let Ok(v4) = ip.parse::<Ipv4Addr>() {
-                    local_ip_u32 = u32::from_ne_bytes(v4.octets());
-                }
-            }
-        }
-        all_dst_ips = crate::config::aggregate_ip_cidrs(&all_dst_ips);
-
-        let has_proxy_src_ips = if !config.lan.proxy_src_ips.is_empty() {
-            1
-        } else {
-            0
-        };
-        let has_proxy_src_macs = if !config.lan.proxy_src_macs.is_empty() {
-            1
-        } else {
-            0
-        };
-        let has_proxy_dst_ips = if !config.target.proxy_dst_ips.is_empty() {
-            1
-        } else {
-            0
-        };
-        let has_proxy_src_ports = if !config.lan.proxy_src_ports.is_empty() {
-            1
-        } else {
-            0
-        };
-        let has_proxy_dst_ports = if !config.target.proxy_dst_ports.is_empty() {
-            1
-        } else {
-            0
-        };
-        let direct_offload_enabled = if config.auto_direct_offload {
-            1
-        } else {
-            0
-        };
-        let proxy_local = if config.host.proxy_local { 1 } else { 0 };
-        let has_proxy_processes = if !config.host.proxy_processes.is_empty() {
-            1
-        } else {
-            0
-        };
-        let has_bypass_processes = if !config.host.bypass_processes.is_empty() {
-            1
-        } else {
-            0
-        };
-        let has_bypass_dscps = if !config.bypass_dscps.is_empty() {
-            1
-        } else {
-            0
-        };
-        let has_bypass_fwmarks = if !config.bypass_fwmarks.is_empty() {
-            1
-        } else {
-            0
-        };
-
-        // Initialize eBPF programs and attach TC/cgroup hooks via Aya
-        let bpf_param = clash_ebpf_common::DaeParam {
-            tproxy_port: config.tproxy_port as u32,
+        let interfaces = Interfaces::resolve(&mut config).map_err(EbpfError::Bpf)?;
+        let param = DaeParam {
+            tproxy_port: config.tproxy_port.into(),
             dae0_ifindex: dae0_idx,
-            wan_ifindex: 0,
             dae0peer_mac,
             use_redirect_peer: use_redirect_peer as u8,
-            proxy_local,
-            dae_socket_mark: config
-                .routing_mark
-                .unwrap_or(clash_ebpf_common::DAE_BYPASS_MARK),
-            control_plane_pid: std::process::id(),
-            local_ip: local_ip_u32,
-            has_proxy_src_ips,
-            has_proxy_dst_ips,
-            has_proxy_src_ports,
-            has_proxy_dst_ports,
-            direct_offload_enabled,
-            has_proxy_processes,
-            has_bypass_processes,
-            has_bypass_dscps,
-            has_bypass_fwmarks,
-            has_proxy_src_macs,
-            // Match the event consumer target; snapshot the filter at startup.
+            proxy_local: config.proxy_local as u8,
+            dae_socket_mark: config.routing_mark.unwrap_or(DAE_BYPASS_MARK),
+            control_plane_pid: id(),
+            direct_offload_enabled: config.auto_direct_offload as u8,
             log_events: enabled!(target: "clash-ebpf", Level::DEBUG) as u8,
-            skip_bypass: 0,
+            ..DaeParam::default()
         };
-
         let mut bpf_manager = BpfProgramManager::new();
         if let Err(e) = bpf_manager.load_and_attach(
-            EMBEDDED_BPF_OBJECT,
-            &bpf_param,
-            &effective_lan,
-            effective_wan.as_deref(),
-            &config.lan.bypass_src_ports,
-            &config.target.bypass_dst_ports,
-            &config.lan.bypass_src_ips,
-            &all_dst_ips,
-            &config.lan.proxy_src_ports,
-            &config.target.proxy_dst_ports,
-            &config.lan.proxy_src_ips,
-            &config.lan.proxy_src_macs,
-            &config.target.proxy_dst_ips,
-            &config.host.proxy_processes,
-            &config.host.bypass_processes,
-            &config.bypass_dscps,
-            &config.bypass_fwmarks,
-            Some(&ns),
-            &listener,
+            param, &interfaces, config.rules, &ns, &listener,
         ) {
             bpf_manager.unload(Some(&ns));
             return Err(EbpfError::Bpf(e));
@@ -426,21 +308,31 @@ impl EbpfManager {
                 _host_link: host_link,
                 _instance_lock: instance_lock,
             })),
+            local_ips: interfaces.local_ips,
         };
 
         info!(
             "clash-ebpf started: TProxy port {}, LAN interfaces: {:?}, WAN interface: {:?}",
-            config.tproxy_port, config.lan_interface, effective_wan
+            config.tproxy_port, interfaces.lan, interfaces.wan
         );
 
         Ok((manager, listener))
+    }
+
+    pub fn local_interface_ips(&self) -> &[IpNet] {
+        &self.local_ips
     }
 
     /// Stops the eBPF datapath and cleans up all hooks, interfaces and namespaces.
     pub async fn stop(&self) {
         info!("Stopping clash-ebpf datapath...");
         let state = self.state.lock().unwrap().take();
-        drop(state);
+        if let Some(state) = state {
+            if let Err(err) = spawn_blocking(move || drop(state)).await {
+                error!("clash-ebpf cleanup task failed: {err}");
+                return;
+            }
+        }
 
         info!("clash-ebpf datapath stopped successfully");
     }
@@ -448,13 +340,13 @@ impl EbpfManager {
     /// Update direct bypass IP destinations while automatic offload is enabled.
     pub async fn update_dynamic_bypass_batch(
         &self,
-        add_v4: &[std::net::Ipv4Addr],
-        add_v6: &[std::net::Ipv6Addr],
-        remove_v4: &[std::net::Ipv4Addr],
-        remove_v6: &[std::net::Ipv6Addr],
+        add_v4: &[Ipv4Addr],
+        add_v6: &[Ipv6Addr],
+        remove_v4: &[Ipv4Addr],
+        remove_v6: &[Ipv6Addr],
     ) -> Result<(), String> {
-        let guard = self.state.lock().unwrap();
-        let Some(state) = guard.as_ref() else {
+        let mut guard = self.state.lock().unwrap();
+        let Some(state) = guard.as_mut() else {
             return Err("eBPF datapath not running".to_string());
         };
         if !state.direct_offload_enabled {
@@ -464,225 +356,4 @@ impl EbpfManager {
             .bpf_manager
             .update_dynamic_bypass_batch(add_v4, add_v6, remove_v4, remove_v6)
     }
-}
-
-/// Detect the default WAN egress interface for Linux and OpenWrt router environments.
-pub fn detect_default_wan_interface(lan_interfaces: &[String]) -> Option<String> {
-    // 1. Try reading /proc/net/route (IPv4 default routes sorted by Metric)
-    if let Ok(content) = std::fs::read_to_string("/proc/net/route") {
-        let mut candidates: Vec<(String, u32)> = Vec::new();
-        for line in content.lines().skip(1) {
-            let fields: Vec<&str> = line.split_whitespace().collect();
-            if fields.len() >= 11 {
-                let iface = fields[0];
-                let dest = fields[1];
-                let mask = fields[7];
-                let flags_hex = fields[3];
-                let metric = fields[6].parse::<u32>().unwrap_or(u32::MAX);
-
-                let flags = u32::from_str_radix(flags_hex, 16).unwrap_or(0);
-                if (dest == "00000000" && mask == "00000000")
-                    || (flags & 0x1 != 0 && dest == "00000000")
-                {
-                    if iface != "lo"
-                        && iface != "dae0"
-                        && iface != "dae0peer"
-                        && !iface.starts_with("docker")
-                        && !iface.starts_with("veth")
-                        && !iface.starts_with("tun")
-                        && !lan_interfaces.iter().any(|lan| lan == iface)
-                    {
-                        candidates.push((iface.to_string(), metric));
-                    }
-                }
-            }
-        }
-        if !candidates.is_empty() {
-            candidates.sort_by_key(|(_, m)| *m);
-            return Some(candidates[0].0.clone());
-        }
-    }
-
-    // 2. Try reading /proc/net/ipv6_route (IPv6 default routes sorted by Metric)
-    if let Ok(content) = std::fs::read_to_string("/proc/net/ipv6_route") {
-        let mut candidates: Vec<(String, u32)> = Vec::new();
-        for line in content.lines() {
-            let fields: Vec<&str> = line.split_whitespace().collect();
-            if fields.len() >= 10 {
-                let dest = fields[0];
-                let prefix_len = fields[1];
-                let metric = u32::from_str_radix(fields[5], 16).unwrap_or(u32::MAX);
-                let iface = fields[9];
-                if dest == "00000000000000000000000000000000" && prefix_len == "00" {
-                    if iface != "lo"
-                        && iface != "dae0"
-                        && iface != "dae0peer"
-                        && !iface.starts_with("docker")
-                        && !iface.starts_with("veth")
-                        && !iface.starts_with("tun")
-                        && !lan_interfaces.iter().any(|lan| lan == iface)
-                    {
-                        candidates.push((iface.to_string(), metric));
-                    }
-                }
-            }
-        }
-        if !candidates.is_empty() {
-            candidates.sort_by_key(|(_, m)| *m);
-            return Some(candidates[0].0.clone());
-        }
-    }
-
-    // 3. Heuristic matching via NetworkInterface::show() for OpenWrt & Linux
-    if let Ok(interface_list) = network_interface::NetworkInterface::show() {
-        let priority_prefixes = [
-            "pppoe-wan",
-            "pppoe",
-            "wan",
-            "ppp",
-            "eth",
-            "enp",
-            "en",
-            "wlp",
-            "wlan",
-        ];
-
-        let mut valid_ifaces: Vec<(String, usize, bool)> = Vec::new();
-        for iface in interface_list {
-            let name = iface.name;
-            if name == "lo"
-                || name == "dae0"
-                || name == "dae0peer"
-                || name.starts_with("docker")
-                || name.starts_with("veth")
-                || name.starts_with("tun")
-                || name.starts_with("br-")
-                || lan_interfaces.iter().any(|lan| lan == &name)
-            {
-                continue;
-            }
-
-            let has_non_local_ip = iface.addr.iter().any(|a| {
-                let ip = a.ip();
-                !ip.is_loopback() && !ip.is_unspecified()
-            });
-
-            let prio = priority_prefixes
-                .iter()
-                .position(|&p| name.starts_with(p) || name.contains(p))
-                .unwrap_or(usize::MAX);
-
-            valid_ifaces.push((name, prio, has_non_local_ip));
-        }
-
-        valid_ifaces.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.1.cmp(&b.1)));
-
-        if let Some((name, _, _)) = valid_ifaces.first() {
-            return Some(name.clone());
-        }
-    }
-
-    // 4. Fallback to primary LAN interface in single-NIC / single-homed setups
-    lan_interfaces.first().cloned()
-}
-
-/// Detect effective LAN ingress interfaces for Linux and OpenWrt router environments.
-pub fn detect_lan_interfaces(
-    configured_lan: &[String],
-    effective_wan: Option<&str>,
-) -> Vec<String> {
-    let non_auto_lan: Vec<String> = configured_lan
-        .iter()
-        .filter(|s| !s.is_empty() && s.as_str() != "auto")
-        .cloned()
-        .collect();
-
-    if !non_auto_lan.is_empty() {
-        return non_auto_lan;
-    }
-
-    // 1. OpenWrt Bridge preference: look for "br-lan" or bridge interface
-    if let Ok(interface_list) = network_interface::NetworkInterface::show() {
-        for iface in &interface_list {
-            if (iface.name == "br-lan" || iface.name == "lan")
-                && effective_wan != Some(iface.name.as_str())
-            {
-                return vec![iface.name.clone()];
-            }
-        }
-
-        // 2. Multi-NIC router setup: collect active interfaces that are not WAN, loopback, or virtual
-        let mut candidates: Vec<String> = Vec::new();
-        for iface in &interface_list {
-            let name = &iface.name;
-            if name == "lo"
-                || name == "dae0"
-                || name == "dae0peer"
-                || name.starts_with("docker")
-                || name.starts_with("veth")
-                || name.starts_with("tun")
-                || name.starts_with("tailscale")
-                || name.starts_with("wg")
-                || name.starts_with("ppp")
-                || name.starts_with("pppoe")
-                || effective_wan == Some(name.as_str())
-            {
-                continue;
-            }
-
-            let has_non_local_ip = iface.addr.iter().any(|a| {
-                let ip = a.ip();
-                !ip.is_loopback() && !ip.is_unspecified()
-            });
-
-            if has_non_local_ip {
-                candidates.push(name.clone());
-            }
-        }
-
-        if !candidates.is_empty() {
-            return candidates;
-        }
-    }
-
-    // 3. Fallback: single-NIC / on-a-stick topology (use effective_wan as LAN too)
-    if let Some(wan) = effective_wan {
-        if !wan.is_empty() {
-            return vec![wan.to_string()];
-        }
-    }
-
-    Vec::new()
-}
-
-#[allow(dead_code)]
-fn detect_interface_ips(lan: &[String], wan: Option<&str>) -> Vec<String> {
-    use network_interface::{NetworkInterface, NetworkInterfaceConfig};
-    let mut target_ifaces: Vec<&str> = lan.iter().map(|s| s.as_str()).collect();
-    if let Some(w) = wan {
-        if !w.is_empty() && w != "auto" {
-            target_ifaces.push(w);
-        }
-    }
-    let mut ips = Vec::new();
-    if let Ok(interface_list) = NetworkInterface::show() {
-        for iface in interface_list {
-            let matched = target_ifaces.is_empty()
-                || target_ifaces
-                    .iter()
-                    .any(|&name| name == iface.name.as_str());
-            if matched && iface.name != "dae0" && iface.name != "dae0peer" {
-                for addr in iface.addr {
-                    let ip_str = addr.ip().to_string();
-                    if !ip_str.is_empty()
-                        && !ip_str.starts_with("127.")
-                        && ip_str != "::1"
-                    {
-                        ips.push(ip_str);
-                    }
-                }
-            }
-        }
-    }
-    ips
 }

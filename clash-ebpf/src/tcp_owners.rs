@@ -69,7 +69,7 @@ fn address(ip: IpAddr) -> [u8; 16] {
     }
 }
 
-fn requires_lease(request: &TrackingGcRequest) -> bool {
+pub(crate) fn requires_lease(request: &TrackingGcRequest) -> bool {
     request.kind == GC_FLOW && request.tuple.proto == 6
         && needs_owner_check(token(request.activity))
 }
@@ -101,20 +101,16 @@ impl TcpOwners {
         requires_lease(request) && self.registry().counts.contains_key(&request.tuple)
     }
 
-    // Admission can race the initial filter while a batch is filling.
+    // Exclude concurrent admission through conditional deletion. Ordinary
+    // requests never enter this path, even in a mixed lookup chunk.
     pub(crate) fn collect(
         &self, requests: &mut Vec<TrackingGcRequest>,
         run: impl FnOnce(&[TrackingGcRequest]) -> Result<u32, String>,
     ) -> Result<u32, String> {
-        if !requests.iter().any(requires_lease) { return run(requests); }
+        debug_assert!(requests.iter().all(requires_lease));
         let registry = self.registry();
-        requests.retain(|r| !requires_lease(r) || !registry.counts.contains_key(&r.tuple));
+        requests.retain(|r| !registry.counts.contains_key(&r.tuple));
         if requests.is_empty() { return Ok(0); }
-        // Only an unowned proxy TCP candidate needs to exclude admission
-        // through the conditional kernel deletion.
-        if !requests.iter().any(requires_lease) {
-            drop(registry);
-        }
         run(requests)
     }
 }
@@ -135,7 +131,7 @@ mod tests {
     use std::{future::pending, panic::catch_unwind, sync::TryLockError};
 
     #[test]
-    fn recheck_excludes_new_owners_and_unlocks_ordinary_work() {
+    fn recheck_excludes_new_owners_and_serializes_deletion() {
         let owners = TcpOwners::default();
         let src: SocketAddr = "[2001:db8::1]:1234".parse().unwrap();
         let dst: SocketAddr = "[2001:db8::2]:443".parse().unwrap();
@@ -147,20 +143,15 @@ mod tests {
         };
         let mut udp = tcp;
         udp.tuple.proto = 17;
+        assert!(!requires_lease(&udp));
+        assert!(requires_lease(&tcp));
         assert!(!owners.is_owned(&tcp));
         owners.collect(&mut vec![tcp], |_| {
             assert!(matches!(owners.0.try_lock(), Err(TryLockError::WouldBlock)));
             Ok(0)
         }).unwrap();
-        let mut batch = vec![tcp, udp];
         let _new = owners.acquire(src, dst);
         assert!(owners.is_owned(&tcp));
-        owners.collect(&mut batch, |remaining| {
-            assert_eq!(remaining.len(), 1);
-            assert_eq!(remaining[0].tuple.proto, 17);
-            assert!(owners.0.try_lock().is_ok());
-            Ok(1)
-        }).unwrap();
         owners.collect(&mut vec![tcp], |_| panic!("empty batch")).unwrap();
     }
 

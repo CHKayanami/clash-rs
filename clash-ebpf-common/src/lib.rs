@@ -1,13 +1,15 @@
 #![no_std]
 #![cfg_attr(target_arch = "bpf", feature(asm_experimental_arch))]
 
-mod conn;
-mod dae_ip;
+use core::mem::{align_of, offset_of, size_of};
+#[cfg(all(feature = "user", target_os = "linux"))]
+use aya::Pod;
+
 mod event;
 
-pub use conn::{ParseTransportCtx, Tuples, TuplesKey};
-pub use dae_ip::In6Addr;
 pub use event::{DaeEvent, DaeEventType, PIDName};
+
+pub mod bypass;
 
 pub const DAE_TPROXY_MARK: u32 = 0x1dae;
 pub const DAE_BYPASS_MARK: u32 = 0x2dae;
@@ -30,20 +32,18 @@ impl TcpSocketPolicy {
 
 // SAFETY: Four explicit bytes, no implicit padding or invalid bit patterns.
 #[cfg(all(feature = "user", target_os = "linux"))]
-unsafe impl aya::Pod for TcpSocketPolicy {}
+unsafe impl Pod for TcpSocketPolicy {}
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DaeParam {
     pub tproxy_port: u32,
     pub dae0_ifindex: u32,
-    pub wan_ifindex: u32,
     pub dae0peer_mac: [u8; 6],
     pub use_redirect_peer: u8,
     pub proxy_local: u8,
     pub dae_socket_mark: u32,
     pub control_plane_pid: u32,
-    pub local_ip: u32,
     pub has_proxy_src_ips: u8,
     pub has_proxy_dst_ips: u8,
     pub has_proxy_src_ports: u8,
@@ -135,19 +135,19 @@ pub struct UdpReplyEntry {
 }
 
 #[cfg(all(feature = "user", target_os = "linux"))]
-unsafe impl aya::Pod for DaeParam {}
+unsafe impl Pod for DaeParam {}
 
 #[cfg(all(feature = "user", target_os = "linux"))]
-unsafe impl aya::Pod for RedirectTuple {}
+unsafe impl Pod for RedirectTuple {}
 
 #[cfg(all(feature = "user", target_os = "linux"))]
-unsafe impl aya::Pod for RedirectEntry {}
+unsafe impl Pod for RedirectEntry {}
 
 #[cfg(all(feature = "user", target_os = "linux"))]
-unsafe impl aya::Pod for UdpReplyKey {}
+unsafe impl Pod for UdpReplyKey {}
 
 #[cfg(all(feature = "user", target_os = "linux"))]
-unsafe impl aya::Pod for UdpReplyEntry {}
+unsafe impl Pod for UdpReplyEntry {}
 
 /// FLOW_TRACK ABI: atomic 32-bit activity fields and a full bucket generation.
 /// This layout has no implicit padding; route padding is explicitly initialized.
@@ -173,12 +173,12 @@ pub struct TrackingGcRequest {
     pub _pad: u32,
 }
 
-pub const GC_BATCH_SIZE: usize = 16;
+pub const GC_BATCH_SIZE: usize = 64;
 
 /// One collector owns this slot. Explicit padding and initialized requests
 /// make the complete batch safe to copy through the map syscall ABI.
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 pub struct TrackingGcBatch {
     pub count: u32,
     pub _pad: u32,
@@ -186,13 +186,13 @@ pub struct TrackingGcBatch {
 }
 
 #[cfg(all(feature = "user", target_os = "linux"))]
-unsafe impl aya::Pod for TrackingGcBatch {}
+unsafe impl Pod for TrackingGcBatch {}
 
 pub const GC_FLOW: u32 = 0;
 pub const GC_UDP_REPLY: u32 = 1;
 
 #[cfg(all(feature = "user", target_os = "linux"))]
-unsafe impl aya::Pod for TrackingGcRequest {}
+unsafe impl Pod for TrackingGcRequest {}
 
 impl FlowTrackEntry {
     pub fn activity(&self) -> u64 { tracking::word(self.state, self.last_seen_seconds) }
@@ -203,27 +203,25 @@ impl FlowTrackEntry {
 }
 
 #[cfg(all(feature = "user", target_os = "linux"))]
-unsafe impl aya::Pod for FlowTrackEntry {}
+unsafe impl Pod for FlowTrackEntry {}
 
 pub mod tracking;
 
 const _: () = {
-    // The diagnostic switch consumes former padding; the map ABI stays 44 bytes.
-    assert!(core::mem::size_of::<DaeParam>() == 44);
-    assert!(core::mem::offset_of!(DaeParam, log_events) == 42);
-    assert!(core::mem::offset_of!(DaeParam, skip_bypass) == 43);
-    assert!(core::mem::size_of::<RedirectEntry>() == 20);
-    assert!(core::mem::size_of::<FlowTrackEntry>() == 40);
-    assert!(core::mem::align_of::<FlowTrackEntry>() >= 8);
-    assert!(core::mem::offset_of!(FlowTrackEntry, last_seen_seconds) == 0);
-    assert!(core::mem::offset_of!(FlowTrackEntry, state) == 4);
-    assert!(core::mem::size_of::<UdpReplyKey>() == 24);
-    assert!(core::mem::size_of::<UdpReplyEntry>() == 40);
-    assert!(core::mem::offset_of!(FlowTrackEntry, route) == 8);
-    assert!(core::mem::offset_of!(FlowTrackEntry, generation) == 32);
-    assert!(core::mem::size_of::<TrackingGcRequest>() == 64);
-    assert!(GC_BATCH_SIZE < 32);
-    assert!(core::mem::offset_of!(TrackingGcBatch, requests) == 8);
-    assert!(core::mem::size_of::<TrackingGcBatch>() == 1032);
-    assert!(core::mem::offset_of!(UdpReplyEntry, route) == 8);
+    assert!(size_of::<DaeParam>() == 36);
+    assert!(offset_of!(DaeParam, log_events) == 34);
+    assert!(offset_of!(DaeParam, skip_bypass) == 35);
+    assert!(size_of::<RedirectEntry>() == 20);
+    assert!(size_of::<FlowTrackEntry>() == 40);
+    assert!(align_of::<FlowTrackEntry>() >= 8);
+    assert!(offset_of!(FlowTrackEntry, last_seen_seconds) == 0);
+    assert!(offset_of!(FlowTrackEntry, state) == 4);
+    assert!(size_of::<UdpReplyKey>() == 24);
+    assert!(size_of::<UdpReplyEntry>() == 40);
+    assert!(offset_of!(FlowTrackEntry, route) == 8);
+    assert!(offset_of!(FlowTrackEntry, generation) == 32);
+    assert!(size_of::<TrackingGcRequest>() == 64);
+    assert!(offset_of!(TrackingGcBatch, requests) == 8);
+    assert!(size_of::<TrackingGcBatch>() == 8 + GC_BATCH_SIZE * 64);
+    assert!(offset_of!(UdpReplyEntry, route) == 8);
 };

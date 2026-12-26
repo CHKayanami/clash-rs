@@ -5,7 +5,7 @@
 use aya::programs::Program;
 use aya_obj::{Map, Object, generated::bpf_map_type::*};
 use clash_ebpf_common::{
-    DaeEvent, DaeParam, PIDName, ParseTransportCtx, TcpSocketPolicy,
+    DaeEvent, DaeParam, PIDName, TcpSocketPolicy,
     RedirectTuple, FlowTrackEntry, UdpReplyEntry, TrackingGcBatch, tracking::gate::BUCKETS,
 };
 use std::mem::size_of;
@@ -21,8 +21,7 @@ fn btf_map_definitions_match_userspace_abi() {
         obj.btf.is_some(),
         "BTF must be emitted for BTF map definitions"
     );
-    // Names and metadata are the ABI used by the userspace loader. The parsed
-    // packet scratch value is private to the BPF binary (None below).
+    // Names and metadata are the ABI used by the userspace loader.
     let expected = [
         (
             "DAE_PARAM",
@@ -73,13 +72,13 @@ fn btf_map_definitions_match_userspace_abi() {
             20,
             Some(1),
         ),
-        ("PROXY_SRC_PORTS", BPF_MAP_TYPE_HASH, 256, 2, Some(1)),
-        ("PROXY_DST_PORTS", BPF_MAP_TYPE_HASH, 256, 2, Some(1)),
-        ("PROXY_SRC_IPS", BPF_MAP_TYPE_LPM_TRIE, 1024, 8, Some(1)),
-        ("PROXY_SRC_IP6S", BPF_MAP_TYPE_LPM_TRIE, 1024, 20, Some(1)),
-        ("PROXY_DST_IPS", BPF_MAP_TYPE_LPM_TRIE, 1024, 8, Some(1)),
-        ("PROXY_DST_IP6S", BPF_MAP_TYPE_LPM_TRIE, 1024, 20, Some(1)),
-        ("PROXY_SRC_MACS", BPF_MAP_TYPE_HASH, 1024, 6, Some(1)),
+        ("PROXY_SRC_PORTS", BPF_MAP_TYPE_HASH, 1, 2, Some(1)),
+        ("PROXY_DST_PORTS", BPF_MAP_TYPE_HASH, 1, 2, Some(1)),
+        ("PROXY_SRC_IPS", BPF_MAP_TYPE_LPM_TRIE, 1, 8, Some(1)),
+        ("PROXY_SRC_IP6S", BPF_MAP_TYPE_LPM_TRIE, 1, 20, Some(1)),
+        ("PROXY_DST_IPS", BPF_MAP_TYPE_LPM_TRIE, 1, 8, Some(1)),
+        ("PROXY_DST_IP6S", BPF_MAP_TYPE_LPM_TRIE, 1, 20, Some(1)),
+        ("PROXY_SRC_MACS", BPF_MAP_TYPE_HASH, 1, 6, Some(1)),
         (
             "DYNAMIC_BYPASS_DST_IPS",
             BPF_MAP_TYPE_LRU_HASH,
@@ -102,23 +101,16 @@ fn btf_map_definitions_match_userspace_abi() {
         ("TCP_SOCKET_POLICY", BPF_MAP_TYPE_SK_STORAGE, 0, 4, Some(4)),
         ("LISTEN_SOCKET_MAP", BPF_MAP_TYPE_SOCKMAP, 4, 4, Some(4)),
         (
-            "PARSE_CTX_MAP",
-            BPF_MAP_TYPE_PERCPU_ARRAY,
-            1,
-            4,
-            Some(size_of::<ParseTransportCtx>()),
-        ),
-        (
             "COOKIE_PID_MAP",
             BPF_MAP_TYPE_HASH,
             65536,
             8,
             Some(size_of::<PIDName>()),
         ),
-        ("PROXY_PROCESSES", BPF_MAP_TYPE_HASH, 256, 16, Some(1)),
-        ("BYPASS_PROCESSES", BPF_MAP_TYPE_HASH, 256, 16, Some(1)),
-        ("BYPASS_DSCPS", BPF_MAP_TYPE_HASH, 64, 1, Some(1)),
-        ("BYPASS_FWMARKS", BPF_MAP_TYPE_HASH, 256, 4, Some(1)),
+        ("PROXY_PROCESSES", BPF_MAP_TYPE_HASH, 1, 16, Some(1)),
+        ("BYPASS_PROCESSES", BPF_MAP_TYPE_HASH, 1, 16, Some(1)),
+        ("BYPASS_DSCPS", BPF_MAP_TYPE_HASH, 1, 1, Some(1)),
+        ("BYPASS_FWMARKS", BPF_MAP_TYPE_HASH, 1, 4, Some(1)),
         // Aya now records the event type in BTF; the loader clears the ring
         // buffer's value size before creating the kernel map.
         ("EVENT_RINGBUF", BPF_MAP_TYPE_RINGBUF, 262144, 0, Some(size_of::<DaeEvent>())),

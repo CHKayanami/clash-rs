@@ -5,7 +5,7 @@ use clash_ebpf_common::tracking::DIRECT;
 
 fn load() -> Ebpf {
     let mut bpf = EbpfLoader::new().load(BYTECODE).unwrap();
-    for name in ["lan_ingress_l2", "lan_ingress_l3", "dae0_ingress_l2"] {
+    for name in ["lan_ingress_l2", "lan_ingress_l3", "dae0_ingress"] {
         let program: &mut SchedClassifier = bpf.program_mut(name).unwrap().try_into().unwrap();
         program.load().unwrap();
     }
@@ -22,7 +22,7 @@ fn params(bpf: &mut Ebpf, mut param: DaeParam) {
 // preserve the unsolicited peer's complete IP/UDP packet, including its port.
 fn assert_full_cone_reply(bpf: &mut Ebpf, reply: &[u8]) {
     let mut output = vec![0u8; reply.len()];
-    let program: &mut SchedClassifier = bpf.program_mut("dae0_ingress_l2").unwrap().try_into().unwrap();
+    let program: &mut SchedClassifier = bpf.program_mut("dae0_ingress").unwrap().try_into().unwrap();
     assert_eq!(program.test_run(TestRunOptions { data_in: Some(reply),
         data_out: Some(&mut output), ..TestRunOptions::new() }).unwrap().return_value, 7);
     let request = packet(10);
@@ -169,7 +169,7 @@ fn arp_icmp_and_special_destinations_do_not_allocate_tracking_state() {
         assert_eq!(run(&mut bpf, &data), 0, "pass {kind}");
         if matches!(kind, "arp" | "icmp" | "icmp6" | "igmp_with_router_alert"
             | "first_fragment" | "later_fragment") {
-            let program: &mut SchedClassifier = bpf.program_mut("dae0_ingress_l2")
+            let program: &mut SchedClassifier = bpf.program_mut("dae0_ingress")
                 .unwrap().try_into().unwrap();
             assert_eq!(program.test_run(TestRunOptions {
                 data_in: Some(&data), ..TestRunOptions::new()
@@ -226,6 +226,7 @@ fn full_parser_checks_ip_versions_and_ipv6_fragment_offsets() {
 fn ipv6_extension_fallback_preserves_cached_rules_and_udp_reply_routes() {
     use aya::maps::RingBuf;
     use clash_ebpf_common::{DaeEvent, DaeEventType};
+    use std::mem::offset_of;
 
     let mut bpf = load();
     let mut data = ipv6_udp();
@@ -243,9 +244,10 @@ fn ipv6_extension_fallback_preserves_cached_rules_and_udp_reply_routes() {
     assert_eq!(run(&mut bpf, &data), 7, "new connection evaluates current rules through the fallback");
     {
         let event = events.next().expect("redirect event includes the IPv6 endpoints");
-        let sip = std::mem::offset_of!(DaeEvent, sip);
-        let dip = std::mem::offset_of!(DaeEvent, dip);
+        let sip = offset_of!(DaeEvent, sip);
+        let dip = offset_of!(DaeEvent, dip);
         assert_eq!(u32::from_ne_bytes(event[8..12].try_into().unwrap()), DaeEventType::Redirected as u32);
+        assert_eq!(event[offset_of!(DaeEvent, ip_version)], 6);
         assert_eq!(&event[sip..sip + 16], &data[22..38]);
         assert_eq!(&event[dip..dip + 16], &data[38..54]);
     }
@@ -289,7 +291,7 @@ fn stable_forward_and_tcp_reply_reads_leave_decision_scratch_untouched() {
     let mut reply = tcp_packet(16);
     reply[26..30].copy_from_slice(&[198, 51, 100, 9]); reply[30..34].copy_from_slice(&[192, 0, 2, 2]);
     reply[34..36].copy_from_slice(&8443u16.to_be_bytes()); reply[36..38].copy_from_slice(&40001u16.to_be_bytes());
-    let program: &mut SchedClassifier = bpf.program_mut("dae0_ingress_l2").unwrap().try_into().unwrap();
+    let program: &mut SchedClassifier = bpf.program_mut("dae0_ingress").unwrap().try_into().unwrap();
     assert_eq!(program.test_run(TestRunOptions { data_in: Some(&reply), ..TestRunOptions::new() }).unwrap().return_value, 7);
     let mut options = reply.to_vec();
     options.splice(34..34, [1, 1, 1, 1]);
@@ -330,7 +332,8 @@ fn linear_cache_misses_preserve_nonzero_dscp_for_both_ip_families() {
 #[ignore = "requires freshly built BPF bytecode and root; attaches no hooks"]
 fn normal_events_are_opt_in_but_overflow_events_are_unconditional() {
     use aya::maps::RingBuf;
-    use clash_ebpf_common::DaeEventType;
+    use clash_ebpf_common::{DaeEvent, DaeEventType};
+    use std::mem::offset_of;
 
     for enabled in [false, true] {
         let mut loader = EbpfLoader::new();
@@ -345,6 +348,11 @@ fn normal_events_are_opt_in_but_overflow_events_are_unconditional() {
             let event = events.next();
             assert_eq!(event.is_some(), enabled);
             if let Some(event) = event {
+                assert_eq!(event[offset_of!(DaeEvent, ip_version)], 4);
+                let sip = offset_of!(DaeEvent, sip);
+                let dip = offset_of!(DaeEvent, dip);
+                assert_eq!(&event[sip + 12..sip + 16], &packet(10)[26..30]);
+                assert_eq!(&event[dip + 12..dip + 16], &packet(10)[30..34]);
                 assert_eq!(u32::from_ne_bytes(event[8..12].try_into().unwrap()), DaeEventType::Redirected as u32);
             }
         }

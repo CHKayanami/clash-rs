@@ -60,7 +60,7 @@ impl Default for DnsHijack {
 #[derive(Serialize, Deserialize, Default, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub struct EbpfLanConfig {
-    #[serde(default = "default_bypass_src_ports")]
+    #[serde(default)]
     pub bypass_src_ports: Vec<u16>,
     #[serde(default)]
     pub proxy_src_ports: Vec<u16>,
@@ -69,48 +69,53 @@ pub struct EbpfLanConfig {
     #[serde(default, alias = "proxy-clients")]
     pub proxy_src_ips: Vec<String>,
     #[serde(default, alias = "proxy-macs", alias = "src-macs")]
-    pub proxy_src_macs: Vec<String>,
+    pub proxy_src_macs: Vec<EbpfMac>,
 }
 
-impl EbpfLanConfig {
-    pub(crate) fn validate(&self) -> Result<(), String> {
-        if self.proxy_src_macs.len() > 1024 {
-            return Err(format!(
-                "proxy-src-macs entries count ({}) exceeds maximum allowed limit of 1024",
-                self.proxy_src_macs.len()
-            ));
-        }
-        for mac_str in &self.proxy_src_macs {
-            if parse_mac_addr(mac_str).is_none() {
-                return Err(format!(
-                    "invalid MAC address in proxy-src-macs: '{mac_str}' (expected format: '00:11:22:33:44:55' or '00-11-22-33-44-55')"
-                ));
+// Keep invalid input until validation so a disabled inbound can be ignored.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(from = "String", into = "String")]
+pub enum EbpfMac {
+    Address([u8; 6]),
+    Invalid(String),
+}
+
+impl From<String> for EbpfMac {
+    fn from(raw: String) -> Self {
+        let value = raw.trim();
+        let mut parts = value.split(if value.contains(':') { ':' } else { '-' });
+        let mut bytes = [0; 6];
+        for byte in &mut bytes {
+            let Some(part) = parts.next() else { return Self::Invalid(raw); };
+            if part.is_empty() || part.len() > 2 || !part.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Self::Invalid(raw);
             }
+            let Ok(value) = u8::from_str_radix(part, 16) else { return Self::Invalid(raw); };
+            *byte = value;
         }
-        Ok(())
+        if parts.next().is_some() { Self::Invalid(raw) } else { Self::Address(bytes) }
     }
 }
 
-pub(crate) fn parse_mac_addr(s: &str) -> Option<[u8; 6]> {
-    let s = s.trim();
-    let parts: Vec<&str> = if s.contains(':') {
-        s.split(':').collect()
-    } else if s.contains('-') {
-        s.split('-').collect()
-    } else {
-        return None;
-    };
-    if parts.len() != 6 {
-        return None;
-    }
-    let mut mac = [0u8; 6];
-    for (i, part) in parts.iter().enumerate() {
-        if part.is_empty() || part.len() > 2 {
-            return None;
+impl From<EbpfMac> for String {
+    fn from(mac: EbpfMac) -> Self {
+        match mac {
+            EbpfMac::Address([a, b, c, d, e, f]) =>
+                format!("{a:02x}:{b:02x}:{c:02x}:{d:02x}:{e:02x}:{f:02x}"),
+            EbpfMac::Invalid(raw) => raw,
         }
-        mac[i] = u8::from_str_radix(part, 16).ok()?;
     }
-    Some(mac)
+}
+
+impl EbpfMac {
+    pub fn address(&self) -> Result<[u8; 6], String> {
+        match self {
+            Self::Address(bytes) => Ok(*bytes),
+            Self::Invalid(raw) => Err(format!(
+                "invalid MAC address in proxy-src-macs: '{raw}' (expected format: '00:11:22:33:44:55' or '00-11-22-33-44-55')"
+            )),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Default, Debug, Clone, PartialEq, Eq)]
@@ -120,7 +125,7 @@ pub struct EbpfTargetConfig {
     pub bypass_dst_ports: Vec<u16>,
     #[serde(default)]
     pub proxy_dst_ports: Vec<u16>,
-    #[serde(default = "default_bypass_dst_ips")]
+    #[serde(default)]
     pub bypass_dst_ips: Vec<String>,
     #[serde(default)]
     pub proxy_dst_ips: Vec<String>,
@@ -162,24 +167,6 @@ pub struct EbpfConfig {
     #[serde(default, alias = "bypass-fwmark", alias = "bypass-marks", alias = "bypass-mark")]
     pub bypass_fwmarks: Vec<u32>,
 }
-
-fn default_bypass_src_ports() -> Vec<u16> {
-    vec![22, 67, 68, 5353]
-}
-
-fn default_bypass_dst_ips() -> Vec<String> {
-    vec![
-        "127.0.0.0/8".to_string(),
-        "169.254.0.0/16".to_string(),
-        "224.0.0.0/4".to_string(),
-        "::1/128".to_string(),
-        "fe80::/10".to_string(),
-        "ff00::/8".to_string(),
-    ]
-}
-
-
-
 
 fn default_tproxy_port() -> u16 {
     12345
@@ -1389,6 +1376,23 @@ ports: 8080
             .parse::<Config>()
             .expect("unknown top-level fields should be ignored");
         assert_eq!(parsed.port.expect("port should be set"), Port(9090));
+    }
+
+    #[test]
+    fn test_ebpf_config_mac_aliases_and_defaults() {
+        let yaml = r#"
+ebpf:
+  enable: true
+  lan:
+    proxy-macs: ["AA-BB-CC-DD-EE-FF", " a:b:c:d:e:f "]
+  target: {}
+"#;
+        let cfg = yaml.parse::<Config>().unwrap().ebpf.unwrap();
+        let macs = &cfg.lan.proxy_src_macs;
+        assert_eq!(macs[0].address().unwrap(), [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]);
+        assert_eq!(macs[1].address().unwrap(), [10, 11, 12, 13, 14, 15]);
+        assert!(cfg.lan.bypass_src_ports.is_empty());
+        assert!(cfg.target.bypass_dst_ips.is_empty());
     }
 
     #[test]

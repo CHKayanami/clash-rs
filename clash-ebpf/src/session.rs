@@ -9,11 +9,4 @@ pub struct EbpfSession {
     pub source: SocketAddr,
     pub destination: SocketAddr,
     pub(crate) _lease: TcpLease,
-    pub protocol: TransportProtocol,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TransportProtocol {
-    Tcp,
-    Udp,
 }

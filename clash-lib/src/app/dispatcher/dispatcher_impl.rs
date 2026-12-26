@@ -61,13 +61,10 @@ pub struct RouteOffloadEvent {
 }
 
 #[cfg(all(target_os = "linux", feature = "ebpf"))]
-pub trait RouteOffloadObserver: Send + Sync {
-    fn on_route(&self, event: RouteOffloadEvent);
-    fn on_mode_change(&self, mode: RunMode);
-}
+use crate::proxy::ebpf::offloader::DirectOffloader;
 
 #[cfg(all(target_os = "linux", feature = "ebpf"))]
-pub(super) type RouteOffloadSlot = Arc<ArcSwapOption<Arc<dyn RouteOffloadObserver>>>;
+pub(super) type RouteOffloadSlot = Arc<ArcSwapOption<DirectOffloader>>;
 
 pub struct Dispatcher {
     pub(super) outbound_manager: ThreadSafeOutboundManager,
@@ -174,21 +171,21 @@ impl Dispatcher {
     #[cfg(all(target_os = "linux", feature = "ebpf"))]
     pub(crate) fn register_route_offload_observer(
         &self,
-        observer: Arc<dyn RouteOffloadObserver>,
+        observer: Arc<DirectOffloader>,
     ) {
         let slot = self.route_offload.as_ref().expect("route offload is configured");
         observer.on_mode_change(self.get_mode());
-        slot.store(Some(Arc::new(observer)));
+        slot.store(Some(observer));
     }
 
     #[cfg(all(target_os = "linux", feature = "ebpf"))]
     pub(crate) fn unregister_route_offload_observer(
         &self,
-        observer: &Arc<dyn RouteOffloadObserver>,
+        observer: &Arc<DirectOffloader>,
     ) {
         if let Some(slot) = &self.route_offload {
             slot.rcu(|current| match current {
-                Some(existing) if Arc::ptr_eq(existing.as_ref(), observer) => None,
+                Some(existing) if Arc::ptr_eq(existing, observer) => None,
                 _ => current.clone(),
             });
         }
@@ -429,7 +426,7 @@ pub(super) fn decode_mode(raw: u8) -> RunMode {
 
 #[cfg(all(target_os = "linux", feature = "ebpf"))]
 pub(super) struct RouteOffloadObservation {
-    observer: Arc<dyn RouteOffloadObserver>,
+    observer: Arc<DirectOffloader>,
     ip: IpAddr,
     domain: Option<Arc<str>>,
     rule_offloadable: bool,
@@ -449,7 +446,7 @@ impl RouteOffloadObservation {
             return None;
         }
         let ip = orig_ip?.to_canonical();
-        let observer = route_offload?.load().as_deref().cloned()?;
+        let observer = route_offload?.load_full()?;
 
         // Preserve the routing domain before the session is prepared for dialing.
         let domain = sess.destination.domain()
@@ -599,7 +596,6 @@ pub(crate) fn reverse_lookup(
 mod route_offload_tests {
     use super::*;
     use std::{collections::HashMap, env::temp_dir, net::SocketAddr, time::Duration};
-    use parking_lot::Mutex;
     use tokio::{io::duplex, net::TcpListener, time::timeout};
     use crate::{
         app::{
@@ -618,30 +614,6 @@ mod route_offload_tests {
         },
         session::Network,
     };
-
-    struct RecordingObserver {
-        events: Mutex<Vec<RouteOffloadEvent>>,
-        modes: Mutex<Vec<RunMode>>,
-    }
-
-    impl RecordingObserver {
-        fn new() -> Self {
-            Self {
-                events: Mutex::new(Vec::new()),
-                modes: Mutex::new(Vec::new()),
-            }
-        }
-    }
-
-    impl RouteOffloadObserver for RecordingObserver {
-        fn on_route(&self, event: RouteOffloadEvent) {
-            self.events.lock().push(event);
-        }
-
-        fn on_mode_change(&self, mode: RunMode) {
-            self.modes.lock().push(mode);
-        }
-    }
 
     fn test_provider(nodes: Vec<OutboundNode>) -> Arc<MockDummyProxyProvider> {
         let mut provider = MockDummyProxyProvider::new();
@@ -739,16 +711,15 @@ mod route_offload_tests {
         assert!(dispatcher.route_offload.is_none());
 
         let dispatcher = dispatcher.with_route_offload();
-        let observer = Arc::new(RecordingObserver::new());
-        let observer_trait: Arc<dyn RouteOffloadObserver> = observer.clone();
-        dispatcher.register_route_offload_observer(observer_trait.clone());
+        let observer = DirectOffloader::recording();
+        dispatcher.register_route_offload_observer(observer.clone());
         dispatcher.set_mode(RunMode::Global);
         dispatcher.set_mode(RunMode::Rule);
         assert_eq!(
-            *observer.modes.lock(),
+            *observer.recorded_modes.lock(),
             vec![RunMode::Rule, RunMode::Global, RunMode::Rule]
         );
-        dispatcher.unregister_route_offload_observer(&observer_trait);
+        dispatcher.unregister_route_offload_observer(&observer);
 
         let ips = ["1.1.1.1".parse().unwrap()];
         let (action, outbound, offloadable) =
@@ -824,7 +795,7 @@ mod route_offload_tests {
         )
         .await;
         let dispatcher = dispatcher.with_route_offload();
-        let observer = Arc::new(RecordingObserver::new());
+        let observer = DirectOffloader::recording();
         dispatcher.register_route_offload_observer(observer.clone());
 
         // 1. Successful DIRECT TCP connection emits Direct event.
@@ -898,7 +869,7 @@ mod route_offload_tests {
         .await
         .expect("failed preparation should return promptly");
 
-        let events = observer.events.lock();
+        let events = observer.recorded_events.lock();
         assert_eq!(events.len(), 4);
         assert_eq!(events[0].ip, live_addr.ip());
         assert_eq!(events[0].outbound.as_ref(), "AUTO");
@@ -937,7 +908,7 @@ mod route_offload_tests {
             selector::HandlerOptions { name: "AUTO".into(), ..Default::default() },
             vec![test_provider(vec![balance])], None,
         ).await));
-        let observer = Arc::new(RecordingObserver::new());
+        let observer = DirectOffloader::recording();
         let observe = |outbound, prepared| RouteOffloadObservation {
             observer: observer.clone(),
             ip: "203.0.113.50".parse().unwrap(),
@@ -953,7 +924,7 @@ mod route_offload_tests {
         let next = outer.prepare_datagram(&sess).unwrap();
         assert_eq!(next.first_outbound().proto(), OutboundType::Reject);
 
-        let events = observer.events.lock();
+        let events = observer.recorded_events.lock();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].outbound.as_ref(), "AUTO");
         assert_eq!(events[0].action, RouteOffloadAction::Proxy);
@@ -976,7 +947,7 @@ mod route_offload_tests {
             selector::HandlerOptions { name: "STABLE".into(), ..Default::default() },
             vec![test_provider(vec![direct])], None,
         ).await));
-        let observer = Arc::new(RecordingObserver::new());
+        let observer = DirectOffloader::recording();
         let sess = Session::default();
         assert_eq!(stable.effective_outbound_type(), OutboundType::Direct);
 
@@ -991,7 +962,7 @@ mod route_offload_tests {
             }.emit(stable.name(), Some(&prepared));
         }).await;
 
-        let events = observer.events.lock();
+        let events = observer.recorded_events.lock();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].action, RouteOffloadAction::Proxy);
         assert!(!events[0].rule_offloadable);
@@ -1031,7 +1002,7 @@ mod route_offload_tests {
         )
         .await
         .with_route_offload();
-        let observer = Arc::new(RecordingObserver::new());
+        let observer = DirectOffloader::recording();
         dispatcher.register_route_offload_observer(observer.clone());
 
         // 1. Pure-IP falling through to MATCH,REJECT with domain rules present -> veto.
@@ -1082,7 +1053,7 @@ mod route_offload_tests {
         let prepared = handler.prepare_stream(&sess_port_direct).await.unwrap();
         offload.emit(handler.name(), Some(&prepared));
 
-        let events = observer.events.lock();
+        let events = observer.recorded_events.lock();
         assert_eq!(events.len(), 2);
         assert_eq!(events[0].ip, ip_match);
         assert!(events[0].domain.is_none());

@@ -1399,7 +1399,6 @@ dependencies = [
 name = "clash-ebpf"
 version = "0.20.31-alpha"
 dependencies = [
- "arc-swap",
  "aya",
  "aya-obj",
  "clash-common",
@@ -1408,12 +1407,10 @@ dependencies = [
  "libc",
  "network-interface",
  "nix 0.32.0",
- "serde",
  "socket2",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
- "yaml_serde",
 ]
 
 [[package]]
@@ -1421,7 +1418,6 @@ name = "clash-ebpf-common"
 version = "0.20.31-alpha"
 dependencies = [
  "aya",
- "network-types",
 ]
 
 [[package]]
@@ -5060,16 +5056,6 @@ dependencies = [
  "libc",
  "thiserror 2.0.21",
  "winapi",
-]
-
-[[package]]
-name = "network-types"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b2a639fbb002e28c2db28571f31aacc167fe7b36b33eaf650412b8d5efff26a"
-dependencies = [
- "num-derive",
- "num-traits",
 ]
 
 [[package]]

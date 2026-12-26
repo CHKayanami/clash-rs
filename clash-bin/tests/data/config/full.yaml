@@ -579,13 +579,11 @@ ebpf:
 
   # ── 1. LAN Ingress Policies (针对局域网客户端设备的控制) ─────────────────────
   lan:
-    # Source ports to bypass (e.g. locally hosted service ports, local SSH/DHCP):
-    # Default bypasses SSH (22), DHCP (67, 68), mDNS (5353).
+    # Additional source ports to bypass (added on top of built-in kernel bypasses).
+    # Always bypassed inline: SSH (22), DNS (53), DHCP (67, 68), NTP (123), mDNS (5353),
+    # and the configured tproxy-port.
     # bypass-src-ports:
-    #   - 22
-    #   - 67
-    #   - 68
-    #   - 5353
+    #   - 2222
 
     # Source ports to proxy (if set, ONLY traffic from these source ports will be proxied):
     # proxy-src-ports: []
@@ -615,7 +613,8 @@ ebpf:
 
   # ── 2. Target Destination Policies (访问目标服务/目的地控制，对 LAN 和 Host 均生效) ──
   target:
-    # Destination ports to bypass (e.g. direct NTP, IPSec VPN, direct gaming):
+    # Additional destination ports to bypass (added on top of built-in kernel bypasses).
+    # Always bypassed inline: SSH (22), DHCP (67, 68), mDNS (5353), and tproxy-port.
     # bypass-dst-ports:
     #   - 123
     #   - 500
@@ -628,20 +627,15 @@ ebpf:
     #   - 8080
     #   - 8443
 
-    # Specific destination IPs/CIDRs to bypass (direct connection).
+    # Additional destination IPs/CIDRs to bypass (added on top of built-in kernel bypasses).
     # Supports single IP, CIDR, and rule-set references (e.g. "rule-set:direct-ips").
     # All entries are automatically aggregated and merged into optimal subnets.
-    # Default bypasses:
-    #   - IPv4: 127.0.0.0/8 (loopback), 169.254.0.0/16 (link-local), 224.0.0.0/4 (multicast)
-    #   - IPv6: ::1/128 (loopback), fe80::/10 (link-local), ff00::/8 (multicast)
+    # Always bypassed inline (plus local interface addresses):
+    #   - IPv4: 0.0.0.0/8, 127.0.0.0/8 (loopback), 169.254.0.0/16 (link-local),
+    #           224.0.0.0/4 (multicast), 255.255.255.255/32 (broadcast)
+    #   - IPv6: ::/128, ::1/128 (loopback), fe80::/10 (link-local), ff00::/8 (multicast)
     # (Note: fc00::/7 is NOT bypassed by default so that Fake-IP IPv6 works properly).
     # bypass-dst-ips:
-    #   - "127.0.0.0/8"
-    #   - "169.254.0.0/16"
-    #   - "224.0.0.0/4"
-    #   - "::1/128"
-    #   - "fe80::/10"
-    #   - "ff00::/8"
     #   - "192.168.0.0/16"
     #   - "10.0.0.0/8"
     #   - "172.16.0.0/12"

@@ -492,20 +492,10 @@ async fn selector_reject_is_detected_before_connecting() {
 #[tokio::test]
 async fn ebpf_udp_failed_preparation_emits_proxy_veto() {
     use crate::{
-        app::dispatcher::{RouteOffloadAction, RouteOffloadEvent, RouteOffloadObserver},
+        app::dispatcher::RouteOffloadAction,
+        proxy::ebpf::offloader::DirectOffloader,
         config::internal::{proxy::PROXY_DIRECT, rule::RuleType},
     };
-    use parking_lot::Mutex;
-
-    #[derive(Default)]
-    struct RecordingObserver(Mutex<Vec<RouteOffloadEvent>>);
-    impl RouteOffloadObserver for RecordingObserver {
-        fn on_route(&self, event: RouteOffloadEvent) {
-            self.0.lock().push(event);
-        }
-        fn on_mode_change(&self, _: RunMode) {}
-    }
-
     let empty = OutboundNode::group(Arc::new(selector::Handler::new(
         selector::HandlerOptions { name: "empty".into(), ..Default::default() },
         Vec::new(), None,
@@ -519,7 +509,7 @@ async fn ebpf_udp_failed_preparation_emits_proxy_veto() {
         String::new(),
     ).await.unwrap());
     dispatcher.set_mode(RunMode::Rule);
-    let observer = Arc::new(RecordingObserver::default());
+    let observer = DirectOffloader::recording();
     dispatcher.register_route_offload_observer(observer.clone());
     let sess = Session {
         network: Network::Udp,
@@ -533,7 +523,7 @@ async fn ebpf_udp_failed_preparation_emits_proxy_veto() {
     );
     let session_key = (sess.source, sess.destination.clone(), sess.inbound_user.clone());
     assert!(establish_outbound_session(session_key, sess, false, &ctx).await.is_err());
-    let events = observer.0.lock();
+    let events = observer.recorded_events.lock();
     let [event] = events.as_slice() else { panic!("expected one route observation") };
     assert_eq!(event.outbound.as_ref(), "empty");
     assert_eq!(event.action, RouteOffloadAction::Proxy);

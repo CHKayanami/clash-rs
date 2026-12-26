@@ -5,18 +5,17 @@ use std::time::Duration;
 
 use clash_common::udp::{BatchReceiver, MAX_BATCH};
 use clash_ebpf::{
-    DAE_BYPASS_MARK, EbpfConfig as CoreEbpfConfig, EbpfHostConfig as CoreEbpfHostConfig,
-    EbpfLanConfig as CoreEbpfLanConfig, EbpfListener, EbpfManager,
-    EbpfTargetConfig as CoreEbpfTargetConfig,
+    DAE_BYPASS_MARK, EbpfConfig as CoreEbpfConfig, EbpfListener, EbpfManager, StaticRules,
 };
 use tokio::net::UdpSocket;
 use tokio::task::{JoinSet, consume_budget};
+use tokio::time::sleep;
 use tracing::{Instrument, Span, error, info, trace, warn};
 
 use super::dns::handle_tcp_dns;
-use super::offloader::{DirectOffloader, evaluate_dns_offload};
-use super::utils::resolve_and_aggregate_ip_cidrs;
-use crate::app::dispatcher::{Dispatcher, RouteOffloadObserver, udp::UdpRouteIngress};
+use super::offloader::DirectOffloader;
+use super::utils::resolve_ip_cidrs;
+use crate::app::dispatcher::{Dispatcher, udp::UdpRouteIngress};
 use crate::app::dns::query::IngressProfile;
 use crate::app::dns::{DnsResolutionHook, ThreadSafeDNSResolver, exchange_with_resolver};
 use crate::app::net::get_default_outbound_interface;
@@ -31,8 +30,7 @@ pub struct EbpfInbound {
     dns_resolver: ThreadSafeDNSResolver,
     manager: Arc<EbpfManager>,
     listener: Arc<EbpfListener>,
-    offloader: Option<DirectOffloader>,
-    route_observer: Option<Arc<dyn RouteOffloadObserver>>,
+    offloader: Option<Arc<DirectOffloader>>,
 }
 
 impl EbpfInbound {
@@ -41,107 +39,59 @@ impl EbpfInbound {
         dispatcher: Arc<Dispatcher>,
         dns_resolver: ThreadSafeDNSResolver,
     ) -> io::Result<Self> {
-        config.lan.validate().map_err(|e| {
-            io::Error::new(io::ErrorKind::InvalidInput, format!("ebpf.lan: {e}"))
-        })?;
-
-        let rule_providers = dispatcher.router().get_rule_providers();
-        let bypass_src_ips =
-            resolve_and_aggregate_ip_cidrs(&config.lan.bypass_src_ips, rule_providers);
-        let bypass_dst_ips =
-            resolve_and_aggregate_ip_cidrs(&config.target.bypass_dst_ips, rule_providers);
-        let proxy_src_ips =
-            resolve_and_aggregate_ip_cidrs(&config.lan.proxy_src_ips, rule_providers);
-        let proxy_dst_ips =
-            resolve_and_aggregate_ip_cidrs(&config.target.proxy_dst_ips, rule_providers);
-
-        info!(
-            "eBPF IP configs resolved & aggregated -> bypass_src_ips: {}, bypass_dst_ips: {}, proxy_src_ips: {}, proxy_dst_ips: {}",
-            bypass_src_ips.len(),
-            bypass_dst_ips.len(),
-            proxy_src_ips.len(),
-            proxy_dst_ips.len()
-        );
-
-        let auto_direct_offload = config.auto_direct_offload;
-        let offload_ips = auto_direct_offload
-            .then(|| (bypass_dst_ips.clone(), proxy_dst_ips.clone()));
-
-        let core_config = CoreEbpfConfig {
-            enable: config.enable,
-            lan_interface: config.lan_interface,
-            wan_interface: config.wan_interface,
-            tproxy_port: config.tproxy_port,
-            auto_direct_offload,
-            routing_mark: config.routing_mark,
-            lan: CoreEbpfLanConfig {
-                bypass_src_ports: config.lan.bypass_src_ports,
-                proxy_src_ports: config.lan.proxy_src_ports,
-                bypass_src_ips,
-                proxy_src_ips,
-                proxy_src_macs: config.lan.proxy_src_macs,
-            },
-            target: CoreEbpfTargetConfig {
-                bypass_dst_ports: config.target.bypass_dst_ports,
-                proxy_dst_ports: config.target.proxy_dst_ports,
-                bypass_dst_ips,
-                proxy_dst_ips,
-            },
-            host: CoreEbpfHostConfig {
-                proxy_local: config.host.proxy_local,
-                proxy_processes: config.host.proxy_processes,
-                bypass_processes: config.host.bypass_processes,
-            },
+        let providers = dispatcher.router().get_rule_providers();
+        let rules = StaticRules {
+            bypass_src_ips: resolve_ip_cidrs(&config.lan.bypass_src_ips, providers),
+            bypass_dst_ips: resolve_ip_cidrs(&config.target.bypass_dst_ips, providers),
+            proxy_src_ips: resolve_ip_cidrs(&config.lan.proxy_src_ips, providers),
+            proxy_dst_ips: resolve_ip_cidrs(&config.target.proxy_dst_ips, providers),
+            proxy_src_macs: config.lan.proxy_src_macs.iter().map(|mac| mac.address())
+                .collect::<Result<_, _>>().map_err(io::Error::other)?,
+            bypass_src_ports: config.lan.bypass_src_ports,
+            bypass_dst_ports: config.target.bypass_dst_ports,
+            proxy_src_ports: config.lan.proxy_src_ports,
+            proxy_dst_ports: config.target.proxy_dst_ports,
+            proxy_processes: config.host.proxy_processes,
+            bypass_processes: config.host.bypass_processes,
             bypass_dscps: config.bypass_dscps,
             bypass_fwmarks: config.bypass_fwmarks,
         };
-
-        let (manager, listener) = EbpfManager::start(core_config)
-            .await
-            .map_err(io::Error::other)?;
+        let offload_inputs = config.auto_direct_offload.then(|| {
+            (rules.bypass_dst_ips.clone(), rules.proxy_dst_ips.clone())
+        });
+        let (manager, listener) = EbpfManager::start(CoreEbpfConfig {
+            lan_interface: config.lan_interface,
+            wan_interface: config.wan_interface,
+            tproxy_port: config.tproxy_port,
+            auto_direct_offload: config.auto_direct_offload,
+            routing_mark: config.routing_mark,
+            proxy_local: config.host.proxy_local,
+            rules,
+        }).await.map_err(io::Error::other)?;
         let manager = Arc::new(manager);
 
-        let (offloader, route_observer) = if let Some((bypass_dst_ips, proxy_dst_ips)) = offload_ips {
-            let mut bypass_trie = CidrTrie::new();
-            for ip in &bypass_dst_ips {
-                bypass_trie.insert(ip);
-            }
-            let mut proxy_trie = CidrTrie::new();
-            for ip in &proxy_dst_ips {
-                proxy_trie.insert(ip);
-            }
+        let offloader = if let Some((mut bypass_dst_ips, proxy_dst_ips)) = offload_inputs {
+            bypass_dst_ips.extend_from_slice(manager.local_interface_ips());
+            let bypass_trie = CidrTrie::from_nets(bypass_dst_ips);
+            let proxy_trie = CidrTrie::from_nets(proxy_dst_ips);
             let offloader = DirectOffloader::new(
                 Arc::downgrade(&manager),
                 dns_resolver.clone(),
                 Arc::new(bypass_trie),
                 Arc::new(proxy_trie),
                 Arc::downgrade(&dispatcher),
-            )
-            .await;
-            let hook_offloader = offloader.clone();
-            let hook_dispatcher = Arc::downgrade(&dispatcher);
-            let hook: DnsResolutionHook =
-                Arc::new(move |domain: &str, ips: &[IpAddr], _ttl: Duration| {
-                    let Some(dispatcher) = hook_dispatcher.upgrade() else {
-                        return;
-                    };
-                    let offloader = hook_offloader.clone();
-                    let domain: Arc<str> = Arc::from(domain);
-                    let ips = ips.to_vec();
-                    tokio::spawn(async move {
-                        let (action, outbound, rule_offloadable) =
-                            evaluate_dns_offload(&dispatcher, &domain, &ips).await;
-                        offloader.observe_dns(
-                            &domain, ips, action, outbound, rule_offloadable,
-                        );
-                    });
-                });
+            );
+            let weak = Arc::downgrade(&offloader);
+            let hook: DnsResolutionHook = Arc::new(move |domain: &str, ips: &[IpAddr], _ttl: Duration| {
+                if let Some(offloader) = weak.upgrade() {
+                    offloader.enqueue_dns(domain, ips);
+                }
+            });
             dns_resolver.register_resolution_hook(hook);
-            let route_observer: Arc<dyn RouteOffloadObserver> = Arc::new(offloader.clone());
-            dispatcher.register_route_offload_observer(route_observer.clone());
-            (Some(offloader), Some(route_observer))
+            dispatcher.register_route_offload_observer(offloader.clone());
+            Some(offloader)
         } else {
-            (None, None)
+            None
         };
 
         Ok(Self {
@@ -150,19 +100,16 @@ impl EbpfInbound {
             manager,
             listener,
             offloader,
-            route_observer,
         })
     }
 
-    pub fn offloader(&self) -> Option<DirectOffloader> {
+    pub fn offloader(&self) -> Option<Arc<DirectOffloader>> {
         self.offloader.clone()
     }
 
     pub async fn stop(self) {
-        if let Some(observer) = &self.route_observer {
-            self.dispatcher.unregister_route_offload_observer(observer);
-        }
         if let Some(offloader) = &self.offloader {
+            self.dispatcher.unregister_route_offload_observer(offloader);
             self.dns_resolver.clear_resolution_hook();
             offloader.stop();
         }
@@ -209,7 +156,7 @@ impl EbpfInbound {
                 }
                 Err(err) => {
                     error!("eBPF TCP accept error: {err}");
-                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    sleep(Duration::from_millis(100)).await;
                 }
             }
         }
@@ -345,7 +292,7 @@ async fn udp_listener_loop(
             }
             Err(err) => {
                 error!("eBPF {} UDP recv error: {err}", family);
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                sleep(Duration::from_millis(100)).await;
             }
         }
     }

@@ -240,7 +240,7 @@ pub fn publish_into(tuple: &RedirectTuple, observed: &Decision, route: Option<&R
     } else {
         send_dae_event(if tuple.proto == 6 { DaeEventType::TcpConnOverflow as u32 }
             else { DaeEventType::UdpConnOverflow as u32 }, 0, None, 0, tuple.proto,
-            None, None, 0, 0);
+            None);
         false
     }
 }
@@ -259,7 +259,7 @@ pub fn collect(request: &TrackingGcRequest) -> i32 {
         Transition::Keep => 0,
         Transition::Activity(next) => {
             // Same gate and aligned 64-bit store as packet writers. Only
-            // deletions set a result bit in the collector's occupancy mask.
+            // deletions increment the collector's deleted count.
             unsafe { store_activity(ptr, next); }
             0
         }

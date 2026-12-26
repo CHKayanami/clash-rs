@@ -1,17 +1,22 @@
 //! Bounded userspace scans keep full-table walks off the packet path.
-use std::{io, os::fd::{AsFd, AsRawFd}, time::{Duration, Instant}};
+use std::{io, mem::size_of, os::fd::{AsFd, AsRawFd}, time::{Duration, Instant}};
 use aya::{Ebpf, Pod, maps::{Map, MapData}};
 #[cfg(test)]
 use aya::maps::HashMap;
 use clash_ebpf_common::{FlowTrackEntry, RedirectTuple, UdpReplyEntry, UdpReplyKey,
     TrackingGcRequest, GC_BATCH_SIZE, GC_FLOW, GC_UDP_REPLY,
     tracking::{Transition, gc_transition, udp_reply_expired}};
-use tokio::{task::{AbortHandle, spawn_blocking}, time::sleep};
+use std::{
+    sync::mpsc::{self, RecvTimeoutError, SyncSender},
+    thread::{Builder, JoinHandle},
+};
 use tracing::warn;
-use crate::tcp_owners::TcpOwners;
+use crate::tcp_owners::{TcpOwners, requires_lease};
 use super::{BpfBatchAttr, bpf_batch_syscall, tracking_gc_program::GcProgram};
 
 const BPF_MAP_LOOKUP_BATCH: libc::c_long = 24;
+// Bound time excluding accept/drop even when many abandoned proxy flows expire.
+const LEASE_BATCH: usize = 16;
 const CHUNK: usize = 512;
 const SCAN_BUDGET: Duration = Duration::from_millis(300);
 #[path = "tracking_gc_schedule.rs"]
@@ -53,6 +58,7 @@ struct Scanner<K, V> {
     keys: Vec<K>,
     values: Vec<V>,
     requests: Vec<TrackingGcRequest>,
+    leased: Vec<TrackingGcRequest>,
 }
 
 impl<K: Pod + Default, V: Pod + Default> Scanner<K, V> {
@@ -60,7 +66,19 @@ impl<K: Pod + Default, V: Pod + Default> Scanner<K, V> {
         let Some(Map::HashMap(map)) = bpf.map(name) else {
             return Err(format!("missing hash map {name}"));
         };
-        let capacity = map.info().map_err(|e| e.to_string())?.max_entries();
+        let info = map.info().map_err(|e| e.to_string())?;
+        if info.key_size() as usize != size_of::<K>()
+            || info.value_size() as usize != size_of::<V>()
+        {
+            return Err(format!(
+                "incompatible hash map {name} ABI: kernel=({},{}) userspace=({},{})",
+                info.key_size(), info.value_size(), size_of::<K>(), size_of::<V>()
+            ));
+        }
+        let capacity = info.max_entries();
+        if capacity == 0 {
+            return Err(format!("hash map {name} has zero capacity"));
+        }
         let owned = map.fd().as_fd().try_clone_to_owned().map_err(|e| e.to_string())?;
         let data = MapData::from_fd(owned).map_err(|e| e.to_string())?;
         #[cfg(test)]
@@ -72,7 +90,8 @@ impl<K: Pod + Default, V: Pod + Default> Scanner<K, V> {
         Ok(Self { owners: TcpOwners::default(), data, name, retry: Retry::default(),
             schedule: Schedule::new(), next_at: 0,
             #[cfg(test)] map, cursor: None, entries: 0, capacity, keys: vec![K::default(); CHUNK],
-            values: vec![V::default(); CHUNK], requests: Vec::with_capacity(GC_BATCH_SIZE) })
+            values: vec![V::default(); CHUNK], requests: Vec::with_capacity(GC_BATCH_SIZE),
+            leased: Vec::new() })
     }
 
     fn usage_percent(&self) -> u64 {
@@ -81,9 +100,16 @@ impl<K: Pod + Default, V: Pod + Default> Scanner<K, V> {
 
     fn flush(&mut self, gc: &mut GcProgram) -> Result<(), String> {
         if self.requests.is_empty() { return Ok(()); }
-        let deleted = self.owners.collect(&mut self.requests, |batch| gc.run(batch))?;
-        self.entries -= deleted.count_ones() as usize;
+        self.entries = self.entries.saturating_sub(gc.run(&self.requests)? as usize);
         self.requests.clear();
+        Ok(())
+    }
+
+    fn flush_leased(&mut self, gc: &mut GcProgram) -> Result<(), String> {
+        if self.leased.is_empty() { return Ok(()); }
+        let deleted = self.owners.collect(&mut self.leased, |batch| gc.run(batch))?;
+        self.entries = self.entries.saturating_sub(deleted as usize);
+        self.leased.clear();
         Ok(())
     }
 
@@ -95,6 +121,7 @@ impl<K: Pod + Default, V: Pod + Default> Scanner<K, V> {
             Err(error) => {
                 // A failed GC run may leave a full batch and an advanced cursor.
                 self.requests.clear();
+                self.leased.clear();
                 self.cursor = None;
                 self.entries = 0;
                 let delay = self.retry.failed();
@@ -146,11 +173,19 @@ impl<K: Pod + Default, V: Pod + Default> Scanner<K, V> {
             // The BPF collector rechecks incarnation, activity and expiry while
             // excluding packet writers through the same bucket gate.
             let request = observed.request(key);
-            if self.owners.is_owned(&request) { continue; }
-            self.requests.push(request);
-            if self.requests.len() == GC_BATCH_SIZE { self.flush(gc)?; }
+            if requires_lease(&request) {
+                // Keep live connections out of the small guarded batches.
+                // collect() checks again under the admission lock.
+                if self.owners.is_owned(&request) { continue; }
+                self.leased.push(request);
+                if self.leased.len() == LEASE_BATCH { self.flush_leased(gc)?; }
+            } else {
+                self.requests.push(request);
+                if self.requests.len() == GC_BATCH_SIZE { self.flush(gc)?; }
+            }
         }
-        self.flush(gc)
+        self.flush(gc)?;
+        self.flush_leased(gc)
     }
 }
 
@@ -207,38 +242,43 @@ fn monotonic_ns() -> Result<u64, String> {
     Ok(clock.tv_sec as u64 * 1_000_000_000 + clock.tv_nsec as u64)
 }
 
-pub(super) fn start(mut collector: Collector, owners: TcpOwners) -> AbortHandle {
+pub(super) struct Worker {
+    stop: SyncSender<()>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let _ = self.stop.try_send(());
+        if let Some(thread) = self.thread.take() && thread.join().is_err() {
+            warn!("tracking GC thread panicked");
+        }
+    }
+}
+
+pub(super) fn start(mut collector: Collector, owners: TcpOwners) -> Result<Worker, String> {
     collector.flows.owners = owners;
-    let task = tokio::spawn(async move {
+    let (stop, rx) = mpsc::sync_channel(1);
+    let thread = Builder::new().name("ebpf-tracking".into()).spawn(move || {
         let mut retry = Retry::default();
         loop {
-            let deadline = match spawn_blocking(move || {
-                let result = monotonic_ns().map(|now| {
-                    let start = Instant::now();
-                    start + collector.step(now, SCAN_BUDGET)
-                });
-                (collector, result)
-            }).await {
-                Ok((returned, result)) => {
-                    collector = returned;
-                    match result {
-                        Ok(deadline) => {
-                            retry.reset();
-                            deadline
-                        }
-                        Err(error) => {
-                            let delay = retry.failed();
-                            warn!("tracking clock failed, retrying in {delay:?}: {error}");
-                            Instant::now() + delay
-                        }
-                    }
+            let start = Instant::now();
+            let delay = match monotonic_ns() {
+                Ok(now) => {
+                    retry.reset();
+                    collector.step(now, SCAN_BUDGET)
                 }
-                Err(error) => { warn!("eBPF tracking cleanup worker failed: {error}"); break; }
+                Err(error) => {
+                    let delay = retry.failed();
+                    warn!("tracking clock failed, retrying in {delay:?}: {error}");
+                    delay
+                }
             };
-            sleep(deadline.saturating_duration_since(Instant::now())).await;
+            if rx.recv_timeout(delay.saturating_sub(start.elapsed()))
+                != Err(RecvTimeoutError::Timeout) { break; }
         }
-    });
-    task.abort_handle()
+    }).map_err(|e| format!("start tracking GC: {e}"))?;
+    Ok(Worker { stop, thread: Some(thread) })
 }
 
 #[cfg(test)]

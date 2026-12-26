@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::app::api::AppState;
 #[cfg(all(target_os = "linux", feature = "ebpf"))]
-use crate::proxy::ebpf::offloader::{DirectOffloader, OffloadQueryError};
+use crate::proxy::ebpf::offloader::DirectOffloader;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct OffloadStatusCounts {
@@ -29,6 +29,7 @@ pub struct OffloadStatusCounts {
     pub desired: usize,
     pub applied: usize,
     pub dirty: usize,
+    pub dns_dropped: u64,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -110,7 +111,7 @@ pub struct EbpfInspectHandle {
     enabled: bool,
     auto_direct_offload: bool,
     #[cfg(all(target_os = "linux", feature = "ebpf"))]
-    offloader: Arc<RwLock<Option<DirectOffloader>>>,
+    offloader: Arc<RwLock<Option<Arc<DirectOffloader>>>>,
 }
 
 impl EbpfInspectHandle {
@@ -129,7 +130,7 @@ impl EbpfInspectHandle {
     }
 
     #[cfg(all(target_os = "linux", feature = "ebpf"))]
-    pub fn set_offloader(&self, offloader: Option<DirectOffloader>) {
+    pub fn set_offloader(&self, offloader: Option<Arc<DirectOffloader>>) {
         if let Ok(mut guard) = self.offloader.write() {
             *guard = offloader;
         }
@@ -141,61 +142,52 @@ impl EbpfInspectHandle {
     }
 
     #[cfg(all(target_os = "linux", feature = "ebpf"))]
-    fn get_offloader(&self) -> Option<DirectOffloader> {
+    fn get_offloader(&self) -> Option<Arc<DirectOffloader>> {
         self.offloader.read().ok().and_then(|guard| guard.clone())
     }
 
-    async fn status(&self) -> Result<EbpfStatusResponse, (StatusCode, &'static str)> {
+    fn status(&self) -> EbpfStatusResponse {
         if !self.enabled {
-            return Ok(EbpfStatusResponse {
+            return EbpfStatusResponse {
                 enabled: false,
                 auto_direct_offload: false,
                 ready: false,
                 active_mode: None,
                 counts: None,
-            });
+            };
         }
         if !self.auto_direct_offload {
-            return Ok(EbpfStatusResponse {
+            return EbpfStatusResponse {
                 enabled: true,
                 auto_direct_offload: false,
                 ready: false,
                 active_mode: None,
                 counts: None,
-            });
+            };
         }
 
         #[cfg(all(target_os = "linux", feature = "ebpf"))]
         if let Some(offloader) = self.get_offloader() {
-            return match offloader.status().await {
-                Ok((mode, counts)) => Ok(EbpfStatusResponse {
-                    enabled: true,
-                    auto_direct_offload: true,
-                    ready: true,
-                    active_mode: Some(mode.to_owned()),
-                    counts: Some(counts),
-                }),
-                Err(OffloadQueryError::NotReady) => Ok(EbpfStatusResponse {
-                    enabled: true,
-                    auto_direct_offload: true,
-                    ready: false,
-                    active_mode: None,
-                    counts: None,
-                }),
-                Err(err) => Err(map_query_error(err)),
+            let (mode, counts) = offloader.status();
+            return EbpfStatusResponse {
+                enabled: true,
+                auto_direct_offload: true,
+                ready: true,
+                active_mode: Some(mode.to_owned()),
+                counts: Some(counts),
             };
         }
 
-        Ok(EbpfStatusResponse {
+        EbpfStatusResponse {
             enabled: true,
             auto_direct_offload: true,
             ready: false,
             active_mode: None,
             counts: None,
-        })
+        }
     }
 
-    async fn query_domain(&self, name: &str) -> Result<DomainQueryResponse, (StatusCode, &'static str)> {
+    fn query_domain(&self, name: &str) -> Result<DomainQueryResponse, (StatusCode, &'static str)> {
         if !self.enabled {
             return Err((StatusCode::BAD_REQUEST, "eBPF is not enabled"));
         }
@@ -208,7 +200,7 @@ impl EbpfInspectHandle {
             let Some(offloader) = self.get_offloader() else {
                 return Err((StatusCode::SERVICE_UNAVAILABLE, "eBPF offloader is not ready"));
             };
-            offloader.query_domain(name).await.map_err(map_query_error)
+            offloader.query_domain(name).ok_or((StatusCode::BAD_REQUEST, "Invalid domain name"))
         }
 
         #[cfg(not(all(target_os = "linux", feature = "ebpf")))]
@@ -218,7 +210,7 @@ impl EbpfInspectHandle {
         }
     }
 
-    async fn query_ip(&self, raw_ip: &str) -> Result<IpQueryResponse, (StatusCode, &'static str)> {
+    fn query_ip(&self, raw_ip: &str) -> Result<IpQueryResponse, (StatusCode, &'static str)> {
         if !self.enabled {
             return Err((StatusCode::BAD_REQUEST, "eBPF is not enabled"));
         }
@@ -236,29 +228,13 @@ impl EbpfInspectHandle {
             let Some(offloader) = self.get_offloader() else {
                 return Err((StatusCode::SERVICE_UNAVAILABLE, "eBPF offloader is not ready"));
             };
-            offloader.query_ip(ip).await.map_err(map_query_error)
+            Ok(offloader.query_ip(ip))
         }
 
         #[cfg(not(all(target_os = "linux", feature = "ebpf")))]
         {
             let _ = ip;
             Err((StatusCode::BAD_REQUEST, "eBPF is not supported on this platform"))
-        }
-    }
-}
-
-#[cfg(all(target_os = "linux", feature = "ebpf"))]
-fn map_query_error(err: OffloadQueryError) -> (StatusCode, &'static str) {
-    match err {
-        OffloadQueryError::InvalidDomain => (StatusCode::BAD_REQUEST, "Invalid domain name"),
-        OffloadQueryError::QueueBusy => {
-            (StatusCode::SERVICE_UNAVAILABLE, "eBPF offloader query queue is busy")
-        }
-        OffloadQueryError::TimedOut => {
-            (StatusCode::GATEWAY_TIMEOUT, "eBPF offloader query timed out")
-        }
-        OffloadQueryError::NotReady => {
-            (StatusCode::SERVICE_UNAVAILABLE, "eBPF offloader is not ready")
         }
     }
 }
@@ -282,17 +258,14 @@ struct IpQueryParams {
 }
 
 async fn get_status(State(handle): State<EbpfInspectHandle>) -> impl IntoResponse {
-    match handle.status().await {
-        Ok(resp) => Json(resp).into_response(),
-        Err((status, msg)) => (status, msg).into_response(),
-    }
+    Json(handle.status())
 }
 
 async fn query_domain(
     State(handle): State<EbpfInspectHandle>,
     Query(params): Query<DomainQueryParams>,
 ) -> impl IntoResponse {
-    match handle.query_domain(&params.name).await {
+    match handle.query_domain(&params.name) {
         Ok(resp) => Json(resp).into_response(),
         Err((status, msg)) => (status, msg).into_response(),
     }
@@ -302,7 +275,7 @@ async fn query_ip(
     State(handle): State<EbpfInspectHandle>,
     Query(params): Query<IpQueryParams>,
 ) -> impl IntoResponse {
-    match handle.query_ip(&params.ip).await {
+    match handle.query_ip(&params.ip) {
         Ok(resp) => Json(resp).into_response(),
         Err((status, msg)) => (status, msg).into_response(),
     }
@@ -312,31 +285,31 @@ async fn query_ip(
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn disabled_handle_reports_disabled_and_rejects_queries() {
+    #[test]
+    fn disabled_handle_reports_disabled_and_rejects_queries() {
         let handle = EbpfInspectHandle::disabled();
-        let status = handle.status().await.unwrap();
+        let status = handle.status();
         assert!(!status.enabled);
         assert!(!status.auto_direct_offload);
         assert!(!status.ready);
         assert!(status.counts.is_none());
 
-        let dom_err = handle.query_domain("example.com").await.unwrap_err();
+        let dom_err = handle.query_domain("example.com").unwrap_err();
         assert_eq!(dom_err.0, StatusCode::BAD_REQUEST);
 
-        let ip_err = handle.query_ip("1.1.1.1").await.unwrap_err();
+        let ip_err = handle.query_ip("1.1.1.1").unwrap_err();
         assert_eq!(ip_err.0, StatusCode::BAD_REQUEST);
     }
 
-    #[tokio::test]
-    async fn enabled_without_auto_offload_rejects_queries() {
+    #[test]
+    fn enabled_without_auto_offload_rejects_queries() {
         let handle = EbpfInspectHandle::new(true, false);
-        let status = handle.status().await.unwrap();
+        let status = handle.status();
         assert!(status.enabled);
         assert!(!status.auto_direct_offload);
         assert!(!status.ready);
 
-        let ip_err = handle.query_ip("1.1.1.1").await.unwrap_err();
+        let ip_err = handle.query_ip("1.1.1.1").unwrap_err();
         assert_eq!(ip_err.0, StatusCode::BAD_REQUEST);
     }
 }

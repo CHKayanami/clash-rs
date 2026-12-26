@@ -17,44 +17,31 @@ impl Retry {
     pub(super) fn reset(&mut self) { self.0 = Duration::ZERO; }
 }
 
-pub(super) struct Schedule {
-    pause: Duration,
-    idle: Duration,
-    pressure: bool,
-    low_rounds: u8,
+pub(super) enum Schedule {
+    Normal,
+    Pressure,
+    Idle(Duration),
 }
 
 impl Schedule {
-    pub(super) fn new() -> Self {
-        Self { pause: NORMAL, idle: Duration::ZERO, pressure: false, low_rounds: 0 }
+    pub(super) fn new() -> Self { Self::Normal }
+
+    pub(super) fn pause(&self) -> Duration {
+        match self {
+            Self::Normal => NORMAL,
+            Self::Pressure => PRESSURE,
+            Self::Idle(delay) => *delay,
+        }
     }
 
-    pub(super) fn pause(&self) -> Duration { self.pause }
-
-    /// Called once after a complete sweep, never with a partial batch.
+    /// Sample only completed sweeps. Keep pressure cadence down to 50%.
     pub(super) fn update(&mut self, usage_percent: u64, empty: bool) {
-        if usage_percent >= 70 {
-            self.pressure = true;
-            self.low_rounds = 0;
-        } else if self.pressure {
-            if usage_percent < 50 {
-                self.low_rounds += 1;
-                if self.low_rounds == 3 {
-                    self.pressure = false;
-                    self.low_rounds = 0;
-                }
-            } else { self.low_rounds = 0; }
-        }
-        self.pause = if self.pressure {
-            self.idle = Duration::ZERO;
-            PRESSURE
-        } else if empty {
-            self.idle = if self.idle.is_zero() { NORMAL }
-                else { (self.idle * 2).min(IDLE_MAX) };
-            self.idle
-        } else {
-            self.idle = Duration::ZERO;
-            NORMAL
+        *self = match *self {
+            _ if usage_percent >= 70 => Self::Pressure,
+            Self::Pressure if usage_percent >= 50 => Self::Pressure,
+            Self::Idle(delay) if empty => Self::Idle((delay * 2).min(IDLE_MAX)),
+            _ if empty => Self::Idle(NORMAL),
+            _ => Self::Normal,
         };
     }
 }
@@ -87,19 +74,12 @@ mod tests {
     }
 
     #[test]
-    fn pressure_has_hysteresis_and_requires_three_low_sweeps() {
+    fn pressure_exits_on_first_low_sweep() {
         let mut schedule = Schedule::new();
-        schedule.update(69, false);
-        assert_eq!(schedule.pause(), NORMAL);
-        schedule.update(70, false);
-        assert_eq!(schedule.pause(), PRESSURE);
-        for _ in 0..2 { schedule.update(49, false); }
-        assert_eq!(schedule.pause(), PRESSURE);
-        schedule.update(50, false); // Interrupt the low-usage streak.
-        for _ in 0..2 { schedule.update(49, false); }
-        assert_eq!(schedule.pause(), PRESSURE);
-        schedule.update(49, false);
-        assert_eq!(schedule.pause(), NORMAL);
+        for (usage, pause) in [(69, NORMAL), (70, PRESSURE), (50, PRESSURE), (49, NORMAL)] {
+            schedule.update(usage, false);
+            assert_eq!(schedule.pause(), pause);
+        }
     }
 
     #[test]
@@ -108,7 +88,7 @@ mod tests {
         for _ in 0..4 { schedule.update(0, true); }
         schedule.update(90, false);
         assert_eq!(schedule.pause(), PRESSURE);
-        for _ in 0..3 { schedule.update(0, true); }
+        schedule.update(0, true);
         assert_eq!(schedule.pause(), NORMAL);
     }
 }

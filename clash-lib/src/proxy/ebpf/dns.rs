@@ -9,21 +9,19 @@ pub async fn handle_tcp_dns(
     mut stream: tokio::net::TcpStream,
     resolver: ThreadSafeDNSResolver,
 ) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use crate::app::dns::framing::{read_message_length, write_length_prefixed};
+    use tokio::io::AsyncReadExt;
     let source_ip = stream.peer_addr().ok().map(|peer| peer.ip());
     loop {
-        let mut len_buf = [0u8; 2];
-        match stream.read_exact(&mut len_buf).await {
-            Ok(0) => break,
-            Ok(_) => {}
+        let length = match read_message_length(&mut stream).await {
+            Ok(length) => length,
             Err(e) => {
                 if e.kind() != std::io::ErrorKind::UnexpectedEof {
                     debug!("error reading TCP DNS length prefix: {e}");
                 }
                 break;
             }
-        }
-        let length = u16::from_be_bytes(len_buf) as usize;
+        };
         if length == 0 || length > 4096 {
             debug!("invalid TCP DNS message length: {length}");
             break;
@@ -40,17 +38,8 @@ pub async fn handle_tcp_dns(
             .await
         {
             Ok(resp_bytes) => {
-                let resp_len = (resp_bytes.len() as u16).to_be_bytes();
-                if let Err(e) = stream.write_all(&resp_len).await {
-                    debug!("failed to write TCP DNS response length: {e}");
-                    break;
-                }
-                if let Err(e) = stream.write_all(&resp_bytes).await {
-                    debug!("failed to write TCP DNS response body: {e}");
-                    break;
-                }
-                if let Err(e) = stream.flush().await {
-                    debug!("failed to flush TCP DNS response: {e}");
+                if let Err(e) = write_length_prefixed(&mut stream, &resp_bytes).await {
+                    debug!("failed to write TCP DNS response: {e}");
                     break;
                 }
             }

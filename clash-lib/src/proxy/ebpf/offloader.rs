@@ -1,47 +1,36 @@
 use std::collections::{HashMap, HashSet};
-use std::future::pending;
 use std::net::IpAddr;
-use std::sync::{Arc, Weak};
-use std::time::Duration;
+use std::sync::{Arc, OnceLock, Weak};
 
 use clash_ebpf::EbpfManager;
-use futures::future::select_all;
-use tokio::sync::{
-    OwnedSemaphorePermit, Semaphore,
-    mpsc::{self, UnboundedSender, WeakUnboundedSender},
-    oneshot, watch,
-};
+use parking_lot::Mutex;
+use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::AbortHandle;
-use tokio::time::{Instant, sleep, sleep_until, timeout};
-use tracing::{debug, info, warn};
 
 use super::utils::is_reserved_ip;
 use crate::app::api::handlers::ebpf::{
-    DomainOwnerDetail, DomainQueryResponse, IpQueryResponse, OffloadStatusCounts,
+    DomainQueryResponse, IpQueryResponse, OffloadStatusCounts,
 };
-use crate::app::dispatcher::{
-    Dispatcher, RouteOffloadAction, RouteOffloadEvent, RouteOffloadObserver,
-};
+use crate::app::dispatcher::{Dispatcher, RouteOffloadEvent};
+pub(crate) use crate::app::dispatcher::RouteOffloadAction as RoutingAction;
 use crate::app::dns::{ClashResolver, ThreadSafeDNSResolver};
 use crate::app::remote_content_manager::providers::rule_provider::CidrTrie;
 use crate::common::domain::has_valid_domain_labels;
 use crate::config::def::RunMode;
-use crate::proxy::{OutboundType, RouteChange};
+use crate::proxy::OutboundType;
 
+mod dns_queue;
+mod flush;
 mod state;
 
+use dns_queue::{DNS_QUEUE_CAPACITY, Pending};
+
 use state::{
-    DnsObservation, Observation, OffloadDesiredState, RouteDomainObservation,
-    RouteIpObservation,
+    DnsObservation, Observation, OffloadDesiredState, Policy,
+    RouteDomainObservation, RouteIpObservation,
 };
 
 pub type DomainKey = Arc<str>;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RoutingAction {
-    Direct,
-    Proxy,
-}
 
 impl RoutingAction {
     pub(super) fn as_str(self) -> &'static str {
@@ -75,87 +64,6 @@ pub fn normalize_domain(domain: &str) -> Option<DomainKey> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OffloadQueryError {
-    InvalidDomain,
-    QueueBusy,
-    TimedOut,
-    NotReady,
-}
-
-enum OffloadMessage {
-    Observe(Observation),
-    ModeChanged(RunMode),
-    GroupRouteChanged,
-    QueryStatus {
-        reply: oneshot::Sender<(&'static str, OffloadStatusCounts)>,
-        _permit: OwnedSemaphorePermit,
-    },
-    QueryDomain {
-        domain: DomainKey,
-        reply: oneshot::Sender<(&'static str, Option<DomainOwnerDetail>)>,
-        _permit: OwnedSemaphorePermit,
-    },
-    QueryIp {
-        ip: IpAddr,
-        static_match: &'static str,
-        reply: oneshot::Sender<IpQueryResponse>,
-        _permit: OwnedSemaphorePermit,
-    },
-}
-
-async fn wait_any_route_change(waits: &mut [(usize, watch::Receiver<()>)]) {
-    let futs = waits
-        .iter_mut()
-        .map(|(_, rx)| Box::pin(rx.changed()));
-    let _ = select_all(futs).await;
-}
-
-fn sync_route_waits(
-    waits: &mut Vec<(usize, watch::Receiver<()>)>,
-    changes: Vec<RouteChange>,
-) {
-    let wanted: HashSet<usize> = changes.iter().map(|c| c.identity()).collect();
-    waits.retain(|(id, _)| wanted.contains(id));
-    for change in changes {
-        let id = change.identity();
-        if !waits.iter().any(|(existing, _)| *existing == id) {
-            waits.push((id, change.subscribe()));
-        }
-    }
-}
-
-fn spawn_route_change_watcher(
-    dispatcher: Weak<Dispatcher>,
-    weak_tx: WeakUnboundedSender<OffloadMessage>,
-    mut route_waits: Vec<(usize, watch::Receiver<()>)>,
-) -> AbortHandle {
-    tokio::spawn(async move {
-        const ROUTE_CHANGE_DEBOUNCE: Duration = Duration::from_millis(50);
-        while !route_waits.is_empty() {
-            wait_any_route_change(&mut route_waits).await;
-            sleep(ROUTE_CHANGE_DEBOUNCE).await;
-            for (_, rx) in &mut route_waits {
-                let _ = rx.borrow_and_update();
-            }
-            let Some(disp) = dispatcher.upgrade() else {
-                break;
-            };
-            sync_route_waits(
-                &mut route_waits,
-                disp.outbound_manager().collect_group_route_changes(),
-            );
-            let Some(tx) = weak_tx.upgrade() else {
-                break;
-            };
-            if tx.send(OffloadMessage::GroupRouteChanged).is_err() {
-                break;
-            }
-        }
-    })
-    .abort_handle()
-}
-
 pub(crate) async fn evaluate_dns_offload(
     dispatcher: &Dispatcher,
     domain: &str,
@@ -177,300 +85,151 @@ pub(crate) async fn evaluate_dns_offload(
     (action, Arc::from(handler.name()), rule_offloadable)
 }
 
-fn reconcile_group_routes(
-    state: &mut OffloadDesiredState,
-    dispatcher: &Weak<Dispatcher>,
-    direct_outbounds: &mut Option<HashSet<Arc<str>>>,
-) {
-    let Some(disp) = dispatcher.upgrade() else {
-        return;
-    };
-    let current = disp.outbound_manager().direct_outbound_names();
-    let Some(previous) = direct_outbounds.as_mut() else {
-        *direct_outbounds = Some(current);
-        return;
-    };
-    if current == *previous {
-        return;
-    }
-    let actions = current
-        .difference(previous)
-        .map(|name| (name.clone(), RoutingAction::Direct))
-        .chain(
-            previous
-                .difference(&current)
-                .map(|name| (name.clone(), RoutingAction::Proxy)),
-        )
-        .collect::<HashMap<_, _>>();
-    state.reconcile_outbounds(&actions);
-    *previous = current;
+struct Runtime {
+    state: OffloadDesiredState,
+    mode: RunMode,
+    version: u64,
+    direct: Option<HashSet<Arc<str>>>,
+    uncertain: HashSet<IpAddr>,
+    pending: HashMap<DomainKey, Pending>,
+    dns_sequence: u64,
+    affected: HashSet<IpAddr>,
 }
 
-fn reconcile_observation(
-    observation: &mut Observation,
-    state: &mut OffloadDesiredState,
-    affected: &mut HashSet<IpAddr>,
-    dispatcher: &Weak<Dispatcher>,
-    direct_outbounds: &mut Option<HashSet<Arc<str>>>,
-) {
-    let (Some(snapshot), Some((outbound, observed))) =
-        (direct_outbounds.as_ref(), observation.route_reconcile_key())
-    else {
-        return;
-    };
-    let was_direct = snapshot.contains(outbound);
-    if (observed == RoutingAction::Direct) == was_direct {
-        return;
-    }
-
-    let is_direct = if let Some(disp) = dispatcher.upgrade() {
-        match disp.outbound_manager().get_outbound(outbound) {
-            Some(handler) => {
-                handler.effective_outbound_type() == OutboundType::Direct
-            }
-            None => false,
+impl Runtime {
+    fn new(direct: Option<HashSet<Arc<str>>>) -> Self {
+        Self {
+            state: OffloadDesiredState::new(), mode: RunMode::Rule,
+            version: 0, direct, uncertain: HashSet::new(), pending: HashMap::new(),
+            dns_sequence: 0, affected: HashSet::new(),
         }
-    } else {
-        was_direct
-    };
-    let is_direct = if is_direct != was_direct {
-        state.recompute_ips(affected.drain());
-        reconcile_group_routes(state, dispatcher, direct_outbounds);
-        direct_outbounds.as_ref().is_some_and(|set| set.contains(outbound))
-    } else {
-        was_direct
-    };
+    }
 
-    let action = if is_direct {
-        RoutingAction::Direct
-    } else {
-        RoutingAction::Proxy
-    };
-    observation.set_action(action);
-}
+    fn reconcile(&mut self, current: HashSet<Arc<str>>, version: u64) {
+        if let Some(previous) = &self.direct {
+            let changes = current.symmetric_difference(previous)
+                .map(|name| {
+                    let action = if current.contains(name) { RoutingAction::Direct }
+                        else { RoutingAction::Proxy };
+                    (name.clone(), action)
+                }).collect::<HashMap<_, _>>();
+            if !changes.is_empty() { self.state.reconcile_outbounds(&changes); }
+        }
+        self.direct = Some(current);
+        self.version = version;
+    }
 
-fn process_message_batch(
-    state: &mut OffloadDesiredState,
-    active_mode: &mut RunMode,
-    dispatcher: &Weak<Dispatcher>,
-    direct_outbounds: &mut Option<HashSet<Arc<str>>>,
-    batch: impl IntoIterator<Item = OffloadMessage>,
-) {
-    let mut affected = HashSet::new();
-    for msg in batch {
-        match msg {
-            OffloadMessage::ModeChanged(next_mode) => {
-                state.recompute_ips(affected.drain());
-                DirectOffloader::apply_mode_transition(state, active_mode, next_mode);
-            }
-            OffloadMessage::GroupRouteChanged => {
-                state.recompute_ips(affected.drain());
-                reconcile_group_routes(state, dispatcher, direct_outbounds);
-            }
-            OffloadMessage::Observe(mut observation) => {
-                reconcile_observation(
-                    &mut observation, state, &mut affected, dispatcher, direct_outbounds,
-                );
-                state.observe(observation, &mut affected);
-            }
-            OffloadMessage::QueryStatus { reply, .. } => {
-                if reply.is_closed() {
-                    continue;
-                }
-                state.recompute_ips(affected.drain());
-                let _ = reply.send((run_mode_str(*active_mode), state.status_counts()));
-            }
-            OffloadMessage::QueryDomain { domain, reply, .. } => {
-                if reply.is_closed() {
-                    continue;
-                }
-                state.recompute_ips(affected.drain());
-                let detail = state.query_domain(domain.as_ref(), *active_mode);
-                let _ = reply.send((run_mode_str(*active_mode), detail));
-            }
-            OffloadMessage::QueryIp {
-                ip,
-                static_match,
-                reply,
-                ..
-            } => {
-                if reply.is_closed() {
-                    continue;
-                }
-                state.recompute_ips(affected.drain());
-                let _ = reply.send(state.query_ip(ip, *active_mode, static_match));
+    fn observe(&mut self, mut observation: Observation) {
+        if let Some(direct) = &self.direct { observation.reconcile(direct); }
+        self.state.observe(observation, &mut self.affected);
+        self.state.recompute_ips(self.affected.iter().copied());
+        // During kernel backoff, evicted addresses that never reached the
+        // kernel must not accumulate. A concurrent flush rechecks its batch.
+        for ip in self.affected.drain() {
+            if !self.state.desired.contains(&ip) && !self.state.applied.contains(&ip)
+                && !self.uncertain.contains(&ip)
+            {
+                self.state.dirty_ips.remove(&ip);
             }
         }
     }
-    state.recompute_ips(affected);
 }
 
-const MAX_INFLIGHT_QUERIES: usize = 16;
-const QUERY_TIMEOUT: Duration = Duration::from_secs(2);
-
-#[derive(Clone)]
 pub struct DirectOffloader {
-    tx: UnboundedSender<OffloadMessage>,
-    query_permits: Arc<Semaphore>,
+    runtime: Mutex<Runtime>,
+    notify: Arc<Notify>,
+    version: Arc<watch::Sender<u64>>,
+    dispatcher: Weak<Dispatcher>,
+    dns_tx: mpsc::Sender<DomainKey>,
     resolver: Weak<dyn ClashResolver>,
     bypass_dst_trie: Arc<CidrTrie>,
     proxy_dst_trie: Arc<CidrTrie>,
-    abort_handle: Arc<AbortHandle>,
-    route_watch_abort: Arc<AbortHandle>,
+    tasks: OnceLock<[AbortHandle; 3]>,
+    #[cfg(test)]
+    pub(crate) recorded_events: Mutex<Vec<RouteOffloadEvent>>,
+    #[cfg(test)]
+    pub(crate) recorded_modes: Mutex<Vec<RunMode>>,
+}
+
+impl Drop for DirectOffloader {
+    fn drop(&mut self) { self.stop(); }
 }
 
 impl DirectOffloader {
-    pub async fn new(
+    pub fn new(
         manager: Weak<EbpfManager>,
         resolver: ThreadSafeDNSResolver,
         bypass_dst_trie: Arc<CidrTrie>,
         proxy_dst_trie: Arc<CidrTrie>,
         dispatcher: Weak<Dispatcher>,
-    ) -> Self {
-        let mut route_waits = Vec::new();
-        let mut direct_outbounds = None;
-        if let Some(disp) = dispatcher.upgrade() {
-            let outbound_manager = disp.outbound_manager();
-            // Subscribe before reading the initial snapshot so concurrent changes stay pending.
-            sync_route_waits(&mut route_waits, outbound_manager.collect_group_route_changes());
-            direct_outbounds = Some(outbound_manager.direct_outbound_names());
-        }
-        let (tx, mut rx) = mpsc::unbounded_channel::<OffloadMessage>();
-        let route_watch_abort = spawn_route_change_watcher(
-            dispatcher.clone(), tx.downgrade(), route_waits,
-        );
-
-        let handle = tokio::spawn(async move {
-            const INITIAL_RETRY_DELAY: Duration = Duration::from_secs(1);
-            const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
-            let mut state = OffloadDesiredState::new();
-            let mut active_mode = RunMode::Rule;
-            let mut retry_delay = INITIAL_RETRY_DELAY;
-            let mut retry_at = None;
-            const MAX_BATCH_OBSERVATIONS: usize = 256;
-            let mut batch = Vec::with_capacity(MAX_BATCH_OBSERVATIONS);
-
-            loop {
-                if !state.dirty_ips.is_empty()
-                    && retry_at.is_none_or(|deadline| Instant::now() >= deadline)
-                {
-                    let mut add_v4 = Vec::new();
-                    let mut add_v6 = Vec::new();
-                    let mut del_v4 = Vec::new();
-                    let mut del_v6 = Vec::new();
-                    for ip in &state.dirty_ips {
-                        let desired_active =
-                            active_mode != RunMode::Global && state.desired.contains(ip);
-                        match (desired_active, state.applied.contains(ip), ip) {
-                            (true, false, IpAddr::V4(v4)) => add_v4.push(*v4),
-                            (true, false, IpAddr::V6(v6)) => add_v6.push(*v6),
-                            (false, true, IpAddr::V4(v4)) => del_v4.push(*v4),
-                            (false, true, IpAddr::V6(v6)) => del_v6.push(*v6),
-                            _ => {}
-                        }
-                    }
-                    let has_updates = !add_v4.is_empty()
-                        || !add_v6.is_empty()
-                        || !del_v4.is_empty()
-                        || !del_v6.is_empty();
-                    let mut flush_succeeded = !has_updates;
-                    if has_updates {
-                        if let Some(mgr) = manager.upgrade() {
-                            match mgr
-                                .update_dynamic_bypass_batch(
-                                    &add_v4, &add_v6, &del_v4, &del_v6,
-                                )
-                                .await
-                            {
-                                Ok(()) => {
-                                    flush_succeeded = true;
-                                    if !add_v4.is_empty() || !add_v6.is_empty() {
-                                        info!(
-                                            "[eBPF DirectOffloader] Dynamic bypass added: IPv4={}, IPv6={}",
-                                            add_v4.len(),
-                                            add_v6.len()
-                                        );
-                                    }
-                                    if !del_v4.is_empty() || !del_v6.is_empty() {
-                                        info!(
-                                            "[eBPF DirectOffloader] Dynamic bypass removed: IPv4={}, IPv6={}",
-                                            del_v4.len(),
-                                            del_v6.len()
-                                        );
-                                    }
-                                    for ip in add_v4
-                                        .into_iter()
-                                        .map(IpAddr::V4)
-                                        .chain(add_v6.into_iter().map(IpAddr::V6))
-                                    {
-                                        state.applied.insert(ip);
-                                    }
-                                    for ip in del_v4
-                                        .into_iter()
-                                        .map(IpAddr::V4)
-                                        .chain(del_v6.into_iter().map(IpAddr::V6))
-                                    {
-                                        state.applied.remove(&ip);
-                                    }
-                                }
-                                Err(e) => warn!(
-                                    "eBPF dynamic bypass batch update failed: {e} (retrying in {retry_delay:?})"
-                                ),
-                            }
-                        } else {
-                            debug!(
-                                "eBPF manager not initialized yet, deferring dynamic bypass flush (retrying in {retry_delay:?})"
-                            );
-                        }
-                    }
-                    if flush_succeeded {
-                        state.dirty_ips.clear();
-                        retry_at = None;
-                        retry_delay = INITIAL_RETRY_DELAY;
-                        if has_updates && active_mode != RunMode::Global {
-                            state.reclaim_headroom();
-                            if !state.dirty_ips.is_empty() {
-                                // Flush cleanup immediately, even if no more events arrive.
-                                continue;
-                            }
-                        }
-                    } else {
-                        retry_at = Some(Instant::now() + retry_delay);
-                        retry_delay = (retry_delay * 2).min(MAX_RETRY_DELAY);
-                    }
-                }
-
-                tokio::select! {
-                    count = rx.recv_many(&mut batch, MAX_BATCH_OBSERVATIONS) => {
-                        if count == 0 {
-                            break;
-                        }
-                        process_message_batch(
-                            &mut state,
-                            &mut active_mode,
-                            &dispatcher,
-                            &mut direct_outbounds,
-                            batch.drain(..),
-                        );
-                    },
-                    _ = async {
-                        if let Some(deadline) = retry_at {
-                            sleep_until(deadline).await;
-                        } else {
-                            pending::<()>().await;
-                        }
-                    } => {}
-                }
+    ) -> Arc<Self> {
+        let (tx, mut rx) = watch::channel(0);
+        let version = Arc::new(tx);
+        let direct = dispatcher.upgrade().map(|disp| {
+            disp.outbound_manager().forward_route_changes(&version);
+            disp.outbound_manager().direct_outbound_names()
+        });
+        let (dns_tx, dns_rx) = mpsc::channel(DNS_QUEUE_CAPACITY);
+        let notify = Arc::new(Notify::new());
+        let handle = Arc::new(Self {
+            runtime: Mutex::new(Runtime::new(direct)),
+            notify: notify.clone(), version, dispatcher: dispatcher.clone(), dns_tx,
+            resolver: Arc::downgrade(&resolver), bypass_dst_trie, proxy_dst_trie,
+            tasks: OnceLock::new(),
+            #[cfg(test)]
+            recorded_events: Mutex::default(),
+            #[cfg(test)]
+            recorded_modes: Mutex::default(),
+        });
+        let weak = Arc::downgrade(&handle);
+        let dns = tokio::spawn(dns_queue::run(weak.clone(), dispatcher, dns_rx));
+        let flush = tokio::spawn(flush::run(weak.clone(), manager, notify));
+        let routes = tokio::spawn(async move {
+            while rx.changed().await.is_ok() {
+                let Some(handle) = weak.upgrade() else { break; };
+                handle.refresh_routes();
             }
         });
-        Self {
-            tx,
-            query_permits: Arc::new(Semaphore::new(MAX_INFLIGHT_QUERIES)),
-            resolver: Arc::downgrade(&resolver),
-            bypass_dst_trie,
-            proxy_dst_trie,
-            abort_handle: Arc::new(handle.abort_handle()),
-            route_watch_abort: Arc::new(route_watch_abort),
+        handle.tasks.set([routes.abort_handle(), dns.abort_handle(), flush.abort_handle()])
+            .expect("offload workers initialized once");
+        handle
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recording() -> Arc<Self> {
+        use crate::app::dns::MockClashResolver;
+        Self::new(Weak::new(), Arc::new(MockClashResolver::new()),
+            Arc::new(CidrTrie::new()), Arc::new(CidrTrie::new()), Weak::new())
+    }
+
+    fn refresh_routes(&self) {
+        loop {
+            let generation = *self.version.borrow();
+            if self.runtime.lock().version == generation { return; }
+            let Some(disp) = self.dispatcher.upgrade() else { return; };
+            let manager = disp.outbound_manager();
+            manager.forward_route_changes(&self.version);
+            let current = manager.direct_outbound_names();
+            let mut runtime = self.runtime.lock();
+            if *self.version.borrow() != generation { continue; }
+            if runtime.version != generation {
+                runtime.reconcile(current, generation);
+                self.notify.notify_one();
+            }
+            return;
+        }
+    }
+
+    fn update(&self, f: impl FnOnce(&mut Runtime)) {
+        loop {
+            let mut runtime = self.runtime.lock();
+            if runtime.version == *self.version.borrow() || self.dispatcher.strong_count() == 0 {
+                f(&mut runtime);
+                if !runtime.state.dirty_ips.is_empty() { self.notify.notify_one(); }
+                return;
+            }
+            drop(runtime);
+            self.refresh_routes();
         }
     }
 
@@ -493,8 +252,9 @@ impl DirectOffloader {
     }
 
     pub fn stop(&self) {
-        self.route_watch_abort.abort();
-        self.abort_handle.abort();
+        if let Some(tasks) = self.tasks.get() {
+            for task in tasks { task.abort(); }
+        }
     }
 
     fn classify_static_ip(&self, ip: IpAddr) -> &'static str {
@@ -521,100 +281,40 @@ impl DirectOffloader {
         self.classify_static_ip(ip) != "none"
     }
 
-    async fn send_query_with_timeout<T>(
-        &self,
-        wait: Duration,
-        build: impl FnOnce(oneshot::Sender<T>, OwnedSemaphorePermit) -> OffloadMessage,
-    ) -> Result<T, OffloadQueryError> {
-        let permit = self
-            .query_permits
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| OffloadQueryError::QueueBusy)?;
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
-            .send(build(reply_tx, permit))
-            .map_err(|_| OffloadQueryError::NotReady)?;
-        timeout(wait, reply_rx)
-            .await
-            .map_err(|_| OffloadQueryError::TimedOut)?
-            .map_err(|_| OffloadQueryError::NotReady)
+    pub fn status(&self) -> (&'static str, OffloadStatusCounts) {
+        let runtime = self.runtime.lock();
+        (run_mode_str(runtime.mode), runtime.state.status_counts())
     }
 
-    pub async fn status(
-        &self,
-    ) -> Result<(&'static str, OffloadStatusCounts), OffloadQueryError> {
-        self.send_query_with_timeout(QUERY_TIMEOUT, |reply, permit| {
-            OffloadMessage::QueryStatus {
-                reply,
-                _permit: permit,
-            }
-        })
-        .await
-    }
-
-    pub async fn query_domain(
-        &self,
-        raw: &str,
-    ) -> Result<DomainQueryResponse, OffloadQueryError> {
-        let normalized =
-            normalize_domain(raw).ok_or(OffloadQueryError::InvalidDomain)?;
-        let domain_for_msg = normalized.clone();
-        let (active_mode, owner) = self
-            .send_query_with_timeout(QUERY_TIMEOUT, |reply, permit| {
-                OffloadMessage::QueryDomain {
-                    domain: domain_for_msg,
-                    reply,
-                    _permit: permit,
-                }
-            })
-            .await?;
-        Ok(DomainQueryResponse {
+    pub fn query_domain(&self, raw: &str) -> Option<DomainQueryResponse> {
+        let normalized = normalize_domain(raw)?;
+        let runtime = self.runtime.lock();
+        let owner = runtime.state.query_domain(&normalized, runtime.mode);
+        Some(DomainQueryResponse {
             query: raw.to_owned(),
-            normalized: normalized.as_ref().to_owned(),
+            normalized: normalized.to_string(),
             found: owner.is_some(),
-            active_mode: active_mode.to_owned(),
+            active_mode: run_mode_str(runtime.mode).to_owned(),
             owner,
         })
     }
 
-    pub async fn query_ip(
-        &self,
-        ip: IpAddr,
-    ) -> Result<IpQueryResponse, OffloadQueryError> {
+    pub fn query_ip(&self, ip: IpAddr) -> IpQueryResponse {
         let ip = ip.to_canonical();
         let static_match = self.classify_static_ip(ip);
-        self.send_query_with_timeout(QUERY_TIMEOUT, |reply, permit| {
-            OffloadMessage::QueryIp {
-                ip,
-                static_match,
-                reply,
-                _permit: permit,
-            }
-        })
-        .await
+        let runtime = self.runtime.lock();
+        runtime.state.query_ip(ip, runtime.mode, static_match)
     }
 
-    fn build_dns_observation(
-        &self,
-        domain: &str,
-        mut ips: Vec<IpAddr>,
-        action: RoutingAction,
-        outbound: Option<Arc<str>>,
-        rule_offloadable: bool,
-    ) -> Option<Observation> {
-        let domain = normalize_domain(domain)?;
-        ips.retain(|ip| !self.should_skip_ip(*ip));
-        if ips.is_empty() {
-            return None;
+    fn prepare_dns_by_family(&self, ips: &[IpAddr]) -> [Vec<IpAddr>; 2] {
+        let mut by_family = [Vec::new(), Vec::new()];
+        for ip in ips {
+            let ip = ip.to_canonical();
+            if !self.should_skip_ip(ip) {
+                by_family[usize::from(ip.is_ipv6())].push(ip);
+            }
         }
-        Some(Observation::Dns(DnsObservation {
-            domain,
-            ips,
-            action,
-            outbound,
-            rule_offloadable,
-        }))
+        by_family
     }
 
     fn build_route_observation(&self, event: RouteOffloadEvent) -> Option<Observation> {
@@ -622,60 +322,39 @@ impl DirectOffloader {
         if self.should_skip_ip(ip) {
             return None;
         }
-        let action = match event.action {
-            RouteOffloadAction::Direct => RoutingAction::Direct,
-            RouteOffloadAction::Proxy => RoutingAction::Proxy,
-        };
+        let policy = Policy::new(event.action, Some(event.outbound), event.rule_offloadable);
         if let Some(raw_domain) = event.domain {
             let domain = normalize_domain(&raw_domain)?;
-            Some(Observation::RouteDomain(RouteDomainObservation {
-                domain,
-                ip,
-                action,
-                outbound: event.outbound,
-                rule_offloadable: event.rule_offloadable,
-            }))
+            Some(Observation::RouteDomain(RouteDomainObservation { domain, ip, policy }))
         } else {
-            Some(Observation::RouteIp(RouteIpObservation {
-                ip,
-                action,
-                outbound: event.outbound,
-                rule_offloadable: event.rule_offloadable,
-            }))
+            Some(Observation::RouteIp(RouteIpObservation { ip, policy }))
         }
     }
 
-    pub(super) fn observe_dns(
-        &self,
-        domain: &str,
-        ips: Vec<IpAddr>,
-        action: RoutingAction,
-        outbound: Arc<str>,
-        rule_offloadable: bool,
-    ) {
-        if let Some(observation) =
-            self.build_dns_observation(domain, ips, action, Some(outbound), rule_offloadable)
-        {
-            let _ = self.tx.send(OffloadMessage::Observe(observation));
-        }
-    }
-}
-
-impl RouteOffloadObserver for DirectOffloader {
-    fn on_route(&self, event: RouteOffloadEvent) {
+    pub(crate) fn on_route(&self, event: RouteOffloadEvent) {
+        #[cfg(test)]
+        self.recorded_events.lock().push(event.clone());
         if let Some(observation) = self.build_route_observation(event) {
-            let _ = self.tx.send(OffloadMessage::Observe(observation));
+            self.update(|rt| {
+                if let Observation::RouteDomain(obs) = &observation {
+                    rt.pending.remove(&obs.domain);
+                }
+                rt.observe(observation);
+            });
         }
     }
 
-    fn on_mode_change(&self, mode: RunMode) {
-        let _ = self.tx.send(OffloadMessage::ModeChanged(mode));
+    pub(crate) fn on_mode_change(&self, mode: RunMode) {
+        #[cfg(test)]
+        self.recorded_modes.lock().push(mode);
+        self.update(|rt| Self::apply_mode_transition(&mut rt.state, &mut rt.mode, mode));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
     use crate::app::dns::{MockClashResolver, ThreadSafeDNSResolver};
 
     #[test]
@@ -683,33 +362,25 @@ mod tests {
         let ip: IpAddr = "203.0.113.51".parse().unwrap();
         let outbound = Arc::<str>::from("AUTO");
         let direct_outbound = Arc::<str>::from("DIRECT");
-        let mut direct_outbounds =
-            Some(HashSet::from([outbound.clone(), direct_outbound.clone()]));
-        let mut mode = RunMode::Rule;
-
         for proxy_first in [false, true] {
             let mut state = OffloadDesiredState::new();
             let direct = Observation::Dns(DnsObservation {
                 domain: "public-cdn.example".into(),
+                family: 0,
                 ips: vec![ip],
-                action: RoutingAction::Direct,
-                outbound: Some(direct_outbound.clone()),
-                rule_offloadable: true,
+                policy: Policy::new(RoutingAction::Direct, Some(direct_outbound.clone()), true),
             });
             let veto = Observation::RouteDomain(RouteDomainObservation {
                 domain: "restricted.example".into(),
                 ip,
-                action: RoutingAction::Proxy,
-                outbound: outbound.clone(),
-                rule_offloadable: false,
+                policy: Policy::new(RoutingAction::Proxy, Some(outbound.clone()), false),
             });
             let observations =
                 if proxy_first { [veto, direct] } else { [direct, veto] };
             for (index, observation) in observations.into_iter().enumerate() {
-                process_message_batch(
-                    &mut state, &mut mode, &Weak::new(), &mut direct_outbounds,
-                    [OffloadMessage::Observe(observation)],
-                );
+                let mut affected = HashSet::new();
+                state.observe(observation, &mut affected);
+                state.recompute_ips(affected);
                 if index == 0 && !proxy_first {
                     assert!(state.desired.contains(&ip));
                 }
@@ -724,6 +395,7 @@ mod tests {
 
     #[tokio::test]
     async fn direct_offloader_does_not_retain_resolver() {
+        use tokio::task::yield_now;
         let resolver: ThreadSafeDNSResolver = Arc::new(MockClashResolver::new());
         let weak_resolver = Arc::downgrade(&resolver);
         let offloader = DirectOffloader::new(
@@ -732,12 +404,11 @@ mod tests {
             Arc::new(CidrTrie::new()),
             Arc::new(CidrTrie::new()),
             Weak::new(),
-        )
-        .await;
+        );
         drop(resolver);
         assert!(weak_resolver.upgrade().is_none());
         drop(offloader);
-        tokio::task::yield_now().await;
+        yield_now().await;
     }
 
     #[test]
@@ -748,10 +419,9 @@ mod tests {
         state.observe(
             Observation::Dns(DnsObservation {
                 domain: "a.com".into(),
+                family: 0,
                 ips: vec![ip],
-                action: RoutingAction::Direct,
-                outbound: None,
-                rule_offloadable: true,
+                policy: Policy::new(RoutingAction::Direct, None, true),
             }),
             &mut affected,
         );
@@ -800,44 +470,24 @@ mod tests {
             Arc::new(bypass_trie),
             Arc::new(proxy_trie),
             Weak::new(),
-        )
-        .await;
+        );
 
         let bypass_ip: IpAddr = "192.0.2.10".parse().unwrap();
         let proxy_ip: IpAddr = "198.51.100.10".parse().unwrap();
         let normal_ip: IpAddr = "203.0.113.10".parse().unwrap();
 
-        let dns_msg = offloader.build_dns_observation(
-            "example.com",
-            vec![bypass_ip, proxy_ip, normal_ip],
-            RoutingAction::Direct,
-            Some("DIRECT".into()),
-            true,
-        );
-        match dns_msg {
-            Some(Observation::Dns(obs)) => {
-                assert_eq!(obs.ips, vec![normal_ip]);
-                assert_eq!(obs.action, RoutingAction::Direct);
-            }
-            other => panic!("unexpected dns message: {other:?}"),
-        }
+        let [v4, v6] = offloader.prepare_dns_by_family(&[bypass_ip, proxy_ip, normal_ip]);
+        assert_eq!(v4, vec![normal_ip]);
+        assert!(v6.is_empty());
 
-        assert!(offloader
-            .build_dns_observation(
-                "proxy-only.example",
-                vec![proxy_ip],
-                RoutingAction::Direct,
-                Some("DIRECT".into()),
-                true,
-            )
-            .is_none());
+        assert!(offloader.prepare_dns_by_family(&[proxy_ip]).iter().all(Vec::is_empty));
 
         assert!(offloader
             .build_route_observation(RouteOffloadEvent {
                 ip: bypass_ip,
                 domain: Some("example.com".into()),
                 outbound: "DIRECT".into(),
-                action: RouteOffloadAction::Direct,
+                action: RoutingAction::Direct,
                 rule_offloadable: true,
             })
             .is_none());
@@ -846,7 +496,7 @@ mod tests {
                 ip: proxy_ip,
                 domain: Some("example.com".into()),
                 outbound: "DIRECT".into(),
-                action: RouteOffloadAction::Direct,
+                action: RoutingAction::Direct,
                 rule_offloadable: true,
             })
             .is_none());
@@ -855,7 +505,7 @@ mod tests {
                 ip: proxy_ip,
                 domain: None,
                 outbound: "PROXY".into(),
-                action: RouteOffloadAction::Proxy,
+                action: RoutingAction::Proxy,
                 rule_offloadable: true,
             })
             .is_none());
@@ -864,7 +514,7 @@ mod tests {
                 ip: normal_ip,
                 domain: None,
                 outbound: "DIRECT".into(),
-                action: RouteOffloadAction::Direct,
+                action: RoutingAction::Direct,
                 rule_offloadable: true,
             })
             .is_some());
@@ -873,7 +523,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn group_route_change_is_processed_in_queue_order_and_does_not_retain_dispatcher() {
+    async fn nested_group_version_reconciles_stale_observations_without_retaining_dispatcher() {
         use crate::app::{
             dispatcher::StatisticsManager,
             outbound::manager::OutboundManager,
@@ -984,149 +634,33 @@ mod tests {
         ));
         let weak_disp = Arc::downgrade(&dispatcher);
 
-        // Verify queue ordering: [RouteDomain(AUTO->Direct), GroupRouteChanged] after AUTO switches to REJECT.
-        let mut state = OffloadDesiredState::new();
-        let mut active_mode = RunMode::Rule;
-        let mut direct_outbounds =
-            Some(dispatcher.outbound_manager().direct_outbound_names());
-        let expected_direct: HashSet<Arc<str>> =
-            HashSet::from([Arc::from("DIRECT"), Arc::from("AUTO"), Arc::from("INNER")]);
-        let direct_only: HashSet<Arc<str>> = HashSet::from([Arc::from("DIRECT")]);
-        assert_eq!(direct_outbounds.as_ref(), Some(&expected_direct));
-        let ip: IpAddr = "203.0.113.77".parse().unwrap();
-
-        group.select("REJECT").unwrap();
-        process_message_batch(
-            &mut state,
-            &mut active_mode,
-            &weak_disp,
-            &mut direct_outbounds,
-            [
-                OffloadMessage::Observe(Observation::RouteDomain(RouteDomainObservation {
-                    domain: "queued.example".into(),
-                    ip,
-                    action: RoutingAction::Direct,
-                    outbound: "AUTO".into(),
-                    rule_offloadable: true,
-                })),
-                OffloadMessage::GroupRouteChanged,
-            ],
-        );
-        assert!(!state.desired.contains(&ip));
-        assert_eq!(direct_outbounds.as_ref(), Some(&direct_only));
-
-        // Stale Direct observation arriving AFTER GroupRouteChanged must be downgraded to Proxy.
-        let stale_direct_ip: IpAddr = "203.0.113.78".parse().unwrap();
-        let stale_route_ip: IpAddr = "203.0.113.76".parse().unwrap();
-        let lookups_before = other_lookups.load(Ordering::Relaxed);
-        process_message_batch(
-            &mut state,
-            &mut active_mode,
-            &weak_disp,
-            &mut direct_outbounds,
-            [
-                OffloadMessage::Observe(Observation::RouteIp(RouteIpObservation {
-                    ip: stale_route_ip,
-                    action: RoutingAction::Direct,
-                    outbound: "AUTO".into(),
-                    rule_offloadable: true,
-                })),
-                OffloadMessage::Observe(Observation::Dns(DnsObservation {
-                    domain: "stale-direct.example".into(),
-                    ips: vec![stale_direct_ip],
-                    action: RoutingAction::Direct,
-                    outbound: Some("AUTO".into()),
-                    rule_offloadable: true,
-                })),
-            ],
-        );
-        assert!(!state.desired.contains(&stale_direct_ip));
-        assert!(!state.desired.contains(&stale_route_ip));
-        assert_eq!(other_lookups.load(Ordering::Relaxed), lookups_before);
-
-        state.dirty_ips.clear();
-        group.select("OTHER").unwrap();
-        reconcile_group_routes(&mut state, &weak_disp, &mut direct_outbounds);
-        assert_eq!(direct_outbounds.as_ref(), Some(&direct_only));
-        assert!(state.dirty_ips.is_empty());
-
-        // Verify watcher -> queue -> drop(dispatcher) does not leak strong reference.
         let offloader = DirectOffloader::new(
-            Weak::new(),
-            resolver,
-            Arc::new(CidrTrie::new()),
-            Arc::new(CidrTrie::new()),
+            Weak::new(), resolver, Arc::new(CidrTrie::new()), Arc::new(CidrTrie::new()),
             weak_disp.clone(),
-        )
-        .await;
-        let (watcher_tx, mut watcher_rx) = mpsc::unbounded_channel::<OffloadMessage>();
-        let mut route_waits = Vec::new();
-        sync_route_waits(
-            &mut route_waits,
-            dispatcher.outbound_manager().collect_group_route_changes(),
         );
-        let watch_abort = spawn_route_change_watcher(
-            weak_disp.clone(), watcher_tx.downgrade(), route_waits,
-        );
-        group.select("DIRECT").unwrap();
-        let msg = timeout(Duration::from_secs(2), watcher_rx.recv())
-            .await
-            .expect("watcher should enqueue GroupRouteChanged")
-            .unwrap();
-        assert!(matches!(msg, OffloadMessage::GroupRouteChanged));
-        process_message_batch(
-            &mut state,
-            &mut active_mode,
-            &weak_disp,
-            &mut direct_outbounds,
-            [msg],
-        );
-        assert_eq!(direct_outbounds.as_ref(), Some(&expected_direct));
-        assert!(state.desired.contains(&ip));
-        assert!(state.desired.contains(&stale_direct_ip));
-
-        // Stale Proxy observation arriving AFTER AUTO switched back to DIRECT is promoted to Direct.
-        let stale_proxy_ip: IpAddr = "203.0.113.79".parse().unwrap();
-        process_message_batch(
-            &mut state,
-            &mut active_mode,
-            &weak_disp,
-            &mut direct_outbounds,
-            [OffloadMessage::Observe(Observation::Dns(DnsObservation {
-                domain: "stale-proxy.example".into(),
-                ips: vec![stale_proxy_ip],
-                action: RoutingAction::Proxy,
-                outbound: Some("AUTO".into()),
-                rule_offloadable: true,
-            }))],
-        );
-        assert!(state.desired.contains(&stale_proxy_ip));
-
-        // Fresh Proxy observation arriving BEFORE GroupRouteChanged (debounce window) immediately
-        // refreshes outbound state and withdraws existing AUTO direct IPs.
+        let ip = IpAddr::from([203, 0, 113, 77]);
+        let event = |action| RouteOffloadEvent {
+            domain: Some("queued.example".into()), ip, action,
+            outbound: "AUTO".into(), rule_offloadable: true,
+        };
+        offloader.on_route(event(RoutingAction::Direct));
+        assert!(offloader.query_ip(ip).desired);
         group.select("REJECT").unwrap();
-        let fresh_proxy_ip: IpAddr = "203.0.113.80".parse().unwrap();
-        process_message_batch(
-            &mut state,
-            &mut active_mode,
-            &weak_disp,
-            &mut direct_outbounds,
-            [OffloadMessage::Observe(Observation::RouteDomain(
-                RouteDomainObservation {
-                    domain: "fresh-proxy.example".into(),
-                    ip: fresh_proxy_ip,
-                    action: RoutingAction::Proxy,
-                    outbound: "AUTO".into(),
-                    rule_offloadable: true,
-                },
-            ))],
-        );
-        assert_eq!(direct_outbounds.as_ref(), Some(&direct_only));
-        assert!(!state.desired.contains(&ip));
-        assert!(!state.desired.contains(&fresh_proxy_ip));
-
-        watch_abort.abort();
+        timeout(Duration::from_secs(2), async {
+            while offloader.query_ip(ip).desired { yield_now().await; }
+        }).await.unwrap();
+        let lookups = other_lookups.load(Ordering::Relaxed);
+        offloader.on_route(event(RoutingAction::Direct));
+        assert!(!offloader.query_ip(ip).desired);
+        assert_eq!(other_lookups.load(Ordering::Relaxed), lookups);
+        group.select("DIRECT").unwrap();
+        offloader.on_route(event(RoutingAction::Proxy));
+        assert!(offloader.query_ip(ip).desired);
+        group.select("OTHER").unwrap();
+        offloader.on_route(event(RoutingAction::Proxy));
+        assert!(!offloader.query_ip(ip).desired);
         offloader.stop();
+        assert!(offloader.runtime.lock().pending.is_empty());
         drop(offloader);
         drop(dispatcher);
         yield_now().await;
@@ -1134,7 +668,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn offloader_actor_queries_status_domain_and_ip() {
+    async fn offloader_queries_status_domain_and_ip() {
         let mut mock_resolver = MockClashResolver::new();
         let fake_ip: IpAddr = "198.18.0.10".parse().unwrap();
         mock_resolver
@@ -1151,104 +685,85 @@ mod tests {
             Arc::new(bypass_trie),
             Arc::new(CidrTrie::new()),
             Weak::new(),
-        )
-        .await;
+        );
 
         let normal_ip: IpAddr = "203.0.113.20".parse().unwrap();
         let static_ip: IpAddr = "192.0.2.42".parse().unwrap();
-        offloader.observe_dns(
-            "Example.COM.",
-            vec![normal_ip],
-            RoutingAction::Direct,
-            Arc::from("DIRECT"),
-            true,
-        );
+        let [v4, _] = offloader.prepare_dns_by_family(&[normal_ip]);
+        offloader.update(|rt| rt.observe(Observation::Dns(DnsObservation {
+            domain: "example.com".into(),
+            family: 0,
+            ips: v4,
+            policy: Policy::new(RoutingAction::Direct, Some("DIRECT".into()), true),
+        })));
 
-        let (mode, counts) = offloader.status().await.expect("status should succeed");
+        let (mode, counts) = offloader.status();
         assert_eq!(mode, "rule");
         assert_eq!(counts.domain_owners, 1);
         assert_eq!(counts.desired, 1);
 
         let domain_resp = offloader
             .query_domain("Example.COM.")
-            .await
             .expect("domain query should succeed");
         assert!(domain_resp.found);
         assert_eq!(domain_resp.normalized, "example.com");
         assert_eq!(domain_resp.owner.as_ref().unwrap().ips.len(), 1);
         assert_eq!(domain_resp.owner.as_ref().unwrap().ips[0].ip, normal_ip);
 
-        assert_eq!(
-            offloader.query_domain("1.2.3.4").await.unwrap_err(),
-            OffloadQueryError::InvalidDomain
-        );
+        assert!(offloader.query_domain("1.2.3.4").is_none());
 
-        let static_resp = offloader.query_ip(static_ip).await.unwrap();
+        let static_resp = offloader.query_ip(static_ip);
         assert_eq!(static_resp.static_match, "static_bypass");
         assert_eq!(static_resp.effective_status, "static_bypass");
 
-        let fake_resp = offloader.query_ip(fake_ip).await.unwrap();
+        let fake_resp = offloader.query_ip(fake_ip);
         assert_eq!(fake_resp.static_match, "fake_ip");
         assert_eq!(fake_resp.effective_status, "fake_ip");
 
-        let normal_resp = offloader.query_ip(normal_ip).await.unwrap();
+        let normal_resp = offloader.query_ip(normal_ip);
         assert_eq!(normal_resp.static_match, "none");
         assert_eq!(normal_resp.domain_owner_count, 1);
         assert!(normal_resp.desired);
 
-        // Exhaust query permits to verify backpressure rejects excess queries immediately.
-        let held = offloader
-            .query_permits
-            .try_acquire_many(MAX_INFLIGHT_QUERIES as u32)
-            .expect("all permits should be available");
-        assert_eq!(offloader.status().await.unwrap_err(), OffloadQueryError::QueueBusy);
-        assert_eq!(
-            offloader.query_domain("example.com").await.unwrap_err(),
-            OffloadQueryError::QueueBusy
-        );
-        assert_eq!(
-            offloader.query_ip(normal_ip).await.unwrap_err(),
-            OffloadQueryError::QueueBusy
-        );
-        drop(held);
-        assert!(offloader.status().await.is_ok());
-
         offloader.stop();
     }
-
     #[tokio::test]
-    async fn timed_out_query_retains_permit_until_message_is_dequeued() {
-        let (tx, mut rx) = mpsc::unbounded_channel::<OffloadMessage>();
-        let offloader = DirectOffloader {
-            tx,
-            query_permits: Arc::new(Semaphore::new(1)),
-            resolver: Weak::<MockClashResolver>::new(),
-            bypass_dst_trie: Arc::new(CidrTrie::new()),
-            proxy_dst_trie: Arc::new(CidrTrie::new()),
-            abort_handle: Arc::new(tokio::spawn(pending::<()>()).abort_handle()),
-            route_watch_abort: Arc::new(tokio::spawn(pending::<()>()).abort_handle()),
-        };
-
-        // Actor is not draining `rx`: first query times out, and its queued message
-        // must keep holding the single permit until dequeued.
-        let err = offloader
-            .send_query_with_timeout(Duration::from_millis(10), |reply, permit| {
-                OffloadMessage::QueryStatus {
-                    reply,
-                    _permit: permit,
-                }
-            })
-            .await
-            .unwrap_err();
-        assert_eq!(err, OffloadQueryError::TimedOut);
-        assert_eq!(offloader.query_permits.available_permits(), 0);
-        assert_eq!(offloader.status().await.unwrap_err(), OffloadQueryError::QueueBusy);
-
-        // Once the actor dequeues and drops the closed query message, the permit is freed.
-        let msg = rx.recv().await.expect("queued query should remain in channel");
-        assert!(matches!(msg, OffloadMessage::QueryStatus { ref reply, .. } if reply.is_closed()));
-        drop(msg);
-        assert_eq!(offloader.query_permits.available_permits(), 1);
-        offloader.stop();
+    async fn concurrent_queries_see_consistent_counts_and_shutdown_releases_workers() {
+        use std::thread;
+        use tokio::task::yield_now;
+        use tokio::time::timeout;
+        let handle = DirectOffloader::recording();
+        let ip = IpAddr::from([203, 0, 113, 10]);
+        thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..1000 {
+                        let snapshot = handle.query_ip(ip);
+                        assert_eq!(snapshot.desired,
+                            snapshot.counts.direct > 0 && snapshot.counts.proxy == 0);
+                        assert!(handle.status().1.domain_owners <= 1);
+                    }
+                });
+            }
+            for n in 0..1000 {
+                let action = if n % 2 == 0 { RoutingAction::Direct }
+                    else { RoutingAction::Proxy };
+                handle.on_route(RouteOffloadEvent {
+                    domain: Some("flip.example".into()), ip, action,
+                    outbound: "AUTO".into(), rule_offloadable: true,
+                });
+            }
+        });
+        assert!(!handle.query_ip(ip).desired);
+        let tasks = handle.tasks.get().unwrap().clone();
+        let weak = Arc::downgrade(&handle);
+        drop(handle);
+        assert!(weak.upgrade().is_none());
+        timeout(Duration::from_secs(2), async {
+            while !tasks.iter().all(AbortHandle::is_finished) {
+                yield_now().await;
+            }
+        }).await.unwrap();
     }
+
 }

@@ -33,7 +33,7 @@ fn ipv4_has_fragment(ip: &[u8; 20]) -> bool {
 }
 
 #[inline(always)]
-fn ipv4_mapped(ip: &[u8]) -> [u8; 16] {
+pub(super) fn ipv4_mapped(ip: &[u8]) -> [u8; 16] {
     [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, ip[0], ip[1], ip[2], ip[3]]
 }
 

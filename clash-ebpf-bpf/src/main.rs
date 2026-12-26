@@ -1,5 +1,6 @@
 #![no_std]
 #![no_main]
+#![feature(asm_experimental_arch)]
 
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
@@ -30,14 +31,13 @@ pub fn tracking_gc(_ctx: *mut __sk_buff) -> i32 {
         let result = if request.kind == GC_FLOW { tracking::collect(request) }
             else if request.kind == GC_UDP_REPLY { udp_reply::collect(request) }
             else { 0 };
-        if result == 1 { deleted |= 1 << index; }
+        if result == 1 { deleted += 1; }
     }
     deleted as i32
 }
 
 use aya_ebpf::EbpfContext;
 use aya_ebpf::bindings::{__sk_buff, TC_ACT_OK, TC_ACT_SHOT, bpf_sk_lookup};
-use aya_ebpf::btf_maps::lpm_trie::Key;
 use aya_ebpf::helpers::{bpf_get_current_pid_tgid, bpf_redirect};
 use aya_ebpf::macros::{cgroup_sock, cgroup_sock_addr};
 use aya_ebpf::programs::{SkLookupContext, SockAddrContext, SockContext, TcContext};
@@ -50,7 +50,8 @@ use clash_ebpf_common::{
     DAE_BYPASS_MARK, DAE_TPROXY_MARK, DaeEvent, DaeEventType, DaeParam, GC_BATCH_SIZE,
     GC_FLOW, GC_UDP_REPLY, PIDName, RedirectEntry, RedirectTuple, TcpSocketPolicy,
 };
-use core::{mem, ptr::NonNull};
+use core::arch::asm;
+use core::ptr::{NonNull, null_mut};
 use maps::*;
 use network_types::eth::EthHdr;
 use transport::*;
@@ -81,10 +82,7 @@ pub fn send_dae_event(
     pname: Option<&[u8; 16]>,
     outbound: u8,
     l4proto: u8,
-    sip: Option<&[u32; 4]>,
-    dip: Option<&[u32; 4]>,
-    sport: u16,
-    dport: u16,
+    tuple: Option<&RedirectTuple>,
 ) {
     let Some(mut event) = EVENT_RINGBUF.reserve(0) else {
         return;
@@ -108,11 +106,12 @@ pub fn send_dae_event(
             pname: pname.copied().unwrap_or([0; 16]),
             outbound: outbound,
             l4proto: l4proto,
-            pad: [0; 2],
-            sip: sip.copied().unwrap_or([0; 4]),
-            dip: dip.copied().unwrap_or([0; 4]),
-            sport: sport,
-            dport: dport,
+            ip_version: tuple.map_or(0, |t| t.ip_version),
+            pad: 0,
+            sip: tuple.map_or([0; 16], |t| t.src_ip),
+            dip: tuple.map_or([0; 16], |t| t.dst_ip),
+            sport: tuple.map_or(0, |t| t.src_port),
+            dport: tuple.map_or(0, |t| t.dst_port),
         );
     }
     event.submit(0);
@@ -140,102 +139,13 @@ fn update_map_elem_by_cookie(cookie: u64) -> u32 {
     if cookie == 0 {
         return (bpf_get_current_pid_tgid() >> 32) as u32;
     }
-    let mut val: PIDName = unsafe { mem::zeroed() };
+    let mut val: PIDName = PIDName::default();
     let _ = get_pid_pname(&mut val);
     if unsafe { COOKIE_PID_MAP.get(&cookie) } != Some(&val) {
         // Keep whole-value replacement atomic when shared sockets change owner.
         let _ = COOKIE_PID_MAP.insert(&cookie, &val, 0);
     }
     val.pid
-}
-
-#[inline(always)]
-fn is_src_port_bypassed(port: u16, param: &DaeParam) -> bool {
-    if port == 22
-        || port == 53
-        || port == 67
-        || port == 68
-        || port == 123
-        || port == param.tproxy_port as u16
-        || port == 5353
-    {
-        return true;
-    }
-    param.skip_bypass & DaeParam::SRC_PORTS == 0
-        && unsafe { BYPASS_SRC_PORTS.get(&port).is_some() }
-}
-
-#[inline(always)]
-fn is_dst_port_bypassed(port: u16, param: &DaeParam) -> bool {
-    if port == 22 || port == 67 || port == 68 || port == 5353 || port == param.tproxy_port as u16
-    {
-        return true;
-    }
-    param.skip_bypass & DaeParam::DST_PORTS == 0
-        && unsafe { BYPASS_DST_PORTS.get(&port).is_some() }
-}
-
-#[inline(always)]
-fn is_src_ip4_bypassed(ip_be: [u8; 4]) -> bool {
-    let ip_u32 = u32::from_ne_bytes(ip_be);
-    let key = Key::new(32, ip_u32);
-    BYPASS_SRC_IPS.get(&key).is_some()
-}
-
-#[inline(always)]
-fn is_dst_ip4_bypassed(ip_be: [u8; 4]) -> bool {
-    let ip_u32 = u32::from_ne_bytes(ip_be);
-    let key = Key::new(32, ip_u32);
-    BYPASS_DST_IPS.get(&key).is_some()
-}
-
-#[inline(always)]
-fn is_src_ip4_proxied(ip_be: [u8; 4]) -> bool {
-    let ip_u32 = u32::from_ne_bytes(ip_be);
-    let key = Key::new(32, ip_u32);
-    PROXY_SRC_IPS.get(&key).is_some()
-}
-
-#[inline(always)]
-fn is_dst_ip4_proxied(ip_be: [u8; 4]) -> bool {
-    let ip_u32 = u32::from_ne_bytes(ip_be);
-    let key = Key::new(32, ip_u32);
-    PROXY_DST_IPS.get(&key).is_some()
-}
-
-#[inline(always)]
-fn is_dynamic_dst_ip4_bypassed(ip_be: [u8; 4]) -> bool {
-    let ip_u32 = u32::from_ne_bytes(ip_be);
-    unsafe { DYNAMIC_BYPASS_DST_IPS.get(&ip_u32).is_some() }
-}
-
-#[inline(always)]
-fn is_src_ip6_bypassed(ip: &[u8; 16]) -> bool {
-    let key = Key::new(128, *ip);
-    BYPASS_SRC_IP6S.get(&key).is_some()
-}
-
-#[inline(always)]
-fn is_dst_ip6_bypassed(ip: &[u8; 16]) -> bool {
-    let key = Key::new(128, *ip);
-    BYPASS_DST_IP6S.get(&key).is_some()
-}
-
-#[inline(always)]
-fn is_dynamic_dst_ip6_bypassed(ip: &[u8; 16]) -> bool {
-    unsafe { DYNAMIC_BYPASS_DST_IP6S.get(ip).is_some() }
-}
-
-#[inline(always)]
-fn is_src_ip6_proxied(ip: &[u8; 16]) -> bool {
-    let key = Key::new(128, *ip);
-    PROXY_SRC_IP6S.get(&key).is_some()
-}
-
-#[inline(always)]
-fn is_dst_ip6_proxied(ip: &[u8; 16]) -> bool {
-    let key = Key::new(128, *ip);
-    PROXY_DST_IP6S.get(&key).is_some()
 }
 
 // ── Redirect helper: sets cb[] and performs bpf_redirect ──
@@ -398,61 +308,10 @@ fn handle_miss_flow(
             } else { pid_pname };
             let pid = pid_pname.map(|p| p.pid).unwrap_or(0);
             let pname = pid_pname.map(|p| &p.pname);
-            if tuple.ip_version == 4 {
-                let sip_u32 = [
-                    u32::from_be_bytes([
-                        tuple.src_ip[12],
-                        tuple.src_ip[13],
-                        tuple.src_ip[14],
-                        tuple.src_ip[15],
-                    ]),
-                    0,
-                    0,
-                    0,
-                ];
-                let dip_u32 = [
-                    u32::from_be_bytes([
-                        tuple.dst_ip[12],
-                        tuple.dst_ip[13],
-                        tuple.dst_ip[14],
-                        tuple.dst_ip[15],
-                    ]),
-                    0,
-                    0,
-                    0,
-                ];
-                send_dae_event(
-                    DaeEventType::Redirected as u32,
-                    pid,
-                    pname,
-                    wan as u8,
-                    tuple.proto,
-                    Some(&sip_u32),
-                    Some(&dip_u32),
-                    tuple.src_port,
-                    tuple.dst_port,
-                );
-            } else {
-                const {
-                    assert!(mem::align_of::<RedirectTuple>() >= mem::align_of::<u32>());
-                    assert!(mem::offset_of!(RedirectTuple, src_ip) % mem::align_of::<u32>() == 0);
-                    assert!(mem::offset_of!(RedirectTuple, dst_ip) % mem::align_of::<u32>() == 0);
-                }
-                // The event ABI views these same 16 network-order bytes as words.
-                let sip = &*tuple.src_ip.as_ptr().cast::<[u32; 4]>();
-                let dip = &*tuple.dst_ip.as_ptr().cast::<[u32; 4]>();
-                send_dae_event(
-                    DaeEventType::Redirected as u32,
-                    pid,
-                    pname,
-                    wan as u8,
-                    tuple.proto,
-                    Some(sip),
-                    Some(dip),
-                    tuple.src_port,
-                    tuple.dst_port,
-                );
-            }
+            send_dae_event(
+                DaeEventType::Redirected as u32,
+                pid, pname, wan as u8, tuple.proto, Some(tuple),
+            );
         }
 
         do_redirect(ctx, param, link_h_len, eth_proto, wan)
@@ -490,13 +349,13 @@ fn handle_lan_ingress_impl<const LINK: usize>(tc_ctx: &TcContext) -> i32 {
 // intervening parser writes that map, and lifecycle transitions run only once.
 #[inline(always)]
 fn parse_miss<'a>(
-    tc_ctx: &TcContext, link_h_len: u32, observed: bool,
+    tc_ctx: &'a TcContext, link_h_len: u32, observed: bool,
 ) -> Option<&'a ParsedPacket> {
     if observed {
         // The fast parser already excluded special destinations.
         PARSED_PKT_MAP.get_ptr(0).map(|ptr| unsafe { &*ptr })
     } else {
-        let pkt = parse_packet(tc_ctx, link_h_len).ok()?;
+        let pkt = parse_packet(tc_ctx, link_h_len)?;
         (!dst_is_special(pkt, link_h_len)).then_some(pkt)
     }
 }
@@ -593,6 +452,28 @@ fn handle_wan_egress_impl<const LINK: usize>(tc_ctx: &TcContext) -> i32 {
     handle_wan_miss(tc_ctx, param, LINK, &(pid_pname, tcp_policy, observed))
 }
 
+/// Writes back a TCP socket policy after checking the pointer directly.
+/// The compiler barrier stops LLVM from folding `!tcp_policy.is_null()` back
+/// into a reloaded protocol check, which loses pointer correlation on Linux 6.6.
+///
+/// # Safety
+/// A non-null `tcp_policy` must reference writable TCP socket storage valid
+/// for the current hook invocation, with `decision` written only by TC hooks.
+#[inline(always)]
+pub(crate) unsafe fn store_tcp_policy(mut tcp_policy: *mut TcpSocketPolicy, verdict: i32) {
+    // SAFETY: Self-move emits a single no-op BPF_MOV64_REG so BTF line_info
+    // offsets stay strictly increasing while blocking LLVM from folding the
+    // null check below back into an unrelated spilled condition.
+    unsafe { asm!("{0} = {0}", inout(reg) tcp_policy, options(nomem, nostack)) };
+    if !tcp_policy.is_null() {
+        if let Some(policy) = tcp_socket_policy_update(verdict) {
+            // SAFETY: Caller guarantees non-null `tcp_policy` points to live,
+            // writable TCP socket storage for this hook invocation.
+            unsafe { (*tcp_policy).decision = policy; }
+        }
+    }
+}
+
 #[inline(never)]
 fn handle_wan_miss(tc_ctx: &TcContext, param: &DaeParam, link_h_len: usize,
     state: &(Option<&PIDName>, *mut TcpSocketPolicy, bool),
@@ -605,14 +486,16 @@ fn handle_wan_miss(tc_ctx: &TcContext, param: &DaeParam, link_h_len: usize,
 
     // Only connect hooks grant active-open identity; no flow-LRU dependency.
     let is_tcp = pkt.tuple.proto == IPPROTO_TCP;
-    let socket_was_proxied = if is_tcp {
+    let tcp_policy = if is_tcp {
         if tcp_policy.is_null() {
             return TC_ACT_OK;
         }
-        unsafe { (*tcp_policy).decision == TcpSocketPolicy::PROXY }
+        tcp_policy
     } else {
-        false
+        null_mut()
     };
+    let socket_was_proxied = !tcp_policy.is_null()
+        && unsafe { (*tcp_policy).decision == TcpSocketPolicy::PROXY };
     let verdict = handle_miss_flow(
         ctx,
         param,
@@ -621,12 +504,12 @@ fn handle_wan_miss(tc_ctx: &TcContext, param: &DaeParam, link_h_len: usize,
         true,
         &(pid_pname, socket_was_proxied, observed),
     );
-    if is_tcp && !socket_was_proxied
+    if !socket_was_proxied
         && (verdict != TC_ACT_OK || forward_event(pkt.tuple.proto, pkt.tcp_flags).can_create())
     {
-        if let Some(policy) = tcp_socket_policy_update(verdict) {
-            unsafe { (*tcp_policy).decision = policy; }
-        }
+        // SAFETY: Non-null `tcp_policy` came from `bpf_sk_storage_get` on the
+        // live fullsock in `handle_wan_egress_impl` for this hook invocation.
+        unsafe { store_tcp_policy(tcp_policy, verdict); }
     }
     verdict
 }
@@ -635,12 +518,6 @@ fn handle_wan_miss(tc_ctx: &TcContext, param: &DaeParam, link_h_len: usize,
 // 3. TC Entrypoints
 // The kernel supplies a live, non-null __sk_buff for each invocation.
 // ─────────────────────────────────────────────────────────────
-
-#[unsafe(no_mangle)]
-#[unsafe(link_section = "classifier")]
-pub fn lan_ingress(ctx: NonNull<__sk_buff>) -> i32 {
-    handle_lan_ingress_impl::<{ EthHdr::LEN }>(&TcContext::new(ctx))
-}
 
 #[unsafe(no_mangle)]
 #[unsafe(link_section = "classifier")]
@@ -666,12 +543,6 @@ pub fn lan_egress_l2(ctx: NonNull<__sk_buff>) -> i32 {
 #[unsafe(link_section = "classifier")]
 pub fn lan_egress_l3(ctx: NonNull<__sk_buff>) -> i32 {
     fast_path::observe_direct::<0>(&TcContext::new(ctx))
-}
-
-#[unsafe(no_mangle)]
-#[unsafe(link_section = "classifier")]
-pub fn wan_egress(ctx: NonNull<__sk_buff>) -> i32 {
-    handle_wan_egress_impl::<{ EthHdr::LEN }>(&TcContext::new(ctx))
 }
 
 #[unsafe(no_mangle)]
@@ -752,12 +623,6 @@ fn do_tproxy_sk_lookup(ctx: &SkLookupContext) -> u32 {
 #[unsafe(no_mangle)]
 #[unsafe(link_section = "classifier")]
 pub fn dae0_ingress(ctx: NonNull<__sk_buff>) -> i32 {
-    handle_dae0_ingress_impl(&TcContext::new(ctx))
-}
-
-#[unsafe(no_mangle)]
-#[unsafe(link_section = "classifier")]
-pub fn dae0_ingress_l2(ctx: NonNull<__sk_buff>) -> i32 {
     handle_dae0_ingress_impl(&TcContext::new(ctx))
 }
 

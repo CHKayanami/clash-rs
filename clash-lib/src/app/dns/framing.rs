@@ -2,10 +2,10 @@
 
 #[cfg(test)]
 use std::time::Duration;
-#[cfg(any(test, feature = "tun"))]
+#[cfg(any(test, feature = "tun", all(target_os = "linux", feature = "ebpf")))]
 use std::io;
 
-#[cfg(any(test, feature = "tun"))]
+#[cfg(any(test, feature = "tun", all(target_os = "linux", feature = "ebpf")))]
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 #[cfg(test)]
@@ -44,7 +44,7 @@ where
     Ok(buffer)
 }
 
-#[cfg(any(test, feature = "tun"))]
+#[cfg(any(test, feature = "tun", all(target_os = "linux", feature = "ebpf")))]
 pub(crate) async fn read_message_length<S>(stream: &mut S) -> io::Result<usize>
 where
     S: AsyncRead + Unpin,

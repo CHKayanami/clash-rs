@@ -1,3 +1,5 @@
+#[cfg(all(target_os = "linux", feature = "ebpf"))]
+use tokio::sync::watch;
 #[cfg(test)]
 use arc_swap::ArcSwap;
 #[cfg(test)]
@@ -324,16 +326,15 @@ impl OutboundManager {
     }
 
     #[cfg(all(target_os = "linux", feature = "ebpf"))]
-    pub fn collect_group_route_changes(&self) -> Vec<RouteChange> {
-        let mut raw = Vec::new();
+    pub(crate) fn forward_route_changes(&self, version: &Arc<watch::Sender<u64>>) {
+        // Refresh after provider changes to pick up new nested groups.
+        let mut raw = self.collect_provider_route_changes();
         for node in self.registry.load().values() {
             if let Some(group) = node.as_group() {
                 group.route_changes(&mut raw);
             }
         }
-        let mut seen = HashSet::with_capacity(raw.len());
-        raw.retain(|change| seen.insert(change.identity()));
-        raw
+        for source in raw { source.forward_to(version); }
     }
 
     /// Computes both the active protocol outbound IDs and the full protocol

@@ -40,7 +40,7 @@ impl CidrTrie {
         }
     }
 
-    #[cfg(all(target_os = "linux", feature = "ebpf"))]
+    #[cfg(all(test, target_os = "linux", feature = "ebpf"))]
     pub fn insert(&mut self, cidr: &str) -> bool {
         if let Ok(net) = cidr.parse::<ipnet::IpNet>() {
             self.insert_net(net);

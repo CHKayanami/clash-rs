@@ -75,9 +75,6 @@ pub fn publish(tuple: &RedirectTuple, route: &RedirectEntry, now: u64) -> bool {
         0,
         17,
         None,
-        None,
-        0,
-        0,
     );
     false
 }

@@ -144,7 +144,7 @@ fn live_udp_reads_defer_refreshes_without_contending_with_a_bucket_writer() {
     use clash_ebpf_common::tracking::gate::{bucket, reply_bucket};
 
     let mut bpf = load(1);
-    let program: &mut SchedClassifier = bpf.program_mut("dae0_ingress_l2").unwrap().try_into().unwrap();
+    let program: &mut SchedClassifier = bpf.program_mut("dae0_ingress").unwrap().try_into().unwrap();
     program.load().unwrap();
     assert_eq!(run(&mut bpf, &packet(10)), 7);
     let (tuple, _) = state(&bpf);
@@ -192,7 +192,7 @@ fn live_udp_reads_defer_refreshes_without_contending_with_a_bucket_writer() {
     let version = gates.get(&index, 0).unwrap();
     gates.set(index, &(version + 1), 0).unwrap();
     let reply = reply_packet([198, 51, 100, 9], 9999);
-    let program: &mut SchedClassifier = bpf.program_mut("dae0_ingress_l2").unwrap().try_into().unwrap();
+    let program: &mut SchedClassifier = bpf.program_mut("dae0_ingress").unwrap().try_into().unwrap();
     assert_eq!(program.test_run(TestRunOptions { data_in: Some(&reply), ..TestRunOptions::new() })
         .unwrap().return_value, 7, "stable IP-pair lookup ignores writer gates");
     let mut gates = Array::<_, u64>::try_from(bpf.map_mut("TRACKING_GATES").unwrap()).unwrap();
@@ -217,7 +217,7 @@ fn run_reply(bpf: &mut Ebpf, name: &str, data: &[u8]) -> u32 {
 #[ignore = "requires freshly built BPF bytecode and root; attaches no hooks"]
 fn busy_proxy_closes_keep_forwarding_without_activity_marks() {
     let mut bpf = load(1);
-    let proxy = "dae0_ingress_l2";
+    let proxy = "dae0_ingress";
     let program: &mut SchedClassifier = bpf.program_mut(proxy).unwrap().try_into().unwrap();
     program.load().unwrap();
     assert_eq!(run(&mut bpf, &tcp_packet(2)), 7);
@@ -250,7 +250,7 @@ fn busy_proxy_closes_keep_forwarding_without_activity_marks() {
 #[ignore = "requires freshly built BPF bytecode and root; attaches no hooks"]
 fn only_the_owning_reply_hook_closes_tcp_and_keeps_the_route() {
     let lan = "lan_egress_l2";
-    let proxy = "dae0_ingress_l2";
+    let proxy = "dae0_ingress";
     for direct in [false, true] {
         let mut bpf = load(1);
         for name in [lan, proxy] {
