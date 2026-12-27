@@ -7,13 +7,13 @@ use super::{entries::UpstreamState, routes::TransportKey};
 
 pub(super) struct SelectionBinding {
     states: ArcSwap<HashMap<usize, Arc<UpstreamState>>>,
-    selected: Mutex<Option<TransportKey>>,
+    selected: Mutex<(u64, Option<TransportKey>)>,
 }
 impl SelectionBinding {
     pub(super) fn new() -> Self {
         Self {
             states: ArcSwap::from_pointee(HashMap::new()),
-            selected: Mutex::new(None),
+            selected: Mutex::new((0, None)),
         }
     }
     pub(super) fn attach(&self, state: &Arc<UpstreamState>) {
@@ -22,23 +22,27 @@ impl SelectionBinding {
         let selected = self.selected.lock();
         let current = self.states.load();
         if current.contains_key(&identity) { return; }
-        state.rebind(None, selected.as_ref());
+        state.rebind(None, selected.1.as_ref());
         let mut states = current.as_ref().clone();
         states.insert(identity, state.clone());
         self.states.store(Arc::new(states));
     }
-    pub(super) fn update(&self, node: Option<&OutboundNode>) {
+    pub(super) fn update(&self, generation: u64, node: Option<&OutboundNode>) {
         let next = node.filter(|node| node.as_protocol().is_some())
             .map(|node| TransportKey::new(Some(node)));
         let mut selected = self.selected.lock();
-        if *selected == next { return; }
-        for state in self.states.load().values() { state.rebind(selected.as_ref(), next.as_ref()); }
-        *selected = next;
+        if generation < selected.0 {
+            return;
+        }
+        selected.0 = generation;
+        if selected.1 == next { return; }
+        for state in self.states.load().values() { state.rebind(selected.1.as_ref(), next.as_ref()); }
+        selected.1 = next;
     }
 }
 impl Drop for SelectionBinding {
     fn drop(&mut self) {
-        let selected = self.selected.get_mut().as_ref();
+        let selected = self.selected.get_mut().1.as_ref();
         for state in self.states.load().values() { state.rebind(selected, None); }
     }
 }

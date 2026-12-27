@@ -195,6 +195,10 @@ impl OutboundHandler for Handler {
     fn close_idle_connections(&self) {
         self.mux.close_idle_connections();
     }
+
+    fn prune_stale_idle_connections(&self) {
+        self.mux.prune_stale_idle_connections();
+    }
 }
 
 impl PlainProxyAPIResponse for Handler {

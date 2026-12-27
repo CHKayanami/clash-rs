@@ -91,6 +91,11 @@ impl Handler {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn session_pool_for_test(&self) -> &SessionPool {
+        &self.session_pool
+    }
+
     /// Authenticate a new carrier. The pool reserves and publishes it.
     async fn create_fresh_session(
         &self,
@@ -253,6 +258,10 @@ impl OutboundHandler for Handler {
 
     fn close_idle_connections(&self) {
         self.session_pool.close_idle_sessions();
+    }
+
+    fn prune_stale_idle_connections(&self) {
+        self.session_pool.prune_stale_idle_sessions();
     }
 
 }

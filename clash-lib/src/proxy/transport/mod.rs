@@ -139,4 +139,10 @@ impl TransportLayer {
             client.close_idle_connections();
         }
     }
+
+    pub fn prune_stale_idle_connections(&self) {
+        if let Self::XHttp(client) = self {
+            client.prune_stale_idle_connections();
+        }
+    }
 }

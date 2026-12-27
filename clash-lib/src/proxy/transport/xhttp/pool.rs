@@ -130,6 +130,34 @@ impl State {
         drop(evicted);
         self.changed.notify_waiters();
     }
+
+    fn prune_stale_idle(&self) {
+        let (evicted, active_chained) = {
+            let mut entries = self.entries.lock();
+            let mut evicted = Vec::new();
+            let mut active_chained = Vec::new();
+            let mut i = 0;
+            while i < entries.len() {
+                if !entries[i].key.chained() {
+                    i += 1;
+                } else if !entries[i].in_use() && !entries[i].transport.routes_current() {
+                    evicted.push(entries.swap_remove(i));
+                } else {
+                    active_chained.push(entries[i].transport.clone());
+                    i += 1;
+                }
+            }
+            (evicted, active_chained)
+        };
+        let mut changed = !evicted.is_empty();
+        drop(evicted);
+        for transport in active_chained {
+            changed |= transport.prune_stale_connections();
+        }
+        if changed {
+            self.changed.notify_waiters();
+        }
+    }
 }
 
 pub(super) struct TaskLease {
@@ -200,6 +228,12 @@ impl Pool {
     pub(super) fn close_idle_connections(&self) {
         if self.0.settings.enabled {
             self.0.close_idle();
+        }
+    }
+
+    pub(super) fn prune_stale_idle_connections(&self) {
+        if self.0.settings.enabled {
+            self.0.prune_stale_idle();
         }
     }
 

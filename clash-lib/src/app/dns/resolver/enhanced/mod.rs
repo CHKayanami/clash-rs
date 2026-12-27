@@ -42,6 +42,7 @@ use crate::app::dns::{
     DnsUpstreamInfo, ResolverKind, RuleDispatch,
     parse_ip_literal,
 };
+use crate::app::outbound::route_state::RouteStateHub;
 use crate::app::profile::ThreadSafeCacheFile;
 use crate::app::router::Router;
 use crate::common::trie;
@@ -92,12 +93,25 @@ pub struct EnhancedResolverInner {
 }
 
 impl EnhancedResolver {
+    #[cfg(test)]
     pub async fn new(
         cfg: Config,
         store: ThreadSafeCacheFile,
         mmdb: Option<PendingMmdb>,
         outbounds: OutboundNodeRegistry,
         rule_dispatch: Option<Arc<RuleDispatch>>,
+    ) -> Self {
+        Self::new_with_route_state(cfg, store, mmdb, outbounds, rule_dispatch, None)
+            .await
+    }
+
+    pub async fn new_with_route_state(
+        cfg: Config,
+        store: ThreadSafeCacheFile,
+        mmdb: Option<PendingMmdb>,
+        outbounds: OutboundNodeRegistry,
+        rule_dispatch: Option<Arc<RuleDispatch>>,
+        route_state: Option<Arc<RouteStateHub>>,
     ) -> Self {
         let referenced_outbounds = cfg.referenced_outbounds();
         let mut entries = HashMap::new();
@@ -128,13 +142,14 @@ impl EnhancedResolver {
             }
         }
         let bootstrap_resolver: Option<Arc<dyn ClashResolver>> = if !default_upstreams.is_empty() {
-            let default_pool = UpstreamPool::new(
+            let default_pool = UpstreamPool::new_with_route_state(
                 default_entries,
                 outbounds.clone(),
                 None,
                 cfg.fw_mark,
                 None,
                 None,
+                route_state.clone(),
             );
             Some(Arc::new(BootstrapResolver {
                 pool: default_pool,
@@ -198,13 +213,14 @@ impl EnhancedResolver {
             proxy_server_domain_matcher(&outbounds)
         };
 
-        let pool = UpstreamPool::new(
+        let pool = UpstreamPool::new_with_route_state(
             entries,
             outbounds.clone(),
             bootstrap_resolver,
             cfg.fw_mark,
             None,
             rule_dispatch,
+            route_state,
         );
 
         let fake_dns = match cfg.enhance_mode {

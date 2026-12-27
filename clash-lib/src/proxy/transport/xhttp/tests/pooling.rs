@@ -144,6 +144,44 @@ async fn check_dialer_switch(limit: u32) {
 }
 
 #[tokio::test]
+async fn prune_stale_idle_connections_evicts_stale_idle_immediately_without_timer() {
+    use crate::proxy::{
+        RouteChange,
+        transport::dial::PoolKey,
+        utils::dial_trace::watch_change,
+    };
+
+    let server = Arc::new(Server::new(1));
+    let client = configured(XHttpReuseSettings::default());
+    let mut factory = server.factory(true);
+    factory.key = PoolKey::chained_for_test();
+    let change = RouteChange::default();
+    let source = change.clone();
+    let dial = factory.dial;
+    factory.dial = Arc::new(move || {
+        let source = source.clone();
+        let future = dial();
+        Box::pin(async move {
+            watch_change(&source);
+            future.await
+        })
+    });
+
+    let stream = client.connect_with_factories(factory, None).await.unwrap();
+    wait_active_connections(&server, 1).await;
+    // Active stream survives proactive prune even after route change.
+    change.notify();
+    client.prune_stale_idle_connections();
+    exchange(stream).await;
+    // After the stream finishes, a fresh connection exists (or stale was replaced);
+    // once idle and route changes again, proactive prune closes it immediately
+    // without waiting for the 30s route check interval.
+    change.notify();
+    client.prune_stale_idle_connections();
+    wait_active_connections(&server, 0).await;
+}
+
+#[tokio::test]
 async fn xhttp_pool_reuses_connections_and_isolates_dial_contexts() {
     timeout(Duration::from_secs(5), async {
         let server = Arc::new(Server::new(1));

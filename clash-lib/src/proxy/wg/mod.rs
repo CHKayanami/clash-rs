@@ -454,6 +454,14 @@ impl OutboundHandler for Handler {
         }
     }
 
+    fn prune_stale_idle_connections(&self) {
+        if let Some(inner) = self.inner.load_full()
+            && !inner.route.current()
+        {
+            inner.close_if_idle();
+        }
+    }
+
 }
 
 impl PlainProxyAPIResponse for Handler {

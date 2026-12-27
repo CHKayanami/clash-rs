@@ -13,6 +13,7 @@ use crate::app::dns::fakeip::{FakeDns, Opts as FakeDnsOpts};
 use crate::app::dns::resolver::{BootstrapResolver, DnsCache, ReverseLookupCache};
 use crate::app::dns::singleflight::Singleflight;
 use crate::app::dns::upstream_pool::{UpstreamEntry, UpstreamPool};
+use crate::app::outbound::route_state::RouteStateHub;
 use crate::app::profile::ThreadSafeCacheFile;
 use crate::config::def::FakeIpFilterMode;
 use crate::proxy::utils::OutboundNodeRegistry;
@@ -74,11 +75,22 @@ fn collect_unique_keys(
 }
 
 impl RouterResolver {
+    #[cfg(test)]
     pub async fn new(
         cfg: RouterConfig,
         fw_mark: Option<u32>,
         store: Option<ThreadSafeCacheFile>,
         outbounds: OutboundNodeRegistry,
+    ) -> Result<Self, Error> {
+        Self::new_with_route_state(cfg, fw_mark, store, outbounds, None).await
+    }
+
+    pub async fn new_with_route_state(
+        cfg: RouterConfig,
+        fw_mark: Option<u32>,
+        store: Option<ThreadSafeCacheFile>,
+        outbounds: OutboundNodeRegistry,
+        route_state: Option<Arc<RouteStateHub>>,
     ) -> Result<Self, Error> {
         cfg.validate()?;
         let referenced_outbounds = cfg.referenced_outbounds();
@@ -90,13 +102,14 @@ impl RouterResolver {
 
         let bootstrap_resolver: Option<Arc<dyn ClashResolver>> =
             if !default_upstreams.is_empty() {
-                let default_pool = UpstreamPool::new(
+                let default_pool = UpstreamPool::new_with_route_state(
                     default_entries,
                     outbounds.clone(),
                     None,
                     fw_mark,
                     None,
                     None,
+                    route_state.clone(),
                 );
                 Some(Arc::new(BootstrapResolver {
                     pool: default_pool,
@@ -205,13 +218,14 @@ impl RouterResolver {
             Vec::new()
         };
 
-        let pool = UpstreamPool::new(
+        let pool = UpstreamPool::new_with_route_state(
             entries,
             outbounds.clone(),
             bootstrap_resolver,
             fw_mark,
             None,
             None,
+            route_state,
         );
 
         let upstreams: Box<[Transport]> = pending

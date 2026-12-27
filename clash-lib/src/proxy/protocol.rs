@@ -204,6 +204,7 @@ impl ProtocolOutbound {
     }
     pub fn set_keep_idle(&self, keep: bool) { dispatch!(self.handler(), h, OutboundHandler::set_keep_idle(h.as_ref(), keep)) }
     pub fn close_idle_connections(&self) { dispatch!(self.handler(), h, OutboundHandler::close_idle_connections(h.as_ref())) }
+    pub fn prune_stale_idle_connections(&self) { dispatch!(self.handler(), h, OutboundHandler::prune_stale_idle_connections(h.as_ref())) }
 
     // Box each concrete protocol future, rather than an async match that would
     // reserve the largest protocol state in every connection and its callers.

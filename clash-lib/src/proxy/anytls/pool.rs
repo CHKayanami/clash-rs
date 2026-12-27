@@ -154,6 +154,30 @@ impl SessionPoolInner {
             session.begin_graceful_close();
         }
     }
+
+    fn prune_stale_idle_sessions(&self) {
+        let mut to_close = Vec::new();
+        {
+            let mut sessions = self.sessions.write();
+            let mut i = 0;
+            while i < sessions.len() {
+                let session = &sessions[i];
+                if session.available_stream_count().is_none() {
+                    sessions.swap_remove(i);
+                } else if !session.route.current()
+                    && session.total_streams_count() == 0
+                    && session.try_claim_idle_close()
+                {
+                    to_close.push(sessions.swap_remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        for session in to_close {
+            session.begin_graceful_close();
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -219,6 +243,10 @@ impl SessionPool {
         self.inner.close_idle_sessions();
     }
 
+    pub fn prune_stale_idle_sessions(&self) {
+        self.inner.prune_stale_idle_sessions();
+    }
+
     pub fn config(&self) -> &SessionPoolConfig {
         &self.inner.config
     }
@@ -273,6 +301,11 @@ impl SessionPool {
             .find(|s| s.route.current() && s.try_reserve_stream(limit))
             .cloned()
             .ok_or(live)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn session_count_for_test(&self) -> usize {
+        self.inner.sessions.read().len()
     }
 
     #[cfg(test)]
@@ -443,6 +476,72 @@ mod tests {
         pool.prune_sessions();
         assert!(pool.inner.sessions.read().is_empty());
         assert!(session.is_closed());
+    }
+
+    #[tokio::test]
+    async fn prune_stale_idle_sessions_evicts_only_stale_idle_and_keeps_active_and_current() {
+        use crate::proxy::{
+            RouteChange,
+            utils::dial_trace::{PooledRoute, watch_change},
+        };
+        use std::io;
+
+        let pool = SessionPool::new(SessionPoolConfig {
+            min_connections: 2,
+            max_connections: 4,
+            ..Default::default()
+        });
+        let stale_change = RouteChange::default();
+        let current_change = RouteChange::default();
+        let make_session = |change: &RouteChange| {
+            let change = change.clone();
+            async move {
+                let (client, _server) = duplex(4096);
+                let (transport, route) = PooledRoute::record(true, async {
+                    watch_change(&change);
+                    Ok::<_, io::Error>(AnyStream::new(client))
+                })
+                .await
+                .unwrap();
+                AnyTlsClientSession::with_route(
+                    transport,
+                    "secret",
+                    PaddingFactory::default_factory(),
+                    route,
+                )
+                .await
+                .unwrap()
+            }
+        };
+
+        let stale_idle = make_session(&stale_change).await;
+        let stale_active = make_session(&stale_change).await;
+        let current_idle = make_session(&current_change).await;
+        pool.add_session(stale_idle.clone()).await;
+        pool.add_session(stale_active.clone()).await;
+        pool.add_session(current_idle.clone()).await;
+
+        let dst = SocksAddr::try_from(("1.1.1.1".to_owned(), 80)).unwrap();
+        assert!(stale_active.try_reserve_stream(8));
+        let active_stream = stale_active.open_stream(&dst).await.unwrap();
+
+        stale_change.notify();
+        pool.prune_stale_idle_sessions();
+
+        // Stale idle session is closed and evicted immediately.
+        assert!(stale_idle.is_closed());
+        // Stale active session keeps serving its live stream, while new streams
+        // cannot reserve it (`reserve()` returns `current_idle` instead).
+        assert!(!stale_active.is_closed());
+        assert!(!current_idle.is_closed());
+        let reserved = pool.reserve().expect("current idle session must remain reusable");
+        assert!(Arc::ptr_eq(&reserved, &current_idle));
+        reserved.release_reserved_stream();
+
+        // Once the last active stream drops, the stale session closes cleanly.
+        drop(active_stream);
+        assert!(stale_active.is_closed());
+        assert_eq!(pool.session_count_for_test(), 1);
     }
 
     #[tokio::test]

@@ -86,6 +86,12 @@ impl MuxManager {
         }
     }
 
+    pub fn prune_stale_idle_connections(&self) {
+        if let Some(pool) = &self.0 {
+            pool.prune_stale_idle_connections();
+        }
+    }
+
     #[cfg(test)]
     pub fn pool_for_test(&self) -> Option<&H2MuxPool> {
         self.0.as_deref()

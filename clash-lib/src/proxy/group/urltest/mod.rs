@@ -2,7 +2,7 @@ use std::{
     collections::HashSet,
     io,
     sync::{
-        Arc, Weak,
+        Arc,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -10,14 +10,14 @@ use std::{
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
 
-use arc_swap::ArcSwapOption;
 use parking_lot::RwLock;
 use tracing::trace;
 
-use super::{GroupHandler, UdpPolicy};
+use super::{GroupHandler, UdpPolicy, health_cache::GroupHealthCache};
 use crate::{
     app::remote_content_manager::{
-        ProxyHealthHandle, ProxyManager, providers::proxy_provider::ArcProxyProvider,
+        HealthInterest, ProxyHealthHandle, ProxyManager,
+        providers::proxy_provider::ArcProxyProvider,
     },
     proxy::{
         HandlerCommonOptions, OutboundNode, OutboundType, RouteChange,
@@ -46,35 +46,6 @@ struct CachedSelection {
     committed: bool,
 }
 
-struct CachedMemberSnapshot {
-    /// Weak ref ensures a stale cache never pins superseded provider snapshots
-    /// or retired protocol handlers.
-    snapshot: Weak<Vec<OutboundNode>>,
-    urls: MemberUrls,
-    handles: Vec<ProxyHealthHandle>,
-    /// Incremented only when one of `handles` changes its liveness or latest
-    /// delay, so probes on unrelated proxies/URLs never invalidate this group.
-    member_version: Arc<AtomicU64>,
-    selection: ArcSwapOption<CachedSelection>,
-}
-
-impl CachedMemberSnapshot {
-    fn matches(&self, proxies: &Arc<Vec<OutboundNode>>, urls: &MemberUrls) -> bool {
-        self.snapshot
-            .upgrade()
-            .is_some_and(|snap| Arc::ptr_eq(&snap, proxies))
-            && self.urls.ptr_eq(urls)
-    }
-
-    fn is_live(&self) -> bool {
-        self.snapshot.strong_count() > 0
-    }
-
-    fn health_version(&self) -> u64 {
-        self.member_version.load(Ordering::SeqCst)
-    }
-}
-
 pub struct Handler {
     opts: HandlerOptions,
     tolerance: u16,
@@ -86,12 +57,10 @@ pub struct Handler {
     /// whenever a provider refresh reordered the members.
     sticky: RwLock<StickySelection>,
     sticky_version: AtomicU64,
-    cached_snapshot: ArcSwapOption<CachedMemberSnapshot>,
+    health_cache: GroupHealthCache<CachedSelection>,
     selection_changes: RouteChange,
     #[cfg(test)]
     scan_count: AtomicUsize,
-    #[cfg(test)]
-    snapshot_builds: AtomicUsize,
 }
 
 impl std::fmt::Debug for Handler {
@@ -105,6 +74,55 @@ impl std::fmt::Debug for Handler {
 impl Handler {
     pub(crate) fn select_cached(&self) -> Option<OutboundNode> {
         self.fastest(false, true)
+    }
+
+    /// Commits `member` as the current sticky choice when live traffic actually
+    /// routed through that cached member. Unlike `select_cached()`, this never
+    /// switches sticky state to a different member than the one consumed, and
+    /// never masks a newer health change that already exceeded `tolerance`.
+    pub(crate) fn commit_sticky_member(&self, member: &OutboundNode) {
+        {
+            let sticky = self.sticky.read();
+            if sticky.name.as_deref() == Some(member.name()) {
+                return;
+            }
+        }
+
+        let (proxies, urls) = self.providers.get_members(false);
+        let Some(selected_index) = proxies.iter().position(|p| p.ptr_eq(member)) else {
+            return;
+        };
+
+        let mut sticky = self.sticky.write();
+        if sticky.name.as_deref() == Some(member.name()) {
+            return;
+        }
+        let prev_version = sticky.version;
+        sticky.name = Some(member.name().to_owned());
+        sticky.version += 1;
+        let next_version = sticky.version;
+
+        if let Some(cache) = self.health_cache.load().as_deref()
+            && cache.matches(&proxies, &urls)
+        {
+            let health_version = cache.health_version();
+            if let Some(sel) = cache.selection().load().as_deref()
+                && sel.health_version == health_version
+                && sel.sticky_version == prev_version
+                && sel.selected_index == selected_index
+            {
+                cache.selection().store(Some(Arc::new(CachedSelection {
+                    health_version,
+                    sticky_version: next_version,
+                    selected_index,
+                    committed: true,
+                })));
+            }
+        }
+        self.sticky_version.store(next_version, Ordering::Release);
+        drop(sticky);
+
+        self.selection_changes.notify();
     }
 
     pub(crate) fn peek_selected(&self) -> Option<OutboundNode> {
@@ -127,14 +145,7 @@ impl Handler {
 
     pub(crate) fn invalidate_stale_cache(&self) {
         self.providers.invalidate_stale_cache();
-        if self
-            .cached_snapshot
-            .load()
-            .as_deref()
-            .is_some_and(|cache| !cache.is_live())
-        {
-            self.cached_snapshot.store(None);
-        }
+        self.health_cache.invalidate_stale_cache();
     }
 
     pub(crate) fn route_changes_from(
@@ -145,12 +156,12 @@ impl Handler {
     ) {
         sources.push(self.selection_changes.clone());
         self.providers.route_changes(sources);
-        let cache = self.get_or_build_snapshot(proxies, urls, false);
-        sources.extend(
-            cache
-                .handles
-                .iter()
-                .map(|handle| handle.route_changes(true)),
+        self.health_cache.route_changes_from(
+            proxies,
+            urls,
+            self.opts.common_opts.url.as_deref(),
+            &self.proxy_manager,
+            sources,
         );
     }
 
@@ -173,78 +184,15 @@ impl Handler {
                 version: 0,
             }),
             sticky_version: AtomicU64::new(0),
-            cached_snapshot: ArcSwapOption::new(None),
+            health_cache: GroupHealthCache::new(HealthInterest::AliveOrDelay),
             selection_changes: RouteChange::default(),
             #[cfg(test)]
             scan_count: AtomicUsize::new(0),
-            #[cfg(test)]
-            snapshot_builds: AtomicUsize::new(0),
         }
     }
 
     fn get_proxies(&self, touch: bool) -> Arc<Vec<OutboundNode>> {
         self.providers.get_proxies(touch)
-    }
-
-    fn get_or_build_snapshot(
-        &self,
-        proxies: &Arc<Vec<OutboundNode>>,
-        urls: &MemberUrls,
-        allow_replace_live: bool,
-    ) -> Arc<CachedMemberSnapshot> {
-        if let Some(cached) = self.cached_snapshot.load_full()
-            && cached.matches(proxies, urls)
-        {
-            return cached;
-        }
-
-        #[cfg(test)]
-        self.snapshot_builds.fetch_add(1, Ordering::Relaxed);
-
-        let fallback_url = self.opts.common_opts.url.as_deref();
-        let member_version = Arc::new(AtomicU64::new(0));
-        let weak_version = Arc::downgrade(&member_version);
-        let handles: Vec<ProxyHealthHandle> = proxies
-            .iter()
-            .enumerate()
-            .map(|(index, proxy)| {
-                let handle = self
-                    .proxy_manager
-                    .health_handle_for(proxy, urls.url_at(index, fallback_url));
-                handle.register_version(weak_version.clone());
-                handle
-            })
-            .collect();
-        let built = Arc::new(CachedMemberSnapshot {
-            snapshot: Arc::downgrade(proxies),
-            urls: urls.clone(),
-            handles,
-            member_version,
-            selection: ArcSwapOption::new(None),
-        });
-
-        self.cached_snapshot.rcu(|current| {
-            if let Some(existing) = current
-                && existing.matches(proxies, urls)
-            {
-                return Some(existing.clone());
-            }
-            if !allow_replace_live
-                && let Some(existing) = current
-                && existing.is_live()
-            {
-                return Some(existing.clone());
-            }
-            Some(built.clone())
-        });
-
-        if let Some(current) = self.cached_snapshot.load_full()
-            && current.matches(proxies, urls)
-        {
-            current
-        } else {
-            built
-        }
     }
 
     fn evaluate_handles(
@@ -335,9 +283,9 @@ impl Handler {
 
         // O(1) lock-free fast path during stable periods.
         let sticky_version = self.sticky_version.load(Ordering::Acquire);
-        if let Some(cache) = self.cached_snapshot.load().as_deref()
+        if let Some(cache) = self.health_cache.load().as_deref()
             && cache.matches(proxies, urls)
-            && let Some(sel) = cache.selection.load().as_deref()
+            && let Some(sel) = cache.selection().load().as_deref()
             && sel.health_version == cache.health_version()
             && sel.sticky_version == sticky_version
             && (!commit || sel.committed)
@@ -345,7 +293,13 @@ impl Handler {
             return Some(proxies[sel.selected_index].clone());
         }
 
-        let cache = self.get_or_build_snapshot(proxies, urls, allow_replace_live);
+        let cache = self.health_cache.get_or_build(
+            proxies,
+            urls,
+            self.opts.common_opts.url.as_deref(),
+            &self.proxy_manager,
+            allow_replace_live,
+        );
 
         if !commit {
             let health_version = cache.health_version();
@@ -353,7 +307,7 @@ impl Handler {
                 let sticky = self.sticky.read();
                 (sticky.name.clone(), sticky.version)
             };
-            if let Some(sel) = cache.selection.load().as_deref()
+            if let Some(sel) = cache.selection().load().as_deref()
                 && sel.health_version == health_version
                 && sel.sticky_version == sticky_version
             {
@@ -362,7 +316,7 @@ impl Handler {
 
             let (selected_index, selected_delay) = self.evaluate_handles(
                 proxies,
-                &cache.handles,
+                cache.handles(),
                 current_name.as_deref(),
             );
             let selected = &proxies[selected_index];
@@ -374,7 +328,7 @@ impl Handler {
                 selected_index,
                 committed,
             });
-            cache.selection.rcu(|current| {
+            cache.selection().rcu(|current| {
                 if let Some(existing) = current
                     && ((existing.sticky_version, existing.health_version)
                         > (sticky_version, health_version)
@@ -399,15 +353,16 @@ impl Handler {
 
         let mut sticky = self.sticky.write();
         let health_version = cache.health_version();
-        let cached_for_version = cache.selection.load().as_deref().and_then(|sel| {
-            if sel.health_version == health_version
-                && sel.sticky_version == sticky.version
-            {
-                Some((sel.selected_index, sel.committed))
-            } else {
-                None
-            }
-        });
+        let cached_for_version =
+            cache.selection().load().as_deref().and_then(|sel| {
+                if sel.health_version == health_version
+                    && sel.sticky_version == sticky.version
+                {
+                    Some((sel.selected_index, sel.committed))
+                } else {
+                    None
+                }
+            });
 
         if let Some((selected_index, true)) = cached_for_version {
             drop(sticky);
@@ -419,7 +374,7 @@ impl Handler {
             _ => {
                 let (idx, delay) = self.evaluate_handles(
                     proxies,
-                    &cache.handles,
+                    cache.handles(),
                     sticky.name.as_deref(),
                 );
                 (idx, Some(delay))
@@ -435,7 +390,7 @@ impl Handler {
         }
 
         let next_version = sticky.version;
-        cache.selection.store(Some(Arc::new(CachedSelection {
+        cache.selection().store(Some(Arc::new(CachedSelection {
             health_version,
             sticky_version: next_version,
             selected_index,
@@ -1026,7 +981,7 @@ mod tests {
 
     #[tokio::test]
     async fn multi_provider_refresh_shares_snapshot_and_handles_between_tracker_and_traffic() {
-        use std::{collections::HashMap, sync::atomic::Ordering};
+        use std::collections::HashMap;
         use arc_swap::ArcSwap;
         use fancy_regex::Regex;
         use crate::app::remote_content_manager::providers::proxy_provider::{
@@ -1089,7 +1044,7 @@ mod tests {
         let mut sources = Vec::new();
         handler.route_changes_from(&tracker_members, &tracker_urls, &mut sources);
         let _ = handler.peek_selected_from(&tracker_members, &tracker_urls);
-        assert_eq!(handler.snapshot_builds.load(Ordering::Relaxed), 1);
+        assert_eq!(handler.health_cache.snapshot_builds(), 1);
 
         // Traffic now resolves live members and calls select_cached(): must reuse
         // the exact same merged Arc and cached handles built by the tracker.
@@ -1099,14 +1054,14 @@ mod tests {
             "tracker and traffic must share the same merged snapshot Arc after refresh"
         );
         let _ = handler.select_cached();
-        assert_eq!(handler.snapshot_builds.load(Ordering::Relaxed), 1);
+        assert_eq!(handler.health_cache.snapshot_builds(), 1);
 
         // Subsequent health updates + tracker peek_selected_from must NOT rebuild handles.
         pm.report_delay(&tracker_members[0], true, Duration::from_millis(15)).await;
         let _ = handler.peek_selected_from(&tracker_members, &tracker_urls);
         let _ = handler.select_cached();
         assert_eq!(
-            handler.snapshot_builds.load(Ordering::Relaxed),
+            handler.health_cache.snapshot_builds(),
             1,
             "tracker incremental recomputation must reuse cached handles without rebuilding"
         );

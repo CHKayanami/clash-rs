@@ -235,7 +235,7 @@ impl AnyTlsClientSession {
         Self::with_route(transport, password, padding, PooledRoute::default()).await
     }
 
-    pub(super) async fn with_route<P: IntoSharedPadding>(
+    pub(crate) async fn with_route<P: IntoSharedPadding>(
         transport: AnyStream,
         password: &str,
         padding: P,

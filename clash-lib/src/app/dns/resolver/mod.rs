@@ -17,9 +17,9 @@ pub(crate) use system::SystemResolver;
 
 use super::{Config, ThreadSafeDNSResolver};
 use crate::{
-    app::profile::ThreadSafeCacheFile,
-    dns::{RuleDispatch, filters::PendingMmdb},
     Error,
+    app::{outbound::route_state::RouteStateHub, profile::ThreadSafeCacheFile},
+    dns::{RuleDispatch, filters::PendingMmdb},
     proxy::utils::OutboundNodeRegistry,
 };
 
@@ -29,17 +29,19 @@ pub async fn new(
     mmdb: Option<PendingMmdb>,
     outbounds: OutboundNodeRegistry,
     rule_dispatch: Option<Arc<RuleDispatch>>,
+    route_state: Option<Arc<RouteStateHub>>,
 ) -> Result<ThreadSafeDNSResolver, Error> {
     if let Some(ref d2) = cfg.dns2 {
         if d2.enable {
             let dns2_cfg = cfg.dns2.take().unwrap();
             let store = store.filter(|_| cfg.store_fake_ip);
             return Ok(Arc::new(
-                RouterResolver::new(
+                RouterResolver::new_with_route_state(
                     dns2_cfg,
                     cfg.fw_mark,
                     store,
                     outbounds,
+                    route_state,
                 )
                 .await?,
             ));
@@ -50,9 +52,17 @@ pub async fn new(
         let store = store.ok_or_else(|| Error::InvalidConfig(
             "enhanced resolver requires cache store".into(),
         ))?;
-        Ok(Arc::new(EnhancedResolver::new(
-            cfg, store, mmdb, outbounds, rule_dispatch,
-        ).await))
+        Ok(Arc::new(
+            EnhancedResolver::new_with_route_state(
+                cfg,
+                store,
+                mmdb,
+                outbounds,
+                rule_dispatch,
+                route_state,
+            )
+            .await,
+        ))
     } else {
         let resolver = SystemResolver::new(cfg.ipv6)
             .map_err(|error| Error::DNSError(error.to_string()))?;

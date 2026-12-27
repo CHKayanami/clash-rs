@@ -63,6 +63,8 @@ mod common;
 mod outbound;
 mod route_change;
 pub use route_change::RouteChange;
+#[cfg(all(target_os = "linux", feature = "ebpf"))]
+pub(crate) use route_change::{EpochSubscription, RouteEpoch};
 mod protocol;
 pub use protocol::{ProtocolOutbound, WeakProtocolOutbound};
 pub mod inbound;
@@ -308,6 +310,11 @@ pub trait OutboundHandler: Sync + Send + Unpin + DialWithConnector + Debug {
     /// Closes any currently idle pooled/cached connections without disrupting
     /// active streams.
     fn close_idle_connections(&self) {}
+
+    /// Closes idle pooled/cached connections whose recorded `dialer-proxy`
+    /// route is no longer current, while preserving active streams and
+    /// current-route idle connections.
+    fn prune_stale_idle_connections(&self) {}
 
 }
 pub use outbound::{OutboundNode, WeakOutboundNode};

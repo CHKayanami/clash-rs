@@ -610,6 +610,25 @@ impl XudpPoolInner {
         }
         Self::close_carriers(to_close);
     }
+
+    fn prune_stale_idle_carriers(&self) {
+        let mut to_close = Vec::new();
+        {
+            let mut carriers = self.carriers.lock();
+            let mut i = 0;
+            while i < carriers.len() {
+                let c = &carriers[i];
+                if c.is_closed() {
+                    carriers.swap_remove(i);
+                } else if !c.route.current() && c.try_claim_idle_close() {
+                    to_close.push(carriers.swap_remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        Self::close_carriers(to_close);
+    }
 }
 
 impl Drop for XudpPoolInner {
@@ -672,6 +691,10 @@ impl XudpPool {
 
     pub fn close_idle_connections(&self) {
         self.inner.close_idle_connections();
+    }
+
+    pub fn prune_stale_idle_connections(&self) {
+        self.inner.prune_stale_idle_carriers();
     }
 
     #[cfg(test)]

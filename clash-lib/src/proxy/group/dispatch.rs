@@ -109,7 +109,7 @@ impl ProxyGroup {
     pub(crate) fn invalidate_stale_provider_caches(&self) {
         match self {
             Self::Selector(h) => h.providers().invalidate_stale_cache(),
-            Self::Fallback(h) => h.providers().invalidate_stale_cache(),
+            Self::Fallback(h) => h.invalidate_stale_cache(),
             Self::UrlTest(h) => h.invalidate_stale_cache(),
             Self::LoadBalance(h) => h.invalidate_stale_cache(),
             Self::Smart(h) => h.providers().invalidate_stale_cache(),

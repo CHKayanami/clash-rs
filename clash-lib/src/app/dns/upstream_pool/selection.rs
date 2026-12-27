@@ -1,314 +1,575 @@
-//! Background selection for groups whose choice is independent of the request.
-use std::{collections::HashSet, future::poll_fn, io, sync::Arc, task::Poll, time::Duration};
-use arc_swap::ArcSwapOption;
-use tokio::{spawn, sync::{Notify, watch::Receiver}, time::{Instant, sleep_until}};
-use tokio_util::{sync::ReusableBoxFuture, task::AbortOnDropHandle};
-use crate::proxy::{OutboundNode, RouteChange, group::UdpPolicy};
+//! Group selection cache backed by the shared `RouteStateHub`.
+//!
+//! Eliminates per-group background watcher tasks, linear `SourceWait` polling,
+//! and background `UrlTest` sticky mutations while preserving sticky hysteresis
+//! for live DNS traffic.
+
+use std::{
+    io,
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
 use super::{bindings::SelectionBinding, entries::UpstreamState};
+use crate::{
+    app::outbound::route_state::{
+        GroupRouteObserver, GroupRouteState, GroupRouteSubscription,
+        RouteStateHub, commit_urltest_chain,
+    },
+    proxy::OutboundNode,
+};
 
-const UPDATE_INTERVAL: Duration = Duration::from_secs(5);
-
-pub(super) struct Selection {
-    pub node: Option<OutboundNode>,
-    pub udp_allowed: bool,
-    pub error: Option<String>,
-}
-struct Shared {
-    active: ArcSwapOption<Selection>,
-    ready: Notify,
-}
-pub(super) struct SelectionCache {
-    shared: Arc<Shared>,
-    _task: AbortOnDropHandle<()>,
+struct BindingObserver {
     binding: Arc<SelectionBinding>,
 }
+
+impl GroupRouteObserver for BindingObserver {
+    fn on_group_route_changed(&self, state: &GroupRouteState) {
+        self.binding.update(state.generation, state.resolved.as_ref());
+    }
+}
+
+pub(super) struct SelectionCache {
+    subscription: GroupRouteSubscription,
+    binding: Arc<SelectionBinding>,
+    /// Retained solely so the weak observer registered with `RouteStateHub`
+    /// stays alive for the lifetime of this cache entry.
+    _observer: Arc<BindingObserver>,
+    committed_generation: AtomicU64,
+}
+
 impl SelectionCache {
-    pub(super) fn new(node: OutboundNode) -> Self {
-        let shared = Arc::new(Shared {
-            active: ArcSwapOption::empty(), ready: Notify::new(),
-        });
+    pub(super) fn new(node: OutboundNode, hub: &RouteStateHub) -> Self {
         let binding = Arc::new(SelectionBinding::new());
-        let worker = shared.clone();
-        let routes = binding.clone();
-        let task = spawn(async move { run(node, worker, routes).await });
-        Self { shared, _task: AbortOnDropHandle::new(task), binding }
-    }
-    pub(super) fn attach(&self, state: &Arc<UpstreamState>) { self.binding.attach(state); }
-    pub(super) async fn get(&self) -> io::Result<Arc<Selection>> {
-        if let Some(selection) = self.shared.active.load_full() {
-            if let Some(error) = &selection.error { return Err(io::Error::other(error.clone())); }
-            return Ok(selection);
+        let observer = Arc::new(BindingObserver {
+            binding: Arc::clone(&binding),
+        });
+        let weak_observer: Weak<dyn GroupRouteObserver> =
+            Arc::downgrade(&observer) as _;
+        let subscription = hub.subscribe_group_with_observer(&node, weak_observer);
+        let initial = subscription.load();
+        binding.update(initial.generation, initial.resolved.as_ref());
+        Self {
+            subscription,
+            binding,
+            _observer: observer,
+            committed_generation: AtomicU64::new(0),
         }
+    }
+
+    pub(super) fn attach(&self, state: &Arc<UpstreamState>) {
+        self.binding.attach(state);
+    }
+
+    pub(super) fn get(&self) -> io::Result<Arc<GroupRouteState>> {
+        let state = self.subscription.load();
+        if let Some(error) = &state.error {
+            return Err(io::Error::other(error.clone()));
+        }
+        Ok(state)
+    }
+
+    /// Commits `UrlTest` sticky hysteresis at most once per generation when
+    /// actual DNS traffic consumes the resolved route.
+    ///
+    /// Uses a monotonic CAS without an extra mutex:
+    /// - At most one concurrent caller wins and commits for any given
+    ///   `generation`.
+    /// - `committed_generation` advances monotonically, so late-arriving older
+    ///   generations are ignored and never regress the counter.
+    /// - Concurrent commits across different generations are intentionally not
+    ///   serialized with a lock, matching concurrent regular proxy traffic.
+    pub(super) fn commit_for_traffic(&self, state: &GroupRouteState) -> bool {
+        let urltests = state.urltests();
+        if urltests.is_empty() {
+            return false;
+        }
+        let target = state.generation;
+        let mut current = self.committed_generation.load(Ordering::Acquire);
         loop {
-            let ready = self.shared.ready.notified();
-            tokio::pin!(ready);
-            ready.as_mut().enable();
-            if let Some(selection) = self.shared.active.load_full() {
-                if let Some(error) = &selection.error { return Err(io::Error::other(error.clone())); }
-                return Ok(selection);
+            if current >= target {
+                return false;
             }
-            ready.await;
-        }
-    }
-}
-
-// Each future owns its receiver so cancelled waits do not lose notifications.
-// Re-arming uses the same allocation and unchanged sources retain their receiver.
-struct SourceWait {
-    source: RouteChange,
-    wait: ReusableBoxFuture<'static, Receiver<()>>,
-}
-async fn wait_change(mut receiver: Receiver<()>) -> Receiver<()> {
-    // SourceWait retains the sender for the entire lifetime of this future.
-    receiver.changed().await.expect("subscription retains its notification source");
-    receiver
-}
-impl SourceWait {
-    fn new(source: RouteChange) -> Self {
-        let wait = ReusableBoxFuture::new(wait_change(source.subscribe()));
-        Self { source, wait }
-    }
-}
-#[derive(Default)]
-struct SelectionInputs {
-    sources: Vec<RouteChange>,
-    seen: HashSet<usize>,
-    subscribed: HashSet<usize>,
-    wanted: HashSet<usize>,
-}
-fn resolve(mut node: OutboundNode, waits: &mut Vec<SourceWait>, inputs: &mut SelectionInputs) -> Selection {
-    let SelectionInputs { sources, seen, subscribed, wanted } = inputs;
-    seen.clear();
-    subscribed.clear();
-    subscribed.extend(waits.iter().map(|wait| wait.source.identity()));
-    wanted.clear();
-    let mut selection = Selection { node: None, udp_allowed: true, error: None };
-    loop {
-        let Some(group) = node.as_group() else {
-            selection.udp_allowed &= node.as_protocol().unwrap().support_udp();
-            selection.node = Some(node);
-            break;
-        };
-        if !seen.insert(group.identity()) || seen.len() > 64 {
-            selection.error = Some("cyclic or too deep DNS proxy group".to_owned());
-            break;
-        }
-        selection.udp_allowed &= !matches!(group.udp_policy(), UdpPolicy::Disabled);
-        if !group.stable_selection() {
-            selection.node = Some(node);
-            break;
-        }
-        // Subscribe before selecting; changes during the computation remain pending.
-        sources.clear();
-        group.route_changes(sources);
-        for source in sources.drain(..) {
-            let identity = source.identity();
-            wanted.insert(identity);
-            if subscribed.insert(identity) { waits.push(SourceWait::new(source)); }
-        }
-        match group.select_cached() {
-            Some(selected) => node = selected,
-            None => { selection.error = Some(format!("no proxy available for {}", group.name())); break; }
-        }
-    }
-    waits.retain(|wait| wanted.contains(&wait.source.identity()));
-    selection
-}
-async fn changed(waits: &mut [SourceWait]) {
-    poll_fn(|cx| {
-        for source in waits.iter_mut() {
-            if let Poll::Ready(receiver) = source.wait.poll(cx) {
-                source.wait.set(wait_change(receiver));
-                return Poll::Ready(());
+            match self.committed_generation.compare_exchange_weak(
+                current,
+                target,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(observed) => current = observed,
             }
         }
-        Poll::Pending
-    }).await
-}
-
-// Consume the rest of a batch before reading current state.
-async fn drain_changes(waits: &mut [SourceWait]) {
-    poll_fn(|cx| {
-        for source in waits.iter_mut() {
-            if let Poll::Ready(receiver) = source.wait.poll(cx) {
-                source.wait.set(wait_change(receiver));
-            }
-        }
-        Poll::Ready(())
-    }).await;
-}
-
-fn publish(selection: Selection, shared: &Shared, binding: &SelectionBinding) {
-    let unchanged = shared.active.load().as_ref().is_some_and(|current| {
-        current.udp_allowed == selection.udp_allowed && current.error == selection.error
-            && match (&current.node, &selection.node) {
-                (Some(a), Some(b)) => a.ptr_eq(b),
-                (None, None) => true,
-                _ => false,
-            }
-    });
-    if !unchanged {
-        binding.update(selection.node.as_ref());
-        shared.active.store(Some(Arc::new(selection)));
-        shared.ready.notify_waiters();
+        commit_urltest_chain(urltests);
+        true
     }
-}
 
-async fn run(node: OutboundNode, shared: Arc<Shared>, binding: Arc<SelectionBinding>) {
-    let mut waits = Vec::new();
-    let mut inputs = SelectionInputs::default();
-    publish(resolve(node.clone(), &mut waits, &mut inputs), &shared, &binding);
-    let mut last_update = Instant::now();
-    while !waits.is_empty() {
-        changed(&mut waits).await;
-        // A single deadline merges notifications without postponing the batch.
-        let deadline = last_update + UPDATE_INTERVAL;
-        if Instant::now() < deadline { sleep_until(deadline).await; }
-        drain_changes(&mut waits).await;
-        publish(resolve(node.clone(), &mut waits, &mut inputs), &shared, &binding);
-        // Unchanged batches also count, preventing repeated state scans.
-        last_update = Instant::now();
+    #[cfg(test)]
+    pub(super) fn committed_generation_for_test(&self) -> u64 {
+        self.committed_generation.load(Ordering::Acquire)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use tokio::time::sleep;
-    use crate::proxy::{direct::Handler, mocks::MockDummyProxyProvider,
-        group::selector::{Handler as Selector, HandlerOptions as SelectorOptions}};
+    use std::{collections::HashMap, sync::Arc, time::Duration};
 
-    #[tokio::test]
-    async fn leaf_resolution_drops_obsolete_subscriptions() {
-        let source = RouteChange::default();
-        let mut waits = vec![SourceWait::new(source.clone())];
-        source.notify();
-        let identity = waits[0].source.identity();
-        // Resolving a leaf drops obsolete subscriptions.
-        resolve(OutboundNode::protocol(Arc::new(Handler::new("leaf"))), &mut waits, &mut SelectionInputs::default());
-        assert!(waits.is_empty());
-        assert_eq!(source.subscribers(), 0);
-        assert_eq!(identity, source.clone().identity());
+    use arc_swap::ArcSwap;
+    use tokio_util::sync::CancellationToken;
+
+    use super::SelectionCache;
+    use crate::{
+        app::{
+            outbound::route_state::{
+                NOTIFY_COALESCE_WINDOW, RouteStateHub,
+                run_registry_publication_tracker,
+            },
+            remote_content_manager::ProxyManager,
+        },
+        proxy::{
+            OutboundNode, RouteChange,
+            direct::Handler as DirectHandler,
+            group::{
+                selector::{
+                    Handler as Selector, HandlerOptions as SelectorOptions,
+                    SelectorControl,
+                },
+                urltest::{Handler as UrlTest, HandlerOptions as UrlTestOptions},
+            },
+            mocks::MockDummyProxyProvider,
+            utils::test_utils::noop::NoopResolver,
+        },
+    };
+
+    async fn settle() {
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
     }
 
     #[tokio::test(start_paused = true)]
-    async fn timer_cancellation_preserves_pending_wait() {
-        let source = RouteChange::default();
-        let mut waits = vec![SourceWait::new(source.clone())];
-        tokio::select! {
-            _ = changed(&mut waits) => panic!("source has not changed"),
-            _ = sleep(Duration::from_secs(5)) => {}
-        }
-        source.notify();
-        changed(&mut waits).await;
-        source.notify();
-        changed(&mut waits).await;
-        assert_eq!(source.subscribers(), 1);
-    }
-
-    #[tokio::test]
-    async fn unchanged_group_sources_keep_receivers_and_pending_changes() {
-        let source = RouteChange::default();
-        let nodes = Arc::new(vec![OutboundNode::protocol(Arc::new(Handler::new("leaf")))]);
+    async fn shared_hub_publishes_selector_switches_without_extra_tasks_and_cleans_up() {
+        let nodes: Arc<Vec<OutboundNode>> = Arc::new(
+            ["a", "b", "c"]
+                .into_iter()
+                .map(|name| OutboundNode::protocol(Arc::new(DirectHandler::new(name))))
+                .collect(),
+        );
+        let prov_changes = RouteChange::default();
         let mut provider = MockDummyProxyProvider::new();
         provider.expect_proxies().returning(move || nodes.clone());
-        let changes = source.clone();
-        provider.expect_route_changes().returning(move || Some(changes.clone()));
+        let changes_clone = prov_changes.clone();
+        provider
+            .expect_route_changes()
+            .returning(move || Some(changes_clone.clone()));
         provider.expect_touch().never();
-        let group = Selector::new(SelectorOptions {
-            name: "group".to_owned(), udp: true, ..Default::default()
-        }, vec![Arc::new(provider)], None).await;
-        let node = OutboundNode::group(Arc::new(group));
-        let mut waits = Vec::new();
-        let mut inputs = SelectionInputs::default();
-        resolve(node.clone(), &mut waits, &mut inputs);
-        assert_eq!(source.subscribers(), 1);
-        source.notify();
-        resolve(node, &mut waits, &mut inputs);
-        assert_eq!(source.subscribers(), 1);
-        assert_eq!(waits.len(), 2);
-        changed(&mut waits).await;
+
+        let group = Arc::new(
+            Selector::new(
+                SelectorOptions {
+                    name: "group".to_owned(),
+                    udp: true,
+                    ..Default::default()
+                },
+                vec![Arc::new(provider)],
+                None,
+            )
+            .await,
+        );
+        let group_node = OutboundNode::group(group.clone());
+        let registry = Arc::new(ArcSwap::from_pointee(HashMap::from([(
+            "group".to_owned(),
+            group_node.clone(),
+        )])));
+        let hub = Arc::new(RouteStateHub::new());
+        let cancel = CancellationToken::new();
+        let tracker = tokio::spawn(run_registry_publication_tracker(
+            registry,
+            hub.clone(),
+            cancel.clone(),
+        ));
+        settle().await;
+        assert_eq!(prov_changes.subscribers(), 1);
+
+        // Two DNS SelectionCache entries for the same group reuse the single
+        // coordinator without adding any underlying RouteChange subscribers.
+        let cache1 = SelectionCache::new(group_node.clone(), &hub);
+        let cache2 = SelectionCache::new(group_node, &hub);
+        assert_eq!(prov_changes.subscribers(), 1);
+        assert_eq!(cache1.get().unwrap().resolved.as_ref().unwrap().name(), "a");
+        assert_eq!(cache2.get().unwrap().resolved.as_ref().unwrap().name(), "a");
+
+        // Rapid burst collapses within the coordinator coalesce window (~50ms,
+        // no 5s manual-switch delay).
+        group.select("b").unwrap();
+        group.select("c").unwrap();
+        settle().await;
+        tokio::time::advance(NOTIFY_COALESCE_WINDOW + Duration::from_millis(10)).await;
+        settle().await;
+        assert_eq!(cache1.get().unwrap().resolved.as_ref().unwrap().name(), "c");
+        assert_eq!(cache2.get().unwrap().resolved.as_ref().unwrap().name(), "c");
+        assert_eq!(prov_changes.subscribers(), 1);
+
+        drop(cache1);
+        drop(cache2);
+        cancel.cancel();
+        tracker.await.unwrap();
+        assert_eq!(prov_changes.subscribers(), 0);
     }
 
     #[tokio::test(start_paused = true)]
-    async fn notifications_from_multiple_members_are_drained_as_one_batch() {
-        let sources: Vec<_> = (0..8).map(|_| RouteChange::default()).collect();
-        let mut waits: Vec<_> = sources.iter().cloned().map(SourceWait::new).collect();
-        for source in &sources { source.notify(); }
-        changed(&mut waits).await;
-        drain_changes(&mut waits).await;
-        assert!(tokio::time::timeout(Duration::from_millis(1), changed(&mut waits)).await.is_err());
-        sources[7].notify();
-        changed(&mut waits).await;
-    }
-
-}
-
-#[cfg(test)]
-mod update_tests {
-    use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use tokio::time::advance;
-    use crate::proxy::{direct::Handler, mocks::MockDummyProxyProvider,
-        group::selector::{Handler as Selector, HandlerOptions as SelectorOptions, SelectorControl}};
-
-    async fn settle() { for _ in 0..8 { tokio::task::yield_now().await; } }
-
-    #[tokio::test(start_paused = true)]
-    async fn updates_batch_at_five_seconds_and_idle_notifications_refresh_immediately() {
-        let nodes: Arc<Vec<OutboundNode>> = Arc::new(vec!["a", "b", "c"].into_iter().map(|name|
-            OutboundNode::protocol(Arc::new(Handler::new(name))),
-        ).collect());
-        let reads = Arc::new(AtomicUsize::new(0));
+    async fn background_urltest_refresh_does_not_self_trigger_while_traffic_commits_sticky() {
+        let a = OutboundNode::protocol(Arc::new(DirectHandler::new("a")));
+        let b = OutboundNode::protocol(Arc::new(DirectHandler::new("b")));
+        let nodes = Arc::new(vec![a.clone(), b.clone()]);
         let mut provider = MockDummyProxyProvider::new();
-        let calls = reads.clone();
-        provider.expect_proxies().returning(move || {
-            calls.fetch_add(1, Ordering::Relaxed);
-            nodes.clone()
-        });
+        provider.expect_proxies().returning(move || nodes.clone());
         provider.expect_route_changes().return_const(None);
         provider.expect_touch().never();
-        let group = Selector::new(SelectorOptions {
-            name: "group".to_owned(), udp: true, ..Default::default()
-        }, vec![Arc::new(provider)], None).await;
-        let cache = SelectionCache::new(OutboundNode::group(Arc::new(group.clone())));
-        let initial = cache.get().await.unwrap();
-        assert_eq!(initial.node.as_ref().unwrap().name(), "a");
-        group.select("b").unwrap();
+
+        let pm = ProxyManager::new(Arc::new(NoopResolver), None);
+        pm.report_delay(&a, true, Duration::from_millis(100)).await;
+        pm.report_delay(&b, true, Duration::from_millis(150)).await;
+
+        let group = Arc::new(UrlTest::new(
+            UrlTestOptions {
+                name: "auto".to_owned(),
+                udp: true,
+                ..Default::default()
+            },
+            50,
+            vec![Arc::new(provider)],
+            pm.clone(),
+        ));
+        let group_node = OutboundNode::group(group);
+        let registry = Arc::new(ArcSwap::from_pointee(HashMap::from([(
+            "auto".to_owned(),
+            group_node.clone(),
+        )])));
+        let hub = Arc::new(RouteStateHub::new());
+        let cancel = CancellationToken::new();
+        let tracker = tokio::spawn(run_registry_publication_tracker(
+            registry,
+            hub.clone(),
+            cancel.clone(),
+        ));
         settle().await;
-        advance(Duration::from_secs(2)).await;
-        group.select("c").unwrap();
-        let pending_reads = reads.load(Ordering::Relaxed);
-        advance(Duration::from_millis(2999)).await;
+
+        let cache = SelectionCache::new(group_node, &hub);
+        let initial = cache.get().unwrap();
+        assert_eq!(initial.resolved.as_ref().unwrap().name(), "a");
+
+        // Before live traffic commits sticky, `b` improving to 70ms (within 50ms
+        // tolerance of 100ms) switches because background refresh did not commit `a`.
+        pm.report_delay(&b, true, Duration::from_millis(70)).await;
         settle().await;
-        assert!(Arc::ptr_eq(&initial, &cache.get().await.unwrap()));
-        assert_eq!(reads.load(Ordering::Relaxed), pending_reads);
-        advance(Duration::from_millis(1)).await;
+        tokio::time::advance(NOTIFY_COALESCE_WINDOW + Duration::from_millis(10)).await;
         settle().await;
-        assert_eq!(cache.get().await.unwrap().node.as_ref().unwrap().name(), "c");
-        assert_eq!(reads.load(Ordering::Relaxed), pending_reads + 1);
-        advance(Duration::from_secs(6)).await;
+        let after_bg = cache.get().unwrap();
+        assert_eq!(after_bg.resolved.as_ref().unwrap().name(), "b");
+        let publishes_after_bg = hub.group_publish_count();
+
+        // Live DNS traffic now commits `b` as sticky: this must NOT trigger any
+        // extra downstream publication (0 self-triggered re-publishes).
+        cache.commit_for_traffic(&after_bg);
         settle().await;
-        assert_eq!(reads.load(Ordering::Relaxed), pending_reads + 1);
-        group.select("b").unwrap();
+        tokio::time::advance(NOTIFY_COALESCE_WINDOW + Duration::from_millis(10)).await;
         settle().await;
-        let published = cache.get().await.unwrap();
-        assert_eq!(published.node.as_ref().unwrap().name(), "b");
-        group.select("b").unwrap();
-        let pending_reads = reads.load(Ordering::Relaxed);
-        advance(Duration::from_secs(5)).await;
+        assert_eq!(
+            hub.group_publish_count(),
+            publishes_after_bg,
+            "committing sticky for live traffic must not self-trigger downstream publication"
+        );
+
+        // Now `a` improves to 40ms (within 50ms tolerance of sticky `b` at 70ms):
+        // sticky hysteresis must keep DNS routed through `b`.
+        pm.report_delay(&a, true, Duration::from_millis(40)).await;
         settle().await;
-        assert!(Arc::ptr_eq(&published, &cache.get().await.unwrap()));
-        assert_eq!(reads.load(Ordering::Relaxed), pending_reads + 1);
-        group.select("a").unwrap();
-        let pending_reads = reads.load(Ordering::Relaxed);
+        tokio::time::advance(NOTIFY_COALESCE_WINDOW + Duration::from_millis(10)).await;
         settle().await;
-        advance(Duration::from_millis(4999)).await;
+        assert_eq!(cache.get().unwrap().resolved.as_ref().unwrap().name(), "b");
+        assert_eq!(hub.group_publish_count(), publishes_after_bg);
+
+        cancel.cancel();
+        tracker.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn switching_between_urltests_with_same_leaf_updates_sticky_chain_without_clearing_binding() {
+        use std::sync::{
+            Weak,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use crate::app::outbound::route_state::{
+            GroupRouteObserver, GroupRouteState,
+        };
+
+        struct CountingObserver(AtomicUsize);
+        impl GroupRouteObserver for CountingObserver {
+            fn on_group_route_changed(&self, _state: &GroupRouteState) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let shared_leaf = OutboundNode::protocol(Arc::new(DirectHandler::new("node-1")));
+        let alt_leaf = OutboundNode::protocol(Arc::new(DirectHandler::new("node-2")));
+        let pm = ProxyManager::new(Arc::new(NoopResolver), None);
+        pm.report_delay(&shared_leaf, true, Duration::from_millis(100)).await;
+        pm.report_delay(&alt_leaf, true, Duration::from_millis(150)).await;
+
+        let make_urltest = |name: &str| {
+            let members = Arc::new(vec![shared_leaf.clone(), alt_leaf.clone()]);
+            let mut prov = MockDummyProxyProvider::new();
+            prov.expect_proxies().returning(move || members.clone());
+            prov.expect_route_changes().return_const(None);
+            prov.expect_touch().never();
+            Arc::new(UrlTest::new(
+                UrlTestOptions {
+                    name: name.to_owned(),
+                    udp: true,
+                    ..Default::default()
+                },
+                50,
+                vec![Arc::new(prov)],
+                pm.clone(),
+            ))
+        };
+
+        let ut_a = make_urltest("ut-a");
+        let ut_b = make_urltest("ut-b");
+        let ut_a_node = OutboundNode::group(ut_a.clone());
+        let ut_b_node = OutboundNode::group(ut_b.clone());
+
+        let sel_members = Arc::new(vec![ut_a_node.clone(), ut_b_node.clone()]);
+        let mut sel_prov = MockDummyProxyProvider::new();
+        sel_prov.expect_proxies().returning(move || sel_members.clone());
+        sel_prov.expect_route_changes().return_const(None);
+        sel_prov.expect_touch().never();
+        let selector = Arc::new(
+            Selector::new(
+                SelectorOptions {
+                    name: "root".to_owned(),
+                    udp: true,
+                    ..Default::default()
+                },
+                vec![Arc::new(sel_prov)],
+                Some("ut-a".to_owned()),
+            )
+            .await,
+        );
+        let root_node = OutboundNode::group(selector.clone());
+
+        let registry = Arc::new(ArcSwap::from_pointee(HashMap::from([
+            ("root".to_owned(), root_node.clone()),
+            ("ut-a".to_owned(), ut_a_node),
+            ("ut-b".to_owned(), ut_b_node),
+        ])));
+        let hub = Arc::new(RouteStateHub::new());
+        let cancel = CancellationToken::new();
+        let tracker = tokio::spawn(run_registry_publication_tracker(
+            registry,
+            hub.clone(),
+            cancel.clone(),
+        ));
         settle().await;
-        assert!(Arc::ptr_eq(&published, &cache.get().await.unwrap()));
-        assert_eq!(reads.load(Ordering::Relaxed), pending_reads);
-        advance(Duration::from_millis(1)).await;
+
+        let cache = SelectionCache::new(root_node.clone(), &hub);
+        let observer = Arc::new(CountingObserver(AtomicUsize::new(0)));
+        let weak_obs: Weak<dyn GroupRouteObserver> = Arc::downgrade(&observer) as _;
+        let _obs_rx = hub.subscribe_group_with_observer(&root_node, weak_obs);
+
+        let initial = cache.get().unwrap();
+        assert_eq!(initial.resolved.as_ref().unwrap().name(), "node-1");
+        assert!(cache.commit_for_traffic(&initial));
+
+        // Switch Selector from ut-a -> ut-b where both resolve to the EXACT same
+        // `node-1` instance. Hub must publish a new generation so DNS updates its
+        // UrlTest chain, while NOT firing binding observers (keep DNS pool warm).
+        selector.select("ut-b").unwrap();
         settle().await;
-        assert_eq!(cache.get().await.unwrap().node.as_ref().unwrap().name(), "a");
+        tokio::time::advance(NOTIFY_COALESCE_WINDOW + Duration::from_millis(10)).await;
+        settle().await;
+
+        let switched = cache.get().unwrap();
+        assert!(switched.generation > initial.generation);
+        assert!(
+            switched
+                .resolved
+                .as_ref()
+                .unwrap()
+                .ptr_eq(&shared_leaf)
+        );
+        assert_eq!(
+            observer.0.load(Ordering::Relaxed),
+            0,
+            "switching UrlTest chains with identical resolved leaf must not clear DNS pool"
+        );
+
+        // Live DNS traffic commits sticky on ut-b (not ut-a).
+        assert!(cache.commit_for_traffic(&switched));
+        // Now node-2 improves to 70ms (within 50ms tolerance of node-1 at 100ms):
+        // ut-b must honor sticky hysteresis and keep node-1!
+        pm.report_delay(&alt_leaf, true, Duration::from_millis(70)).await;
+        settle().await;
+        tokio::time::advance(NOTIFY_COALESCE_WINDOW + Duration::from_millis(10)).await;
+        settle().await;
+        assert_eq!(cache.get().unwrap().resolved.as_ref().unwrap().name(), "node-1");
+        assert_eq!(observer.0.load(Ordering::Relaxed), 0);
+
+        // Once node-2 exceeds tolerance (20ms < 100ms - 50ms), resolved leaf
+        // changes and the binding observer DOES fire to rotate DNS pools.
+        pm.report_delay(&alt_leaf, true, Duration::from_millis(20)).await;
+        settle().await;
+        tokio::time::advance(NOTIFY_COALESCE_WINDOW + Duration::from_millis(10)).await;
+        settle().await;
+        assert_eq!(cache.get().unwrap().resolved.as_ref().unwrap().name(), "node-2");
+        assert_eq!(observer.0.load(Ordering::Relaxed), 1);
+
+        cancel.cancel();
+        tracker.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn concurrent_dns_traffic_deduplicates_commit_and_commits_consumed_member() {
+        use std::{
+            sync::{
+                Barrier,
+                atomic::{AtomicUsize, Ordering},
+            },
+            thread,
+        };
+
+        let a = OutboundNode::protocol(Arc::new(DirectHandler::new("a")));
+        let b = OutboundNode::protocol(Arc::new(DirectHandler::new("b")));
+        let nodes = Arc::new(vec![a.clone(), b.clone()]);
+        let mut provider = MockDummyProxyProvider::new();
+        provider.expect_proxies().returning(move || nodes.clone());
+        provider.expect_route_changes().return_const(None);
+        provider.expect_touch().never();
+
+        let pm = ProxyManager::new(Arc::new(NoopResolver), None);
+        pm.report_delay(&a, true, Duration::from_millis(100)).await;
+        pm.report_delay(&b, true, Duration::from_millis(150)).await;
+
+        let group = Arc::new(UrlTest::new(
+            UrlTestOptions {
+                name: "auto".to_owned(),
+                udp: true,
+                ..Default::default()
+            },
+            50,
+            vec![Arc::new(provider)],
+            pm.clone(),
+        ));
+        let group_node = OutboundNode::group(group.clone());
+        let hub = Arc::new(RouteStateHub::new());
+        let cache = Arc::new(SelectionCache::new(group_node, &hub));
+        let state_a = cache.get().unwrap();
+        assert_eq!(state_a.resolved.as_ref().unwrap().name(), "a");
+
+        // Before live traffic commits `a`, `b` improves to 70ms (within 50ms
+        // tolerance of `a` at 100ms). Re-evaluating via `select_cached()` would
+        // have switched sticky to `b` even though live DNS consumed `a`.
+        pm.report_delay(&b, true, Duration::from_millis(70)).await;
+
+        let workers = 8;
+        let barrier = Arc::new(Barrier::new(workers));
+        let winners = Arc::new(AtomicUsize::new(0));
+        thread::scope(|scope| {
+            for _ in 0..workers {
+                let cache = Arc::clone(&cache);
+                let state_a = state_a.clone();
+                let barrier = Arc::clone(&barrier);
+                let winners = Arc::clone(&winners);
+                scope.spawn(move || {
+                    barrier.wait();
+                    if cache.commit_for_traffic(&state_a) {
+                        winners.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+
+        assert_eq!(
+            winners.load(Ordering::Relaxed),
+            1,
+            "strictly one concurrent caller may commit a given generation"
+        );
+        assert_eq!(cache.committed_generation_for_test(), state_a.generation);
+        // Because sticky committed the actually consumed member `a` (100ms),
+        // `b` (70ms, within 50ms tolerance) must NOT preempt `a`.
+        assert_eq!(group.peek_selected().unwrap().name(), "a");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn late_older_generation_commit_never_regresses_generation_or_sticky() {
+        let a = OutboundNode::protocol(Arc::new(DirectHandler::new("a")));
+        let b = OutboundNode::protocol(Arc::new(DirectHandler::new("b")));
+        let nodes = Arc::new(vec![a.clone(), b.clone()]);
+        let mut provider = MockDummyProxyProvider::new();
+        provider.expect_proxies().returning(move || nodes.clone());
+        provider.expect_route_changes().return_const(None);
+        provider.expect_touch().never();
+
+        let pm = ProxyManager::new(Arc::new(NoopResolver), None);
+        pm.report_delay(&a, true, Duration::from_millis(100)).await;
+        pm.report_delay(&b, true, Duration::from_millis(200)).await;
+
+        let group = Arc::new(UrlTest::new(
+            UrlTestOptions {
+                name: "auto".to_owned(),
+                udp: true,
+                ..Default::default()
+            },
+            50,
+            vec![Arc::new(provider)],
+            pm.clone(),
+        ));
+        let group_node = OutboundNode::group(group.clone());
+        let registry = Arc::new(ArcSwap::from_pointee(HashMap::from([(
+            "auto".to_owned(),
+            group_node.clone(),
+        )])));
+        let hub = Arc::new(RouteStateHub::new());
+        let cancel = CancellationToken::new();
+        let tracker = tokio::spawn(run_registry_publication_tracker(
+            registry,
+            hub.clone(),
+            cancel.clone(),
+        ));
+        settle().await;
+
+        let cache = SelectionCache::new(group_node, &hub);
+        // Request 1 observes generation 1 (`a`), but does not commit yet.
+        let stale_gen1 = cache.get().unwrap();
+        assert_eq!(stale_gen1.resolved.as_ref().unwrap().name(), "a");
+
+        // Route switches to `b` (generation 2).
+        pm.report_delay(&b, true, Duration::from_millis(20)).await;
+        settle().await;
+        tokio::time::advance(NOTIFY_COALESCE_WINDOW + Duration::from_millis(10)).await;
+        settle().await;
+        let newer_gen2 = cache.get().unwrap();
+        assert!(newer_gen2.generation > stale_gen1.generation);
+        assert_eq!(newer_gen2.resolved.as_ref().unwrap().name(), "b");
+
+        // Request 2 commits generation 2 (`b`) first.
+        assert!(cache.commit_for_traffic(&newer_gen2));
+        assert_eq!(cache.committed_generation_for_test(), newer_gen2.generation);
+
+        // Request 1 arrives late with generation 1 (`a`) after generation 2
+        // already advanced `committed_generation`: CAS rejects it without
+        // regressing `committed_generation` or re-triggering a commit.
+        assert!(!cache.commit_for_traffic(&stale_gen1));
+        assert_eq!(cache.committed_generation_for_test(), newer_gen2.generation);
+
+        // Verify sticky remained `b` (a improves to 50ms, within 50ms of b=20ms).
+        pm.report_delay(&a, true, Duration::from_millis(50)).await;
+        assert_eq!(group.peek_selected().unwrap().name(), "b");
+
+        cancel.cancel();
+        tracker.await.unwrap();
     }
 }

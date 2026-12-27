@@ -202,12 +202,18 @@ impl SelectorControl for Handler {
     fn select(&self, name: &str) -> Result<(), Error> {
         let proxies = self.providers.get_proxies(false);
         if let Some(proxy) = proxies.iter().find(|x| x.name() == name) {
-            self.cached_active.store(Some(Arc::new(ActiveSelection {
+            let next_handler = proxy.downgrade();
+            let prev = self.cached_active.swap(Some(Arc::new(ActiveSelection {
                 name: name.to_owned(),
                 snapshot: Arc::downgrade(&proxies),
-                handler: proxy.downgrade(),
+                handler: next_handler.clone(),
             })));
-            self.changes.notify();
+            let unchanged = prev.as_deref().is_some_and(|active| {
+                active.name == name && active.handler.ptr_eq(&next_handler)
+            });
+            if !unchanged {
+                self.changes.notify();
+            }
             Ok(())
         } else {
             Err(Error::Operation(format!("proxy {name} not found")))
@@ -688,5 +694,63 @@ mod tests {
         );
 
         *handler_slot.lock() = None;
+    }
+
+    #[tokio::test]
+    async fn selecting_same_member_does_not_emit_route_change() {
+        use arc_swap::ArcSwap;
+        use super::{Handler, HandlerOptions, SelectorControl};
+
+        let make_plain = |name: &str| {
+            let mut mock = MockDummyOutboundHandler::new();
+            mock.expect_name().return_const(name.to_owned());
+            OutboundNode::protocol(Arc::new(mock))
+        };
+
+        let a1 = make_plain("node-a");
+        let b1 = make_plain("node-b");
+        let slot = Arc::new(ArcSwap::from_pointee(vec![a1.clone(), b1.clone()]));
+        let mut provider = MockDummyProxyProvider::new();
+        provider.expect_proxies().returning({
+            let slot = slot.clone();
+            move || slot.load_full()
+        });
+
+        let handler = Handler::new(
+            HandlerOptions {
+                name: "PROXY".to_owned(),
+                ..Default::default()
+            },
+            vec![Arc::new(provider)],
+            Some("node-a".to_owned()),
+        )
+        .await;
+
+        // Re-selecting the already active member instance emits 0 notifications.
+        let mut rx = handler.changes.subscribe();
+        handler.select("node-a").unwrap();
+        assert!(
+            !rx.has_changed().unwrap(),
+            "selecting the same active instance must not notify route changes"
+        );
+
+        // Switching to a different member notifies once.
+        handler.select("node-b").unwrap();
+        assert!(rx.has_changed().unwrap());
+        rx.borrow_and_update();
+
+        // Re-selecting node-b again emits 0 notifications.
+        handler.select("node-b").unwrap();
+        assert!(!rx.has_changed().unwrap());
+
+        // Provider refresh replaces node-b with a new instance of the same name:
+        // selecting "node-b" now targets a distinct instance and must notify.
+        let b2 = make_plain("node-b");
+        slot.store(Arc::new(vec![a1, b2]));
+        handler.select("node-b").unwrap();
+        assert!(
+            rx.has_changed().unwrap(),
+            "selecting a refreshed same-named instance must notify route changes"
+        );
     }
 }

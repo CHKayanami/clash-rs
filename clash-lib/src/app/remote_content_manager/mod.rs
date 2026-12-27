@@ -108,9 +108,26 @@ pub struct DelayHistory {
 }
 
 const DEPENDENT_PRUNE_MIN_THRESHOLD: usize = 32;
+const INTEREST_ALIVE: u8 = 1 << 0;
+const INTEREST_DELAY: u8 = 1 << 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HealthInterest {
+    Alive,
+    AliveOrDelay,
+}
+
+impl HealthInterest {
+    fn mask(self) -> u8 {
+        match self {
+            Self::Alive => INTEREST_ALIVE,
+            Self::AliveOrDelay => INTEREST_ALIVE | INTEREST_DELAY,
+        }
+    }
+}
 
 struct DependentVersions {
-    entries: HashMap<usize, Weak<AtomicU64>>,
+    entries: HashMap<usize, (Weak<AtomicU64>, u8)>,
     prune_threshold: usize,
 }
 
@@ -122,24 +139,35 @@ impl DependentVersions {
         }
     }
 
-    fn register(&mut self, counter: Weak<AtomicU64>) {
+    fn register(&mut self, interest: HealthInterest, counter: Weak<AtomicU64>) {
         // `Weak` retains the `ArcInner` allocation until removed, so its pointer
         // address cannot be reused while an entry remains in `entries`.
         let key = counter.as_ptr() as usize;
-        if let Entry::Vacant(slot) = self.entries.entry(key) {
-            slot.insert(counter);
-            if self.entries.len() >= self.prune_threshold {
-                self.entries.retain(|_, weak| weak.strong_count() > 0);
-                self.finish_prune();
+        let mask = interest.mask();
+        match self.entries.entry(key) {
+            Entry::Occupied(mut slot) => {
+                slot.get_mut().1 |= mask;
+            }
+            Entry::Vacant(slot) => {
+                slot.insert((counter, mask));
+                if self.entries.len() >= self.prune_threshold {
+                    self.entries.retain(|_, (weak, _)| weak.strong_count() > 0);
+                    self.finish_prune();
+                }
             }
         }
     }
 
-    fn bump_all(&mut self) {
-        if self.entries.is_empty() {
-            return;
+    fn bump(&mut self, alive_changed: bool, delay_changed: bool) -> bool {
+        if self.entries.is_empty() || (!alive_changed && !delay_changed) {
+            return self.entries.is_empty();
         }
-        self.entries.retain(|_, weak| {
+        self.entries.retain(|_, (weak, mask)| {
+            let interested =
+                alive_changed || (delay_changed && (*mask & INTEREST_DELAY != 0));
+            if !interested {
+                return weak.strong_count() > 0;
+            }
             if let Some(counter) = weak.upgrade() {
                 counter.fetch_add(1, Ordering::SeqCst);
                 true
@@ -148,6 +176,7 @@ impl DependentVersions {
             }
         });
         self.finish_prune();
+        self.entries.is_empty()
     }
 
     fn finish_prune(&mut self) {
@@ -169,9 +198,11 @@ struct ProxyState {
     alive_changes: RouteChange,
     delay_changes: RouteChange,
     delay_history: SyncRwLock<VecDeque<DelayHistory>>,
-    /// Per-group version counters keyed by `Weak::as_ptr()` and notified only
-    /// when this specific `ProxyState` changes its liveness or latest delay.
-    dependents: SyncMutex<DependentVersions>,
+    /// Per-group version counters keyed by `Weak::as_ptr()` and tagged with an
+    /// interest bitmask so delay-only updates do not invalidate `Fallback`
+    /// groups, boxed lazily so nodes without health-caching groups pay zero
+    /// HashMap storage.
+    dependents: SyncMutex<Option<Box<DependentVersions>>>,
 }
 
 impl ProxyState {
@@ -181,16 +212,28 @@ impl ProxyState {
             alive_changes: RouteChange::default(),
             delay_changes: RouteChange::default(),
             delay_history: SyncRwLock::new(VecDeque::new()),
-            dependents: SyncMutex::new(DependentVersions::new()),
+            dependents: SyncMutex::new(None),
         }
     }
 
-    fn register_dependent(&self, counter: Weak<AtomicU64>) {
-        self.dependents.lock().register(counter);
+    fn register_dependent(
+        &self,
+        interest: HealthInterest,
+        counter: Weak<AtomicU64>,
+    ) {
+        let mut guard = self.dependents.lock();
+        guard
+            .get_or_insert_with(|| Box::new(DependentVersions::new()))
+            .register(interest, counter);
     }
 
-    fn bump_dependents(&self) {
-        self.dependents.lock().bump_all();
+    fn bump_dependents(&self, alive_changed: bool, delay_changed: bool) {
+        let mut guard = self.dependents.lock();
+        if let Some(deps) = guard.as_mut()
+            && deps.bump(alive_changed, delay_changed)
+        {
+            *guard = None;
+        }
     }
 }
 
@@ -230,6 +273,10 @@ pub(crate) struct ProxyHealthHandle {
 }
 
 impl ProxyHealthHandle {
+    pub(crate) fn alive(&self) -> bool {
+        self.state.alive.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn alive_and_last_delay(&self) -> (bool, Option<Duration>) {
         ProxyManager::read_alive_and_last_delay(&self.state)
     }
@@ -242,8 +289,12 @@ impl ProxyHealthHandle {
         }
     }
 
-    pub(crate) fn register_version(&self, counter: Weak<AtomicU64>) {
-        self.state.register_dependent(counter);
+    pub(crate) fn register_version(
+        &self,
+        interest: HealthInterest,
+        counter: Weak<AtomicU64>,
+    ) {
+        self.state.register_dependent(interest, counter);
     }
 }
 
@@ -649,7 +700,7 @@ impl ProxyManager {
         (alive_changed, delay_changed): (bool, bool),
     ) {
         if alive_changed || delay_changed {
-            state.bump_dependents();
+            state.bump_dependents(alive_changed, delay_changed);
         }
         if alive_changed {
             state.alive_changes.notify();
@@ -682,6 +733,7 @@ impl ProxyManager {
         Some((failed as f64 / history.len() as f64, rtt))
     }
 
+    #[cfg(test)]
     pub(crate) fn route_changes_for(
         &self,
         node: &OutboundNode,
@@ -1802,6 +1854,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn health_interest_isolates_alive_versions_from_delay_updates() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use crate::{
+            app::remote_content_manager::HealthInterest,
+            proxy::utils::test_utils::noop::NoopResolver,
+        };
+
+        let manager =
+            remote_content_manager::ProxyManager::new(Arc::new(NoopResolver), None);
+        let node = OutboundNode::protocol(Arc::new(direct::Handler::new("a")));
+        let handle = manager.health_handle_for(&node, None);
+        let alive_version = Arc::new(AtomicU64::new(0));
+        let delay_version = Arc::new(AtomicU64::new(0));
+        handle.register_version(
+            HealthInterest::Alive,
+            Arc::downgrade(&alive_version),
+        );
+        handle.register_version(
+            HealthInterest::AliveOrDelay,
+            Arc::downgrade(&delay_version),
+        );
+
+        // Delay-only change must NOT bump Alive dependents.
+        manager.report_delay(&node, true, Duration::from_millis(25)).await;
+        assert_eq!(alive_version.load(Ordering::Acquire), 0);
+        assert_eq!(delay_version.load(Ordering::Acquire), 1);
+
+        manager.report_delay(&node, true, Duration::from_millis(40)).await;
+        assert_eq!(alive_version.load(Ordering::Acquire), 0);
+        assert_eq!(delay_version.load(Ordering::Acquire), 2);
+
+        // Identical delay sample does not bump either counter.
+        manager.report_delay(&node, true, Duration::from_millis(40)).await;
+        assert_eq!(alive_version.load(Ordering::Acquire), 0);
+        assert_eq!(delay_version.load(Ordering::Acquire), 2);
+
+        // Alive transition bumps both Alive and AliveOrDelay dependents once.
+        manager.report_alive(&node, false, None).await;
+        assert_eq!(alive_version.load(Ordering::Acquire), 1);
+        assert_eq!(delay_version.load(Ordering::Acquire), 3);
+
+        manager.report_alive(&node, false, None).await;
+        assert_eq!(alive_version.load(Ordering::Acquire), 1);
+        assert_eq!(delay_version.load(Ordering::Acquire), 3);
+    }
+
+    #[tokio::test]
     async fn check_with_concurrency_bounds_parallelism_and_deduplicates() {
         use crate::proxy::utils::test_utils::noop::NoopResolver;
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2502,18 +2601,23 @@ mod tests {
 
     #[test]
     fn dependent_versions_deduplicate_and_prune_by_threshold_and_bump() {
-        use super::{DEPENDENT_PRUNE_MIN_THRESHOLD, DependentVersions};
+        use super::{DEPENDENT_PRUNE_MIN_THRESHOLD, DependentVersions, HealthInterest};
         use std::sync::atomic::{AtomicU64, Ordering};
 
         let mut deps = DependentVersions::new();
         let live_a = Arc::new(AtomicU64::new(0));
         let live_b = Arc::new(AtomicU64::new(0));
 
-        // Duplicate registration deduplicates in place.
-        deps.register(Arc::downgrade(&live_a));
-        deps.register(Arc::downgrade(&live_a));
-        deps.register(Arc::downgrade(&live_b));
+        // Duplicate registration deduplicates in place and merges interest masks.
+        deps.register(HealthInterest::Alive, Arc::downgrade(&live_a));
+        deps.register(HealthInterest::AliveOrDelay, Arc::downgrade(&live_a));
+        deps.register(HealthInterest::Alive, Arc::downgrade(&live_b));
         assert_eq!(deps.entries.len(), 2);
+
+        // Delay-only update bumps only AliveOrDelay entries.
+        assert!(!deps.bump(false, true));
+        assert_eq!(live_a.load(Ordering::SeqCst), 1);
+        assert_eq!(live_b.load(Ordering::SeqCst), 0);
 
         // Insert dead weak refs up to the prune threshold without probing:
         // hitting the threshold sweeps dead entries and sets next threshold.
@@ -2521,7 +2625,7 @@ mod tests {
             let transient = Arc::new(AtomicU64::new(0));
             let weak = Arc::downgrade(&transient);
             drop(transient);
-            deps.register(weak);
+            deps.register(HealthInterest::AliveOrDelay, weak);
         }
         assert_eq!(deps.entries.len(), 2);
         assert_eq!(deps.prune_threshold, DEPENDENT_PRUNE_MIN_THRESHOLD);
@@ -2531,13 +2635,13 @@ mod tests {
         let extra_live: Vec<_> =
             (0..20).map(|_| Arc::new(AtomicU64::new(0))).collect();
         for c in &extra_live {
-            deps.register(Arc::downgrade(c));
+            deps.register(HealthInterest::AliveOrDelay, Arc::downgrade(c));
         }
         for _ in 0..10 {
             let transient = Arc::new(AtomicU64::new(0));
             let weak = Arc::downgrade(&transient);
             drop(transient);
-            deps.register(weak);
+            deps.register(HealthInterest::AliveOrDelay, weak);
         }
         assert_eq!(deps.entries.len(), 22);
         assert_eq!(deps.prune_threshold, 44);
@@ -2545,8 +2649,8 @@ mod tests {
         // Drop extra_live and bump: increments remaining live counters,
         // prunes expired entries, and lowers prune_threshold back to minimum.
         drop(extra_live);
-        deps.bump_all();
-        assert_eq!(live_a.load(Ordering::SeqCst), 1);
+        assert!(!deps.bump(true, false));
+        assert_eq!(live_a.load(Ordering::SeqCst), 2);
         assert_eq!(live_b.load(Ordering::SeqCst), 1);
         assert_eq!(deps.entries.len(), 2);
         assert_eq!(deps.prune_threshold, DEPENDENT_PRUNE_MIN_THRESHOLD);
@@ -2554,17 +2658,17 @@ mod tests {
 
     #[test]
     fn dependent_versions_shrinks_oversized_capacity_after_pruning() {
-        use super::{DEPENDENT_PRUNE_MIN_THRESHOLD, DependentVersions};
+        use super::{DEPENDENT_PRUNE_MIN_THRESHOLD, DependentVersions, HealthInterest};
         use std::sync::atomic::{AtomicU64, Ordering};
 
         let mut deps = DependentVersions::new();
         let survivor = Arc::new(AtomicU64::new(0));
-        deps.register(Arc::downgrade(&survivor));
+        deps.register(HealthInterest::AliveOrDelay, Arc::downgrade(&survivor));
 
         let transient: Vec<_> =
             (0..4096).map(|_| Arc::new(AtomicU64::new(0))).collect();
         for c in &transient {
-            deps.register(Arc::downgrade(c));
+            deps.register(HealthInterest::AliveOrDelay, Arc::downgrade(c));
         }
         assert_eq!(deps.entries.len(), 4097);
         let peak_capacity = deps.entries.capacity();
@@ -2573,7 +2677,7 @@ mod tests {
         // Drop 4096 dependents and notify: surviving counter increments and
         // table capacity shrinks well below the historical peak.
         drop(transient);
-        deps.bump_all();
+        assert!(!deps.bump(true, true));
         assert_eq!(survivor.load(Ordering::SeqCst), 1);
         assert_eq!(deps.entries.len(), 1);
         assert_eq!(deps.prune_threshold, DEPENDENT_PRUNE_MIN_THRESHOLD);
@@ -2587,12 +2691,12 @@ mod tests {
         let transient: Vec<_> =
             (0..256).map(|_| Arc::new(AtomicU64::new(0))).collect();
         for c in &transient {
-            deps.register(Arc::downgrade(c));
+            deps.register(HealthInterest::AliveOrDelay, Arc::downgrade(c));
         }
         assert!(deps.entries.capacity() >= 257);
         drop(transient);
         drop(survivor);
-        deps.bump_all();
+        assert!(deps.bump(true, true));
         assert!(deps.entries.is_empty());
         assert_eq!(deps.entries.capacity(), 0);
     }

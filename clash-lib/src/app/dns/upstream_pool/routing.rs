@@ -75,13 +75,18 @@ impl UpstreamPool {
             }
             return Ok(route);
         }
-        let cached = self.selections.get(&route.key, || SelectionCache::new(node.clone()));
-        let selection = cached.get().await?;
+        let cached = self.selections.get(&route.key, || {
+            SelectionCache::new(node.clone(), self.route_state_hub())
+        });
+        let selection = cached.get()?;
         if network == Network::Udp && !selection.udp_allowed {
             anyhow::bail!("DNS outbound '{}' does not support UDP", node.name());
         }
         cached.attach(&entry.state);
-        Ok(ResolvedOutbound::selected(selection.node.as_ref().expect("valid DNS selection")))
+        cached.commit_for_traffic(&selection);
+        Ok(ResolvedOutbound::selected(
+            selection.resolved.as_ref().expect("valid DNS selection"),
+        ))
     }
 
     pub(super) async fn query_entry_inner(

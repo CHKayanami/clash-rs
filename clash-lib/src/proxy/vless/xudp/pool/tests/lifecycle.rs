@@ -41,6 +41,65 @@ async fn dialer_switch_prunes_idle_carrier_before_timeout() {
 }
 
 #[tokio::test]
+async fn prune_stale_idle_connections_evicts_only_stale_idle_and_keeps_active_and_current() {
+    use crate::proxy::{RouteChange, utils::dial_trace::watch_change};
+
+    let pool = XudpPool::new(3, 1);
+    let stale_change = Arc::new(RouteChange::default());
+    let current_change = Arc::new(RouteChange::default());
+    let target: SocksAddr = "127.0.0.1:53".parse().unwrap();
+
+    let open_with = |change: &Arc<RouteChange>| {
+        let change = change.clone();
+        let pool = pool.clone();
+        let target = target.clone();
+        async move {
+            let (client, _server) = duplex(4096);
+            let stream = Mutex::new(Some(AnyStream::new(client)));
+            PooledRoute::record(
+                true,
+                pool.open_stream(&target, || {
+                    let change = change.clone();
+                    let stream = stream.lock().take().unwrap();
+                    async move {
+                        watch_change(&change);
+                        Ok(stream)
+                    }
+                }),
+            )
+            .await
+            .unwrap()
+        }
+    };
+
+    let d_stale_idle = open_with(&stale_change).await;
+    let d_stale_active = open_with(&stale_change).await;
+    let d_current_idle = open_with(&current_change).await;
+    assert_eq!(pool.carrier_count_for_test(), 3);
+    let carriers = pool.carriers_for_test();
+    let c_stale_idle = carriers[0].clone();
+    let c_stale_active = carriers[1].clone();
+    let c_current_idle = carriers[2].clone();
+
+    drop(d_stale_idle);
+    drop(d_current_idle);
+
+    stale_change.notify();
+    pool.prune_stale_idle_connections();
+
+    assert!(c_stale_idle.is_closing());
+    assert!(!c_stale_active.is_closing());
+    assert!(!c_current_idle.is_closing());
+    assert_eq!(pool.carrier_count_for_test(), 2);
+
+    // Dropping the last active datagram closes and removes the stale carrier.
+    drop(d_stale_active);
+    assert!(c_stale_active.is_closing());
+    assert!(!c_current_idle.is_closing());
+    assert_eq!(pool.carrier_count_for_test(), 1);
+}
+
+#[tokio::test]
 async fn test_xudp_keep_idle_false_health_check_and_ordered_drain_on_drop() {
     let target: SocksAddr = "1.1.1.1:53".parse().unwrap();
     let pool = XudpPool::new(2, 16);

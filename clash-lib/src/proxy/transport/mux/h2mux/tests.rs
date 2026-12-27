@@ -377,6 +377,78 @@ async fn dialer_switch_gracefully_closes_idle_session() {
 }
 
 #[tokio::test]
+async fn prune_stale_idle_connections_evicts_only_stale_idle_and_keeps_active_and_current() {
+    use crate::proxy::{
+        RouteChange,
+        utils::dial_trace::{PooledRoute, watch_change},
+    };
+
+    let pool = H2MuxPool::new(MuxOption {
+        enable: true,
+        max_connections: 3,
+        min_streams: 1,
+        max_streams: 10,
+        padding: false,
+        ..Default::default()
+    });
+    let dst = SocksAddr::Ip("127.0.0.1:80".parse().unwrap());
+    let stale_change = RouteChange::default();
+    let current_change = RouteChange::default();
+
+    // Create 1 stale-to-be idle session and 1 stale-to-be active session.
+    let s1 = PooledRoute::record(
+        true,
+        pool.open_stream(&dst, false, || async {
+            watch_change(&stale_change);
+            Ok(mock_carrier())
+        }),
+    )
+    .await
+    .unwrap();
+    let s2 = PooledRoute::record(
+        true,
+        pool.open_stream(&dst, false, || async {
+            watch_change(&stale_change);
+            Ok(mock_carrier())
+        }),
+    )
+    .await
+    .unwrap();
+    let s3 = PooledRoute::record(
+        true,
+        pool.open_stream(&dst, false, || async {
+            watch_change(&current_change);
+            Ok(mock_carrier())
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(pool.session_count_for_test(), 3);
+    let sessions = pool.sessions_for_test();
+    let stale_idle_session = sessions[0].clone();
+    let stale_active_session = sessions[1].clone();
+    let current_idle_session = sessions[2].clone();
+
+    // Release s1 (becomes stale idle) and s3 (becomes current idle); keep s2 live.
+    drop(s1);
+    drop(s3);
+
+    stale_change.notify();
+    pool.prune_stale_idle_connections();
+
+    assert!(stale_idle_session.is_closing());
+    assert!(!stale_active_session.is_closing());
+    assert!(!current_idle_session.is_closing());
+    assert_eq!(pool.session_count_for_test(), 2);
+
+    // Dropping the last active stream on the stale carrier retires and removes it.
+    drop(s2);
+    assert!(stale_active_session.is_closing());
+    assert!(!current_idle_session.is_closing());
+    assert_eq!(pool.session_count_for_test(), 1);
+}
+
+#[tokio::test]
 async fn test_h2mux_pool_reuses_session_during_slow_dial() {
     let pool = H2MuxPool::new(MuxOption {
         enable: true,

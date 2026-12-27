@@ -4,7 +4,7 @@ use std::sync::{Arc, OnceLock, Weak};
 
 use clash_ebpf::EbpfManager;
 use parking_lot::Mutex;
-use tokio::sync::{Notify, mpsc, watch};
+use tokio::sync::{Notify, mpsc};
 use tokio::task::AbortHandle;
 
 use super::utils::is_reserved_ip;
@@ -14,6 +14,7 @@ use crate::app::api::handlers::ebpf::{
 use crate::app::dispatcher::{Dispatcher, RouteOffloadEvent};
 pub(crate) use crate::app::dispatcher::RouteOffloadAction as RoutingAction;
 use crate::app::dns::{ClashResolver, ThreadSafeDNSResolver};
+use crate::app::outbound::route_state::{DirectOutboundsState, RouteStateHub};
 use crate::app::remote_content_manager::providers::rule_provider::CidrTrie;
 use crate::common::domain::has_valid_domain_labels;
 use crate::config::def::RunMode;
@@ -89,6 +90,7 @@ struct Runtime {
     state: OffloadDesiredState,
     mode: RunMode,
     version: u64,
+    /// Last authoritative DIRECT set published by `RouteStateHub`.
     direct: Option<HashSet<Arc<str>>>,
     uncertain: HashSet<IpAddr>,
     pending: HashMap<DomainKey, Pending>,
@@ -97,30 +99,39 @@ struct Runtime {
 }
 
 impl Runtime {
-    fn new(direct: Option<HashSet<Arc<str>>>) -> Self {
+    fn new(direct: Option<HashSet<Arc<str>>>, version: u64) -> Self {
         Self {
             state: OffloadDesiredState::new(), mode: RunMode::Rule,
-            version: 0, direct, uncertain: HashSet::new(), pending: HashMap::new(),
-            dns_sequence: 0, affected: HashSet::new(),
+            version, direct, uncertain: HashSet::new(),
+            pending: HashMap::new(), dns_sequence: 0, affected: HashSet::new(),
         }
     }
 
-    fn reconcile(&mut self, current: HashSet<Arc<str>>, version: u64) {
+    fn reconcile(&mut self, current: HashSet<Arc<str>>, generation: u64) -> bool {
+        if generation <= self.version {
+            return false;
+        }
         if let Some(previous) = &self.direct {
-            let changes = current.symmetric_difference(previous)
-                .map(|name| {
-                    let action = if current.contains(name) { RoutingAction::Direct }
-                        else { RoutingAction::Proxy };
-                    (name.clone(), action)
-                }).collect::<HashMap<_, _>>();
-            if !changes.is_empty() { self.state.reconcile_outbounds(&changes); }
+            let mut changes = HashMap::new();
+            for name in previous.difference(&current) {
+                changes.insert(name.clone(), RoutingAction::Proxy);
+            }
+            for name in current.difference(previous) {
+                changes.insert(name.clone(), RoutingAction::Direct);
+            }
+            if !changes.is_empty() {
+                self.state.reconcile_outbounds(&changes);
+            }
         }
         self.direct = Some(current);
-        self.version = version;
+        self.version = generation;
+        !self.state.dirty_ips.is_empty()
     }
 
     fn observe(&mut self, mut observation: Observation) {
-        if let Some(direct) = &self.direct { observation.reconcile(direct); }
+        if let Some(direct) = &self.direct {
+            observation.reconcile(direct);
+        }
         self.state.observe(observation, &mut self.affected);
         self.state.recompute_ips(self.affected.iter().copied());
         // During kernel backoff, evicted addresses that never reached the
@@ -138,8 +149,7 @@ impl Runtime {
 pub struct DirectOffloader {
     runtime: Mutex<Runtime>,
     notify: Arc<Notify>,
-    version: Arc<watch::Sender<u64>>,
-    dispatcher: Weak<Dispatcher>,
+    route_state: Option<Arc<RouteStateHub>>,
     dns_tx: mpsc::Sender<DomainKey>,
     resolver: Weak<dyn ClashResolver>,
     bypass_dst_trie: Arc<CidrTrie>,
@@ -163,18 +173,35 @@ impl DirectOffloader {
         proxy_dst_trie: Arc<CidrTrie>,
         dispatcher: Weak<Dispatcher>,
     ) -> Arc<Self> {
-        let (tx, mut rx) = watch::channel(0);
-        let version = Arc::new(tx);
-        let direct = dispatcher.upgrade().map(|disp| {
-            disp.outbound_manager().forward_route_changes(&version);
-            disp.outbound_manager().direct_outbound_names()
-        });
+        let (direct, initial_version, route_state, direct_rx) =
+            match dispatcher.upgrade() {
+                Some(disp) => {
+                    let outbound_manager = disp.outbound_manager();
+                    let hub = outbound_manager.route_state().clone();
+                    let initial_direct = outbound_manager.direct_outbound_names();
+                    hub.seed_direct_outbounds(initial_direct);
+                    let rx = hub.subscribe_direct_outbounds();
+                    outbound_manager.ensure_route_state_tracker();
+                    let snapshot = rx.borrow().clone();
+                    (
+                        Some(snapshot.direct.clone()),
+                        snapshot.generation,
+                        Some(hub),
+                        Some(rx),
+                    )
+                }
+                None => (None, 0, None, None),
+            };
         let (dns_tx, dns_rx) = mpsc::channel(DNS_QUEUE_CAPACITY);
         let notify = Arc::new(Notify::new());
         let handle = Arc::new(Self {
-            runtime: Mutex::new(Runtime::new(direct)),
-            notify: notify.clone(), version, dispatcher: dispatcher.clone(), dns_tx,
-            resolver: Arc::downgrade(&resolver), bypass_dst_trie, proxy_dst_trie,
+            runtime: Mutex::new(Runtime::new(direct, initial_version)),
+            notify: notify.clone(),
+            route_state,
+            dns_tx,
+            resolver: Arc::downgrade(&resolver),
+            bypass_dst_trie,
+            proxy_dst_trie,
             tasks: OnceLock::new(),
             #[cfg(test)]
             recorded_events: Mutex::default(),
@@ -185,9 +212,15 @@ impl DirectOffloader {
         let dns = tokio::spawn(dns_queue::run(weak.clone(), dispatcher, dns_rx));
         let flush = tokio::spawn(flush::run(weak.clone(), manager, notify));
         let routes = tokio::spawn(async move {
+            let Some(mut rx) = direct_rx else {
+                return;
+            };
             while rx.changed().await.is_ok() {
-                let Some(handle) = weak.upgrade() else { break; };
-                handle.refresh_routes();
+                let Some(handle) = weak.upgrade() else {
+                    break;
+                };
+                let snapshot = rx.borrow().clone();
+                handle.apply_direct_snapshot(snapshot);
             }
         });
         handle.tasks.set([routes.abort_handle(), dns.abort_handle(), flush.abort_handle()])
@@ -202,34 +235,56 @@ impl DirectOffloader {
             Arc::new(CidrTrie::new()), Arc::new(CidrTrie::new()), Weak::new())
     }
 
-    fn refresh_routes(&self) {
-        loop {
-            let generation = *self.version.borrow();
-            if self.runtime.lock().version == generation { return; }
-            let Some(disp) = self.dispatcher.upgrade() else { return; };
-            let manager = disp.outbound_manager();
-            manager.forward_route_changes(&self.version);
-            let current = manager.direct_outbound_names();
+    pub(super) fn route_state(&self) -> Option<&Arc<RouteStateHub>> {
+        self.route_state.as_ref()
+    }
+
+    pub(super) fn is_direct_epoch_synced(&self) -> bool {
+        self.route_state
+            .as_ref()
+            .is_none_or(|hub| hub.is_direct_epoch_synced())
+    }
+
+    fn apply_direct_snapshot(&self, snapshot: Arc<DirectOutboundsState>) {
+        let should_notify = {
             let mut runtime = self.runtime.lock();
-            if *self.version.borrow() != generation { continue; }
-            if runtime.version != generation {
-                runtime.reconcile(current, generation);
-                self.notify.notify_one();
-            }
-            return;
+            runtime.reconcile(snapshot.direct.clone(), snapshot.generation)
+        };
+        if should_notify {
+            self.notify.notify_one();
+        }
+    }
+
+    /// Steady-state fast path uses a single lock-free atomic check on
+    /// `direct_generation`, avoiding the `watch` channel's `RwLock` unless a
+    /// newer authoritative DIRECT snapshot was published.
+    fn sync_published_direct_snapshot_locked(&self, runtime: &mut Runtime) -> bool {
+        let Some(hub) = &self.route_state else {
+            return false;
+        };
+        if hub.direct_generation() <= runtime.version {
+            return false;
+        }
+        let snapshot = hub.direct_outbounds();
+        runtime.reconcile(snapshot.direct.clone(), snapshot.generation)
+    }
+
+    pub(super) fn sync_published_direct_snapshot(&self) {
+        let should_notify = {
+            let mut runtime = self.runtime.lock();
+            self.sync_published_direct_snapshot_locked(&mut runtime)
+        };
+        if should_notify {
+            self.notify.notify_one();
         }
     }
 
     fn update(&self, f: impl FnOnce(&mut Runtime)) {
-        loop {
-            let mut runtime = self.runtime.lock();
-            if runtime.version == *self.version.borrow() || self.dispatcher.strong_count() == 0 {
-                f(&mut runtime);
-                if !runtime.state.dirty_ips.is_empty() { self.notify.notify_one(); }
-                return;
-            }
-            drop(runtime);
-            self.refresh_routes();
+        let mut runtime = self.runtime.lock();
+        self.sync_published_direct_snapshot_locked(&mut runtime);
+        f(&mut runtime);
+        if !runtime.state.dirty_ips.is_empty() {
+            self.notify.notify_one();
         }
     }
 
@@ -356,6 +411,7 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use crate::app::dns::{MockClashResolver, ThreadSafeDNSResolver};
+    use crate::proxy::selector::Handler as SelectorHandler;
 
     #[test]
     fn preparation_failure_veto_survives_shared_ip_and_global_reconciliation() {
@@ -655,10 +711,14 @@ mod tests {
         assert_eq!(other_lookups.load(Ordering::Relaxed), lookups);
         group.select("DIRECT").unwrap();
         offloader.on_route(event(RoutingAction::Proxy));
-        assert!(offloader.query_ip(ip).desired);
+        timeout(Duration::from_secs(2), async {
+            while !offloader.query_ip(ip).desired { yield_now().await; }
+        }).await.unwrap();
+        assert_eq!(other_lookups.load(Ordering::Relaxed), lookups);
         group.select("OTHER").unwrap();
-        offloader.on_route(event(RoutingAction::Proxy));
-        assert!(!offloader.query_ip(ip).desired);
+        timeout(Duration::from_secs(2), async {
+            while offloader.query_ip(ip).desired { yield_now().await; }
+        }).await.unwrap();
         offloader.stop();
         assert!(offloader.runtime.lock().pending.is_empty());
         drop(offloader);
@@ -764,6 +824,518 @@ mod tests {
                 yield_now().await;
             }
         }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pure_proxy_urltest_fluctuation_does_not_publish_direct_or_rescan_other_groups() {
+        use crate::app::{
+            dispatcher::StatisticsManager,
+            outbound::manager::OutboundManager,
+            remote_content_manager::ProxyManager,
+            router::Router,
+        };
+        use crate::proxy::{
+            OutboundNode,
+            direct::Handler as DirectHandler,
+            group::{selector, urltest},
+            mocks::MockDummyProxyProvider,
+            reject::Handler as RejectHandler,
+        };
+        use std::{
+            env::temp_dir,
+            sync::atomic::{AtomicUsize, Ordering},
+        };
+        use tokio::time::sleep;
+
+        let mut mock_resolver = MockClashResolver::new();
+        mock_resolver.expect_is_fake_ip().returning(|_| false);
+        mock_resolver.expect_resolve().returning(|_, _| Ok(None));
+        let resolver: ThreadSafeDNSResolver = Arc::new(mock_resolver);
+        let pm = ProxyManager::new(resolver.clone(), None);
+
+        let direct = OutboundNode::protocol(Arc::new(DirectHandler::new("DIRECT")));
+        let p1 = OutboundNode::protocol(Arc::new(RejectHandler::new("P1")));
+        let p2 = OutboundNode::protocol(Arc::new(RejectHandler::new("P2")));
+        pm.report_delay(&p1, true, Duration::from_millis(40)).await;
+        pm.report_delay(&p2, true, Duration::from_millis(100)).await;
+
+        let provider = |nodes: Vec<OutboundNode>, lookups: Option<Arc<AtomicUsize>>| {
+            let mut provider = MockDummyProxyProvider::new();
+            let proxies = Arc::new(nodes);
+            provider.expect_proxies().returning(move || {
+                if let Some(lookups) = &lookups {
+                    lookups.fetch_add(1, Ordering::Relaxed);
+                }
+                proxies.clone()
+            });
+            provider.expect_touch().return_const(());
+            provider.expect_route_changes().return_const(None);
+            Arc::new(provider)
+        };
+
+        let other_lookups = Arc::new(AtomicUsize::new(0));
+        let other = OutboundNode::group(Arc::new(
+            selector::Handler::new(
+                selector::HandlerOptions {
+                    name: "OTHER".into(),
+                    ..Default::default()
+                },
+                vec![provider(vec![p1.clone()], Some(other_lookups.clone()))],
+                None,
+            )
+            .await,
+        ));
+        let pure_auto = OutboundNode::group(Arc::new(urltest::Handler::new(
+            urltest::HandlerOptions {
+                name: "PURE_AUTO".into(),
+                ..Default::default()
+            },
+            10,
+            vec![provider(vec![p1.clone(), p2.clone()], None)],
+            pm.clone(),
+        )));
+
+        let mut handlers = HashMap::new();
+        handlers.insert("DIRECT".to_string(), direct);
+        handlers.insert("OTHER".to_string(), other);
+        handlers.insert("PURE_AUTO".to_string(), pure_auto);
+        let outbound_manager = Arc::new(
+            OutboundManager::new_for_test_with_proxy_manager(handlers, pm.clone()),
+        );
+        let hub = outbound_manager.route_state().clone();
+
+        let router = Arc::new(
+            Router::new(
+                vec![],
+                HashMap::new(),
+                resolver.clone(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                temp_dir().to_str().unwrap().to_string(),
+            )
+            .await
+            .unwrap(),
+        );
+        let dispatcher = Arc::new(Dispatcher::new(
+            outbound_manager,
+            router,
+            resolver.clone(),
+            RunMode::Rule,
+            StatisticsManager::new(),
+            None,
+            None,
+            true,
+        ));
+
+        let offloader = DirectOffloader::new(
+            Weak::new(),
+            resolver,
+            Arc::new(CidrTrie::new()),
+            Arc::new(CidrTrie::new()),
+            Arc::downgrade(&dispatcher),
+        );
+        // Wait for fallback tracker initial topology build to settle.
+        sleep(Duration::from_millis(80)).await;
+        let baseline_publishes = hub.direct_publish_count();
+        let baseline_lookups = other_lookups.load(Ordering::Relaxed);
+
+        // Repeated latency fluctuations in a pure-proxy UrlTest group must NOT
+        // publish DIRECT snapshots or rescan unrelated groups.
+        pm.report_delay(&p2, true, Duration::from_millis(15)).await;
+        pm.report_delay(&p1, true, Duration::from_millis(10)).await;
+        sleep(Duration::from_millis(100)).await;
+        assert_eq!(hub.direct_publish_count(), baseline_publishes);
+        assert_eq!(other_lookups.load(Ordering::Relaxed), baseline_lookups);
+
+        offloader.stop();
+    }
+
+    async fn make_roundtrip_offloader(
+        initial_member: &str,
+    ) -> (
+        Arc<DirectOffloader>,
+        Arc<SelectorHandler>,
+        Arc<Dispatcher>,
+        Arc<RouteStateHub>,
+    ) {
+        use crate::app::{
+            dispatcher::StatisticsManager,
+            outbound::manager::OutboundManager,
+            router::Router,
+        };
+        use crate::proxy::{
+            OutboundNode,
+            direct::Handler as DirectHandler,
+            group::selector,
+            mocks::MockDummyProxyProvider,
+            reject::Handler as RejectHandler,
+        };
+        use std::env::temp_dir;
+        use tokio::time::{sleep, timeout};
+
+        let direct = OutboundNode::protocol(Arc::new(DirectHandler::new("DIRECT")));
+        let reject = OutboundNode::protocol(Arc::new(RejectHandler::new("REJECT")));
+        let members = Arc::new(vec![direct.clone(), reject.clone()]);
+        let mut provider = MockDummyProxyProvider::new();
+        provider.expect_proxies().returning(move || members.clone());
+        provider.expect_touch().return_const(());
+        provider.expect_route_changes().return_const(None);
+
+        let group = Arc::new(
+            selector::Handler::new(
+                selector::HandlerOptions {
+                    name: "AUTO".into(),
+                    ..Default::default()
+                },
+                vec![Arc::new(provider)],
+                Some(initial_member.to_owned()),
+            )
+            .await,
+        );
+        let mut handlers = HashMap::new();
+        handlers.insert("DIRECT".to_owned(), direct);
+        handlers.insert("REJECT".to_owned(), reject);
+        handlers.insert("AUTO".to_owned(), OutboundNode::group(group.clone()));
+        let outbound_manager = Arc::new(OutboundManager::new_for_test(handlers));
+        let hub = outbound_manager.route_state().clone();
+
+        let mut mock_resolver = MockClashResolver::new();
+        mock_resolver.expect_is_fake_ip().returning(|_| false);
+        mock_resolver.expect_resolve().returning(|_, _| Ok(None));
+        let resolver: ThreadSafeDNSResolver = Arc::new(mock_resolver);
+        let router = Arc::new(
+            Router::new(
+                vec![],
+                HashMap::new(),
+                resolver.clone(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                temp_dir().to_str().unwrap().to_string(),
+            )
+            .await
+            .unwrap(),
+        );
+        let dispatcher = Arc::new(Dispatcher::new(
+            outbound_manager,
+            router,
+            resolver.clone(),
+            RunMode::Rule,
+            StatisticsManager::new(),
+            None,
+            None,
+            true,
+        ));
+        let offloader = DirectOffloader::new(
+            Weak::new(),
+            resolver,
+            Arc::new(CidrTrie::new()),
+            Arc::new(CidrTrie::new()),
+            Arc::downgrade(&dispatcher),
+        );
+        timeout(Duration::from_secs(2), async {
+            while !hub.is_direct_epoch_synced() {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("initial fallback tracker topology must sync");
+        (offloader, group, dispatcher, hub)
+    }
+
+    #[tokio::test]
+    async fn proxy_direct_proxy_roundtrip_never_leaves_stale_direct_and_recovers_sync() {
+        use crate::proxy::group::selector::SelectorControl;
+        use tokio::time::{sleep, timeout};
+
+        let (offloader, group, _disp, hub) = make_roundtrip_offloader("REJECT").await;
+        let ip = IpAddr::from([203, 0, 113, 88]);
+        let event = |action| RouteOffloadEvent {
+            domain: Some("roundtrip-pdp.example".into()),
+            ip,
+            action,
+            outbound: "AUTO".into(),
+            rule_offloadable: true,
+        };
+
+        // Initial state: non-DIRECT (REJECT), desired = false.
+        offloader.on_route(event(RoutingAction::Proxy));
+        assert!(!offloader.query_ip(ip).desired);
+
+        // Switch PROXY -> DIRECT and receive one mid-window observation:
+        // hot path consumes only the authoritative snapshot (no provisional
+        // override), so desired stays false and epoch is marked stale.
+        group.select("DIRECT").unwrap();
+        offloader.on_route(event(RoutingAction::Direct));
+        assert!(!offloader.query_ip(ip).desired);
+        assert!(!offloader.is_direct_epoch_synced());
+
+        // Immediately switch back DIRECT -> PROXY with NO follow-up observation.
+        // Even though the authoritative DIRECT set is unchanged (no new
+        // generation), the coordinator must advance synced_epoch and leave
+        // desired = false permanently.
+        group.select("REJECT").unwrap();
+        timeout(Duration::from_secs(2), async {
+            while !hub.is_direct_epoch_synced() {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("synced_epoch must catch up after PROXY->DIRECT->PROXY");
+        assert!(!offloader.query_ip(ip).desired);
+
+        offloader.stop();
+    }
+
+    #[tokio::test]
+    async fn direct_proxy_direct_roundtrip_recovers_sync_without_generation_change() {
+        use crate::proxy::group::selector::SelectorControl;
+        use tokio::time::{sleep, timeout};
+
+        let (offloader, group, _disp, hub) = make_roundtrip_offloader("DIRECT").await;
+        let ip = IpAddr::from([203, 0, 113, 89]);
+        let event = |action| RouteOffloadEvent {
+            domain: Some("roundtrip-dpd.example".into()),
+            ip,
+            action,
+            outbound: "AUTO".into(),
+            rule_offloadable: true,
+        };
+
+        // Initial state: DIRECT, desired = true.
+        offloader.on_route(event(RoutingAction::Direct));
+        assert!(offloader.query_ip(ip).desired);
+
+        // Switch DIRECT -> PROXY then back PROXY -> DIRECT within one coalesce
+        // window with no follow-up observation: authoritative DIRECT set stays
+        // unchanged, yet synced_epoch must still advance so conservative add
+        // gating resumes normal flushing.
+        group.select("REJECT").unwrap();
+        assert!(!offloader.is_direct_epoch_synced());
+        group.select("DIRECT").unwrap();
+        timeout(Duration::from_secs(2), async {
+            while !hub.is_direct_epoch_synced() {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("synced_epoch must recover after DIRECT->PROXY->DIRECT");
+        assert!(offloader.query_ip(ip).desired);
+
+        offloader.stop();
+    }
+
+    #[tokio::test]
+    async fn stale_epoch_defers_new_offload_until_tracker_revokes_direct() {
+        use crate::proxy::group::selector::SelectorControl;
+        use tokio::time::{sleep, timeout};
+
+        let (offloader, group, _disp, hub) = make_roundtrip_offloader("DIRECT").await;
+        let ip = IpAddr::from([203, 0, 113, 90]);
+
+        // Switch DIRECT -> REJECT: epoch becomes stale immediately while the
+        // authoritative DIRECT snapshot is still awaiting the 50ms coalesce.
+        group.select("REJECT").unwrap();
+        assert!(!offloader.is_direct_epoch_synced());
+
+        // An observation arriving during the stale window still matches the
+        // previous authoritative snapshot locally, but flush's conservative add
+        // gate defers kernel insertion while `is_direct_epoch_synced()` is false.
+        offloader.on_route(RouteOffloadEvent {
+            domain: Some("stale-add.example".into()),
+            ip,
+            action: RoutingAction::Direct,
+            outbound: "AUTO".into(),
+            rule_offloadable: true,
+        });
+        let (deferred, adds, dels) = {
+            let mut rt = offloader.runtime.lock();
+            flush::prepare_for_test(&mut rt, offloader.is_direct_epoch_synced())
+        };
+        assert!(deferred, "new offload addition must be deferred while epoch is stale");
+        assert_eq!(adds, 0);
+        assert_eq!(dels, 0);
+
+        // Once the tracker publishes the updated DIRECT snapshot, desired is
+        // actively revoked without requiring any follow-up traffic.
+        timeout(Duration::from_secs(2), async {
+            while offloader.query_ip(ip).desired || !hub.is_direct_epoch_synced() {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("tracker must revoke desired DIRECT state without follow-up traffic");
+        let (deferred, adds, dels) = {
+            let mut rt = offloader.runtime.lock();
+            flush::prepare_for_test(&mut rt, offloader.is_direct_epoch_synced())
+        };
+        assert!(!deferred);
+        assert_eq!(adds, 0);
+        assert_eq!(dels, 0);
+
+        offloader.stop();
+    }
+
+    #[tokio::test]
+    async fn removed_old_health_source_during_rebuild_restores_ebpf_add_gate() {
+        use std::{
+            env::temp_dir,
+            sync::atomic::{AtomicBool, Ordering},
+        };
+        use arc_swap::ArcSwap;
+        use tokio::time::{sleep, timeout};
+        use crate::app::{
+            dispatcher::StatisticsManager,
+            outbound::manager::OutboundManager,
+            remote_content_manager::{
+                ProxyManager, providers::proxy_provider::ArcProxyProvider,
+            },
+            router::Router,
+        };
+        use crate::proxy::{
+            OutboundNode, RouteChange,
+            direct::Handler as DirectHandler,
+            group::fallback,
+            mocks::MockDummyProxyProvider,
+            reject::Handler as RejectHandler,
+        };
+
+        let mut mock_resolver = MockClashResolver::new();
+        mock_resolver.expect_is_fake_ip().returning(|_| false);
+        mock_resolver.expect_resolve().returning(|_, _| Ok(None));
+        let resolver: ThreadSafeDNSResolver = Arc::new(mock_resolver);
+        let pm = ProxyManager::new(resolver.clone(), None);
+
+        let direct = OutboundNode::protocol(Arc::new(DirectHandler::new("DIRECT")));
+        let old_node = OutboundNode::protocol(Arc::new(RejectHandler::new("OLD")));
+        let new_node = OutboundNode::protocol(Arc::new(RejectHandler::new("NEW")));
+        let old_alive_change = pm.health_handle_for(&old_node, None).route_changes(false);
+
+        let slot = Arc::new(ArcSwap::from_pointee(vec![
+            direct.clone(),
+            old_node.clone(),
+        ]));
+        let prov_changes = RouteChange::default();
+        let inject_old_fire = Arc::new(AtomicBool::new(false));
+        let mut prov_mock = MockDummyProxyProvider::new();
+        prov_mock.expect_proxies().returning({
+            let slot = slot.clone();
+            let inject = inject_old_fire.clone();
+            let old_alive_change = old_alive_change.clone();
+            move || {
+                let captured = slot.load_full();
+                if inject.swap(false, Ordering::AcqRel) {
+                    old_alive_change.notify();
+                }
+                captured
+            }
+        });
+        prov_mock.expect_route_changes().returning({
+            let prov_changes = prov_changes.clone();
+            move || Some(prov_changes.clone())
+        });
+        prov_mock.expect_touch().return_const(());
+        let prov: ArcProxyProvider = Arc::new(prov_mock);
+
+        let fb = Arc::new(fallback::Handler::new(
+            fallback::HandlerOptions {
+                name: "AUTO".into(),
+                ..Default::default()
+            },
+            vec![prov.clone()],
+            pm.clone(),
+        ));
+        let mut handlers = HashMap::new();
+        handlers.insert("DIRECT".to_owned(), direct.clone());
+        handlers.insert("AUTO".to_owned(), OutboundNode::group(fb));
+        let mut providers = HashMap::new();
+        providers.insert("sub".to_owned(), prov);
+
+        let outbound_manager = Arc::new(
+            OutboundManager::new_for_test_with_providers(handlers, providers, pm),
+        );
+        let hub = outbound_manager.route_state().clone();
+        let router = Arc::new(
+            Router::new(
+                vec![],
+                HashMap::new(),
+                resolver.clone(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                temp_dir().to_str().unwrap().to_string(),
+            )
+            .await
+            .unwrap(),
+        );
+        let dispatcher = Arc::new(Dispatcher::new(
+            outbound_manager,
+            router,
+            resolver.clone(),
+            RunMode::Rule,
+            StatisticsManager::new(),
+            None,
+            None,
+            true,
+        ));
+        let offloader = DirectOffloader::new(
+            Weak::new(),
+            resolver,
+            Arc::new(CidrTrie::new()),
+            Arc::new(CidrTrie::new()),
+            Arc::downgrade(&dispatcher),
+        );
+        timeout(Duration::from_secs(2), async {
+            while !hub.is_direct_epoch_synced() {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("initial fallback tracker topology must sync");
+        assert!(old_alive_change.has_epoch_subscription());
+
+        // Remove `old_node` via provider refresh and inject `old_alive_change`
+        // during rebuild before its receiver/subscription is removed.
+        slot.store(Arc::new(vec![direct, new_node]));
+        inject_old_fire.store(true, Ordering::Release);
+        prov_changes.notify();
+
+        // With NO subsequent external events and NO 60s maintenance tick on
+        // the fallback tracker, catch-up must restore `is_direct_epoch_synced()`.
+        timeout(Duration::from_secs(2), async {
+            while inject_old_fire.load(Ordering::Acquire)
+                || !offloader.is_direct_epoch_synced()
+            {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("catch-up batch must restore eBPF add gate after removed source");
+
+        let ip = IpAddr::from([203, 0, 113, 91]);
+        offloader.on_route(RouteOffloadEvent {
+            domain: Some("post-catchup.example".into()),
+            ip,
+            action: RoutingAction::Direct,
+            outbound: "AUTO".into(),
+            rule_offloadable: true,
+        });
+        let (deferred, adds, dels) = {
+            let mut rt = offloader.runtime.lock();
+            flush::prepare_for_test(&mut rt, offloader.is_direct_epoch_synced())
+        };
+        assert!(!deferred, "add gate must be open after catch-up");
+        assert_eq!(adds, 1);
+        assert_eq!(dels, 0);
+
+        offloader.stop();
     }
 
 }

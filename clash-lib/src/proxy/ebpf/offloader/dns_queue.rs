@@ -170,7 +170,9 @@ pub(super) async fn run(
                     drop(disp);
                     let Some(handle) = owner.upgrade() else { return; };
                     let policy = Policy::new(action, Some(outbound), eligible);
-                    handle.update(|rt| rt.complete(work, policy));
+                    handle.update(|rt| {
+                        rt.complete(work, policy);
+                    });
                 }
             }
         }).await;
@@ -281,7 +283,7 @@ mod tests {
     #[tokio::test]
     async fn stale_dns_cannot_restore_veto_or_discard_another_family() {
         let handle = DirectOffloader::recording();
-        let mut rt = Runtime::new(None);
+        let mut rt = Runtime::new(None, 0);
         let ip = IpAddr::from([1, 2, 3, 4]);
         let v6: IpAddr = "2001:db8::1".parse().unwrap();
         let [first_v4, first_v6] = rt.enqueue_and_dequeue(&handle, "example.org".into(), &[ip, v6]);
@@ -301,7 +303,7 @@ mod tests {
     #[tokio::test]
     async fn dual_stack_in_order_and_out_of_order_never_relax_proxy_to_direct() {
         let handle = DirectOffloader::recording();
-        let mut rt = Runtime::new(None);
+        let mut rt = Runtime::new(None, 0);
         let v4 = IpAddr::from([203, 0, 113, 10]);
         let v6: IpAddr = "2001:db8::10".parse().unwrap();
         let direct = Policy::new(RoutingAction::Direct, Some("DIRECT".into()), true);

@@ -174,6 +174,10 @@ impl H2MuxPool {
         self.inner.prune_idle(true);
     }
 
+    pub fn prune_stale_idle_connections(&self) {
+        self.inner.prune_idle(false);
+    }
+
     #[cfg(test)]
     pub(crate) fn session_count_for_test(&self) -> usize {
         self.inner.sessions.read().len()

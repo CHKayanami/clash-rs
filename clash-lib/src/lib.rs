@@ -15,7 +15,12 @@ use crate::{
         inbound::manager::InboundManager,
         logging::LogEvent,
         net::apply_network_config,
-        outbound::manager::OutboundManager,
+        outbound::{
+            manager::OutboundManager,
+            route_state::{
+                RouteStateHub, run_route_state_tracker_with_registration,
+            },
+        },
         profile,
         router::Router,
         sniffer::Sniffer,
@@ -564,10 +569,36 @@ struct RuntimeComponents {
 
 impl RuntimeComponents {
     async fn start_all(&self) -> Result<()> {
+        // Claim main-tracker ownership before starting subsystems (e.g. eBPF)
+        // so DirectOffloader never spawns a temporary fallback tracker during
+        // normal startup, while still allowing it to subscribe before the
+        // coordinator's initial topology build.
+        let tracker_registration = self.outbound_manager.route_state().register_main_tracker();
+
         #[cfg(feature = "tun")]
         self.tun_runner.start(&self.service_context).await?;
         #[cfg(all(target_os = "linux", feature = "ebpf"))]
         self.ebpf_runner.start(&self.service_context).await?;
+
+        let outbound_manager = self.outbound_manager.clone();
+        let router = self.router.clone();
+        let dispatcher = self.dispatcher.clone();
+        let dns_resolver = self.dns_resolver.clone();
+        let ref_ecmp_manager = self.ecmp_manager.clone();
+        let cancel = self.service_context.cancellation_token().clone();
+        self.service_context.tracker().spawn(async move {
+            run_route_state_tracker_with_registration(
+                outbound_manager,
+                router,
+                dispatcher,
+                dns_resolver,
+                Some(ref_ecmp_manager),
+                cancel,
+                tracker_registration,
+            )
+            .await;
+        });
+
         self.dns_listener.start(&self.service_context).await?;
         self.inbound_manager.start(&self.service_context).await?;
         if !self.inbound_providers.is_empty() {
@@ -576,23 +607,6 @@ impl RuntimeComponents {
                 self.dns_resolver.clone(),
             ).await?;
         }
-        let outbound_manager = self.outbound_manager.clone();
-        let router = self.router.clone();
-        let dispatcher = self.dispatcher.clone();
-        let dns_resolver = self.dns_resolver.clone();
-        let ref_ecmp_manager = self.ecmp_manager.clone();
-        let cancel = self.service_context.cancellation_token().clone();
-        self.service_context.tracker().spawn(async move {
-            app::outbound::reference::run_reference_tracker(
-                outbound_manager,
-                router,
-                dispatcher,
-                dns_resolver,
-                Some(ref_ecmp_manager),
-                cancel,
-            )
-            .await;
-        });
         let ecmp_manager = self.ecmp_manager.clone();
         let ecmp_resolver = self.dns_resolver.clone();
         let ecmp_mark = self.routing_mark;
@@ -669,6 +683,7 @@ async fn create_components(
     debug!("initializing bootstrap outbounds");
 
     let outbound_registry = Arc::new(ArcSwap::from_pointee(HashMap::new()));
+    let route_state = Arc::new(RouteStateHub::new());
     let ecmp_manager = app::ecmp::EcmpManager::new(config.ecmp);
 
     let plain_outbounds = OutboundManager::load_plain_outbounds_with_ecmp(
@@ -726,6 +741,7 @@ async fn create_components(
         pending_country_mmdb.clone(),
         outbound_registry.clone(),
         rule_dispatch.clone(),
+        Some(route_state.clone()),
     )
     .await?;
 
@@ -750,6 +766,7 @@ async fn create_components(
             config.general.routing_mask,
             outbound_registry.clone(),
             ecmp_manager.clone(),
+            route_state,
         )
         .await?,
     );

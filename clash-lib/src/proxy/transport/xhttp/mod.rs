@@ -87,6 +87,13 @@ impl Client {
         }
     }
 
+    pub fn prune_stale_idle_connections(&self) {
+        self.pool.prune_stale_idle_connections();
+        if let Some(download) = &self.download {
+            download.pool.prune_stale_idle_connections();
+        }
+    }
+
     pub(crate) async fn dial(&self, dialer: &TransportDialer<'_>) -> io::Result<AnyStream> {
         let upload = dialer.factory()?;
         let download = self.download.as_ref().map(|download| {

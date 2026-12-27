@@ -266,6 +266,14 @@ impl OutboundHandler for Handler {
             transport.close_idle_connections();
         }
     }
+
+    fn prune_stale_idle_connections(&self) {
+        self.mux.prune_stale_idle_connections();
+        self.xudp_pool.prune_stale_idle_connections();
+        if let Some(transport) = &self.dial.opts.transport {
+            transport.prune_stale_idle_connections();
+        }
+    }
 }
 
 impl PlainProxyAPIResponse for Handler {

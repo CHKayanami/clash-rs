@@ -15,6 +15,7 @@ pub enum UdpPolicy {
 
 mod dispatch;
 pub use dispatch::{ProxyGroup, WeakProxyGroup};
+mod health_cache;
 
 pub mod fallback;
 pub mod loadbalance;

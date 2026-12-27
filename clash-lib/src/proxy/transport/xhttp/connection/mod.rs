@@ -142,6 +142,24 @@ impl HttpTransport {
         self.connections.lock().iter().all(|c| c.route.current())
     }
 
+    pub(super) fn prune_stale_connections(&self) -> bool {
+        let mut stale = Vec::new();
+        {
+            let mut connections = self.connections.lock();
+            let mut i = 0;
+            while i < connections.len() {
+                if !connections[i].route.current() {
+                    stale.push(connections.swap_remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        let removed = !stale.is_empty();
+        drop(stale);
+        removed
+    }
+
     fn available(&self, download: bool, sweep: bool) -> Option<Arc<Connection>> {
         let candidate = {
             let mut connections = self.connections.lock();

@@ -1,5 +1,3 @@
-#[cfg(all(target_os = "linux", feature = "ebpf"))]
-use tokio::sync::watch;
 #[cfg(test)]
 use arc_swap::ArcSwap;
 #[cfg(test)]
@@ -8,6 +6,7 @@ use parking_lot::Mutex;
 use super::{
     OutboundSnapshots,
     dependencies::{validate, validate_plain},
+    route_state::RouteStateHub,
     utils::proxy_groups_dag_sort,
 };
 #[cfg(feature = "shadowquic")]
@@ -82,6 +81,7 @@ pub struct OutboundManager {
     proxy_manager: ProxyManager,
     selector_control: HashMap<String, ThreadSafeSelectorControl>,
     ecmp_manager: Arc<EcmpManager>,
+    route_state: Arc<RouteStateHub>,
 }
 
 static DEFAULT_LATENCY_TEST_URL: &str = "http://www.gstatic.com/generate_204";
@@ -96,6 +96,7 @@ impl Drop for OutboundManager {
         // Publish the empty registry before releasing the old snapshot, since
         // cleanup may itself access shared runtime resources.
         let handlers = self.registry.swap(Arc::new(HashMap::new()));
+        self.route_state.stop_fallback_tracker();
         self.ecmp_manager.remove_static_targets();
         drop(handlers);
     }
@@ -131,6 +132,7 @@ impl OutboundManager {
         fw_mark: Option<u32>,
         registry: OutboundNodeRegistry,
         ecmp_manager: Arc<EcmpManager>,
+        route_state: Arc<RouteStateHub>,
     ) -> Result<Self, Error> {
         // Build all handlers in a plain HashMap during initialization.
         // Once fully assembled it is written into the shared registry so that
@@ -146,6 +148,7 @@ impl OutboundManager {
             selector_control,
             proxy_providers: provider_registry,
             ecmp_manager,
+            route_state,
         };
 
         debug!("initializing proxy providers");
@@ -185,6 +188,10 @@ impl OutboundManager {
     /// registered.  The registry is read from an immutable snapshot.
     pub fn get_outbound(&self, name: &str) -> Option<OutboundNode> {
         self.registry.load().get(name).cloned()
+    }
+
+    pub fn route_state(&self) -> &Arc<RouteStateHub> {
+        &self.route_state
     }
 
     pub(crate) fn get_outbound_or_direct(&self, name: &str) -> OutboundNode {
@@ -326,15 +333,9 @@ impl OutboundManager {
     }
 
     #[cfg(all(target_os = "linux", feature = "ebpf"))]
-    pub(crate) fn forward_route_changes(&self, version: &Arc<watch::Sender<u64>>) {
-        // Refresh after provider changes to pick up new nested groups.
-        let mut raw = self.collect_provider_route_changes();
-        for node in self.registry.load().values() {
-            if let Some(group) = node.as_group() {
-                group.route_changes(&mut raw);
-            }
-        }
-        for source in raw { source.forward_to(version); }
+    pub(crate) fn ensure_route_state_tracker(self: &Arc<Self>) {
+        self.route_state
+            .ensure_manager_fallback_tracker(Arc::downgrade(self));
     }
 
     /// Computes both the active protocol outbound IDs and the full protocol
@@ -467,6 +468,7 @@ impl OutboundManager {
             proxy_manager,
             selector_control: HashMap::new(),
             ecmp_manager: EcmpManager::new(GlobalEcmpConfig::default()),
+            route_state: Arc::new(RouteStateHub::new()),
         }
     }
 

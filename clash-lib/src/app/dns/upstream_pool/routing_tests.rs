@@ -101,8 +101,8 @@ async fn selected(pool: &UpstreamPool, name: &str, node: Option<&OutboundNode>) 
     tokio::time::timeout(Duration::from_secs(11), async {
         loop {
             for cached in pool.selections.values() {
-                if let Ok(selection) = cached.get().await
-                    && let Some(current) = &selection.node
+                if let Ok(selection) = cached.get()
+                    && let Some(current) = &selection.resolved
                     && current.name() == name
                     && node.is_none_or(|expected| current.ptr_eq(expected))
                 { return; }
@@ -351,7 +351,7 @@ async fn switching_one_group_preserves_another_groups_shared_connection() {
             loop {
                 let mut ready = true;
                 for cache in pool.selections.values() {
-                    ready &= cache.get().await.unwrap().node.as_ref().unwrap().name() == "b";
+                    ready &= cache.get().unwrap().resolved.as_ref().unwrap().name() == "b";
                 }
                 if ready { break; }
                 tokio::time::sleep(Duration::from_millis(10)).await;
