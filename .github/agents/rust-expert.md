@@ -12,7 +12,6 @@ This is a Cargo workspace with the following crates:
 - `clash-lib/` — core library (proxy logic, routing, DNS, API)
 - `clash-dns/` — DNS resolution
 - `clash-netstack/` — network stack
-- `clash-doc/` — documentation generation
 
 Key directories inside `clash-lib/src/`:
 - `app/api/` — REST API handlers
@@ -40,9 +39,7 @@ Key directories inside `clash-lib/src/`:
 ## Testing
 
 - Integration tests live in `clash_lib/tests/` (`smoke_tests.rs`, `api_tests.rs`).
-- Set `CLASH_RS_CI=true` when running tests in CI mode.
 - Run all tests with: `cargo test --all --all-features`
-- Docker is used for some protocol integration tests; `make test-no-docker` skips those.
 
 ## What to prioritize
 

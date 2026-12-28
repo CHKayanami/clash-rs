@@ -6,5 +6,5 @@
 
 ### Run all tests
 ```
-CLASH_DOCKER_TEST=1 cargo test --workspace -F "plus"
+cargo test --workspace -F "plus"
 ```

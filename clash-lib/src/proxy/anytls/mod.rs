@@ -294,59 +294,6 @@ pub(crate) mod tests {
     use super::*;
     use crate::session::SocksAddr;
 
-    #[cfg(docker_test)]
-    use std::io::Write;
-
-    #[cfg(docker_test)]
-    use crate::{
-        proxy::{
-            transport,
-            utils::test_utils::{
-                Suite,
-                config_helper::test_config_base_dir,
-                consts::{IMAGE_SINGBOX, LOCAL_ADDR},
-                docker_runner::{
-                    DockerTestRunner, DockerTestRunnerBuilder, alloc_docker_port,
-                },
-                run_test_suites_and_cleanup,
-            },
-        },
-        tests::initialize,
-    };
-
-    #[cfg(docker_test)]
-    const ANYTLS_SERVER_CONFIG: &str = r#"{
-    "log": {
-        "level": "info"
-    },
-    "inbounds": [
-        {
-            "type": "anytls",
-            "tag": "anytls-in",
-            "listen": "0.0.0.0",
-            "listen_port": 10002,
-            "users": [
-                {
-                    "name": "user",
-                    "password": "example"
-                }
-            ],
-            "padding_scheme": ["stop=0"],
-            "tls": {
-                "enabled": true,
-                "certificate_path": "/etc/ssl/v2ray/fullchain.pem",
-                "key_path": "/etc/ssl/v2ray/privkey.pem"
-            }
-        }
-    ],
-    "outbounds": [
-        {
-            "type": "direct",
-            "tag": "direct"
-        }
-    ]
-}"#;
-
     fn make_handler(udp: bool, with_tls: bool) -> Handler {
         make_handler_with_connector(udp, with_tls, None)
     }

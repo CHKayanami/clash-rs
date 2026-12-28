@@ -4,17 +4,15 @@
 Rust implementation of the Clash proxy protocol. Supports SS2022 (Shadowsocks 2022), Trojan, VMess, VLESS, Hysteria2, TUIC, ShadowQUIC, AnyTLS, WireGuard, SSH, Tailscale, Tor, and more. Built on Tokio async runtime.
 
 ## Workspace Structure
-Nine workspace crates: `clash-bin` (binary), `clash-lib` (core), `clash-common`, `clash-doc`, `clash-dns`, `clash-netstack`, `clash-ebpf`, `clash-ebpf-common`, `clash-shadowsocks`. Rust 2024 edition, resolver = "3".
+Eight workspace crates: `clash-bin` (binary), `clash-lib` (core), `clash-common`, `clash-dns`, `clash-netstack`, `clash-ebpf`, `clash-ebpf-common`, `clash-shadowsocks`. Rust 2024 edition, resolver = "3".
 
 ## Workflow Rules
 - **Never commit directly to master** — always use a PR branch
-- CI on PRs builds all target binaries as artifacts (downloadable without merging), even with `only-clippy-tests-on-pr: true`
-- CI uses **nightly rustfmt** — import order is case-sensitive ASCII (uppercase before lowercase). Do not trust local stable rustfmt; check CI fmt output
-- A push to master creates/updates the `latest` **pre-release** tag. To fetch it via API use `/releases/tags/latest`, NOT `/releases/latest` (which skips pre-releases)
+- Push a `v*` tag or manually trigger `release-zigbuild.yml` to publish a release.
 - Always run `cargo +nightly fmt --all` and `cargo clippy -p clash-lib --all-features` (both must be clean) before committing
 
 ## Testing a Branch Without Merging
-Download the `x86_64-unknown-linux-gnu-binaries` artifact from the PR's CI run via the GitHub API and deploy it directly. No need to merge to get a testable binary.
+Manually trigger `build-zigbuild.yml` on the branch to build artifacts.
 
 ## Version Building
 - **Master branch** (`GITHUB_REF=refs/heads/master`): version = `{cargo_version}-alpha+sha.{short_sha}` (e.g. `0.10.2-alpha+sha.abc1234`)
@@ -41,4 +39,3 @@ Download the `x86_64-unknown-linux-gnu-binaries` artifact from the PR's CI run v
 
 ## Testing Notes
 - Run `cargo test -p clash-lib --all-features` for api_tests (requires `--all-features` for SS proxy config)
-- `CLASH_RS_CI=true` enables CI-specific test behavior

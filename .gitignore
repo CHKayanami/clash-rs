@@ -30,20 +30,11 @@ shell.nix
 # macOS
 .DS_Store
 
-codecov.json
-
 .env
 
 # trace files
 **/trace-*.json
 
-# Temporary benchmark files
-benchmark-*.json
-clash-rs-bench.log
-benchmark-comment.md
-
-# But keep the committed baseline
-!bench/baseline-*.json
 __pycache__/
 .claude
 AGENTS.md
