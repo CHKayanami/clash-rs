@@ -1,6 +1,10 @@
 //! Bounded transport routes keyed by retained protocol node identity.
 
-use std::{collections::HashMap, hash::{Hash, Hasher}, sync::{Arc, atomic::{AtomicBool, Ordering}}};
+use std::{
+    collections::HashMap,
+    hash::{Hash, Hasher},
+    sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}},
+};
 use parking_lot::Mutex;
 use arc_swap::ArcSwap;
 use crate::proxy::{OutboundNode, ProtocolOutbound};
@@ -48,64 +52,73 @@ impl Hash for TransportKey {
 
 struct CachedRoute<T> {
     value: Arc<T>,
+    // Only writers change binding counts, even when snapshots share this entry.
+    references: AtomicUsize,
     pinned: AtomicBool,
     sequence: u64,
 }
-struct Routes<T> {
-    entries: HashMap<TransportKey, Arc<CachedRoute<T>>>,
-}
-#[derive(Default)]
-struct RouteUpdates {
-    references: HashMap<TransportKey, usize>,
-    sequence: u64,
-}
+
+type Routes<T> = HashMap<TransportKey, Arc<CachedRoute<T>>>;
+
 pub(super) struct RouteCache<T> {
     routes: ArcSwap<Routes<T>>,
-    update: Mutex<RouteUpdates>,
+    update: Mutex<u64>,
 }
+
 impl<T> Default for RouteCache<T> {
     fn default() -> Self {
-        Self { routes: ArcSwap::from_pointee(Routes {
-            entries: HashMap::new(),
-        }), update: Mutex::new(RouteUpdates::default()) }
+        Self {
+            routes: ArcSwap::from_pointee(HashMap::new()),
+            update: Mutex::new(0),
+        }
     }
 }
-impl RouteUpdates {
-    fn owns(&self, key: &TransportKey) -> bool {
-        self.references.contains_key(key)
-    }
-    fn make<T>(&mut self, value: T, pinned: bool) -> Arc<CachedRoute<T>> {
-        self.sequence = self.sequence.wrapping_add(1);
+
+impl<T> RouteCache<T> {
+    fn make(sequence: &mut u64, value: T, pinned: bool) -> Arc<CachedRoute<T>> {
+        *sequence = sequence.wrapping_add(1);
         Arc::new(CachedRoute {
-            value: Arc::new(value), pinned: AtomicBool::new(pinned), sequence: self.sequence,
+            value: Arc::new(value),
+            references: AtomicUsize::new(usize::from(!pinned)),
+            pinned: AtomicBool::new(pinned),
+            sequence: *sequence,
         })
     }
-    fn make_room<T>(&self, entries: &mut HashMap<TransportKey, Arc<CachedRoute<T>>>) -> bool {
-        if entries.len() < MAX_ROUTES { return true; }
-        let oldest = entries.iter().filter(|(key, _)| !self.owns(key))
-            .min_by_key(|(_, route)| route.sequence).map(|(key, _)| key.clone());
-        if let Some(oldest) = oldest { entries.remove(&oldest); return true; }
-        false
+
+    fn oldest_unbound(entries: &Routes<T>) -> Option<&TransportKey> {
+        entries.iter()
+            .filter(|(_, route)| route.references.load(Ordering::Relaxed) == 0)
+            .min_by_key(|(_, route)| route.sequence)
+            .map(|(key, _)| key)
     }
-}
-impl<T> RouteCache<T> {
+
     pub(super) fn get(&self, key: &TransportKey, create: impl FnOnce() -> T) -> Arc<T> {
-        if let Some(route) = self.routes.load().entries.get(key) {
+        if let Some(route) = self.routes.load().get(key) {
             if !route.pinned.load(Ordering::Relaxed) { route.pinned.store(true, Ordering::Relaxed); }
             return route.value.clone();
         }
         let mut update = self.update.lock();
-        let current = self.routes.load();
-        if let Some(route) = current.entries.get(key) {
+        let current = self.routes.load_full();
+        if let Some(route) = current.get(key) {
             route.pinned.store(true, Ordering::Relaxed);
             return route.value.clone();
         }
-        let mut entries = current.entries.clone();
-        if !update.make_room(&mut entries) { return Arc::new(create()); }
-        let route = update.make(create(), true);
+        let evict = if current.len() >= MAX_ROUTES {
+            let Some(oldest) = Self::oldest_unbound(&current) else {
+                drop(update);
+                return Arc::new(create());
+            };
+            Some(oldest)
+        } else {
+            None
+        };
+        let mut entries = (*current).clone();
+        if let Some(key) = evict { entries.remove(key); }
+        let route = Self::make(&mut update, create(), true);
         let value = route.value.clone();
         entries.insert(key.clone(), route);
-        self.routes.store(Arc::new(Routes { entries }));
+        self.routes.store(Arc::new(entries));
+        drop(update);
         value
     }
 
@@ -113,7 +126,7 @@ impl<T> RouteCache<T> {
         create: impl FnOnce() -> T,
     ) -> Arc<T> {
         if !managed { return self.get(key, create); }
-        if let Some(route) = self.routes.load().entries.get(key) {
+        if let Some(route) = self.routes.load().get(key) {
             return route.value.clone();
         }
         // A query may hold the previous selection after notification publication.
@@ -127,42 +140,60 @@ impl<T> RouteCache<T> {
     ) {
         if previous == next { return; }
         let mut update = self.update.lock();
-        if let Some(previous) = previous {
-            // Shutdown may already have drained the table and its references.
-            if let Some(count) = update.references.get_mut(previous) {
-                *count -= 1;
-                if *count == 0 { update.references.remove(previous); }
+        let current = self.routes.load_full();
+        // Construct a missing slot before releasing the previous binding.
+        let mut insert = None;
+        if let Some(key) = next {
+            if let Some(route) = current.get(key) {
+                route.references.fetch_add(1, Ordering::Relaxed);
+            } else {
+                insert = Some((key, Self::make(&mut update, create(), false)));
             }
         }
-        if let Some(next) = next { *update.references.entry(next.clone()).or_default() += 1; }
-        let current = self.routes.load();
-        let retire = previous.filter(|key| !update.owns(key))
-            .filter(|key| current.entries.get(*key)
-                .is_some_and(|route| !route.pinned.load(Ordering::Relaxed)));
-        let insert = next.filter(|key| !current.entries.contains_key(*key));
-        if retire.is_none() && insert.is_none() { return; }
-        let mut entries = current.entries.clone();
-        if let Some(previous) = retire { entries.remove(previous); }
-        if let Some(key) = insert {
-            update.make_room(&mut entries);
-            entries.insert(key.clone(), update.make(create(), false));
+
+        let mut retire = None;
+        // Shutdown may already have drained the previous binding.
+        if let Some(key) = previous
+            && let Some(route) = current.get(key)
+            && let Some(remaining) = route.references.load(Ordering::Relaxed)
+                .checked_sub(1)
+        {
+            route.references.store(remaining, Ordering::Relaxed);
+            // Only live bindings may exceed the limit, even on pinned routes.
+            if remaining == 0
+                && (current.len() > MAX_ROUTES || !route.pinned.load(Ordering::Relaxed))
+            {
+                retire = Some(key);
+            }
         }
-        self.routes.store(Arc::new(Routes { entries }));
+        if retire.is_none() && insert.is_none() { return; }
+        let mut entries = (*current).clone();
+        if let Some(key) = retire { entries.remove(key); }
+        if let Some((key, route)) = insert {
+            if entries.len() >= MAX_ROUTES
+                && let Some(oldest) = Self::oldest_unbound(&entries).cloned()
+            {
+                entries.remove(&oldest);
+            }
+            entries.insert(key.clone(), route);
+        }
+        self.routes.store(Arc::new(entries));
+        drop(update);
     }
 
     pub(super) fn take(&self) -> Vec<Arc<T>> {
-        let mut update = self.update.lock();
-        update.references.clear();
-        let previous = self.routes.swap(Arc::new(Routes { entries: HashMap::new() }));
-        previous.entries.values().map(|route| route.value.clone()).collect()
+        let update = self.update.lock();
+        let previous = self.routes.swap(Arc::new(HashMap::new()));
+        drop(update);
+        previous.values().map(|route| route.value.clone()).collect()
     }
 
     #[cfg(test)]
     pub(super) fn values(&self) -> Vec<Arc<T>> {
-        self.routes.load().entries.values().map(|route| route.value.clone()).collect()
+        self.routes.load().values().map(|route| route.value.clone()).collect()
     }
     #[cfg(test)]
-    pub(super) fn len(&self) -> usize { self.routes.load().entries.len() }
+    pub(super) fn len(&self) -> usize { self.routes.load().len() }
 }
 
 pub(super) struct ResolvedOutbound {
@@ -190,7 +221,7 @@ impl ResolvedOutbound {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{sync::atomic::AtomicUsize, time::Duration};
+    use std::time::Duration;
 
     struct Value(Arc<AtomicUsize>);
     impl Drop for Value {
@@ -282,6 +313,98 @@ mod tests {
         let pinned = routes.get(&b, || panic!("existing slot"));
         routes.rebind(Some(&b), None, || panic!("unbind"));
         assert!(Arc::ptr_eq(&pinned, &routes.get(&b, || panic!("pinned slot"))));
+    }
+
+    #[test]
+    fn fifo_skips_bound_routes_until_the_last_release() {
+        let routes = RouteCache::default();
+        let first = TransportKey::named("first");
+        let second = TransportKey::named("second");
+        let pinned = routes.get(&first, || 1);
+        routes.rebind(None, Some(&first), || panic!("reuse pinned route"));
+        routes.get(&second, || 2);
+        for index in 2..=MAX_ROUTES {
+            routes.get(&TransportKey::named(&format!("node-{index}")), || index);
+        }
+        assert!(Arc::ptr_eq(&pinned, &routes.get(&first, || panic!("bound"))));
+        assert!(!routes.routes.load().contains_key(&second));
+
+        routes.rebind(Some(&first), None, || panic!("unbind"));
+        assert_eq!(routes.len(), MAX_ROUTES);
+        routes.get(&TransportKey::named("next"), || 0);
+        assert!(!routes.routes.load().contains_key(&first));
+    }
+
+    #[test]
+    fn full_bound_table_does_not_cache_unmanaged_misses() {
+        let routes = RouteCache::default();
+        for index in 0..MAX_ROUTES {
+            let key = TransportKey::named(&format!("node-{index}"));
+            routes.rebind(None, Some(&key), || index);
+        }
+        let key = TransportKey::default();
+        let first = routes.get(&key, || 1);
+        let second = routes.get(&key, || 2);
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert!(!routes.routes.load().contains_key(&key));
+        assert_eq!(routes.len(), MAX_ROUTES);
+    }
+
+    #[test]
+    fn excess_pinned_routes_retire_on_last_release() {
+        let routes = RouteCache::default();
+        let keys: Vec<_> = (0..MAX_ROUTES + 2)
+            .map(|index| TransportKey::named(&format!("node-{index}")))
+            .collect();
+        for key in &keys {
+            routes.rebind(None, Some(key), || ());
+            routes.get(key, || panic!("bound route"));
+        }
+        routes.rebind(None, Some(&keys[0]), || panic!("shared route"));
+        routes.rebind(Some(&keys[0]), None, || panic!("unbind"));
+        assert_eq!(routes.len(), MAX_ROUTES + 2);
+        for key in &keys {
+            routes.rebind(Some(key), None, || panic!("unbind"));
+        }
+        assert_eq!(routes.len(), MAX_ROUTES);
+        assert!(!routes.routes.load().contains_key(&keys[0]));
+        assert!(!routes.routes.load().contains_key(&keys[1]));
+    }
+
+    #[test]
+    fn late_releases_after_take_leave_rebuilt_routes_unbound() {
+        let routes = RouteCache::default();
+        let a = TransportKey::named("a");
+        let b = TransportKey::named("b");
+        routes.rebind(None, Some(&a), || 1);
+        routes.rebind(None, Some(&b), || 2);
+        drop(routes.take());
+        routes.rebind(Some(&a), None, || panic!("unbind"));
+        assert_eq!(routes.len(), 0);
+        let rebuilt = routes.get(&b, || 3);
+        routes.rebind(Some(&b), None, || panic!("unbind"));
+        let current = routes.routes.load();
+        assert!(Arc::ptr_eq(&current[&b].value, &rebuilt));
+        assert_eq!(current[&b].references.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    #[cfg(panic = "unwind")]
+    fn failed_construction_preserves_previous_binding() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let routes = RouteCache::default();
+        let a = TransportKey::named("a");
+        let b = TransportKey::named("b");
+        routes.rebind(None, Some(&a), || 1);
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            routes.rebind(Some(&a), Some(&b), || panic!("construction failed"));
+        }));
+        assert!(result.is_err());
+        assert_eq!(routes.routes.load()[&a].references.load(Ordering::Relaxed), 1);
+        routes.rebind(Some(&a), Some(&b), || 2);
+        assert_eq!(routes.len(), 1);
+        assert!(routes.routes.load().contains_key(&b));
     }
 
     #[test]

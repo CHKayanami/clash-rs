@@ -36,7 +36,7 @@ use crate::{
 };
 
 pub struct UpstreamPool {
-    selections: Arc<RouteCache<SelectionCache>>,
+    selections: RouteCache<SelectionCache>,
     route_state: Option<Arc<RouteStateHub>>,
     local_route_state: OnceLock<(Arc<RouteStateHub>, CancellationToken)>,
     pub entries: HashMap<String, UpstreamEntry>,
@@ -119,7 +119,7 @@ impl UpstreamPool {
             refreshes: TaskTracker::new(),
             stop_refresh: CancellationToken::new(),
             entries,
-            selections: Arc::new(RouteCache::default()),
+            selections: RouteCache::default(),
             route_state,
             local_route_state: OnceLock::new(),
             admission: AdmissionGate::new(),

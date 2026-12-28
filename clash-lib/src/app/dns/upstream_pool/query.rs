@@ -34,8 +34,8 @@ impl UpstreamPool {
                 })
                 .await;
         }
-        udp.for_address(address, &outbound.key, outbound.managed)
-            .acquire(|| self.build_udp_pool(entry, address, outbound))
+        udp.snapshot(&[address], &outbound.key, outbound.managed)?
+            .acquire(address, || self.build_udp_pool(entry, address, outbound))
             .await
     }
 
@@ -256,10 +256,9 @@ impl UpstreamPool {
 
             let mut last_error = None;
             let mut successful_resp = None;
-            for (index, attempt) in snapshot.attempts.into_iter().enumerate() {
-                let address = attempt.address;
-                let pool = match attempt
-                    .acquire(|| self.build_udp_pool(entry, address, outbound))
+            for (index, address) in snapshot.addresses.into_iter().enumerate() {
+                let pool = match snapshot
+                    .acquire(address, || self.build_udp_pool(entry, address, outbound))
                     .await
                 {
                     Ok(pool) => pool,
@@ -297,7 +296,7 @@ impl UpstreamPool {
                             "DNS upstream query succeeded"
                         );
                         if snapshot.current != Some(address) {
-                            udp.mark_current(address, &outbound.key, outbound.managed);
+                            snapshot.mark_current(address);
                         }
                         successful_resp = Some(response);
                         break;
