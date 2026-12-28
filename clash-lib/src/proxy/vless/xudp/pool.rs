@@ -3,7 +3,7 @@ mod carrier_io;
 mod expansion;
 use expansion::Expansion;
 use carrier_io::OutgoingFrame;
-use futures::{Sink, Stream, ready};
+use futures::{Sink, Stream, poll, ready};
 use parking_lot::{Mutex, RwLock};
 use std::{
     collections::{HashMap, hash_map::Entry},
@@ -22,7 +22,7 @@ use tokio::{
         mpsc::{self, error::TrySendError},
         oneshot,
     },
-    time::{Duration, Instant, interval, sleep_until, timeout},
+    time::{Duration, Instant, interval, timeout},
 };
 use tokio_util::sync::PollSender;
 use tracing::debug;
@@ -40,12 +40,6 @@ use crate::{
 const DEFAULT_MAX_CARRIERS: usize = 4;
 const DEFAULT_MAX_STREAMS_PER_CARRIER: usize = 256;
 const SCALE_OUT_THRESHOLD: usize = 64;
-// Allow slightly staggered cold dials to share a burst. A slow dial must
-// not hold queued requests indefinitely when a live carrier has room.
-const SCALE_OUT_GRACE: Duration = Duration::from_millis(5);
-// Give a new carrier a chance to serve sequential opens before falling
-// back. This budget applies only to the caller initiating a soft dial.
-const EXPANSION_WAIT: Duration = Duration::from_millis(15);
 const UDP_BUFFER_CAPACITY: usize = 128;
 const WRITER_QUEUE_CAPACITY: usize = 256;
 const RECV_BUFFER_INITIAL_CAPACITY: usize = 64 * 1024;
@@ -229,14 +223,10 @@ impl XudpCarrier {
         self.leases.count()
     }
 
-    pub fn is_idle_expired(&self) -> bool {
-        if self.leases.open_count() == Some(0) {
-            let last = self.idle_since_ms.load(Ordering::Relaxed);
-            let now = self.clock_origin.elapsed().as_millis() as u64;
-            now.saturating_sub(last) >= self.idle_timeout_ms
-        } else {
-            false
-        }
+    fn idle_timeout_elapsed(&self) -> bool {
+        let last = self.idle_since_ms.load(Ordering::Relaxed);
+        let now = self.clock_origin.elapsed().as_millis() as u64;
+        now.saturating_sub(last) >= self.idle_timeout_ms
     }
 
     fn try_claim_idle_close(&self) -> bool {
@@ -498,6 +488,13 @@ impl Drop for XudpChildDatagram {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PruneMode {
+    Expired,
+    Stale,
+    AllIdle,
+}
+
 struct CarrierScan {
     candidate: Option<Arc<XudpCarrier>>,
     live: usize,
@@ -531,26 +528,59 @@ impl XudpPoolInner {
         self.slot_released();
     }
 
-    fn collect_prunable_carriers_locked(
+    /// Only Expired scans supply admission data. Explicit cleanup consumes
+    /// only to_close and AllIdle skips route checks entirely.
+    fn scan_locked(
         &self,
         carriers: &mut Vec<Arc<XudpCarrier>>,
-    ) -> Vec<Arc<XudpCarrier>> {
+        mode: PruneMode,
+    ) -> CarrierScan {
         let keep_idle = self.keep_idle.load(Ordering::SeqCst);
         let mut to_close = Vec::new();
+        let mut best = None;
+        let mut min_active = usize::MAX;
+        let mut live_carriers = 0usize;
+
         let mut i = 0;
         while i < carriers.len() {
             let c = &carriers[i];
-            if c.is_closed() {
+            let Some(active) = c.open_stream_count() else {
                 carriers.swap_remove(i);
-            } else if (!keep_idle || c.is_idle_expired() || !c.route.current())
-                && c.try_claim_idle_close()
-            {
-                to_close.push(carriers.swap_remove(i));
-            } else {
-                i += 1;
+                continue;
+            };
+            let current = mode != PruneMode::AllIdle && c.route.current();
+            let prune = active == 0 && match mode {
+                PruneMode::AllIdle => true,
+                PruneMode::Stale => !current,
+                PruneMode::Expired => !current || !keep_idle || c.idle_timeout_elapsed(),
+            };
+            if prune {
+                if c.try_claim_idle_close() {
+                    to_close.push(carriers.swap_remove(i));
+                }
+                // Re-check index `i` whether swapped or concurrently mutated.
+                continue;
             }
+            if !current {
+                i += 1;
+                continue;
+            }
+            live_carriers += 1;
+            if active < c.max_streams && active < min_active {
+                min_active = active;
+                best = Some(i);
+            }
+            i += 1;
         }
-        to_close
+
+        CarrierScan {
+            candidate: best.map(|i| carriers[i].clone()),
+            live: live_carriers,
+            prefer_dial: live_carriers < self.max_carriers
+                && min_active >= SCALE_OUT_THRESHOLD
+                && (keep_idle || best.is_none()),
+            to_close,
+        }
     }
 
     fn close_carriers(carriers: Vec<Arc<XudpCarrier>>) {
@@ -559,12 +589,9 @@ impl XudpPoolInner {
         }
     }
 
-    fn prune_carriers(&self) {
-        let to_close = {
-            let mut carriers = self.carriers.lock();
-            self.collect_prunable_carriers_locked(&mut carriers)
-        };
-        Self::close_carriers(to_close);
+    fn prune_carriers(&self, mode: PruneMode) {
+        let scan = self.scan_locked(&mut self.carriers.lock(), mode);
+        Self::close_carriers(scan.to_close);
     }
 
     // Caller holds the dial coordination lock during publication. Defer closing
@@ -574,11 +601,8 @@ impl XudpPoolInner {
         carrier: &Arc<XudpCarrier>,
     ) -> (Option<usize>, Vec<Arc<XudpCarrier>>) {
         let mut carriers = self.carriers.lock();
-        let to_close = self.collect_prunable_carriers_locked(&mut carriers);
-        let live = carriers
-            .iter()
-            .filter(|c| c.route.current() && !c.is_closed())
-            .count();
+        let CarrierScan { live, to_close, .. } =
+            self.scan_locked(&mut carriers, PruneMode::Expired);
         // Background expansion may publish without an initial child. Check
         // idle policy under the same lock as close_idle_connections.
         if live >= self.max_carriers || !carrier.route.current()
@@ -590,44 +614,6 @@ impl XudpPoolInner {
         }
         carriers.push(Arc::clone(carrier));
         (Some(live + 1), to_close)
-    }
-
-    fn close_idle_connections(&self) {
-        let mut to_close = Vec::new();
-        {
-            let mut carriers = self.carriers.lock();
-            let mut i = 0;
-            while i < carriers.len() {
-                let c = &carriers[i];
-                if c.is_closed() {
-                    carriers.swap_remove(i);
-                } else if c.try_claim_idle_close() {
-                    to_close.push(carriers.swap_remove(i));
-                } else {
-                    i += 1;
-                }
-            }
-        }
-        Self::close_carriers(to_close);
-    }
-
-    fn prune_stale_idle_carriers(&self) {
-        let mut to_close = Vec::new();
-        {
-            let mut carriers = self.carriers.lock();
-            let mut i = 0;
-            while i < carriers.len() {
-                let c = &carriers[i];
-                if c.is_closed() {
-                    carriers.swap_remove(i);
-                } else if !c.route.current() && c.try_claim_idle_close() {
-                    to_close.push(carriers.swap_remove(i));
-                } else {
-                    i += 1;
-                }
-            }
-        }
-        Self::close_carriers(to_close);
     }
 }
 
@@ -651,7 +637,7 @@ impl Drop for XudpPool {
     fn drop(&mut self) {
         self.inner.keep_idle.store(false, Ordering::SeqCst);
         self.inner.expansion.cancel_active();
-        self.inner.close_idle_connections();
+        self.inner.prune_carriers(PruneMode::AllIdle);
     }
 }
 
@@ -690,11 +676,11 @@ impl XudpPool {
     }
 
     pub fn close_idle_connections(&self) {
-        self.inner.close_idle_connections();
+        self.inner.prune_carriers(PruneMode::AllIdle);
     }
 
     pub fn prune_stale_idle_connections(&self) {
-        self.inner.prune_stale_idle_carriers();
+        self.inner.prune_carriers(PruneMode::Stale);
     }
 
     #[cfg(test)]
@@ -750,7 +736,7 @@ impl XudpPool {
                 let Some(inner) = inner_weak.upgrade() else {
                     break;
                 };
-                inner.prune_carriers();
+                inner.prune_carriers(PruneMode::Expired);
                 // Check `in_flight` before taking `carriers` to preserve the
                 // `dials -> carriers` lock order; any dial publishing after
                 // this point restarts the cleanup task via `ensure_cleanup_task`.
@@ -767,47 +753,7 @@ impl XudpPool {
     }
 
     fn scan_carriers(&self) -> CarrierScan {
-        let mut carriers = self.inner.carriers.lock();
-        let keep_idle = self.inner.keep_idle.load(Ordering::SeqCst);
-        let mut to_close = Vec::new();
-        let mut best: Option<Arc<XudpCarrier>> = None;
-        let mut min_active = usize::MAX;
-        let mut live_carriers = 0usize;
-
-        let mut i = 0;
-        while i < carriers.len() {
-            let c = &carriers[i];
-            let Some(active) = c.open_stream_count() else {
-                carriers.swap_remove(i);
-                continue;
-            };
-            let current = c.route.current();
-            if active == 0 && (!keep_idle || !current || c.is_idle_expired()) {
-                if c.try_claim_idle_close() {
-                    to_close.push(carriers.swap_remove(i));
-                }
-                // Re-check index `i` whether swapped or concurrently mutated.
-                continue;
-            }
-            if !current {
-                i += 1;
-                continue;
-            }
-            live_carriers += 1;
-            if active < c.max_streams && active < min_active {
-                min_active = active;
-                best = Some(c.clone());
-            }
-            i += 1;
-        }
-
-        CarrierScan {
-            candidate: best,
-            live: live_carriers,
-            prefer_dial: live_carriers < self.inner.max_carriers
-                && min_active >= SCALE_OUT_THRESHOLD,
-            to_close,
-        }
+        self.inner.scan_locked(&mut self.inner.carriers.lock(), PruneMode::Expired)
     }
 
     async fn acquire_carrier(
@@ -815,19 +761,15 @@ impl XudpPool {
     ) -> io::Result<(AcquireOutcome<'_, Arc<XudpCarrier>>, bool)> {
         let limit = self.inner.max_streams_per_carrier;
         let extra = limit.min(SCALE_OUT_THRESHOLD).saturating_sub(1);
-        let queued = AtomicBool::new(false);
-        let mut deadline = None;
         let mut optional_dial = false;
-        let outcome = self.inner.dials.acquire_with_timer(
+        let outcome = self.inner.dials.acquire(
             extra,
             || {
                 let scan = self.scan_carriers();
                 XudpPoolInner::close_carriers(scan.to_close);
                 if !scan.prefer_dial
-                    || (!queued.load(Ordering::Relaxed)
-                        && (self.inner.expansion.cooling_down()
-                            || (self.inner.dials.in_flight() > 0
-                                && !self.inner.dials.has_waiters())))
+                    || self.inner.expansion.cooling_down()
+                    || self.inner.dials.in_flight() > 0
                 {
                     scan.candidate
                 } else {
@@ -847,24 +789,8 @@ impl XudpPool {
                     }
                     DialDecision::Dial
                 } else if let Some(carrier) = scan.candidate {
-                    // Fresh arrivals can use the warm carrier immediately.
-                    // Only already queued callers wait briefly for balance.
-                    if queued.load(Ordering::Relaxed)
-                        && scan.prefer_dial
-                        && admission.in_flight() > 0
-                    {
-                        let now = Instant::now();
-                        let until = *deadline.get_or_insert(now + SCALE_OUT_GRACE);
-                        if now < until {
-                            DialDecision::WaitUntil(until)
-                        } else {
-                            DialDecision::Ready(carrier)
-                        }
-                    } else {
-                        DialDecision::Ready(carrier)
-                    }
+                    DialDecision::Ready(carrier)
                 } else if admission.in_flight() > 0 {
-                    queued.store(true, Ordering::Relaxed);
                     DialDecision::Wait
                 } else {
                     DialDecision::Exhausted(io::Error::other(
@@ -874,7 +800,6 @@ impl XudpPool {
                 (decision, scan.to_close)
             },
             XudpPoolInner::close_carriers,
-            sleep_until,
         ).await?;
         Ok((outcome, optional_dial))
     }
@@ -963,14 +888,14 @@ impl XudpPool {
                 // Only optional scale-out may outlive the caller. Poll the
                 // original dial here first to capture its task-local route.
                 let mut dial = Box::pin(dial);
-                match timeout(EXPANSION_WAIT, &mut dial).await {
-                    Ok(result) => result,
-                    Err(_) => {
+                match poll!(&mut dial) {
+                    Poll::Ready(result) => result,
+                    Poll::Pending => {
                         if let Some(child) = self.try_open_warm_child(destination)? {
                             self.continue_expansion(permit, dial);
                             return Ok(child);
                         }
-                        // All hard slots filled during the grace period.
+                        // All hard slots filled since admission.
                         dial.await
                     }
                 }

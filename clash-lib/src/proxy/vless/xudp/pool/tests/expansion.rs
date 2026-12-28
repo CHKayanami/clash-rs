@@ -37,7 +37,7 @@ async fn slow_expansion_returns_warm_child_then_publishes_in_background() {
             Ok(AnyStream::new(client))
         }
     })).await.unwrap().unwrap();
-    assert!(start.elapsed() >= EXPANSION_WAIT);
+    assert!(start.elapsed().is_zero());
     assert!(Arc::ptr_eq(&child.carrier, &held[0].carrier));
     let next = pool.open_stream(&target, || async { panic!("duplicate dial") })
         .await.unwrap();
@@ -261,7 +261,7 @@ async fn cold_dual_dial_partial_failure_reuses_warm_carrier_and_cools_down() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn failed_dial_preserves_original_error_when_warm_carrier_fills() {
+async fn failed_background_dial_sets_cooldown_before_waking_waiter() {
     use std::task::{Wake, Waker};
 
     struct ObserveCooldown(Arc<XudpPool>, AtomicBool);
@@ -274,32 +274,81 @@ async fn failed_dial_preserves_original_error_when_warm_carrier_fills() {
     let (pool, mut held, _peer) = warm_pool(65).await;
     let target = SocksAddr::any_ipv4();
     let fail_gate = Arc::new(Notify::new());
-    let mut failing = Box::pin(pool.open_stream(&target, || {
+    held.push(pool.open_stream(&target, || {
         let fail_gate = fail_gate.clone();
         async move {
             fail_gate.notified().await;
             Err(io::Error::from(io::ErrorKind::ConnectionRefused))
         }
-    }));
-    assert!(poll!(&mut failing).is_pending());
-
-    // Fill the last remaining slot on the warm carrier while the dial runs.
-    held.push(pool.open_stream(&target, || async {
-        panic!("must reuse last warm slot")
     }).await.unwrap());
     assert_eq!(held[0].carrier.active_streams(), 65);
 
     // Observe the cooldown synchronously when permit release wakes the queue.
     let observer = Arc::new(ObserveCooldown(pool.clone(), AtomicBool::new(false)));
     let waker = Waker::from(observer.clone());
-    let mut waiter = Box::pin(pool.open_stream(&target, pending));
+    let (client, _second_peer) = duplex(4096);
+    let client = Mutex::new(Some(client));
+    let mut waiter = Box::pin(pool.open_stream(&target, || {
+        let client = client.lock().take().unwrap();
+        async move { Ok(AnyStream::new(client)) }
+    }));
     assert!(waiter.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
     assert_eq!(pool.inner.dials.waiters(), 1);
 
     fail_gate.notify_one();
-    let err = failing.await.err().unwrap();
+    yield_now().await;
     assert!(observer.1.load(Ordering::SeqCst));
-    assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
+
     assert!(pool.inner.expansion.cooling_down());
     assert_eq!(pool.inner.dials.in_flight(), 0);
+
+    let Poll::Ready(result) = poll!(&mut waiter) else {
+        panic!("mandatory dial waited for the expansion cooldown");
+    };
+    let child = result.unwrap();
+    assert!(!Arc::ptr_eq(&child.carrier, &held[0].carrier));
+    assert!(!pool.inner.expansion.cooling_down());
+    assert_eq!(pool.inner.dials.waiters(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_dial_preserves_original_error_when_warm_carrier_fills() {
+    let (pool, held, _peer) = warm_pool(65).await;
+    let target = SocksAddr::any_ipv4();
+    let carrier = held[0].carrier.clone();
+    let last = Mutex::new(None);
+    let fail = Arc::new(Notify::new());
+    let mut open = Box::pin(pool.open_stream(&target, || {
+        // Take the last slot between admission and the warm fallback.
+        *last.lock() = Some(carrier.open_child(target.clone()).unwrap());
+        let fail = fail.clone();
+        async move {
+            fail.notified().await;
+            Err(io::Error::from(io::ErrorKind::ConnectionRefused))
+        }
+    }));
+    assert!(poll!(&mut open).is_pending());
+    assert_eq!(carrier.active_streams(), 65);
+    fail.notify_one();
+    assert_eq!(open.await.err().unwrap().kind(), io::ErrorKind::ConnectionRefused);
+    assert!(pool.inner.expansion.cooling_down());
+    assert_eq!(pool.inner.dials.in_flight(), 0);
+}
+
+#[tokio::test]
+async fn disabled_keep_idle_skips_soft_expansion_but_allows_mandatory_dial() {
+    let (pool, _held, _peer) = warm_pool(65).await;
+    pool.set_keep_idle(false);
+    assert!(!pool.scan_carriers().prefer_dial);
+    let target = SocksAddr::any_ipv4();
+    let _last = pool.open_stream(&target, || async { panic!("soft dial") })
+        .await.unwrap();
+    assert!(pool.scan_carriers().prefer_dial);
+    let (client, _second_peer) = duplex(4096);
+    let client = Mutex::new(Some(client));
+    let _next = pool.open_stream(&target, || {
+        let client = client.lock().take().unwrap();
+        async move { Ok(AnyStream::new(client)) }
+    }).await.unwrap();
+    assert_eq!(pool.carrier_count_for_test(), 2);
 }

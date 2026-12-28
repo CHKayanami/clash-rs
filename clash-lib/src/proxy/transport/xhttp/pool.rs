@@ -8,7 +8,8 @@ use std::{
     time::Duration,
 };
 use parking_lot::Mutex;
-use tokio::{sync::Notify, task::JoinHandle, time::{Instant, sleep_until}};
+use tokio::{sync::Notify, time::{Instant, sleep_until}};
+use tokio_util::task::AbortOnDropHandle;
 use crate::config::internal::proxy::XHttpReuseSettings;
 use super::super::dial::PoolKey;
 use super::{connection::{ConnectionFactory, HttpTransport}, options::Options, range::{invalid, range}};
@@ -56,12 +57,6 @@ struct Entry {
     reuses: usize,
     requests: usize,
     expires: Option<Instant>,
-    expiry_task: Mutex<Option<JoinHandle<()>>>,
-}
-impl Drop for Entry {
-    fn drop(&mut self) {
-        if let Some(task) = self.expiry_task.get_mut().take() { task.abort(); }
-    }
 }
 impl Entry {
     fn in_use(&self) -> bool {
@@ -80,42 +75,107 @@ impl Entry {
         self.within_limits_at(now) && (!self.key.chained() || self.transport.routes_current())
     }
 
-    fn reusable(&self) -> bool {
-        self.reusable_at(Instant::now())
+    fn next_check(&self, now: Instant) -> Option<Instant> {
+        if self.expires.is_some_and(|end| end <= now) {
+            return None;
+        }
+        if self.key.chained() && self.key.can_keep_idle() {
+            let next = now + ROUTE_CHECK_INTERVAL;
+            Some(self.expires.map_or(next, |end| end.min(next)))
+        } else {
+            self.expires
+        }
+    }
+}
+
+#[derive(Default)]
+struct Inventory {
+    entries: Vec<Arc<Entry>>,
+    timer: Option<(Instant, AbortOnDropHandle<()>)>,
+}
+
+impl Inventory {
+    fn schedule(&mut self, pool: &Arc<State>, deadline: Instant) {
+        if self.timer.as_ref().is_some_and(|(at, _)| *at <= deadline) {
+            return;
+        }
+        let weak = Arc::downgrade(pool);
+        let task = tokio::spawn(async move {
+            sleep_until(deadline).await;
+            if let Some(pool) = weak.upgrade() {
+                pool.expire(deadline);
+            }
+        });
+        self.timer = Some((deadline, AbortOnDropHandle::new(task)));
     }
 }
 
 struct State {
     settings: Settings,
-    entries: Mutex<Vec<Arc<Entry>>>,
+    inventory: Mutex<Inventory>,
     keep_idle: AtomicBool,
     changed: Notify,
 }
 impl State {
-    fn prune(&self) -> bool {
-        let keep_idle = self.keep_idle.load(Ordering::SeqCst);
-        let evicted = {
-            let mut entries = self.entries.lock();
-            let now = Instant::now();
-            let mut evicted = Vec::new();
-            let mut i = 0;
-            while i < entries.len() {
-                if entries[i].in_use() || (keep_idle && entries[i].reusable_at(now)) {
-                    i += 1;
-                } else {
-                    evicted.push(entries.swap_remove(i));
-                }
+    fn expire(self: &Arc<Self>, deadline: Instant) {
+        let mut inventory = self.inventory.lock();
+        if !matches!(inventory.timer, Some((at, _)) if at == deadline) {
+            return;
+        }
+        if let Some((_, handle)) = inventory.timer.take() {
+            drop(handle.detach());
+        }
+        let now = Instant::now();
+        let keep = self.keep_idle.load(Ordering::SeqCst);
+        let mut next = None;
+        let mut evicted = Vec::new();
+        let mut changed = false;
+        let mut i = 0;
+        while i < inventory.entries.len() {
+            let entry = &inventory.entries[i];
+            let reusable = entry.reusable_at(now);
+            // Even a busy expired entry stops counting against the pool cap.
+            changed |= !reusable;
+            if !entry.in_use() && (!keep || !reusable) {
+                evicted.push(inventory.entries.swap_remove(i));
+                continue;
             }
-            evicted
-        };
-        let removed = !evicted.is_empty();
+            if let Some(at) = entry.next_check(now) {
+                next = Some(at.min(next.unwrap_or(at)));
+            }
+            i += 1;
+        }
+        if let Some(at) = next {
+            inventory.schedule(self, at);
+        }
+        drop(inventory);
         drop(evicted);
-        removed
+        if changed {
+            self.changed.notify_waiters();
+        }
+    }
+
+    fn remove_idle(&self, entry: &Arc<Entry>) -> bool {
+        if self.keep_idle.load(Ordering::SeqCst) && entry.reusable_at(Instant::now()) {
+            return false;
+        }
+        let mut inventory = self.inventory.lock();
+        if entry.in_use() {
+            return false;
+        }
+        let entries = &mut inventory.entries;
+        let Some(index) = entries.iter().position(|e| Arc::ptr_eq(e, entry)) else {
+            return false;
+        };
+        // The dropping lease keeps the transport alive until after unlock.
+        entries.swap_remove(index);
+        true
     }
 
     fn close_idle(&self) {
         let evicted = {
-            let mut entries = self.entries.lock();
+            let mut inventory = self.inventory.lock();
+            let entries = &mut inventory.entries;
             let mut evicted = Vec::new();
             let mut i = 0;
             while i < entries.len() {
@@ -133,7 +193,8 @@ impl State {
 
     fn prune_stale_idle(&self) {
         let (evicted, active_chained) = {
-            let mut entries = self.entries.lock();
+            let mut inventory = self.inventory.lock();
+            let entries = &mut inventory.entries;
             let mut evicted = Vec::new();
             let mut active_chained = Vec::new();
             let mut i = 0;
@@ -176,8 +237,7 @@ impl Drop for TaskLease {
         if prev_tasks == 1
             && self.entry.users.load(Ordering::SeqCst) == 0
             && let Some(pool) = self.pool.upgrade()
-            && (!pool.keep_idle.load(Ordering::SeqCst) || !self.entry.reusable())
-            && pool.prune()
+            && pool.remove_idle(&self.entry)
         {
             pool.changed.notify_waiters();
         }
@@ -198,9 +258,13 @@ impl Lease {
 }
 impl Drop for Lease {
     fn drop(&mut self) {
-        self.entry.users.fetch_sub(1, Ordering::SeqCst);
-        if let Some(pool) = self.pool.upgrade() {
-            pool.prune();
+        let users = self.entry.users.fetch_sub(1, Ordering::SeqCst);
+        let Some(pool) = self.pool.upgrade() else { return };
+        let removed = users == 1 && self.entry.tasks.load(Ordering::SeqCst) == 0
+            && pool.remove_idle(&self.entry);
+        let freed_slot = pool.settings.connections != 0
+            && users == pool.settings.concurrency;
+        if removed || freed_slot {
             pool.changed.notify_waiters();
         }
     }
@@ -211,7 +275,7 @@ impl Pool {
     pub(super) fn new(settings: Option<&XHttpReuseSettings>) -> io::Result<Self> {
         Ok(Self(Arc::new(State {
             settings: Settings::new(settings)?,
-            entries: Mutex::new(Vec::new()),
+            inventory: Mutex::default(),
             keep_idle: AtomicBool::new(true),
             changed: Notify::new(),
         })))
@@ -220,8 +284,7 @@ impl Pool {
     pub(super) fn set_keep_idle(&self, keep: bool) {
         self.0.keep_idle.store(keep, Ordering::SeqCst);
         if !keep && self.0.settings.enabled {
-            self.0.prune();
-            self.0.changed.notify_waiters();
+            self.0.close_idle();
         }
     }
 
@@ -261,7 +324,6 @@ impl Pool {
             reuses: 0,
             requests: 0,
             expires: None,
-            expiry_task: Mutex::new(None),
         });
         Lease { entry, pool: Weak::new() }
     }
@@ -270,7 +332,8 @@ impl Pool {
         let settings = &self.0.settings;
         let mut evicted = Vec::new();
         let lease = {
-            let mut entries = self.0.entries.lock();
+            let mut inventory = self.0.inventory.lock();
+            let entries = &mut inventory.entries;
             let keep_idle = self.0.keep_idle.load(Ordering::SeqCst);
             let now = Instant::now();
             let mut count = 0usize;
@@ -318,12 +381,12 @@ impl Pool {
                 entry.users.fetch_add(1, Ordering::AcqRel);
                 entry.uses.fetch_add(1, Ordering::AcqRel);
                 let lease = Lease { entry: entry.clone(), pool: Arc::downgrade(&self.0) };
-                drop(entries);
+                drop(inventory);
                 drop(evicted);
                 return Some(lease);
             }
             if settings.connections != 0 && count >= settings.connections {
-                drop(entries);
+                drop(inventory);
                 drop(evicted);
                 return None;
             }
@@ -337,35 +400,10 @@ impl Pool {
                 reuses: rand::random_range(settings.reuses.clone()) as usize,
                 requests: rand::random_range(settings.requests.clone()) as usize,
                 expires: (seconds != 0).then(|| now + Duration::from_secs(seconds as u64)),
-                expiry_task: Mutex::new(None),
             });
             entries.push(entry.clone());
-            let expiry = entry.expires;
-            let check_route = entry.key.chained() && entry.key.can_keep_idle();
-            if expiry.is_some() || check_route {
-                let pool = Arc::downgrade(&self.0);
-                let weak = Arc::downgrade(&entry);
-                let task = tokio::spawn(async move {
-                    loop {
-                        let next = Instant::now() + ROUTE_CHECK_INTERVAL;
-                        let deadline = match expiry {
-                            Some(end) if !check_route => end,
-                            Some(end) => end.min(next),
-                            None => next,
-                        };
-                        sleep_until(deadline).await;
-                        let Some(entry) = weak.upgrade() else { break };
-                        let now = Instant::now();
-                        if entry.reusable_at(now) { continue; }
-                        let Some(pool) = pool.upgrade() else { break };
-                        pool.prune();
-                        pool.changed.notify_waiters();
-                        // An active upload can replace a stale connection. Keep
-                        // watching until expiry or Entry::drop aborts this task.
-                        if expiry.is_some_and(|end| now >= end) { break; }
-                    }
-                });
-                *entry.expiry_task.lock() = Some(task);
+            if let Some(at) = entry.next_check(now) {
+                inventory.schedule(&self.0, at);
             }
             Lease { entry, pool: Arc::downgrade(&self.0) }
         };
@@ -401,7 +439,7 @@ mod tests {
             resolver,
         }.factory().unwrap();
         drop(pool.acquire(Arc::new(opts), factory).await);
-        assert_eq!(pool.0.entries.lock().len(), 1);
+        assert_eq!(pool.0.inventory.lock().entries.len(), 1);
         assert!(weak.upgrade().is_none());
     }
 
@@ -439,8 +477,65 @@ mod tests {
             assert!(entry.upgrade().is_some());
             drop(task);
             assert!(entry.upgrade().is_none());
-            assert!(pool.0.entries.lock().is_empty());
+            assert!(pool.0.inventory.lock().entries.is_empty());
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shared_timer_rearms_for_staggered_expirations() {
+        use tokio::{task::yield_now, time::advance};
+
+        let pool = Pool::new(Some(&XHttpReuseSettings {
+            h_max_reusable_secs: Some("2".into()),
+            ..Default::default()
+        })).unwrap();
+        let opts = Arc::new(
+            Options::new(&XHttpOpt::default(), "example.test", false, false, None).unwrap(),
+        );
+        for key in ["first", "second"] {
+            let factory = ConnectionFactory {
+                key: key.into(),
+                dial: Arc::new(|| Box::pin(async { Err(io::Error::other("unused")) })),
+            };
+            drop(pool.acquire(opts.clone(), factory).await);
+            yield_now().await;
+            advance(Duration::from_secs(1)).await;
+        }
+        yield_now().await;
+        assert_eq!(pool.0.inventory.lock().entries.len(), 1);
+        advance(Duration::from_secs(1)).await;
+        yield_now().await;
+        let inventory = pool.0.inventory.lock();
+        assert!(inventory.entries.is_empty());
+        assert!(inventory.timer.is_none());
+    }
+
+    #[tokio::test]
+    async fn nonfinal_user_release_wakes_waiter_without_pruning() {
+        use futures::poll;
+        use std::task::Poll;
+
+        let pool = Pool::new(Some(&XHttpReuseSettings {
+            max_connections: Some("1".into()),
+            max_concurrency: Some("2".into()),
+            ..Default::default()
+        })).unwrap();
+        let opts = Arc::new(
+            Options::new(&XHttpOpt::default(), "example.test", false, false, None).unwrap(),
+        );
+        let factory = ConnectionFactory {
+            key: "k".into(),
+            dial: Arc::new(|| Box::pin(async { Err(io::Error::other("unused")) })),
+        };
+        let first = pool.acquire(opts.clone(), factory.clone()).await;
+        let second = pool.acquire(opts.clone(), factory.clone()).await;
+        let mut waiter = Box::pin(pool.acquire(opts, factory));
+        assert!(poll!(&mut waiter).is_pending());
+        drop(first);
+        let Poll::Ready(next) = poll!(&mut waiter) else {
+            panic!("released slot did not wake waiter");
+        };
+        assert!(Arc::ptr_eq(&next.entry, &second.entry));
     }
 
     #[tokio::test]
@@ -459,25 +554,24 @@ mod tests {
         let t1 = lease.task_lease();
         let t2 = t1.clone();
         let t3 = t1.clone();
-        assert_eq!(pool.0.entries.lock().len(), 1);
+        assert_eq!(pool.0.inventory.lock().entries.len(), 1);
 
         // Dropping non-final TaskLeases while users > 0 keeps entry in pool.
         drop(t1);
         drop(t2);
-        assert_eq!(pool.0.entries.lock().len(), 1);
+        assert_eq!(pool.0.inventory.lock().entries.len(), 1);
 
         // Dropping the user Lease while a TaskLease remains still keeps entry alive.
         drop(lease);
-        assert_eq!(pool.0.entries.lock().len(), 1);
+        assert_eq!(pool.0.inventory.lock().entries.len(), 1);
 
         // Dropping the final TaskLease with users == 0 and keep_idle == false prunes it.
         drop(t3);
-        assert_eq!(pool.0.entries.lock().len(), 0);
+        assert_eq!(pool.0.inventory.lock().entries.len(), 0);
     }
 
     #[tokio::test(start_paused = true)]
     async fn last_task_lease_removing_expired_entry_notifies_waiters() {
-        use std::future::pending;
         use tokio::time::{advance, timeout};
 
         let pool = Pool::new(Some(&XHttpReuseSettings {
@@ -498,18 +592,12 @@ mod tests {
         let lease = pool.acquire(opts, factory).await;
         let t1 = lease.task_lease();
         let t2 = t1.clone();
-        // Replace the expiry task with a pending task to represent an expiry
-        // notification that has not yet been scheduled when the entry expires.
-        {
-            let entries = pool.0.entries.lock();
-            if let Some(old) = entries[0].expiry_task.lock().replace(tokio::spawn(pending())) {
-                old.abort();
-            }
-        }
+        // Simulate the last task finishing before the expiry timer runs.
+        pool.0.inventory.lock().timer = None;
         drop(lease);
 
         advance(Duration::from_secs(2)).await;
-        assert_eq!(pool.0.entries.lock().len(), 1);
+        assert_eq!(pool.0.inventory.lock().entries.len(), 1);
 
         let waiter = pool.0.changed.notified();
         tokio::pin!(waiter);
@@ -519,10 +607,9 @@ mod tests {
         drop(t1);
         assert!(timeout(Duration::from_millis(10), waiter.as_mut()).await.is_err());
 
-        // Dropping the final TaskLease removes the expired entry (aborting its
-        // pending `expiry_task`) and must wake waiters itself.
+        // The last task must wake waiters itself.
         drop(t2);
-        assert_eq!(pool.0.entries.lock().len(), 0);
+        assert_eq!(pool.0.inventory.lock().entries.len(), 0);
         timeout(Duration::from_millis(10), waiter)
             .await
             .expect("final TaskLease removing an expired entry must wake waiters");
@@ -546,7 +633,7 @@ mod tests {
         waiter.as_mut().enable();
 
         let lease = pool.acquire(opts, factory).await;
-        assert!(pool.0.entries.lock().is_empty());
+        assert!(pool.0.inventory.lock().entries.is_empty());
         let weak_entry = Arc::downgrade(&lease.entry);
         let task = lease.task_lease();
 

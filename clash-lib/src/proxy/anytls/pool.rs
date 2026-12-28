@@ -69,6 +69,13 @@ impl Drop for SessionPoolInner {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PruneMode {
+    Expired,
+    Stale,
+    AllIdle,
+}
+
 impl SessionPoolInner {
     pub(super) fn keep_idle(&self) -> bool {
         self.keep_idle.load(Ordering::SeqCst)
@@ -81,102 +88,68 @@ impl SessionPoolInner {
     fn prune_sessions_locked(
         &self,
         sessions: &mut Vec<Arc<AnyTlsClientSession>>,
+        mode: PruneMode,
         to_close: &mut Vec<Arc<AnyTlsClientSession>>,
-    ) {
+    ) -> usize {
         let keep_idle = self.keep_idle();
-        let min_connections = if keep_idle {
-            self.config.min_connections
-        } else {
-            0
-        };
-        let mut current_count = sessions.iter().filter(|s| {
-            s.route.current() && s.available_stream_count().is_some()
-        }).count();
+        let minimum = self.config.min_connections;
+        // Defer expired sessions in a prefix until we know how many current
+        // sessions survived. Closed and stale sessions cannot fund eviction.
+        let mut expired = 0;
+        let mut live = 0;
         let mut i = 0;
         while i < sessions.len() {
             let session = &sessions[i];
-            let unavailable = session.available_stream_count().is_none();
-            let current = session.route.current();
-            let should_prune_idle = if !keep_idle || !current {
-                session.total_streams_count() == 0
-            } else {
-                current_count > min_connections
-                    && session.idle_duration().is_some_and(|idle| {
-                        idle >= self.config.idle_timeout
-                    })
-            };
-
-            if unavailable {
+            // Pair with the last release's SeqCst zero and keep_idle recheck.
+            let Some(count) = session.available_stream_count(Ordering::SeqCst) else {
                 sessions.swap_remove(i);
-            } else if should_prune_idle && session.try_claim_idle_close() {
-                if current { current_count = current_count.saturating_sub(1); }
-                to_close.push(sessions.swap_remove(i));
+                continue;
+            };
+            let current = mode != PruneMode::AllIdle && session.route.current();
+            if count == 0 && (!current || (mode == PruneMode::Expired && !keep_idle)) {
+                if session.try_claim_idle_close() {
+                    to_close.push(sessions.swap_remove(i));
+                }
+                // A failed claim can mean either a new reservation or closure.
+                continue;
+            }
+            if current && mode == PruneMode::Expired && count == 0
+                && session.idle_duration().is_some_and(|idle| {
+                    idle >= self.config.idle_timeout
+                })
+            {
+                sessions.swap(expired, i);
+                expired += 1;
             } else {
-                i += 1;
+                live += usize::from(current);
+            }
+            i += 1;
+        }
+        // Walk backwards so swap_remove never moves an unexamined candidate.
+        for index in (0..expired).rev() {
+            let session = &sessions[index];
+            let current = session.route.current();
+            if (!current || live >= minimum) && session.try_claim_idle_close() {
+                to_close.push(sessions.swap_remove(index));
+            } else if session.available_stream_count(Ordering::SeqCst).is_none() {
+                sessions.swap_remove(index);
+            } else {
+                live += usize::from(current);
             }
         }
+        live
     }
 
-    /// Prune closed sessions and idle sessions exceeding idle_timeout when pool
-    /// size > effective min_connections (0 when `keep_idle` is false).
-    fn prune_sessions(&self) {
+    fn prune_sessions(&self, mode: PruneMode) {
         let mut to_close = Vec::new();
-        {
-            let mut sessions = self.sessions.write();
-            self.prune_sessions_locked(&mut sessions, &mut to_close);
-        }
+        self.prune_sessions_locked(&mut self.sessions.write(), mode, &mut to_close);
         for session in to_close {
             session.begin_graceful_close();
         }
     }
 
     pub(super) fn prune_closed_sessions(&self) {
-        let mut sessions = self.sessions.write();
-        sessions.retain(|s| !s.is_closed());
-    }
-
-    fn close_idle_sessions(&self) {
-        let mut to_close = Vec::new();
-        {
-            let mut sessions = self.sessions.write();
-            let mut i = 0;
-            while i < sessions.len() {
-                if sessions[i].is_closed() {
-                    sessions.swap_remove(i);
-                } else if sessions[i].try_claim_idle_close() {
-                    to_close.push(sessions.swap_remove(i));
-                } else {
-                    i += 1;
-                }
-            }
-        }
-        for session in to_close {
-            session.begin_graceful_close();
-        }
-    }
-
-    fn prune_stale_idle_sessions(&self) {
-        let mut to_close = Vec::new();
-        {
-            let mut sessions = self.sessions.write();
-            let mut i = 0;
-            while i < sessions.len() {
-                let session = &sessions[i];
-                if session.available_stream_count().is_none() {
-                    sessions.swap_remove(i);
-                } else if !session.route.current()
-                    && session.total_streams_count() == 0
-                    && session.try_claim_idle_close()
-                {
-                    to_close.push(sessions.swap_remove(i));
-                } else {
-                    i += 1;
-                }
-            }
-        }
-        for session in to_close {
-            session.begin_graceful_close();
-        }
+        self.sessions.write().retain(|s| !s.is_closed());
     }
 }
 
@@ -221,7 +194,7 @@ impl SessionPool {
                 let Some(inner) = inner_weak.upgrade() else {
                     break;
                 };
-                inner.prune_sessions();
+                inner.prune_sessions(PruneMode::Expired);
                 let sessions = inner.sessions.write();
                 if sessions.is_empty() {
                     inner.cleanup_running.store(false, Ordering::Release);
@@ -240,11 +213,11 @@ impl SessionPool {
     }
 
     pub fn close_idle_sessions(&self) {
-        self.inner.close_idle_sessions();
+        self.inner.prune_sessions(PruneMode::AllIdle);
     }
 
     pub fn prune_stale_idle_sessions(&self) {
-        self.inner.prune_stale_idle_sessions();
+        self.inner.prune_sessions(PruneMode::Stale);
     }
 
     pub fn config(&self) -> &SessionPoolConfig {
@@ -252,9 +225,8 @@ impl SessionPool {
     }
 
     /// Explicitly trigger active session pruning
-    #[allow(dead_code)]
     pub fn prune_sessions(&self) {
-        self.inner.prune_sessions();
+        self.inner.prune_sessions(PruneMode::Expired);
     }
 
     pub(super) fn reserve(&self) -> Option<Arc<AnyTlsClientSession>> {
@@ -272,7 +244,9 @@ impl SessionPool {
         let mut minimum = usize::MAX;
         for session in sessions.iter() {
             if !session.route.current() { continue; }
-            let Some(count) = session.available_stream_count() else { continue };
+            let Some(count) = session.available_stream_count(Ordering::Relaxed) else {
+                continue;
+            };
             live += 1;
             if count < minimum {
                 best = Some(session);
@@ -326,13 +300,14 @@ impl SessionPool {
         to_close: &mut Vec<Arc<AnyTlsClientSession>>,
     ) -> Option<usize> {
         let mut sessions = self.inner.sessions.write();
-        self.inner.prune_sessions_locked(&mut sessions, to_close);
-        let live = sessions.iter().filter(|s| s.route.current()).count();
+        let live = self.inner.prune_sessions_locked(
+            &mut sessions, PruneMode::Expired, to_close,
+        );
         // A route can change or the transport can close while the dial
         // is completing. Never count that carrier as usable capacity.
         if live >= self.inner.config.max_connections
             || !session.route.current()
-            || session.available_stream_count().is_none()
+            || session.available_stream_count(Ordering::Relaxed).is_none()
         {
             return None;
         }
@@ -544,6 +519,35 @@ mod tests {
         assert_eq!(pool.session_count_for_test(), 1);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn expiry_counts_busy_sessions_and_excludes_closed_sessions() {
+        let pool = SessionPool::new(SessionPoolConfig {
+            min_connections: 2,
+            idle_session_check_interval: Duration::ZERO,
+            ..SessionPoolConfig::default()
+        });
+        let mut peers = Vec::new();
+        let mut sessions = Vec::new();
+        for _ in 0..4 {
+            let (client, peer) = duplex(4096);
+            peers.push(peer);
+            let session = AnyTlsClientSession::new(
+                AnyStream::new(client), "secret", PaddingFactory::default_factory(),
+            ).await.unwrap();
+            pool.add_session(session.clone()).await;
+            sessions.push(session);
+        }
+        assert!(sessions[1].try_reserve_stream(1));
+        advance(pool.config().idle_timeout).await;
+        sessions[3].mark_closed();
+        pool.prune_sessions();
+
+        assert_eq!(pool.session_count_for_test(), 2);
+        assert!(!sessions[1].is_closed());
+        assert_ne!(sessions[0].is_closed(), sessions[2].is_closed());
+        sessions[1].release_reserved_stream();
+    }
+
     #[tokio::test]
     async fn test_pool_active_background_pruning() {
         let config = SessionPoolConfig {
@@ -565,7 +569,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(150)).await;
 
         // Background task should have actively pruned sess1
-        pool.inner.prune_sessions();
+        pool.prune_sessions();
         let guard = pool.inner.sessions.read();
         assert_eq!(guard.len(), 0);
     }

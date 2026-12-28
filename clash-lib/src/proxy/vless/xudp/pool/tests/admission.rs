@@ -715,71 +715,52 @@ async fn failed_expansion_reuses_capacity_but_cold_failure_propagates() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn staggered_dials_balance_but_slow_expansion_does_not_block_reuse() {
+async fn queued_requests_reuse_warm_slots_without_waiting_for_second_dial() {
     use futures::poll;
-    use tokio::time::advance;
 
-    for slow in [false, true] {
-        let pool = XudpPool::new(4, 256);
-        let target = SocksAddr::any_ipv4();
-        let first = Arc::new(Notify::new());
-        let second = Arc::new(Notify::new());
-        let attempts = AtomicUsize::new(0);
-        let servers = Mutex::new(Vec::new());
-        let dial = || {
-            let start = match attempts.fetch_add(1, Ordering::SeqCst) {
-                0 => first.clone(),
-                1 => second.clone(),
-                _ => panic!("unexpected dial"),
-            };
-            let (client, server) = duplex(4096);
-            servers.lock().push(server);
-            async move {
-                start.notified().await;
-                Ok(AnyStream::new(client))
-            }
+    let pool = XudpPool::new(4, 256);
+    let target = SocksAddr::any_ipv4();
+    let first = Arc::new(Notify::new());
+    let second = Arc::new(Notify::new());
+    let attempts = AtomicUsize::new(0);
+    let servers = Mutex::new(Vec::new());
+    let dial = || {
+        let start = match attempts.fetch_add(1, Ordering::SeqCst) {
+            0 => first.clone(),
+            1 => second.clone(),
+            _ => panic!("unexpected dial"),
         };
-        let mut requests = Vec::new();
-        for _ in 0..128 {
-            let mut request = Box::pin(pool.open_stream(&target, dial));
-            assert!(poll!(&mut request).is_pending());
-            requests.push(request);
+        let (client, server) = duplex(4096);
+        servers.lock().push(server);
+        async move {
+            start.notified().await;
+            Ok(AnyStream::new(client))
         }
-        assert_eq!(pool.inner.dials.in_flight(), 2);
-        first.notify_one();
-        let mut children = Vec::new();
-        for request in &mut requests[..64] {
-            children.push(request.await.unwrap());
-        }
-        // The 65th caller owns the second dial.
-        for request in &mut requests[65..] {
-            assert!(poll!(request).is_pending());
-        }
-        if slow {
-            // Replace one queued request so the new arrival stays within
-            // the estimated capacity of two dials (129 would start a third).
-            drop(requests.pop().unwrap());
-            let mut late = Box::pin(pool.open_stream(&target, dial));
-            let Poll::Ready(result) = poll!(&mut late) else {
-                panic!("a warm arrival must not wait for the slow dial");
-            };
-            children.push(result.unwrap());
-            advance(SCALE_OUT_GRACE + Duration::from_millis(1)).await;
-        } else {
-            advance(Duration::from_millis(3)).await;
-            second.notify_one();
-            children.push((&mut requests[64]).await.unwrap());
-        }
-        for request in &mut requests[65..] {
-            children.push(request.await.unwrap());
-        }
-        drop(requests);
-        let carriers = pool.carriers_for_test();
-        assert_eq!(carriers.len(), if slow { 1 } else { 2 });
-        for carrier in carriers {
-            assert_eq!(carrier.active_streams(), if slow { 127 } else { 64 });
-        }
-        assert_eq!(pool.inner.dials.in_flight(), 0);
-        assert_eq!(pool.inner.dials.waiters(), 0);
+    };
+    let mut requests = Vec::new();
+    for _ in 0..128 {
+        let mut request = Box::pin(pool.open_stream(&target, dial));
+        assert!(poll!(&mut request).is_pending());
+        requests.push(request);
     }
+    assert_eq!(pool.inner.dials.in_flight(), 2);
+    first.notify_one();
+    let mut children = Vec::new();
+    for request in &mut requests[..64] {
+        children.push(request.await.unwrap());
+    }
+    // The 65th caller owns the second dial. Everyone else can proceed now.
+    for request in &mut requests[65..] {
+        let Poll::Ready(result) = poll!(request) else {
+            panic!("queued caller waited despite spare capacity");
+        };
+        children.push(result.unwrap());
+    }
+    assert_eq!(children[0].carrier.active_streams(), 127);
+    second.notify_one();
+    let next = (&mut requests[64]).await.unwrap();
+    assert_eq!(next.carrier.active_streams(), 1);
+    assert_eq!(pool.carrier_count_for_test(), 2);
+    assert_eq!(pool.inner.dials.in_flight(), 0);
+    assert_eq!(pool.inner.dials.waiters(), 0);
 }

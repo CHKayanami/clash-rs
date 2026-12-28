@@ -33,10 +33,10 @@ async fn dialer_switch_prunes_idle_carrier_before_timeout() {
         }
     });
     drop(PooledRoute::record(true, open).await.unwrap());
-    pool.inner.prune_carriers();
+    pool.inner.prune_carriers(PruneMode::Expired);
     assert_eq!(pool.carrier_count_for_test(), 1);
     change.notify();
-    pool.inner.prune_carriers();
+    pool.inner.prune_carriers(PruneMode::Expired);
     assert_eq!(pool.carrier_count_for_test(), 0);
 }
 
@@ -501,7 +501,8 @@ async fn test_xudp_publish_new_carrier_gracefully_closes_expired_stalled_carrier
     // while its writer is still blocked.
     drop(c1);
     tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(carrier1.is_idle_expired());
+    assert_eq!(carrier1.open_stream_count(), Some(0));
+    assert!(carrier1.idle_timeout_elapsed());
     drop(carrier1);
 
     // Publishing carrier2 must put expired carrier1 through bounded graceful close.

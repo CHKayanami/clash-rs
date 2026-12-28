@@ -8,10 +8,7 @@
 
 use parking_lot::Mutex;
 use std::{
-    convert::Infallible,
-    future::{Future, pending, poll_fn},
     ops::Deref,
-    task::Poll,
     sync::{Arc, atomic::{AtomicU64, AtomicUsize, Ordering}},
 };
 use tokio::sync::Notify;
@@ -89,7 +86,7 @@ impl Admission<'_> {
 }
 
 /// Decision returned by a pool's admission callback under the coordinator lock.
-pub(crate) enum DialDecision<T, E, D = Infallible> {
+pub(crate) enum DialDecision<T, E> {
     /// A warm carrier was obtained; leave the coordinator without dialing.
     Ready(T),
     /// Start a new dial; the coordinator increments `in_flight` and returns a
@@ -97,8 +94,6 @@ pub(crate) enum DialDecision<T, E, D = Infallible> {
     Dial,
     /// Wait for an in-flight dial or slot release, then re-evaluate.
     Wait,
-    /// Recheck admission at this deadline even if no dial completes.
-    WaitUntil(D),
     /// Pool cannot make progress (e.g. hard capacity limit reached); return
     /// immediately.
     Exhausted(E),
@@ -210,12 +205,6 @@ impl DialCoordinator {
         self.in_flight.load(Ordering::SeqCst)
     }
 
-    /// Whether any caller is currently waiting in the admission queue.
-    #[inline]
-    pub(crate) fn has_waiters(&self) -> bool {
-        self.waiters.load(Ordering::SeqCst) != 0
-    }
-
     #[cfg(test)]
     pub(crate) fn waiters(&self) -> usize {
         self.waiters.load(Ordering::SeqCst)
@@ -306,27 +295,12 @@ impl DialCoordinator {
     /// and must not block on I/O or `.await`. Cleanup work collected during the
     /// scan (such as closing evicted carriers) runs in `after_scan` after the
     /// coordinator lock is released.
-    pub(crate) fn acquire<'a, T, E, C>(
-        &'a self,
-        extra_per_dial: usize,
-        try_fast: impl FnMut() -> Option<T>,
-        decide: impl FnMut(Admission<'_>) -> (DialDecision<T, E>, C),
-        after_scan: impl FnMut(C),
-    ) -> impl Future<Output = Result<AcquireOutcome<'a, T>, E>> {
-        self.acquire_with_timer(
-            extra_per_dial, try_fast, decide, after_scan,
-            |_: Infallible| pending(),
-        )
-    }
-
-    // Keep the timer future out of the state machine for untimed callers.
-    pub(crate) async fn acquire_with_timer<'a, T, E, C, D, F: Future<Output = ()>>(
+    pub(crate) async fn acquire<'a, T, E, C>(
         &'a self,
         extra_per_dial: usize,
         mut try_fast: impl FnMut() -> Option<T>,
-        mut decide: impl FnMut(Admission<'_>) -> (DialDecision<T, E, D>, C),
+        mut decide: impl FnMut(Admission<'_>) -> (DialDecision<T, E>, C),
         mut after_scan: impl FnMut(C),
-        timer: impl Fn(D) -> F,
     ) -> Result<AcquireOutcome<'a, T>, E> {
         let mut wait_epoch: Option<u64> = None;
         loop {
@@ -343,7 +317,6 @@ impl DialCoordinator {
             }
             let changed = self.changed.notified();
             tokio::pin!(changed);
-            let mut deadline = None;
             let (waiter, cleanup, result) = {
                 let _guard = self.gate.lock();
                 let active = self.in_flight.load(Ordering::SeqCst);
@@ -388,10 +361,7 @@ impl DialCoordinator {
                         drop(waiter);
                         (None, cleanup, Some((Err(err), relay)))
                     }
-                    DialDecision::Wait | DialDecision::WaitUntil(_) => {
-                        if let DialDecision::WaitUntil(until) = decision {
-                            deadline = Some(until);
-                        }
+                    DialDecision::Wait => {
                         wait_epoch = Some(epoch_now);
                         (Some(waiter), cleanup, None)
                     }
@@ -419,20 +389,7 @@ impl DialCoordinator {
                 }
             }
 
-            // Poll the notification first so a simultaneous handoff keeps
-            // its relay semantics. A timeout alone never consumes a handoff.
-            let timer = deadline.map(&timer);
-            tokio::pin!(timer);
-            let notified = poll_fn(move |cx| {
-                if changed.as_mut().poll(cx).is_ready() {
-                    Poll::Ready(true)
-                } else if let Some(t) = timer.as_mut().as_pin_mut() {
-                    t.poll(cx).map(|_| false)
-                } else {
-                    Poll::Pending
-                }
-            }).await;
-            if !notified { wait_epoch = None; }
+            changed.await;
             drop(waiter);
         }
     }

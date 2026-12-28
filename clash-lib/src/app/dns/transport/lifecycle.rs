@@ -1,5 +1,6 @@
 use std::future::Future;
 use std::sync::Arc;
+#[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use arc_swap::ArcSwapOption;
@@ -8,6 +9,7 @@ use tokio::sync::Notify;
 
 mod guards {
     use std::sync::Arc;
+    #[cfg(test)]
     use std::sync::atomic::Ordering;
 
     use super::{BuildFailure, LifecycleSlot, SlotState};
@@ -28,6 +30,7 @@ mod guards {
                 let mut inner = self.slot.inner.lock();
                 inner.state = SlotState::Closed;
             }
+            #[cfg(test)]
             self.slot.close_count.fetch_add(1, Ordering::SeqCst);
             self.armed = false;
             self.slot.changed.notify_waiters();
@@ -139,7 +142,9 @@ pub struct LifecycleSlot<T> {
     active: ArcSwapOption<T>,
     inner: Mutex<SlotInner<T>>,
     changed: Notify,
+    #[cfg(test)]
     init_count: AtomicUsize,
+    #[cfg(test)]
     close_count: AtomicUsize,
 }
 
@@ -159,7 +164,9 @@ impl<T> LifecycleSlot<T> {
                 last_failure: None,
             }),
             changed: Notify::new(),
+            #[cfg(test)]
             init_count: AtomicUsize::new(0),
+            #[cfg(test)]
             close_count: AtomicUsize::new(0),
         }
     }
@@ -183,7 +190,6 @@ impl<T> LifecycleSlot<T> {
             return Ok(ready);
         }
 
-        let mut build = Some(build);
         let mut waited_generation = None;
         loop {
             let notified = self.changed.notified();
@@ -198,11 +204,7 @@ impl<T> LifecycleSlot<T> {
                     return Err(anyhow::anyhow!("{}", failure.message));
                 }
                 match &inner.state {
-                    SlotState::Ready(value) => {
-                        let value = Arc::clone(value);
-                        self.active.store(Some(Arc::clone(&value)));
-                        return Ok(value);
-                    }
+                    SlotState::Ready(value) => return Ok(value.clone()),
                     SlotState::Building { generation } => {
                         waited_generation = Some(*generation);
                         None
@@ -212,6 +214,7 @@ impl<T> LifecycleSlot<T> {
                         inner.generation = inner.generation.wrapping_add(1);
                         let generation = inner.generation;
                         inner.state = SlotState::Building { generation };
+                        #[cfg(test)]
                         self.init_count.fetch_add(1, Ordering::SeqCst);
                         tracing::debug!(
                             phase = "start",
@@ -227,10 +230,7 @@ impl<T> LifecycleSlot<T> {
                 continue;
             };
             let guard = BuildGuard::new(self, generation);
-            let initializer = build.take().ok_or_else(|| {
-                anyhow::anyhow!("initializer was already consumed")
-            })?;
-            match initializer().await {
+            match build().await {
                 Ok(value) => return Ok(guard.publish(value)),
                 Err(error) => {
                     let message: Arc<str> = Arc::from(error.to_string());
@@ -268,7 +268,6 @@ impl<T> LifecycleSlot<T> {
         F: FnOnce(Arc<T>) -> Fut,
         Fut: Future<Output = ()>,
     {
-        let mut close = Some(close);
         loop {
             let notified = self.changed.notified();
             tokio::pin!(notified);
@@ -298,12 +297,7 @@ impl<T> LifecycleSlot<T> {
                 continue;
             };
             let guard = CloseGuard::new(self);
-            let close_resource = close.take().ok_or_else(|| {
-                anyhow::anyhow!("close operation was already consumed")
-            });
-            if let Ok(close_resource) = close_resource {
-                close_resource(resource).await;
-            }
+            close(resource).await;
             guard.complete();
             return;
         }

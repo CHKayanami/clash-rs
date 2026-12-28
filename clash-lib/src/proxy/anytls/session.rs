@@ -556,15 +556,16 @@ impl AnyTlsClientSession {
     }
 
     /// Total allocated streams count (active + reserved)
+    #[cfg(test)]
     pub fn total_streams_count(&self) -> usize {
         let (_, active, reserved) =
             unpack_stream_counts(self.stream_counts.load(Ordering::Relaxed));
         active + reserved
     }
 
-    pub(super) fn available_stream_count(&self) -> Option<usize> {
+    pub(super) fn available_stream_count(&self, order: Ordering) -> Option<usize> {
         let (closed, active, reserved) =
-            unpack_stream_counts(self.stream_counts.load(Ordering::Relaxed));
+            unpack_stream_counts(self.stream_counts.load(order));
         (!closed && !self.retiring.load(Ordering::Acquire)).then_some(active + reserved)
     }
 
