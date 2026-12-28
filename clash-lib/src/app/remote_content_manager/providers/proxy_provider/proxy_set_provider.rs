@@ -1,7 +1,7 @@
 
-use super::ProxyProvider;
+use super::{ProviderState, ProxyProvider};
 use crate::{
-    Error,
+    Error, Result as ClashResult,
     app::{
         ecmp::EcmpManager,
         outbound::{dependencies::validate, manager::OutboundManager},
@@ -9,28 +9,33 @@ use crate::{
             healthcheck::HealthCheck,
             providers::{
                 Provider, ProviderType, ProviderVehicleType,
-                ThreadSafeProviderVehicle, fetcher::{Fetcher, StagedCache},
+                ThreadSafeProviderVehicle,
+                fetcher::{Fetcher, StagedCache},
             },
         },
     },
     common::errors::map_io_error,
     config::internal::proxy::OutboundProxyProtocol,
-    proxy::{OutboundNode, RouteChange, utils::{OutboundNodeRegistry, ProviderRegistry, ProviderSnapshot}},
+    proxy::{
+        OutboundNode, RouteChange,
+        utils::{OutboundNodeRegistry, ProviderRegistry, ProviderSnapshot},
+    },
 };
 use arc_swap::ArcSwap;
-use parking_lot::Mutex;
 use async_trait::async_trait;
 use erased_serde::Serialize as ESerialize;
 use futures::future::BoxFuture;
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use yaml_serde::Value;
 use std::{
     collections::HashMap,
     path::PathBuf,
     sync::{Arc, Weak},
     time::Duration,
 };
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
+use yaml_serde::Value;
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 struct ProviderScheme {
@@ -39,7 +44,7 @@ struct ProviderScheme {
 }
 
 type ProxyUpdater = Box<
-    dyn Fn(Vec<OutboundNode>) -> BoxFuture<'static, ()>
+    dyn Fn(Vec<OutboundNode>) -> BoxFuture<'static, ClashResult<()>>
         + Send
         + Sync
         + 'static,
@@ -53,6 +58,7 @@ pub struct ProxySetProvider {
     hc: Arc<HealthCheck>,
     proxies: ProviderRegistry,
     changes: RouteChange,
+    state: Arc<ProviderState>,
     ecmp_manager: Option<Arc<EcmpManager>>,
 }
 
@@ -78,16 +84,8 @@ impl ProxySetProvider {
         }
         self.changes.notify();
         debug!("{} initialized with {} proxies", self.name(), ele.len());
-        if let Some(updater) = self.fetcher.on_update.as_ref() {
-            updater(ele).await;
-        }
-        // Publishing a snapshot already schedules its initial health check.
-        self.hc.start_periodic();
+        self.fetcher.publish(ele).await.map_err(map_io_error)?;
         Ok(())
-    }
-
-    pub(crate) fn start_polling(&self) {
-        self.fetcher.start_polling();
     }
 
     #[cfg(test)]
@@ -142,17 +140,13 @@ impl ProxySetProvider {
             Ok(())
         });
         let updater: ProxyUpdater = Box::new(
-            move |input: Vec<OutboundNode>| -> BoxFuture<'static, ()> {
+            move |input: Vec<OutboundNode>| -> BoxFuture<'static, ClashResult<()>> {
                 let hc = hc_updater.clone();
                 let n = n.clone();
                 Box::pin(async move {
                     debug!("updating {} proxies for: {}", n, input.len());
-                    hc.update(input).await;
-                    if hc.enabled() {
-                        tokio::spawn(async move {
-                            hc.check().await;
-                        });
-                    }
+                    hc.update(input);
+                    Ok(())
                 })
             },
         );
@@ -186,21 +180,14 @@ impl ProxySetProvider {
                     Some(proxies) => {
                         let proxies = proxies
                             .into_iter()
-                            .filter_map(|x| {
-                                match OutboundProxyProtocol::try_from(x) {
-                                    Ok(p) => Some(p.resolve_paths(
-                                        &cwd, Some(&n),
-                                    )),
-                                    Err(e) => {
-                                        warn!(
-                                            provider = n.as_str(),
-                                            "skipping proxy due to parse error: {e}"
-                                        );
-                                        None
-                                    }
-                                }
+                            .map(|x| {
+                                OutboundProxyProtocol::try_from(x)
+                                    .map(|p| p.resolve_paths(&cwd, Some(&n)))
+                                    .map_err(|e| Error::InvalidConfig(format!(
+                                        "proxy provider {n} parse error: {e}"
+                                    )))
                             })
-                            .collect::<Vec<_>>();
+                            .collect::<ClashResult<Vec<_>>>()?;
                         let global = global_registry.as_ref()
                             .and_then(Weak::upgrade)
                             .unwrap_or_else(|| fallback_registry.clone());
@@ -228,6 +215,14 @@ impl ProxySetProvider {
             },
         );
 
+        let healthcheck_url =
+            (!hc.url().is_empty()).then(|| Arc::<str>::from(hc.url()));
+        let state = Arc::new(ProviderState::new_dynamic(
+            proxies.clone(),
+            changes.clone(),
+            healthcheck_url,
+            hc.activity(),
+        ));
         let fetcher = Fetcher::new(name, interval, vehicle, parser, Some(updater))
             .with_commit(commit);
         Ok(Self {
@@ -235,6 +230,7 @@ impl ProxySetProvider {
             hc,
             proxies,
             changes,
+            state,
             ecmp_manager,
         })
     }
@@ -255,13 +251,11 @@ impl Provider for ProxySetProvider {
     }
 
     async fn initialize(&self) -> std::io::Result<()> {
-        self.load_snapshot().await?;
-        self.start_polling();
-        Ok(())
+        self.load_snapshot().await
     }
 
-    async fn update(&self) -> std::io::Result<()> {
-        self.fetcher.update().await.map_err(map_io_error)
+    async fn update(&self, cancel: &CancellationToken) -> std::io::Result<bool> {
+        self.fetcher.update(cancel).await.map_err(map_io_error)
     }
 
     async fn as_map(&self) -> HashMap<String, Box<dyn ESerialize + Send>> {
@@ -285,32 +279,25 @@ impl Provider for ProxySetProvider {
 
 #[async_trait]
 impl ProxyProvider for ProxySetProvider {
-    fn route_changes(&self) -> Option<RouteChange> {
-        Some(self.changes.clone())
-    }
-
-    fn raw_snapshot_from_snapshots(
-        &self,
-        snapshots: &HashMap<usize, Arc<Vec<OutboundNode>>>,
-    ) -> Arc<Vec<OutboundNode>> {
-        // The parser owns the registry before the provider is wrapped in Arc.
-        snapshots.get(&(Arc::as_ptr(&self.proxies) as usize))
-            .or_else(|| snapshots.get(&(self as *const Self as usize)))
-            .cloned()
-            .unwrap_or_else(|| self.proxies())
-    }
-
-    fn proxies(&self) -> Arc<Vec<OutboundNode>> {
-        self.proxies.load().proxies.clone()
-    }
-
-    fn touch(&self) {
-        self.hc.touch();
+    fn state(&self) -> Arc<ProviderState> {
+        Arc::clone(&self.state)
     }
 
     fn healthcheck_url(&self) -> Option<&str> {
         let url = self.hc.url();
         (!url.is_empty()).then_some(url)
+    }
+
+    fn has_background_work(&self) -> bool {
+        !self.fetcher.interval().is_zero() || self.hc.enabled()
+    }
+
+    async fn run(&self, cancel: CancellationToken) {
+        if self.hc.enabled() {
+            tokio::join!(self.fetcher.run(cancel.clone()), self.hc.run(cancel));
+        } else {
+            self.fetcher.run(cancel).await;
+        }
     }
 
     async fn healthcheck(&self) {
@@ -323,6 +310,7 @@ mod tests {
     use std::{sync::Arc, time::Duration};
 
     use tokio::time::sleep;
+    use tokio_util::sync::CancellationToken;
 
     use crate::app::{
         dns::MockClashResolver,
@@ -378,12 +366,27 @@ mod tests {
         );
         let periodic = enable && interval > 0;
         assert_eq!(hc.auto(), periodic);
-        let provider = ProxySetProvider::new(
-            "probe-count".to_owned(), Duration::ZERO, Arc::new(vehicle), hc,
-            None, ".".into(),
-        ).unwrap();
+        let provider = Arc::new(
+            ProxySetProvider::new(
+                "probe-count".to_owned(),
+                Duration::ZERO,
+                Arc::new(vehicle),
+                hc,
+                None,
+                ".".into(),
+            )
+            .unwrap(),
+        );
 
         provider.initialize().await.unwrap();
+        let cancel = CancellationToken::new();
+        let runner = {
+            let provider = provider.clone();
+            let cancel = cancel.clone();
+            tokio::spawn(async move {
+                provider.run(cancel).await;
+            })
+        };
         sleep(Duration::from_secs(2)).await;
         let initial = usize::from(enable);
         assert_eq!(manager.delay_history(&provider.proxies()[0]).len(), initial);
@@ -392,12 +395,14 @@ mod tests {
             manager.delay_history(&provider.proxies()[0]).len(),
             initial + usize::from(periodic),
         );
-        provider.update().await.unwrap();
+        provider.update(&Default::default()).await.unwrap();
         sleep(Duration::from_secs(2)).await;
         assert_eq!(manager.delay_history(&provider.proxies()[0]).len(), initial);
 
         provider.healthcheck().await;
         assert_eq!(manager.delay_history(&provider.proxies()[0]).len(), initial + 1);
+        cancel.cancel();
+        runner.await.unwrap();
     }
 
     #[tokio::test]
@@ -432,11 +437,11 @@ mod tests {
         provider.initialize().await.unwrap();
         let group = selector::Handler::new(selector::HandlerOptions {
             name: "entry".to_owned(), ..Default::default()
-        }, vec![provider.clone()], None).await;
+        }, vec![provider.state().into()], None).await;
         registry.store(Arc::new(HashMap::from([
             ("entry".to_owned(), OutboundNode::group(Arc::new(group))),
         ])));
-        let mut changes = provider.route_changes().unwrap().subscribe();
+        let mut changes = provider.state().route_changes().unwrap().subscribe();
         let original = provider.proxies();
         let entry = original[0].clone();
         let exit = original[1].clone();
@@ -444,13 +449,13 @@ mod tests {
         assert_eq!(entry.downgrade().upgrade().unwrap().api_id(), entry.api_id());
         assert!(exit.dialer_dependency().unwrap().ptr_eq(&entry));
 
-        provider.update().await.unwrap();
+        provider.update(&Default::default()).await.unwrap();
         assert!(!changes.has_changed().unwrap());
         assert!(Arc::ptr_eq(&original, &provider.proxies()));
         assert!(exit.dialer_dependency().unwrap().ptr_eq(&entry));
 
         *content.lock() = b"proxies:\n  - {type: direct, name: dup}\n  - {type: direct, name: dup}\n".to_vec();
-        let err = provider.update().await.unwrap_err();
+        let err = provider.update(&Default::default()).await.unwrap_err();
         assert!(err.to_string().contains("duplicate proxy name"), "{err}");
         assert_eq!(fs::read(&path).unwrap(), config(1080));
         assert!(Arc::ptr_eq(&original, &provider.proxies()));
@@ -459,7 +464,7 @@ mod tests {
             *content.lock() = format!(
                 "proxies:\n  - type: socks5\n    name: exit\n    server: 127.0.0.1\n    port: 1081\n    dialer-proxy: {target}\n"
             ).into_bytes();
-            let err = provider.update().await.unwrap_err();
+            let err = provider.update(&Default::default()).await.unwrap_err();
             assert!(err.to_string().contains(expected), "{err}");
             assert_eq!(fs::read(&path).unwrap(), config(1080));
             assert!(!changes.has_changed().unwrap());
@@ -469,13 +474,13 @@ mod tests {
         *content.lock() = config(1081);
         fs::remove_file(&path).unwrap();
         fs::create_dir(&path).unwrap();
-        assert!(provider.update().await.is_err());
+        assert!(provider.update(&Default::default()).await.is_err());
         assert!(!changes.has_changed().unwrap());
         assert!(Arc::ptr_eq(&original, &provider.proxies()));
         assert!(exit.dialer_dependency().unwrap().ptr_eq(&entry));
 
         fs::remove_dir(&path).unwrap();
-        provider.update().await.unwrap();
+        provider.update(&Default::default()).await.unwrap();
         assert!(changes.has_changed().unwrap());
         changes.borrow_and_update();
         let committed = provider.proxies();
@@ -673,7 +678,7 @@ proxies:
                 name: "entry".to_owned(),
                 ..Default::default()
             },
-            vec![provider.clone()],
+            vec![provider.state().into()],
             None,
         )
         .await;
@@ -704,7 +709,7 @@ proxies:
     dialer-proxy: entry
 "#
         .to_vec();
-        assert!(provider.update().await.is_err());
+        assert!(provider.update(&Default::default()).await.is_err());
         let snap_after_reject = ecmp_mgr.status_snapshot();
         assert_eq!(snap_after_reject.targets.len(), 1);
         assert_eq!(snap_after_reject.targets[0].name, "node-a");
@@ -749,7 +754,7 @@ proxies:
     ecmp: true
 "#
         .to_vec();
-        provider.update().await.unwrap();
+        provider.update(&Default::default()).await.unwrap();
 
         let node_b = provider.proxies()[0].clone();
         let snap2 = ecmp_mgr.status_snapshot();

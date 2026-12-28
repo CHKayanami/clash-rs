@@ -1,9 +1,20 @@
+use tokio_util::sync::CancellationToken;
 use crate::runner::ListenerReady;
 use axum::Router;
+#[cfg(unix)]
+use std::{
+    fs, io::ErrorKind,
+    os::unix::fs::{FileTypeExt, MetadataExt},
+    path::PathBuf,
+};
+#[cfg(unix)]
+use tokio::net::{UnixListener, UnixStream};
 use tracing::error;
 
 #[cfg(windows)]
-pub async fn serve_ipc(router: Router, path: &str, ready: ListenerReady) -> crate::Result<()> {
+pub async fn serve_ipc(
+    router: Router, path: &str, ready: ListenerReady, cancel: CancellationToken,
+) -> crate::Result<()> {
     use axum::ServiceExt;
     use tower::{Layer, util::MapRequestLayer};
     use tracing::info;
@@ -19,6 +30,7 @@ pub async fn serve_ipc(router: Router, path: &str, ready: ListenerReady) -> crat
 
     ready.notify();
     axum::serve(listener, app.into_make_service())
+        .with_graceful_shutdown(cancel.cancelled_owned())
         .await
         .map_err(|e| {
             error!("NamedPipe API server error: {}", e);
@@ -28,9 +40,29 @@ pub async fn serve_ipc(router: Router, path: &str, ready: ListenerReady) -> crat
 }
 
 #[cfg(unix)]
-pub async fn serve_ipc(router: Router, path: &str, ready: ListenerReady) -> crate::Result<()> {
+struct UnixSocketGuard {
+    path: PathBuf,
+    device: u64,
+    inode: u64,
+}
+
+#[cfg(unix)]
+impl Drop for UnixSocketGuard {
+    fn drop(&mut self) {
+        if let Ok(meta) = fs::symlink_metadata(&self.path)
+            && meta.dev() == self.device && meta.ino() == self.inode
+            && let Err(e) = fs::remove_file(&self.path)
+        {
+            error!("Cannot remove IPC socket {:?}: {e}", self.path);
+        }
+    }
+}
+
+#[cfg(unix)]
+pub async fn serve_ipc(
+    router: Router, path: &str, ready: ListenerReady, cancel: CancellationToken,
+) -> crate::Result<()> {
     use axum::ServiceExt;
-    use std::path::PathBuf;
     use tower::{Layer, util::MapRequestLayer};
     use tracing::info;
 
@@ -39,28 +71,39 @@ pub async fn serve_ipc(router: Router, path: &str, ready: ListenerReady) -> crat
 
     info!("Start API server on IPC address {:?}", path);
 
-    if let Err(e) = tokio::fs::remove_file(&path).await
-        && e.kind() != std::io::ErrorKind::NotFound
-    {
-        return Err(crate::Error::Operation(format!(
-            "Cannot remove existing IPC file: {e}",
-        )));
-    }
-
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent).await.map_err(|e| {
             crate::Error::Operation(format!("Cannot create IPC dir: {e}"))
         })?;
     }
 
-    let uds = tokio::net::UnixListener::bind(&path).map_err(|e| {
-        crate::Error::Operation(format!("Cannot bind on IPC address: {e}"))
-    })?;
+    let uds = match UnixListener::bind(&path) {
+        Ok(listener) => listener,
+        Err(e) if e.kind() == ErrorKind::AddrInUse => {
+            let old = fs::symlink_metadata(&path)?;
+            if !old.file_type().is_socket()
+                || !matches!(UnixStream::connect(&path).await,
+                    Err(err) if err.kind() == ErrorKind::ConnectionRefused)
+            {
+                return Err(e.into());
+            }
+            let current = fs::symlink_metadata(&path)?;
+            if (old.dev(), old.ino()) != (current.dev(), current.ino()) {
+                return Err(e.into());
+            }
+            fs::remove_file(&path)?;
+            UnixListener::bind(&path)?
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let meta = fs::symlink_metadata(&path)?;
+    let _socket = UnixSocketGuard { path, device: meta.dev(), inode: meta.ino() };
 
     let app = MapRequestLayer::new(rewrite_websocket_uri).layer(router);
 
     ready.notify();
     axum::serve(uds, app.into_make_service())
+        .with_graceful_shutdown(cancel.cancelled_owned())
         .await
         .map_err(|e| {
             error!("IPC API Server error: {}", e);
@@ -69,7 +112,7 @@ pub async fn serve_ipc(router: Router, path: &str, ready: ListenerReady) -> crat
 }
 
 #[cfg(all(not(unix), not(windows)))]
-pub async fn serve_ipc(_router: Router, _path: &str, _ready: ListenerReady) -> crate::Result<()> {
+pub async fn serve_ipc(_router: Router, _path: &str, _ready: ListenerReady, _cancel: CancellationToken) -> crate::Result<()> {
     error!("IPC only get supported on Unix and Windows");
     Err(crate::Error::Operation(
         "IPC only get supported on Unix and Windows".to_string(),
@@ -319,7 +362,7 @@ mod tests {
     #[cfg(all(not(unix), not(windows)))]
     async fn test_serve_ipc_unsupported_platform() {
         let router = test_router();
-        let result = serve_ipc(router, "test_path", ListenerReady::default()).await;
+        let result = serve_ipc(router, "test_path", ListenerReady::default(), CancellationToken::new()).await;
         assert!(result.is_err());
         assert!(logs_contain("IPC only get supported on Unix and Windows"));
     }
@@ -334,13 +377,19 @@ mod tests {
         use tokio::time::{Duration, timeout};
 
         timeout(Duration::from_secs(5), async {
-            let server = prepare_service(|ready| async move {
-                serve_ipc(router, &path, ready).await
+            let cancel = CancellationToken::new();
+            let stop = cancel.clone();
+            let mut server = prepare_service(|ready| async move {
+                serve_ipc(router, &path, ready, stop).await
             })
             .await?;
             tokio::select! {
-                result = server => anyhow::bail!("IPC server exited early: {result:?}"),
-                result = clients => result,
+                result = &mut server => anyhow::bail!("IPC server exited early: {result:?}"),
+                result = clients => {
+                    cancel.cancel();
+                    server.await?;
+                    result
+                }
             }
         })
         .await?
@@ -419,7 +468,42 @@ mod tests {
             try_join_all((0..count).map(|_| check_client(&path))).await?;
             Ok(())
         })
-        .await
+        .await?;
+        #[cfg(unix)]
+        assert!(!dir.path().join("ipc.sock").exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ipc_preserves_existing_files_and_live_listeners() -> anyhow::Result<()> {
+        use crate::runner::prepare_service;
+
+        let dir = tempdir()?;
+        let path = dir.path().join("ipc.sock");
+        let bind = || {
+            let path = path.to_str().unwrap().to_owned();
+            prepare_service(move |ready| async move {
+                serve_ipc(test_router(), &path, ready, CancellationToken::new()).await
+            })
+        };
+        fs::write(&path, b"existing")?;
+        assert!(bind().await.is_err());
+        assert_eq!(fs::read(&path)?, b"existing");
+        fs::remove_file(&path)?;
+
+        let live = UnixListener::bind(&path)?;
+        assert!(bind().await.is_err());
+        UnixStream::connect(&path).await?;
+        drop(live);
+
+        // A stale socket can be reclaimed. A replacement belongs to its new owner.
+        let server = bind().await?;
+        fs::remove_file(&path)?;
+        fs::write(&path, b"replacement")?;
+        drop(server);
+        assert_eq!(fs::read(&path)?, b"replacement");
+        Ok(())
     }
 
     #[tokio::test]

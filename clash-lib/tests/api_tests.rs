@@ -1,9 +1,9 @@
 use crate::common::{
-    ClashInstance, alloc_ports, make_client_config_str, send_http_request,
+    ClashInstance, Options, alloc_ports, make_client_config_str, send_http_request,
     wait_port_ready,
 };
 use bytes::{Buf, Bytes};
-use clash_lib::{Config, Options, RunExit};
+use clash_lib::{Config, RunExit};
 use http_body_util::BodyExt;
 use std::{path::PathBuf, time::Duration};
 
@@ -17,15 +17,11 @@ const CLIENT_PORT_BLOCK: u16 = 7;
 /// (external-controller).
 fn start_unique_client() -> (ClashInstance, u16) {
     let port_base = alloc_ports(CLIENT_PORT_BLOCK);
-    let wd =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/config/client");
     let config_str = make_client_config_str(port_base);
     let clash = ClashInstance::start(
         Options {
             config: Config::Str(config_str),
-            cwd: Some(wd.to_string_lossy().to_string()),
-            rt: None,
-            log_file: None,
+            cwd: None,
             enable_restart: false,
         },
         (port_base..port_base + CLIENT_PORT_BLOCK).collect(),
@@ -64,8 +60,6 @@ async fn get_allow_lan(port: u16) -> bool {
 #[tokio::test(flavor = "current_thread")]
 async fn test_wildcard_cors_returns_any_origin_header() {
     let port_base = alloc_ports(CLIENT_PORT_BLOCK);
-    let wd =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/config/client");
     let config_str = format!(
         "{}\ncors-allow-origins:\n  - \"*\"\n",
         make_client_config_str(port_base)
@@ -73,9 +67,7 @@ async fn test_wildcard_cors_returns_any_origin_header() {
     let _clash = ClashInstance::start(
         Options {
             config: Config::Str(config_str),
-            cwd: Some(wd.to_string_lossy().to_string()),
-            rt: None,
-            log_file: None,
+            cwd: None,
             enable_restart: false,
         },
         (port_base..port_base + CLIENT_PORT_BLOCK).collect(),
@@ -154,6 +146,52 @@ async fn send_post_restart(api_port: u16) -> (http::StatusCode, String) {
     (status, String::from_utf8(bytes.to_vec()).unwrap())
 }
 
+#[tokio::test]
+async fn test_restart_cancels_batch_healthcheck() {
+    use http::{StatusCode, header::{AUTHORIZATION, CONTENT_TYPE}};
+    use hyper::Request;
+    use serde_json::json;
+    use tempfile::tempdir;
+    use tokio::{io::AsyncReadExt, net::TcpListener, time::timeout};
+
+    let dir = tempdir().unwrap();
+    let port = alloc_ports(2);
+    let clash = ClashInstance::start(
+        Options {
+            config: Config::Str(restart_test_config(port, port + 1, false)),
+            cwd: Some(dir.path().display().to_string()),
+            enable_restart: true,
+        },
+        vec![port, port + 1],
+    ).unwrap();
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://127.0.0.1:{port}/proxies/batch/healthcheck");
+    let body = json!({
+        "names": ["DIRECT"],
+        "url": format!("http://{}/probe", target.local_addr().unwrap()),
+        "timeout": 60000,
+    });
+    let request = Request::post(&url)
+        .header(AUTHORIZATION, "Bearer clash-rs")
+        .header(CONTENT_TYPE, "application/json")
+        .body(body.to_string())
+        .unwrap();
+    let probe = send_http_request(url.parse().unwrap(), request);
+    let restart = async {
+        // Keep the target open without replying until the API cancels the probe.
+        let (mut stream, _) = target.accept().await.unwrap();
+        stream.read_u8().await.unwrap();
+        let (status, body) = send_post_restart(port).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        stream
+    };
+    let (response, _target_stream) = timeout(Duration::from_secs(5), async {
+        tokio::join!(probe, restart)
+    }).await.unwrap();
+    assert_eq!(response.unwrap().status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(clash.wait_exit().unwrap(), RunExit::Restart);
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn test_restart_disabled_and_put_configs_return_501() {
     let dir = tempfile::tempdir().unwrap();
@@ -163,8 +201,6 @@ async fn test_restart_disabled_and_put_configs_return_501() {
         Options {
             config: Config::Str(restart_test_config(api_port, socks_port, true)),
             cwd: Some(dir.path().to_string_lossy().to_string()),
-            rt: None,
-            log_file: None,
             enable_restart: false,
         },
         vec![api_port, socks_port],
@@ -190,8 +226,6 @@ async fn test_restart_endpoint_triggers_graceful_restart_and_put_configs_returns
         Options {
             config: Config::Str(restart_test_config(api_port, socks_port, false)),
             cwd: Some(dir.path().to_string_lossy().to_string()),
-            rt: None,
-            log_file: None,
             enable_restart: true,
         },
         vec![api_port, socks_port],
@@ -213,6 +247,59 @@ async fn test_restart_endpoint_triggers_graceful_restart_and_put_configs_returns
 
     let exit = clash.wait_exit().expect("instance exited with error");
     assert_eq!(exit, RunExit::Restart);
+}
+
+#[tokio::test]
+async fn test_patch_ports_preserves_provider_and_reports_conflicts() {
+    use http::{StatusCode, header::{AUTHORIZATION, CONTENT_TYPE}};
+    use hyper::Request;
+    use std::{fs, net::TcpListener};
+    use tempfile::tempdir;
+
+    let dir = tempdir().unwrap();
+    let api = alloc_ports(6);
+    let custom = api + 5;
+    let (old, new, provider, busy) = (api + 1, api + 2, api + 3, api + 4);
+    let occupied = TcpListener::bind(("127.0.0.1", busy)).unwrap();
+    let path = dir.path().join("listeners.yaml");
+    fs::write(&path, format!(r#"
+listeners:
+  - {{name: from-file, type: socks, listen: 127.0.0.1, port: {provider}}}
+"#)).unwrap();
+    let config = format!("{}\nlisteners:\n  - {{name: custom, type: socks, listen: 127.0.0.1, port: {custom}}}\ninbound-providers:\n  extra:\n    type: file\n    path: '{}'\n",
+        restart_test_config(api, old, false), path.display());
+    let clash = ClashInstance::start(Options {
+        config: Config::Str(config),
+        cwd: Some(dir.path().display().to_string()),
+        enable_restart: true,
+    }, vec![api, old, provider, custom]).unwrap();
+    let patch = |port: u16| async move {
+        let url = format!("http://127.0.0.1:{api}/configs");
+        let request = Request::patch(&url)
+            .header(AUTHORIZATION, "Bearer clash-rs")
+            .header(CONTENT_TYPE, "application/json")
+            .body(format!(r#"{{"socks-port":{port}}}"#)).unwrap();
+        send_http_request(url.parse().unwrap(), request).await.unwrap().status()
+    };
+    assert_eq!(patch(busy).await, StatusCode::INTERNAL_SERVER_ERROR);
+    TcpListener::bind(("127.0.0.1", old)).unwrap();
+    wait_port_ready(provider).unwrap();
+    wait_port_ready(custom).unwrap();
+    assert_eq!(patch(new).await, StatusCode::ACCEPTED);
+    wait_port_ready(new).unwrap();
+    wait_port_ready(provider).unwrap();
+    wait_port_ready(custom).unwrap();
+    TcpListener::bind(("127.0.0.1", old)).unwrap();
+    let (first, second) = tokio::join!(patch(old), patch(new));
+    assert_eq!((first, second), (StatusCode::ACCEPTED, StatusCode::ACCEPTED));
+    wait_port_ready(provider).unwrap();
+    wait_port_ready(custom).unwrap();
+    assert_eq!(send_post_restart(api).await.0, StatusCode::OK);
+    assert_eq!(clash.wait_exit().unwrap(), RunExit::Restart);
+    drop(occupied);
+    for port in [old, new, provider, custom] {
+        TcpListener::bind(("127.0.0.1", port)).unwrap();
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -251,8 +338,6 @@ async fn test_get_set_allow_lan() {
 async fn test_connections_returns_proxy_chain_names() {
     let wd_server =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/config/server");
-    let wd_client =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/config/client");
 
     // Allocate unique ports for the server (API + SS listener)
     let server_base = alloc_ports(2);
@@ -276,9 +361,7 @@ async fn test_connections_returns_proxy_chain_names() {
     let _server = ClashInstance::start(
         Options {
             config: Config::Str(server_config_str),
-            cwd: Some(wd_server.to_string_lossy().to_string()),
-            rt: None,
-            log_file: None,
+            cwd: None,
             enable_restart: false,
         },
         vec![server_base, server_base + 1],
@@ -289,9 +372,7 @@ async fn test_connections_returns_proxy_chain_names() {
     let _client = ClashInstance::start(
         Options {
             config: Config::Str(client_config_str),
-            cwd: Some(wd_client.to_string_lossy().to_string()),
-            rt: None,
-            log_file: None,
+            cwd: None,
             enable_restart: false,
         },
         (client_base..client_base + CLIENT_PORT_BLOCK).collect(),
@@ -549,8 +630,6 @@ proxies:
         Options {
             config: Config::Str(config_str),
             cwd: Some(dir.path().to_string_lossy().to_string()),
-            rt: None,
-            log_file: None,
             enable_restart: false,
         },
         vec![api_port, mixed_port, dns_port],
@@ -683,9 +762,7 @@ async fn test_user_stats_endpoint_empty_on_no_traffic() {
     let _server = ClashInstance::start(
         Options {
             config: Config::Str(server_config_str),
-            cwd: Some(wd_server.to_string_lossy().to_string()),
-            rt: None,
-            log_file: None,
+            cwd: None,
             enable_restart: false,
         },
         vec![server_base, server_base + 1],
@@ -1879,14 +1956,10 @@ async fn test_group_delay_url_test() {
     let config = make_client_config_str(api_port).replace(
         "https://www.gstatic.com/generate_204", &mock_server.url("/"),
     );
-    let wd = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/data/config/client");
     let _clash = ClashInstance::start(
         Options {
             config: Config::Str(config),
-            cwd: Some(wd.to_string_lossy().to_string()),
-            rt: None,
-            log_file: None,
+            cwd: None,
             enable_restart: false,
         },
         (api_port..api_port + CLIENT_PORT_BLOCK).collect(),

@@ -1,9 +1,18 @@
 use std::io;
 use super::{DialerProxyConnector, OutboundNodeRegistry, RemoteConnector};
 use crate::{
-    app::{dns::ThreadSafeDNSResolver, outbound::manager::OutboundManager},
+    app::{
+        dns::ThreadSafeDNSResolver,
+        outbound::manager::OutboundManager,
+        remote_content_manager::providers::proxy_provider::{
+            GroupProvider, ProviderState,
+        },
+    },
     config::internal::proxy::OutboundProxyProtocol,
-    proxy::{AnyOutboundDatagram, OutboundNode, AnyStream, DialWithConnector, OutboundHandler, OutboundType, mocks::{MockDummyOutboundHandler, MockDummyProxyProvider}, selector},
+    proxy::{
+        AnyOutboundDatagram, AnyStream, DialWithConnector, OutboundHandler,
+        OutboundNode, OutboundType, mocks::MockDummyOutboundHandler, selector,
+    },
     session::{Session, SocksAddr},
 };
 use arc_swap::ArcSwap;
@@ -96,13 +105,10 @@ async fn named_dialer_observes_selector_and_provider_snapshot_changes() {
     let first = leaf("first");
     let second = leaf("second");
     let snapshot = Arc::new(ArcSwap::from_pointee(vec![first, second]));
-    let source = snapshot.clone();
-    let mut provider = MockDummyProxyProvider::new();
-    provider.expect_proxies().returning(move || source.load_full());
-    provider.expect_touch().return_const(());
+    let provider = ProviderState::from_swap(snapshot.clone(), None);
     let group = Arc::new(selector::Handler::new(selector::HandlerOptions {
         name: "entry".to_owned(), udp: true, ..Default::default()
-    }, vec![Arc::new(provider)], None).await);
+    }, vec![provider.into()], None).await);
     registry.store(Arc::new(HashMap::from([("entry".to_owned(), OutboundNode::group(group.clone()))])));
     let connector = DialerProxyConnector::new("entry".to_owned(), &registry);
     // Each mock must receive exactly one dial, proving the actual route changes.
@@ -182,13 +188,9 @@ async fn runtime_dialer_cycle_through_group_is_rejected() {
     let exit = OutboundManager::load_plain_outbounds(vec![
         config("exit", "127.0.0.1:1080".parse().unwrap(), Some("entry")),
     ], &registry).unwrap().remove(0);
-    let snapshot = Arc::new(vec![exit.clone()]);
-    let mut provider = MockDummyProxyProvider::new();
-    provider.expect_proxies().returning(move || snapshot.clone());
-    provider.expect_touch().return_const(());
     let entry = OutboundNode::group(Arc::new(selector::Handler::new(
         selector::HandlerOptions { name: "entry".to_owned(), ..Default::default() },
-        vec![Arc::new(provider)], None,
+        vec![GroupProvider::from_proxies(vec![exit.clone()])], None,
     ).await));
     let weak = entry.downgrade();
     assert!(entry.ptr_eq(&entry.clone()));

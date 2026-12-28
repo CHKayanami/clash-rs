@@ -1,9 +1,9 @@
 use std::sync::Arc;
-use tokio::sync::Mutex;
+use parking_lot::Mutex;
 
 use super::{EbpfInspectHandle, RestartController};
 use crate::{
-    GlobalState,
+    config::def::LogLevel,
     app::{
         dispatcher::{Dispatcher, StatisticsManager},
         dns::{ThreadSafeDNSResolver, config::DNSListenAddr},
@@ -20,7 +20,7 @@ use crate::{
 pub struct RuntimeContext {
     pub inbound_manager: Arc<InboundManager>,
     pub dispatcher: Arc<Dispatcher>,
-    pub global_state: Arc<Mutex<GlobalState>>,
+    pub log_level: Arc<Mutex<LogLevel>>,
     pub dns_resolver: ThreadSafeDNSResolver,
     pub outbound_manager: ThreadSafeOutboundManager,
     pub statistics_manager: Arc<StatisticsManager>,
@@ -39,7 +39,7 @@ impl RuntimeContext {
     pub fn new(
         inbound_manager: Arc<InboundManager>,
         dispatcher: Arc<Dispatcher>,
-        global_state: Arc<Mutex<GlobalState>>,
+        log_level: Arc<Mutex<LogLevel>>,
         dns_resolver: ThreadSafeDNSResolver,
         outbound_manager: ThreadSafeOutboundManager,
         statistics_manager: Arc<StatisticsManager>,
@@ -55,7 +55,7 @@ impl RuntimeContext {
         Self {
             inbound_manager,
             dispatcher,
-            global_state,
+            log_level,
             dns_resolver,
             outbound_manager,
             statistics_manager,

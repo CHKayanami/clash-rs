@@ -137,13 +137,15 @@ impl TransportDialer<'_> {
         &self, server: &str, port: u16, security: Option<TransportSecurity>,
     ) -> io::Result<ConnectionFactory> {
         let connector = self.connector.clone_connector();
-        let resolver = self.resolver.clone();
+        // A pooled factory is reachable from the resolver's outbound registry.
+        // Only an in-flight dial may keep that resolver alive.
+        let resolver = Arc::downgrade(&self.resolver);
         let server: Arc<str> = server.into();
         let key = PoolKey {
             connector: connector.pool_key(),
             chained: connector.is_chained(),
             context: connector.pool_context(),
-            resolver: Arc::as_ptr(&resolver) as *const () as usize,
+            resolver: resolver.as_ptr() as *const () as usize,
             iface: self.session.iface.clone(),
             mark: self.session.so_mark,
             server: server.clone(), port, tfo: self.common.tfo,
@@ -154,11 +156,14 @@ impl TransportDialer<'_> {
         let mark = self.session.so_mark;
         let dial = Arc::new(move || {
             let connector = connector.clone();
-            let resolver = resolver.clone();
+            let resolver = resolver.upgrade();
             let server = server.clone();
             let iface = iface.clone();
             let security = security.clone();
             Box::pin(async move {
+                let resolver = resolver.ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::NotConnected, "XHTTP resolver dropped")
+                })?;
                 let stream = connector.connect_stream(resolver, &server, port, tfo, iface.as_ref(),
                     #[cfg(target_os = "linux")]
                     mark,
@@ -176,12 +181,27 @@ impl TransportDialer<'_> {
 #[cfg(test)]
 mod tests {
     use super::TransportDialer;
-    use std::sync::Arc;
+    use std::{io::ErrorKind, sync::Arc};
     use crate::{
         app::dns::MockClashResolver,
         proxy::{HandlerCommonOptions, utils::RemoteConnector},
         session::Session,
     };
+
+    #[tokio::test]
+    async fn xhttp_factory_does_not_retain_resolver() {
+        let resolver = Arc::new(MockClashResolver::new());
+        let weak = Arc::downgrade(&resolver);
+        let factory = TransportDialer {
+            server: "proxy.example", port: 443,
+            common: &HandlerCommonOptions::default(),
+            session: &Session::default(), tls: None,
+            resolver, connector: &RemoteConnector::Direct,
+        }.factory().unwrap();
+        assert!(weak.upgrade().is_none());
+        let error = (factory.dial)().await.err().unwrap();
+        assert_eq!(error.kind(), ErrorKind::NotConnected);
+    }
 
     #[test]
     fn xhttp_endpoint_pool_keys_isolate_servers_and_ports() {

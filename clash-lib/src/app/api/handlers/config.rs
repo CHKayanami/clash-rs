@@ -10,10 +10,10 @@ use axum::{
 use http::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::sync::Mutex;
+use parking_lot::Mutex;
 
 use crate::{
-    GlobalState,
+    config::def::LogLevel,
     app::{
         api::AppState,
         dispatcher,
@@ -42,7 +42,7 @@ struct DnsListenInfo {
 struct ConfigState {
     inbound_manager: Arc<InboundManager>,
     dispatcher: Arc<dispatcher::Dispatcher>,
-    global_state: Arc<Mutex<GlobalState>>,
+    log_level: Arc<Mutex<LogLevel>>,
     dns_resolver: ThreadSafeDNSResolver,
     dns_listen_addr: DNSListenAddr,
     dns_enabled: bool,
@@ -51,7 +51,7 @@ struct ConfigState {
 pub fn routes(
     inbound_manager: Arc<InboundManager>,
     dispatcher: Arc<dispatcher::Dispatcher>,
-    global_state: Arc<Mutex<GlobalState>>,
+    log_level: Arc<Mutex<LogLevel>>,
     dns_resolver: ThreadSafeDNSResolver,
     dns_listen_addr: DNSListenAddr,
     dns_enabled: bool,
@@ -64,7 +64,7 @@ pub fn routes(
         .with_state(ConfigState {
             inbound_manager,
             dispatcher,
-            global_state,
+            log_level,
             dns_resolver,
             dns_listen_addr,
             dns_enabled,
@@ -73,16 +73,9 @@ pub fn routes(
 
 async fn get_configs(State(state): State<ConfigState>) -> impl IntoResponse {
     let run_mode = state.dispatcher.get_mode();
-    let log_level = {
-        let global_state = state.global_state.lock().await;
-        global_state.log_level
-    };
-    let inbound_manager = state.inbound_manager.clone();
-
-    let ports = inbound_manager.get_ports().await;
-    let allow_lan = inbound_manager.get_allow_lan().await;
-    let listeners = inbound_manager.get_listeners().await;
-    let bind_address = inbound_manager.get_bind_address().await.0.to_string();
+    let log_level = *state.log_level.lock();
+    let (ports, allow_lan, bind, listeners) = state.inbound_manager.snapshot().await;
+    let bind_address = bind.0.to_string();
 
     let lan_ips = if allow_lan {
         use network_interface::{NetworkInterface, NetworkInterfaceConfig};
@@ -204,25 +197,11 @@ async fn patch_configs(
     State(state): State<ConfigState>,
     Json(payload): Json<PatchConfigRequest>,
 ) -> impl IntoResponse {
-    let inbound_manager = state.inbound_manager.clone();
-    let mut need_restart = false;
-    if let Some(bind_address) = payload.bind_address.clone() {
-        match bind_address.parse::<BindAddress>() {
-            Ok(bind_address) => {
-                inbound_manager.set_bind_address(bind_address).await;
-                need_restart = true;
-            }
-            Err(_) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    format!("invalid bind address: {bind_address}"),
-                )
-                    .into_response();
-            }
-        }
-    }
-
-    if payload.rebuild_listeners() {
+    if payload.rebuild_listeners() || payload.allow_lan.is_some() {
+        let bind = match payload.bind_address.as_deref().map(str::parse::<BindAddress>).transpose() {
+            Ok(bind) => bind,
+            Err(_) => return (StatusCode::BAD_REQUEST, "invalid bind address").into_response(),
+        };
         let ports = Ports {
             port: payload.port,
             socks_port: payload.socks_port,
@@ -230,21 +209,12 @@ async fn patch_configs(
             tproxy_port: payload.tproxy_port,
             mixed_port: payload.mixed_port,
         };
-        let changed = inbound_manager.change_ports(ports).await;
-        need_restart |= changed;
+        if let Err(error) = state.inbound_manager.patch(ports, bind, payload.allow_lan).await {
+            return (StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"message": error.to_string()}))).into_response();
+        }
     }
 
-    if let Some(allow_lan) = payload.allow_lan
-        && allow_lan != inbound_manager.get_allow_lan().await
-    {
-        inbound_manager.set_allow_lan(allow_lan).await;
-        // TODO: can be done with AtomicBool in each inbound manager, but requires
-        // more changes
-        need_restart = true;
-    }
-
-    // Apply mode change before restarting listeners so that new connections
-    // established after the restart immediately use the updated mode.
     if let Some(mode) = payload.mode {
         state.dispatcher.set_mode(mode);
     }
@@ -253,26 +223,19 @@ async fn patch_configs(
         state.dispatcher.set_quic(quic);
     }
 
-    if need_restart {
-        let _ = inbound_manager.restart().await;
-    }
-
     if let Some(ipv6) = payload.ipv6 {
         state.dns_resolver.set_ipv6(ipv6);
     }
 
-    // Only lock global_state for the small section that actually needs it.
-    // Holding it across inbound_manager.restart() (which can be slow) was
-    // blocking concurrent GET /configs requests unnecessarily.
     if let Some(log_level) = payload.log_level {
-        let mut global_state = state.global_state.lock().await;
+        let mut current = state.log_level.lock();
         if let Err(e) = set_log_level(log_level) {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({"message": format!("failed to update log level: {e}")})),
             ).into_response();
         }
-        global_state.log_level = log_level;
+        *current = log_level;
     }
 
     (

@@ -141,7 +141,7 @@ impl InboundHandlerTrait for TproxyInbound {
             trace!("tproxy new tcp conn {}", sess);
 
             let dispatcher = self.dispatcher.clone();
-            tokio::spawn(async move {
+            self.dispatcher.connections.spawn_connection(async move {
                 dispatcher
                     .dispatch_stream(sess, AnyStream::Tcp(socket))
                     .await;

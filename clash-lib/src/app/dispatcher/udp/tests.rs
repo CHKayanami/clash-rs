@@ -174,8 +174,8 @@ use crate::app::dns::MockClashResolver;
 use crate::app::outbound::manager::OutboundManager;
 use crate::app::router::Router;
 use crate::proxy::{OutboundNode, loadbalance, selector};
-use crate::proxy::mocks::MockDummyProxyProvider;
-use crate::app::remote_content_manager::ProxyManager;
+use crate::app::remote_content_manager::providers::proxy_provider::GroupProvider;
+use crate::app::remote_content_manager::ProxyHealth;
 use crate::proxy::direct::Handler as DirectHandler;
 use crate::proxy::reject::Handler as RejectHandler;
 use crate::session::{Network, Type};
@@ -446,12 +446,8 @@ impl futures::Sink<UdpPacket> for MockInboundDatagram {
     }
 }
 
-fn test_provider(handler: OutboundNode) -> Arc<MockDummyProxyProvider> {
-    let mut provider = MockDummyProxyProvider::new();
-    let proxies = Arc::new(vec![handler]);
-    provider.expect_proxies().returning(move || proxies.clone());
-    provider.expect_touch().return_const(());
-    Arc::new(provider)
+fn test_provider(handler: OutboundNode) -> GroupProvider {
+    GroupProvider::from_proxies(vec![handler])
 }
 
 #[tokio::test]
@@ -580,7 +576,7 @@ async fn test_dispatcher_with_leaf(
                 ..Default::default()
             },
             vec![test_provider(direct_handler)],
-            ProxyManager::new(resolver.clone(), None),
+            ProxyHealth::new(),
         ))),
         OutboundType::Direct => direct_handler,
         _ => unreachable!(),
@@ -607,6 +603,7 @@ async fn test_dispatcher_with_leaf(
 
     let manager = StatisticsManager::new();
     Arc::new(Dispatcher::new(
+        Default::default(),
         outbound_manager,
         router,
         resolver,
@@ -988,6 +985,7 @@ async fn test_dispatcher_fake_ip_relay_restores_fake_ip_source_address() {
 
     let manager = StatisticsManager::new();
     let dispatcher = Arc::new(Dispatcher::new(
+        Default::default(),
         outbound_manager,
         router,
         resolver,
@@ -1069,6 +1067,16 @@ async fn wide_inbound_shards_keep_client_sockets_and_replies_separate() {
         server.send_to(b"reply", socket).await.unwrap();
         let packet = tokio::time::timeout(Duration::from_secs(2), client_rx.recv()).await.unwrap().unwrap();
         assert_eq!(packet.dst_addr, SocksAddr::Ip(source));
+    }
+    // Keep the inbound and client channels open. Shutdown must still reclaim
+    // the sharded routes and their outbound sockets before the tracker drains.
+    use tokio::time::timeout;
+    dispatcher.connections.cancellation_token().cancel();
+    let tracker = dispatcher.connections.tracker();
+    tracker.close();
+    timeout(Duration::from_secs(2), tracker.wait()).await.unwrap();
+    for addr in sockets {
+        UdpSocket::bind(addr).await.unwrap();
     }
 }
 

@@ -155,21 +155,6 @@ Options:
   -h, --help                       输出帮助信息
 ```
 
-## FFI 跨平台开发
-
-### 编译 Apple 平台 Framework
-
-为 iOS 与 macOS 构建 framework：
-
-```shell
-git clone https://github.com/CHKayanami/clash-rs.git
-cd clash-rs
-chmod +x scripts/build_apple.sh
-./scripts/build_apple.sh
-```
-
-该命令将在 `build` 目录下生成 `clashrs.xcframework`。
-
 ## 🔗 相关链接
 
 - [文档手册 (User Manual)](https://chkayanami.github.io/clash-rs-alpha-docs)

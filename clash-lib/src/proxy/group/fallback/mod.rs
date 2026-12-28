@@ -6,8 +6,8 @@ use tracing::debug;
 use super::{GroupHandler, UdpPolicy, health_cache::GroupHealthCache};
 use crate::{
     app::remote_content_manager::{
-        HealthInterest, ProxyHealthHandle, ProxyManager,
-        providers::proxy_provider::ArcProxyProvider,
+        HealthInterest, ProxyHealth, ProxyHealthHandle,
+        providers::proxy_provider::GroupProvider,
     },
     proxy::{
         HandlerCommonOptions, OutboundNode, OutboundType, RouteChange,
@@ -33,7 +33,7 @@ pub struct Handler {
     health_cache: GroupHealthCache<CachedFallbackSelection>,
     opts: HandlerOptions,
     providers: Providers,
-    proxy_manager: ProxyManager,
+    health: ProxyHealth,
     #[cfg(test)]
     scan_count: AtomicUsize,
 }
@@ -79,24 +79,24 @@ impl Handler {
             proxies,
             urls,
             self.opts.common_opts.url.as_deref(),
-            &self.proxy_manager,
+            &self.health,
             sources,
         );
     }
 
     pub fn new(
         opts: HandlerOptions,
-        providers: Vec<ArcProxyProvider>,
-        proxy_manager: ProxyManager,
+        providers: Vec<GroupProvider>,
+        health: ProxyHealth,
     ) -> Self {
         if let Some(url) = opts.common_opts.url.as_deref() {
-            proxy_manager.register_probe_url(url);
+            health.register_probe_url(url);
         }
         Self {
             health_cache: GroupHealthCache::new(HealthInterest::Alive),
             opts,
             providers: Providers::new(providers),
-            proxy_manager,
+            health,
             #[cfg(test)]
             scan_count: AtomicUsize::new(0),
         }
@@ -133,7 +133,7 @@ impl Handler {
             proxies,
             urls,
             self.opts.common_opts.url.as_deref(),
-            &self.proxy_manager,
+            &self.health,
             allow_replace_live,
         );
 
@@ -239,11 +239,12 @@ mod tests {
 
     use super::{Handler, HandlerOptions};
     use crate::{
-        app::remote_content_manager::ProxyManager,
+        app::remote_content_manager::{
+            ProxyManager, providers::proxy_provider::ProviderState,
+        },
         proxy::{
             OutboundNode,
             group::GroupProxyAPIResponse,
-            mocks::MockDummyProxyProvider,
             utils::{
                 provider_helper::MemberUrls,
                 test_utils::noop::{NoopOutboundHandler, NoopResolver},
@@ -263,12 +264,7 @@ mod tests {
         let b = make_node("b");
         let a_weak = a.downgrade();
         let slot = Arc::new(ArcSwap::from_pointee(vec![a.clone(), b.clone()]));
-        let mut provider = MockDummyProxyProvider::new();
-        provider.expect_proxies().returning({
-            let slot = slot.clone();
-            move || slot.load_full()
-        });
-        provider.expect_route_changes().returning(|| None);
+        let provider = ProviderState::from_swap(slot.clone(), None);
 
         let pm = ProxyManager::new(Arc::new(NoopResolver), None);
         let handler = Handler::new(
@@ -276,8 +272,8 @@ mod tests {
                 name: "FALLBACK".to_owned(),
                 ..Default::default()
             },
-            vec![Arc::new(provider)],
-            pm.clone(),
+            vec![provider.into()],
+            pm.health(),
         );
 
         let snap = slot.load_full();

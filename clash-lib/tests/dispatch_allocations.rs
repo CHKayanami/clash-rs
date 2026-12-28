@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 //! Isolated allocation and layout checks for outbound dispatch futures.
 //! This allocator belongs only to this integration-test executable.
 //! The test allocator forwards every pointer/layout unchanged to System; it

@@ -1,4 +1,4 @@
-use std::{collections::{HashMap, HashSet}, sync::Arc};
+use std::{collections::HashMap, sync::Arc};
 
 use tokio::{sync::watch, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
@@ -13,8 +13,8 @@ use crate::{
     runner::ServiceContext,
 };
 
-pub(super) struct ProviderHandleEntry {
-    pub handle: Option<JoinHandle<()>>,
+pub(super) struct ListenerEntry {
+    pub handle: JoinHandle<()>,
     pub stop_token: CancellationToken,
     users_tx: Option<watch::Sender<Vec<InboundUser>>>,
 }
@@ -22,28 +22,28 @@ pub(super) struct ProviderHandleEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Config, create_components, setup_default_crypto_provider};
+    use crate::{Config, RuntimeComponents, setup_default_crypto_provider};
     use crate::app::remote_content_manager::providers::{
         file_vehicle::Vehicle, inbound_provider::InboundSetProvider,
     };
     use crate::common::auth::PlainAuthenticator;
-    use std::{net::TcpListener, time::Duration};
-    use tokio::sync::{Mutex, mpsc};
+    use futures::poll;
+    use std::{mem::take, net::TcpListener, time::Duration};
+    use tokio::sync::{Mutex, broadcast, mpsc};
 
     #[tokio::test]
-    async fn periodic_failure_restores_old_listeners_and_retries_same_content() {
+    async fn provider_update_reports_bind_errors_without_restoring_removed_listeners() {
         setup_default_crypto_provider();
         let dir = tempfile::tempdir().unwrap();
         let config = Config::Str("mode: direct\ntun:\n  enable: false\n".into())
             .try_parse().unwrap();
-        let components = create_components(
-            dir.path().to_path_buf(), config, CancellationToken::new(), None,
+        let components = RuntimeComponents::new(
+            config, dir.path().display().to_string(), false, broadcast::channel(16).0,
         ).await.unwrap();
-        let runtime = Arc::new(ProviderRuntime {
+        let runtime = Arc::new(ListenerRuntime {
             dispatcher: components.dispatcher.clone(),
             authenticator: Arc::new(PlainAuthenticator::new(vec![])),
-            cancellation_token: CancellationToken::new(),
-            context: None,
+            context: ServiceContext::default(),
         });
         let old_port = TcpListener::bind("127.0.0.1:0").unwrap();
         let old_address = old_port.local_addr().unwrap();
@@ -62,33 +62,44 @@ mod tests {
         let update_handles = handles.clone();
         let update_runtime = runtime.clone();
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let provider = InboundSetProvider::new(
-            "rollback".into(), Duration::from_millis(100),
-            Arc::new(Vehicle::new(path.to_str().unwrap())),
-            move |opts| {
-                let handles = update_handles.clone();
-                let runtime = update_runtime.clone();
-                let tx = tx.clone();
-                Box::pin(async move {
-                    let mut guard = handles.lock().await;
-                    let (next, result) = runtime.update(
-                        std::mem::take(&mut *guard), opts,
-                    ).await;
-                    *guard = next;
-                    tx.send(result.is_ok()).unwrap();
-                    result
-                })
-            },
-        ).unwrap();
-        provider.initialize().await.unwrap();
+        let provider = Arc::new(
+            InboundSetProvider::new(
+                "listeners".into(),
+                Duration::from_millis(100),
+                Arc::new(Vehicle::new(path.to_str().unwrap())),
+                move |opts| {
+                    let handles = update_handles.clone();
+                    let runtime = update_runtime.clone();
+                    let tx = tx.clone();
+                    Box::pin(async move {
+                        let mut guard = handles.lock().await;
+                        let (next, result) = runtime
+                            .update(take(&mut *guard), opts)
+                            .await;
+                        *guard = next;
+                        tx.send(result.is_ok()).unwrap();
+                        result
+                    })
+                },
+            ),
+        );
+        provider.load_initial().await.unwrap();
+        let poll_cancel = CancellationToken::new();
+        let poll_task = {
+            let provider = provider.clone();
+            let cancel = poll_cancel.clone();
+            tokio::spawn(async move {
+                provider.run(cancel).await;
+            })
+        };
         assert_eq!(rx.recv().await, Some(true));
         assert!(TcpListener::bind(old_address).is_err());
         {
             let mut guard = handles.lock().await;
             let opt = guard.keys().next().unwrap().clone();
-            let original_token = guard.values().next().unwrap().stop_token.clone();
+            let original_token = guard.values().flatten().next().unwrap().stop_token.clone();
             let (next, result) = runtime.update(
-                std::mem::take(&mut *guard), vec![opt.clone(), opt],
+                take(&mut *guard), vec![opt.clone(), opt],
             ).await;
             *guard = next;
             assert!(result.unwrap_err().to_string().contains("duplicate"));
@@ -103,8 +114,7 @@ mod tests {
         assert!(result.unwrap_err().to_string().contains("duplicate"));
         assert!(empty.is_empty());
         drop(new_port);
-        // Change the protocol on the same port, then fail after another new
-        // listener has started. Rollback must restore the removed old listener.
+        // A failed binding must not undo either successful change.
         std::fs::write(&path, format!("listeners:\n{}{}{}",
             listener("replacement", "mixed", old_address.port()),
             listener("new", "socks", new_address.port()),
@@ -112,41 +122,62 @@ mod tests {
         )).unwrap();
         assert_eq!(tokio::time::timeout(Duration::from_secs(5), rx.recv())
             .await.unwrap(), Some(false));
-        {
-            let guard = handles.lock().await;
-            assert_eq!(guard.len(), 1);
-            assert_eq!(guard.keys().next().unwrap().common_opts().name, "old");
-            assert!(TcpListener::bind(old_address).is_err());
-            let _released = TcpListener::bind(new_address).unwrap();
+        poll_cancel.cancel();
+        poll_task.await.unwrap();
+        let old = take(&mut *handles.lock().await);
+        assert_eq!(old.len(), 3);
+        for (opt, entry) in &old {
+            assert_eq!(entry.is_some(), opt.common_opts().name != "conflict");
         }
-        drop(occupied);
-        assert_eq!(tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                match rx.recv().await {
-                    Some(true) => break,
-                    Some(false) => {},
-                    None => panic!("provider update channel closed before success"),
-                }
-            }
-        }).await, Ok(()));
-        assert_eq!(handles.lock().await.len(), 3);
         assert!(TcpListener::bind(new_address).is_err());
-        provider.stop().await;
-        stop(std::mem::take(&mut *handles.lock().await)).await;
+        drop(occupied);
+
+        // A later refresh can bind the failed entry without restarting peers.
+        let active = old.iter().find(|(o, _)| o.common_opts().name == "new")
+            .unwrap().1.as_ref().unwrap().handle.id();
+        let opts = old.keys().cloned().collect();
+        let (old, result) = runtime.update(old, opts).await;
+        result.unwrap();
+        assert!(old.values().all(Option::is_some));
+        assert!(old.values().flatten().any(|entry| entry.handle.id() == active));
+
+        // Cancel while replacing a listener. Neither the new port nor the
+        // previous binding should be started once stop(old) returns.
+        let opts: Vec<_> = old.keys().cloned().collect();
+        let mut changed = opts.clone();
+        changed.iter_mut().find(|o| o.common_opts().name == "new")
+            .unwrap().common_opts_mut().port = 0;
+        let mut update = Box::pin(runtime.update(old, changed));
+        assert!(poll!(&mut update).is_pending());
+        runtime.context.cancellation_token().cancel();
+        let (next, result) = update.await;
+        assert!(next.is_empty());
+        assert!(matches!(result, Err(Error::Operation(msg)) if msg == "shutting down"));
+
+        // A final provider callback can also arrive after cancellation.
+        let (next, result) = runtime.update(next, opts).await;
+        assert!(next.is_empty());
+        assert!(matches!(result, Err(Error::Operation(msg)) if msg == "shutting down"));
         let _old_released = TcpListener::bind(old_address).unwrap();
         let _new_released = TcpListener::bind(new_address).unwrap();
         let _conflict_released = TcpListener::bind(occupied_address).unwrap();
     }
 }
 
-pub(super) struct ProviderRuntime {
+pub(super) struct ListenerRuntime {
     pub dispatcher: Arc<Dispatcher>,
     pub authenticator: ThreadSafeAuthenticator,
-    pub cancellation_token: CancellationToken,
-    pub context: Option<ServiceContext>,
+    pub context: ServiceContext,
 }
 
-type Handles = HashMap<InboundOpts, ProviderHandleEntry>;
+// Keep failed bindings visible and addressable by the next PATCH.
+pub(super) type Handles = HashMap<InboundOpts, Option<ListenerEntry>>;
+
+impl ListenerEntry {
+    pub(super) fn active(&self) -> bool {
+        !self.handle.is_finished() && !self.stop_token.is_cancelled()
+    }
+}
 
 fn users(opts: &InboundOpts) -> Option<&Vec<InboundUser>> {
     match opts {
@@ -157,22 +188,28 @@ fn users(opts: &InboundOpts) -> Option<&Vec<InboundUser>> {
     }
 }
 
-async fn stop(handles: Handles) {
-    for entry in handles.values() {
+pub(super) async fn stop(handles: Handles) -> Result<()> {
+    let mut result = Ok(());
+    for entry in handles.values().flatten() {
         entry.stop_token.cancel();
     }
     for (opts, entry) in handles {
-        if let Some(handle) = entry.handle
-            && let Err(error) = handle.await
-        {
-            warn!("provider inbound '{}' stopped with error: {error}",
+        if let Some(entry) = entry && let Err(error) = entry.handle.await {
+            result = Err(Error::Operation(error.to_string()));
+            warn!("inbound '{}' stopped with error: {error}",
                 opts.common_opts().name);
         }
     }
+    result
 }
 
-impl ProviderRuntime {
-    async fn start(&self, opts: &InboundOpts) -> Result<ProviderHandleEntry> {
+async fn shutdown(handles: Handles) -> (Handles, Result<()>) {
+    let _ = stop(handles).await;
+    (Handles::new(), Err(Error::Operation("shutting down".into())))
+}
+
+impl ListenerRuntime {
+    async fn start(&self, opts: &InboundOpts) -> Result<ListenerEntry> {
         let (users_tx, users_rx) = match users(opts) {
             Some(users) => {
                 let (tx, rx) = watch::channel(users.clone());
@@ -183,86 +220,81 @@ impl ProviderRuntime {
         let runners = build_network_listeners(
             opts, self.dispatcher.clone(), self.authenticator.clone(), users_rx,
         ).await?;
-        let stop_token = self.cancellation_token.child_token();
+        let stop_token = self.context.cancellation_token().child_token();
         let task_stop_token = stop_token.clone();
         let name = opts.common_opts().name.clone();
-        let critical_name = format!("provider_inbound_{name}");
+        let critical_name = format!("inbound_{name}");
         let task = async move {
             tokio::select! {
                 _ = futures::future::try_join_all(runners) => {
-                    warn!("Provider inbound {name} exited unexpectedly");
+                    warn!("Inbound {name} exited unexpectedly");
                 }
                 _ = task_stop_token.cancelled() => {
-                    info!("Provider inbound {name} closed");
+                    info!("Inbound {name} closed");
                 }
             }
         };
-        let handle = if let Some(ctx) = &self.context {
-            ctx.spawn_critical_with_token(critical_name, stop_token.clone(), task)
-        } else {
-            tokio::spawn(task)
-        };
-        Ok(ProviderHandleEntry { handle: Some(handle), stop_token, users_tx })
+        let handle = self.context.spawn_critical_with_token(
+            critical_name, stop_token.clone(), task,
+        );
+        Ok(ListenerEntry { handle, stop_token, users_tx })
     }
 
     pub async fn update(&self, mut old: Handles, opts: Vec<InboundOpts>)
         -> (Handles, Result<()>)
     {
-        let mut seen = HashSet::with_capacity(opts.len());
-        for opt in &opts {
-            if !seen.insert(opt) {
-                return (old, Err(Error::Operation(format!(
-                    "duplicate provider inbound '{}'", opt.common_opts().name
-                ))));
-            }
+        let cancel = self.context.cancellation_token();
+        if cancel.is_cancelled() {
+            return shutdown(old).await;
         }
-        let mut retained = Handles::new();
-        let mut added = Vec::new();
-        let mut reused = Vec::new();
+        if let Err(err) = InboundOpts::validate_unique(&opts) {
+            return (old, Err(err));
+        }
+        let mut next = Handles::with_capacity(opts.len());
         for opt in opts {
-            if let Some((previous, entry)) = old.remove_entry(&opt) {
-                retained.insert(previous, entry);
-                reused.push(opt);
+            let entry = if old.get(&opt).and_then(Option::as_ref)
+                .is_some_and(ListenerEntry::active)
+            {
+                old.remove(&opt).flatten()
             } else {
-                added.push(opt);
-            }
+                None
+            };
+            next.insert(opt, entry);
         }
-        let removed: Vec<_> = old.keys().cloned().collect();
-        stop(old).await;
-        let mut started = Handles::new();
-        for opt in added {
-            match self.start(&opt).await {
-                Ok(entry) => { started.insert(opt, entry); }
-                Err(error) => {
-                    stop(started).await;
-                    for previous in removed {
-                        match self.start(&previous).await {
-                            Ok(entry) => { retained.insert(previous, entry); }
-                            Err(restore_error) => {
-                                let error = Error::Operation(format!(
-                                    "provider update failed: {error}; rollback failed: {restore_error}"
-                                ));
-                                if let Some(ctx) = &self.context {
-                                    ctx.report_fatal(error.to_string());
-                                }
-                                return (retained, Err(error));
-                            }
+        let mut result = stop(old).await;
+        for (opt, slot) in &mut next {
+            if let Some(entry) = slot {
+                if let (Some(users), Some(tx)) = (users(opt), &entry.users_tx) {
+                    tx.send_if_modified(|current| {
+                        if current == users {
+                            return false;
                         }
-                    }
-                    return (retained, Err(error));
+                        current.clone_from(users);
+                        true
+                    });
+                }
+                continue;
+            }
+            let entry = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return shutdown(next).await,
+                entry = self.start(opt) => entry,
+            };
+            match entry {
+                Ok(entry) => *slot = Some(entry),
+                Err(error) => {
+                    let error = Error::Operation(format!(
+                        "failed to start inbound '{}' on port {}: {error}",
+                        opt.common_opts().name, opt.common_opts().port,
+                    ));
+                    warn!("{error}");
+                    result = result.and(Err(error));
                 }
             }
         }
-        // Commit user changes only after every new listener is ready. Keep the
-        // old keys and user lists intact until then so rollback needs no undo.
-        for opt in reused {
-            if let Some((_, entry)) = retained.remove_entry(&opt) {
-                if let (Some(users), Some(tx)) = (users(&opt), &entry.users_tx) {
-                    let _ = tx.send(users.clone());
-                }
-                started.insert(opt, entry);
-            }
+        if cancel.is_cancelled() {
+            return shutdown(next).await;
         }
-        (started, Ok(()))
+        (next, result)
     }
 }

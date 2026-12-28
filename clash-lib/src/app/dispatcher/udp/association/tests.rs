@@ -29,18 +29,25 @@ struct Fixture {
     replies: ReplyReceiver,
     events: mpsc::UnboundedReceiver<FlowClosed>,
     manager: Arc<Manager>,
+    stats_cancel: tokio_util::sync::CancellationToken,
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        self.stats_cancel.cancel();
+    }
 }
 impl Fixture {
     fn new(timeout: Duration) -> Self {
         let (replies, rx) = replies::channel(64);
         let (closed_flows, events) = mpsc::unbounded_channel();
         let manager = Manager::new();
+        let stats_cancel = manager.start_for_test();
         let pool = UdpAssociationPool::new(AssociationConfig {
             #[cfg(feature = "tun")] direct: None,
             replies: replies.into(), closed_flows, manager: manager.clone(), allow_quic: Arc::new(AtomicBool::new(true)),
             timeout, capacity: Arc::new(Semaphore::new(64)),
         });
-        Self { pool, replies: rx, events, manager }
+        Self { pool, replies: rx, events, manager, stats_cancel }
     }
     async fn connect(&self, outbound: &ProtocolOutbound, sess: &Session) -> UdpFlow {
         self.pool.connect(outbound, sess, resolver(), Arc::new(TrackerInfo::new(sess.clone(), None))).await.unwrap()

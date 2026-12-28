@@ -1,39 +1,31 @@
-use crate::proxy::RouteChange;
-use std::{collections::HashMap, io, sync::Arc};
+use std::sync::Arc;
 
 use arc_swap::ArcSwapOption;
-use async_trait::async_trait;
-use erased_serde::Serialize;
 use fancy_regex::Regex;
 use parking_lot::Mutex;
 
-use crate::{
-    app::remote_content_manager::providers::{
-        Provider, ProviderType, ProviderVehicleType,
-    },
-    proxy::OutboundNode,
-};
+use crate::proxy::OutboundNode;
 
-use super::{ArcProxyProvider, ProxyProvider};
+use super::ProviderState;
 
 struct FilteredSnapshot {
     raw_snapshot: Arc<Vec<OutboundNode>>,
     filtered_snapshot: Arc<Vec<OutboundNode>>,
 }
 
-/// A wrapper around another `ProxyProvider` that filters its proxy nodes
-/// by a regular expression matching against their names.
-pub struct FilteredProxyProvider {
-    inner: ArcProxyProvider,
+/// A view over `ProviderState` that filters its proxy nodes by a regular
+/// expression matching against their names.
+pub struct FilteredProviderView {
+    inner: Arc<ProviderState>,
     filter: Arc<Regex>,
     empty_fallback: Option<OutboundNode>,
-    cache: Arc<ArcSwapOption<FilteredSnapshot>>,
+    cache: ArcSwapOption<FilteredSnapshot>,
     publish_lock: Mutex<()>,
 }
 
-impl FilteredProxyProvider {
+impl FilteredProviderView {
     pub fn new(
-        inner: ArcProxyProvider,
+        inner: Arc<ProviderState>,
         filter: Arc<Regex>,
         empty_fallback: Option<OutboundNode>,
     ) -> Self {
@@ -41,7 +33,7 @@ impl FilteredProxyProvider {
             inner,
             filter,
             empty_fallback,
-            cache: Arc::new(ArcSwapOption::new(None)),
+            cache: ArcSwapOption::new(None),
             publish_lock: Mutex::new(()),
         }
     }
@@ -61,82 +53,40 @@ impl FilteredProxyProvider {
 
         Arc::new(filtered)
     }
-}
 
-#[async_trait]
-impl Provider for FilteredProxyProvider {
-    fn name(&self) -> &str {
-        self.inner.name()
-    }
-
-    fn vehicle_type(&self) -> ProviderVehicleType {
-        self.inner.vehicle_type()
-    }
-
-    fn typ(&self) -> ProviderType {
-        self.inner.typ()
-    }
-
-    async fn initialize(&self) -> io::Result<()> {
-        self.inner.initialize().await
-    }
-
-    async fn update(&self) -> io::Result<()> {
-        self.inner.update().await
-    }
-
-    async fn as_map(&self) -> HashMap<String, Box<dyn Serialize + Send>> {
-        self.inner.as_map().await
-    }
-}
-
-#[async_trait]
-impl ProxyProvider for FilteredProxyProvider {
-    fn proxies(&self) -> Arc<Vec<OutboundNode>> {
+    pub fn proxies(&self) -> Arc<Vec<OutboundNode>> {
         let current = self.inner.proxies();
         self.resolve_from_raw_snapshot(current)
     }
 
-    fn route_changes(&self) -> Option<RouteChange> {
-        self.inner.route_changes()
+    pub(super) fn state(&self) -> &ProviderState {
+        &self.inner
     }
 
-    fn healthcheck_url(&self) -> Option<&str> {
-        self.inner.healthcheck_url()
-    }
-
-    fn raw_snapshot_from_snapshots(
-        &self,
-        snapshots: &HashMap<usize, Arc<Vec<OutboundNode>>>,
-    ) -> Arc<Vec<OutboundNode>> {
-        self.inner.raw_snapshot_from_snapshots(snapshots)
-    }
-
-    fn resolve_from_raw_snapshot(
+    pub(crate) fn resolve_from_raw_snapshot(
         &self,
         raw: Arc<Vec<OutboundNode>>,
     ) -> Arc<Vec<OutboundNode>> {
-        let current = self.inner.resolve_from_raw_snapshot(raw);
         if let Some(cached) = self.cache.load().as_deref()
-            && Arc::ptr_eq(&cached.raw_snapshot, &current)
+            && Arc::ptr_eq(&cached.raw_snapshot, &raw)
         {
             return cached.filtered_snapshot.clone();
         }
 
-        let filtered_arc = self.filter_nodes(&current);
+        let filtered_arc = self.filter_nodes(&raw);
 
         // Validate under `publish_lock` so a concurrent provider refresh +
         // cache invalidation can never be overwritten with a superseded snapshot,
         // while allowing tracker rebuilds and traffic lookups to share one Arc.
         let _guard = self.publish_lock.lock();
         if let Some(cached) = self.cache.load().as_deref()
-            && Arc::ptr_eq(&cached.raw_snapshot, &current)
+            && Arc::ptr_eq(&cached.raw_snapshot, &raw)
         {
             return cached.filtered_snapshot.clone();
         }
-        if self.inner.is_snapshot_current(&current) {
+        if self.inner.is_snapshot_current(&raw) {
             self.cache.store(Some(Arc::new(FilteredSnapshot {
-                raw_snapshot: current,
+                raw_snapshot: raw,
                 filtered_snapshot: filtered_arc.clone(),
             })));
         }
@@ -144,15 +94,17 @@ impl ProxyProvider for FilteredProxyProvider {
         filtered_arc
     }
 
-    fn is_snapshot_current(&self, snapshot: &Arc<Vec<OutboundNode>>) -> bool {
+    pub(crate) fn is_snapshot_current(
+        &self,
+        snapshot: &Arc<Vec<OutboundNode>>,
+    ) -> bool {
         self.cache.load().as_deref().is_some_and(|cached| {
             Arc::ptr_eq(&cached.filtered_snapshot, snapshot)
                 && self.inner.is_snapshot_current(&cached.raw_snapshot)
         })
     }
 
-    fn invalidate_stale_cache(&self) {
-        self.inner.invalidate_stale_cache();
+    pub(crate) fn invalidate_stale_cache(&self) {
         let _guard = self.publish_lock.lock();
         if let Some(cached) = self.cache.load().as_deref()
             && !self.inner.is_snapshot_current(&cached.raw_snapshot)
@@ -160,152 +112,88 @@ impl ProxyProvider for FilteredProxyProvider {
             self.cache.store(None);
         }
     }
-
-    fn touch(&self) {
-        self.inner.touch();
-    }
-
-    async fn healthcheck(&self) {
-        self.inner.healthcheck().await;
-    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    use arc_swap::ArcSwap;
+
     use super::*;
-    use crate::app::remote_content_manager::providers::ProviderVehicleType;
-    use crate::proxy::direct;
-    use crate::proxy::reject;
-    use erased_serde::Serialize as ESerialize;
-
-    struct DummyProvider {
-        name: String,
-        proxies: Arc<Vec<OutboundNode>>,
-    }
-
-    #[async_trait]
-    impl Provider for DummyProvider {
-        fn name(&self) -> &str {
-            &self.name
-        }
-
-        fn vehicle_type(&self) -> ProviderVehicleType {
-            ProviderVehicleType::Compatible
-        }
-
-        fn typ(&self) -> ProviderType {
-            ProviderType::Proxy
-        }
-
-        async fn initialize(&self) -> std::io::Result<()> {
-            Ok(())
-        }
-
-        async fn update(&self) -> std::io::Result<()> {
-            Ok(())
-        }
-
-        async fn as_map(&self) -> HashMap<String, Box<dyn ESerialize + Send>> {
-            HashMap::new()
-        }
-    }
-
-    #[async_trait]
-    impl ProxyProvider for DummyProvider {
-        fn proxies(&self) -> Arc<Vec<OutboundNode>> {
-            self.proxies.clone()
-        }
-
-        fn touch(&self) {}
-
-        async fn healthcheck(&self) {}
-    }
+    use crate::{
+        app::remote_content_manager::providers::proxy_provider::TestProviderSource,
+        proxy::{direct, reject},
+    };
 
     #[test]
-    fn test_filtered_proxy_provider() {
-        let p1: OutboundNode = OutboundNode::protocol(Arc::new(direct::Handler::new("HK 01")));
-        let p2: OutboundNode = OutboundNode::protocol(Arc::new(direct::Handler::new("US 01")));
-        let p3: OutboundNode = OutboundNode::protocol(Arc::new(direct::Handler::new("TW 01")));
-        let reject_handler: OutboundNode =
+    fn test_filtered_provider_view() {
+        let p1 = OutboundNode::protocol(Arc::new(direct::Handler::new("HK 01")));
+        let p2 = OutboundNode::protocol(Arc::new(direct::Handler::new("US 01")));
+        let p3 = OutboundNode::protocol(Arc::new(direct::Handler::new("TW 01")));
+        let reject_handler =
             OutboundNode::protocol(Arc::new(reject::Handler::new("REJECT")));
 
-        let dummy = Arc::new(DummyProvider {
-            name: "test_provider".to_string(),
-            proxies: Arc::new(vec![p1.clone(), p2.clone(), p3.clone()]),
-        });
+        let state = ProviderState::from_static(vec![p1, p2, p3]);
 
         // Test 1: Match HK
         let filter_hk = Arc::new(Regex::new(r"HK.*").unwrap());
-        let filtered_provider =
-            FilteredProxyProvider::new(dummy.clone(), filter_hk, None);
-        let res = filtered_provider.proxies();
+        let filtered = FilteredProviderView::new(state.clone(), filter_hk, None);
+        let res = filtered.proxies();
         assert_eq!(res.len(), 1);
         assert_eq!(res[0].name(), "HK 01");
 
         // Test 2: Caching check
-        let res2 = filtered_provider.proxies();
+        let res2 = filtered.proxies();
         assert!(Arc::ptr_eq(&res, &res2));
 
         // Test 3: No match without fallback
         let filter_sg = Arc::new(Regex::new(r"SG.*").unwrap());
-        let filtered_provider_empty =
-            FilteredProxyProvider::new(dummy.clone(), filter_sg, None);
-        let res_empty = filtered_provider_empty.proxies();
+        let filtered_empty =
+            FilteredProviderView::new(state.clone(), filter_sg, None);
+        let res_empty = filtered_empty.proxies();
         assert_eq!(res_empty.len(), 0);
 
         // Test 4: No match with fallback
         let filter_sg2 = Arc::new(Regex::new(r"SG.*").unwrap());
-        let filtered_provider_fallback = FilteredProxyProvider::new(
-            dummy.clone(),
+        let filtered_fallback = FilteredProviderView::new(
+            state.clone(),
             filter_sg2,
             Some(reject_handler),
         );
-        let res_fb = filtered_provider_fallback.proxies();
+        let res_fb = filtered_fallback.proxies();
         assert_eq!(res_fb.len(), 1);
         assert_eq!(res_fb[0].name(), "REJECT");
 
         // Test 5: Negative lookahead (filter out TW and US)
-        let filter_lookahead = Arc::new(Regex::new(r"^(?!.*(?:TW|US)).*$").unwrap());
-        let filtered_provider_la =
-            FilteredProxyProvider::new(dummy.clone(), filter_lookahead, None);
-        let res_la = filtered_provider_la.proxies();
+        let filter_lookahead =
+            Arc::new(Regex::new(r"^(?!.*(?:TW|US)).*$").unwrap());
+        let filtered_la =
+            FilteredProviderView::new(state.clone(), filter_lookahead, None);
+        let res_la = filtered_la.proxies();
         assert_eq!(res_la.len(), 1);
         assert_eq!(res_la[0].name(), "HK 01");
 
         // Test 6: Positive lookbehind
         let filter_lookbehind = Arc::new(Regex::new(r"(?<=HK\s)01").unwrap());
-        let filtered_provider_lb =
-            FilteredProxyProvider::new(dummy, filter_lookbehind, None);
-        let res_lb = filtered_provider_lb.proxies();
+        let filtered_lb = FilteredProviderView::new(state, filter_lookbehind, None);
+        let res_lb = filtered_lb.proxies();
         assert_eq!(res_lb.len(), 1);
         assert_eq!(res_lb[0].name(), "HK 01");
     }
 
     #[test]
     fn concurrent_refresh_during_filter_does_not_cache_stale_snapshot() {
-        use arc_swap::ArcSwap;
-        use std::sync::atomic::{AtomicBool, Ordering};
-
-        struct AdvancingProvider {
+        struct AdvancingSource {
             current: ArcSwap<Vec<OutboundNode>>,
             next: Arc<Vec<OutboundNode>>,
             advanced: AtomicBool,
         }
 
-        #[async_trait]
-        impl Provider for AdvancingProvider {
-            fn name(&self) -> &str { "advancing" }
-            fn vehicle_type(&self) -> ProviderVehicleType { ProviderVehicleType::Http }
-            fn typ(&self) -> ProviderType { ProviderType::Proxy }
-            async fn initialize(&self) -> io::Result<()> { Ok(()) }
-            async fn update(&self) -> io::Result<()> { Ok(()) }
-            async fn as_map(&self) -> HashMap<String, Box<dyn ESerialize + Send>> {
-                HashMap::new()
-            }
-        }
-
-        #[async_trait]
-        impl ProxyProvider for AdvancingProvider {
+        impl TestProviderSource for AdvancingSource {
             fn proxies(&self) -> Arc<Vec<OutboundNode>> {
                 let snap = self.current.load_full();
                 // Simulate a provider refresh occurring immediately after the
@@ -315,25 +203,33 @@ mod tests {
                 }
                 snap
             }
-            fn is_snapshot_current(&self, snapshot: &Arc<Vec<OutboundNode>>) -> bool {
+
+            fn is_snapshot_current(
+                &self,
+                snapshot: &Arc<Vec<OutboundNode>>,
+            ) -> bool {
                 Arc::ptr_eq(snapshot, &self.current.load_full())
             }
-            fn touch(&self) {}
-            async fn healthcheck(&self) {}
         }
 
-        let old_node = OutboundNode::protocol(Arc::new(direct::Handler::new("HK 01")));
+        let old_node =
+            OutboundNode::protocol(Arc::new(direct::Handler::new("HK 01")));
         let old_weak = old_node.downgrade();
-        let new_node = OutboundNode::protocol(Arc::new(direct::Handler::new("HK 02")));
+        let new_node =
+            OutboundNode::protocol(Arc::new(direct::Handler::new("HK 02")));
         let new_id = new_node.identity();
 
-        let inner = Arc::new(AdvancingProvider {
-            current: ArcSwap::from_pointee(vec![old_node]),
-            next: Arc::new(vec![new_node]),
-            advanced: AtomicBool::new(false),
-        });
-        let filtered = FilteredProxyProvider::new(
-            inner,
+        let state = ProviderState::from_custom(
+            Arc::new(AdvancingSource {
+                current: ArcSwap::from_pointee(vec![old_node]),
+                next: Arc::new(vec![new_node]),
+                advanced: AtomicBool::new(false),
+            }),
+            None,
+            None,
+        );
+        let filtered = FilteredProviderView::new(
+            state,
             Arc::new(Regex::new(r"HK.*").unwrap()),
             None,
         );

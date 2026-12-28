@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use tokio_util::sync::CancellationToken;
 use erased_serde::Serialize;
 use serde::Deserialize;
 use std::{
@@ -68,7 +69,8 @@ pub trait Provider {
     fn vehicle_type(&self) -> ProviderVehicleType;
     fn typ(&self) -> ProviderType;
     async fn initialize(&self) -> io::Result<()>;
-    async fn update(&self) -> io::Result<()>;
+    /// False only if cancelled before publication. Unchanged content counts as complete.
+    async fn update(&self, cancel: &CancellationToken) -> io::Result<bool>;
 
     async fn as_map(&self) -> HashMap<String, Box<dyn Serialize + Send>>;
 }

@@ -4,7 +4,7 @@
 Rust implementation of the Clash proxy protocol. Supports SS2022 (Shadowsocks 2022), Trojan, VMess, VLESS, Hysteria2, TUIC, ShadowQUIC, AnyTLS, WireGuard, SSH, Tailscale, Tor, and more. Built on Tokio async runtime.
 
 ## Workspace Structure
-Six crates: `clash-bin` (binary), `clash-lib` (core), `clash-doc`, `clash-ffi` (mobile FFI), `clash-dns`, `clash-netstack`. Rust 2024 edition, resolver = "3".
+Nine workspace crates: `clash-bin` (binary), `clash-lib` (core), `clash-common`, `clash-doc`, `clash-dns`, `clash-netstack`, `clash-ebpf`, `clash-ebpf-common`, `clash-shadowsocks`. Rust 2024 edition, resolver = "3".
 
 ## Workflow Rules
 - **Never commit directly to master** — always use a PR branch
@@ -35,7 +35,7 @@ Download the `x86_64-unknown-linux-gnu-binaries` artifact from the PR's CI run v
 - IPv4-mapped IPv6 addresses (`::ffff:x.x.x.x`) from dual-stack SS2022 inbound must be canonicalized before socket creation to avoid EINVAL on bind
 
 ## Outbound Manager
-- Provider proxies are stored in `proxy_providers: HashMap<String, ThreadSafeProxyProvider>` separately from `registry` (static proxies+groups)
+- Provider proxies are stored in `proxy_providers: HashMap<String, ArcProxyProvider>` separately from `registry` (static proxies+groups)
 - `get_outbound()` only searches `registry` — this is by design, not a regression
 - Common proxy response fields (name/type/udp/history/alive) are centralized in `OutboundManager::apply_common_proxy_fields`
 

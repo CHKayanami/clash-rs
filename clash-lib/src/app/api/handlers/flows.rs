@@ -2,13 +2,13 @@ use std::{collections::HashMap, sync::Arc};
 
 use axum::{
     Json, Router,
-    extract::{Query, State, WebSocketUpgrade, ws::Message},
+    extract::{Query, State, WebSocketUpgrade},
     response::IntoResponse,
     routing::get,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use tracing::{debug, warn};
+use crate::app::api::websocket::serve_frames;
 
 use crate::{
     app::{
@@ -293,44 +293,13 @@ pub async fn ws_handle(
 ) -> impl IntoResponse {
     let top = q.top.unwrap_or(20).clamp(1, 500);
     let include_closed = q.include_closed.unwrap_or(true);
-    let mut frames = state.samplers.subscribe_flows(
+    let frames = state.samplers.subscribe_flows(
         state.statistics_manager.clone(),
         top,
         include_closed,
     );
 
-    ws.on_failed_upgrade(|e| warn!("ws/flows upgrade error: {}", e))
-        .on_upgrade(move |mut socket: axum::extract::ws::WebSocket| async move {
-            loop {
-                tokio::select! {
-                    res = frames.recv() => {
-                        match res {
-                            Ok(frame) => {
-                                if let Err(e) = socket.send(Message::Text(frame)).await {
-                                    debug!("ws/flows send error: {}", e);
-                                    break;
-                                }
-                            }
-                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                        }
-                    }
-                    msg = socket.recv() => {
-                        match msg {
-                            Some(Ok(Message::Close(_))) | None => {
-                                debug!("ws/flows client disconnected");
-                                break;
-                            }
-                            Some(Err(e)) => {
-                                debug!("ws/flows receive error: {}", e);
-                                break;
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            }
-        })
+    serve_frames(ws, frames, &state.samplers)
 }
 
 #[cfg(test)]
@@ -344,6 +313,7 @@ mod tests {
     async fn test_real_ip_flows_use_connection_display_host() {
         for network in [Network::Tcp, Network::Udp] {
             let mgr = Manager::new();
+            let _stats = mgr.start_for_test().drop_guard();
             let cases = [
                 (Some("sniffed.example"), Some("mapped.example"),
                     "sniffed.example"),
@@ -409,7 +379,8 @@ mod tests {
     #[tokio::test]
     async fn test_subscribe_flows_broadcast() {
         let mgr = Manager::new();
-        let samplers = Arc::new(StreamSamplers::new());
+        let _stats = mgr.start_for_test().drop_guard();
+        let samplers = Arc::new(StreamSamplers::default());
         let mut sub1 = samplers.subscribe_flows(mgr.clone(), 20, true);
         let mut sub2 = samplers.subscribe_flows(mgr.clone(), 20, true);
 

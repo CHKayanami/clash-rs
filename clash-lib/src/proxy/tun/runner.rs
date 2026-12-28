@@ -777,6 +777,7 @@ mod shutdown_tests {
         let router = Arc::new(Router::new(Vec::new(), HashMap::new(), resolver.clone(),
             None, None, None, None, None, String::new()).await.unwrap());
         let dispatcher = Arc::new(Dispatcher::new(
+            Default::default(),
             Arc::new(OutboundManager::new_for_test(HashMap::new())), router,
             resolver.clone(), RunMode::Direct, StatisticsManager::new(), None, None, true,
         ));

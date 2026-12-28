@@ -11,18 +11,12 @@ use super::{
 };
 #[cfg(feature = "shadowquic")]
 use crate::proxy::shadowquic;
-#[cfg(feature = "shadowsocks")]
-use crate::proxy::shadowsocks;
-#[cfg(feature = "ssh")]
-use crate::proxy::ssh;
 #[cfg(feature = "tailscale")]
 use crate::proxy::tailscale;
 #[cfg(feature = "onion")]
 use crate::proxy::tor;
 #[cfg(feature = "tuic")]
 use crate::proxy::tuic;
-#[cfg(feature = "wireguard")]
-use crate::proxy::wg;
 use crate::{
     Error,
     app::{
@@ -36,8 +30,8 @@ use crate::{
                 ProviderVehicleType, ThreadSafeProviderVehicle, file_vehicle,
                 http_vehicle,
                 proxy_provider::{
-                    ArcProxyProvider, FilteredProxyProvider, PlainProvider,
-                    ProxySetProvider, provider_identity,
+                    ArcProxyProvider, FilteredProviderView, GroupProvider,
+                    PlainProvider, ProxySetProvider,
                 },
             },
         },
@@ -46,27 +40,31 @@ use crate::{
         OutboundGroupProtocol, OutboundProxyProtocol, OutboundProxyProviderDef,
         PROXY_DIRECT, PROXY_GLOBAL, PROXY_REJECT,
     },
-    print_and_exit,
     proxy::{
-        OutboundNode, OutboundType, RouteChange, anytls,
-        direct::{self},
-        fallback,
+        HandlerCommonOptions, OutboundNode, OutboundType, RouteChange,
+        converters,
+        direct, fallback,
         group::smart,
-        converters::http::build_handler as build_http_handler,
         hysteria2, loadbalance, reject,
         selector::{self, ThreadSafeSelectorControl},
-        socks, trojan, urltest,
+        urltest,
         utils::{
             DialerProxyConnector, OutboundNodeRegistry, ProviderRegistry, RemoteConnector,
         },
-        vless, vmess,
     },
+    runner::ServiceContext,
 };
 use anyhow::Result;
 use erased_serde::Serialize;
-use hyper::Uri;
 use fancy_regex::Regex;
-use std::{collections::{HashMap, HashSet}, path::PathBuf, sync::Arc, time::Duration};
+use hyper::Uri;
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{task::spawn_blocking, time::{Instant, MissedTickBehavior, interval_at}};
 use tracing::{debug, error, info, warn};
 
 static RESERVED_PROVIDER_NAME: &str = "default";
@@ -80,6 +78,7 @@ pub struct OutboundManager {
     proxy_providers: HashMap<String, ArcProxyProvider>,
     proxy_manager: ProxyManager,
     selector_control: HashMap<String, ThreadSafeSelectorControl>,
+    smart_groups: Vec<(String, Arc<smart::Handler>)>,
     ecmp_manager: Arc<EcmpManager>,
     route_state: Arc<RouteStateHub>,
 }
@@ -90,15 +89,8 @@ pub type ThreadSafeOutboundManager = Arc<OutboundManager>;
 
 impl Drop for OutboundManager {
     fn drop(&mut self) {
-        // DNS and HTTP bootstrap clients share the outbound registry.
-        // Groups in it hold health checks which refer back to DNS. Release
-        // the owned entries when the manager goes away to break that cycle.
-        // Publish the empty registry before releasing the old snapshot, since
-        // cleanup may itself access shared runtime resources.
-        let handlers = self.registry.swap(Arc::new(HashMap::new()));
         self.route_state.stop_fallback_tracker();
         self.ecmp_manager.remove_static_targets();
-        drop(handlers);
     }
 }
 
@@ -146,15 +138,20 @@ impl OutboundManager {
             registry,
             proxy_manager,
             selector_control,
+            smart_groups: Vec::new(),
             proxy_providers: provider_registry,
             ecmp_manager,
             route_state,
         };
 
         debug!("initializing proxy providers");
-        let providers = m.load_proxy_providers(
-            cwd, proxy_providers, dns_resolver, system_resolver,
-        ).await?;
+        m.load_proxy_providers(
+            cwd,
+            proxy_providers,
+            dns_resolver,
+            system_resolver,
+        )
+        .await?;
 
         debug!("initializing handlers");
         m.load_handlers(
@@ -162,7 +159,7 @@ impl OutboundManager {
             outbounds,
             outbound_groups,
             proxy_names,
-            cache_store,
+            &cache_store,
         )
         .await?;
 
@@ -177,11 +174,75 @@ impl OutboundManager {
         // Publish the complete generation, removing stale bootstrap entries.
         m.registry.store(Arc::new(handlers));
         m.ecmp_manager.replace_static_targets(&static_nodes);
-        // An overdue cache can trigger an immediate refresh. Only start it
-        // after the complete, validated group graph is visible.
-        for provider in providers { provider.start_polling(); }
 
         Ok(m)
+    }
+
+    /// Starts background provider polling, periodic healthchecks, and batched
+    /// smart-group state persistence under `ctx`.
+    pub(crate) fn run_background(
+        self: &Arc<Self>,
+        ctx: &ServiceContext,
+        cache_store: ThreadSafeCacheFile,
+    ) {
+        let cancel = ctx.cancellation_token().clone();
+        for provider in self.proxy_providers.values() {
+            if !provider.has_background_work() {
+                continue;
+            }
+            let provider = provider.clone();
+            let cancel = cancel.clone();
+            ctx.spawn(async move {
+                provider.run(cancel).await;
+            });
+        }
+
+        if !self.smart_groups.is_empty() {
+            let this = Arc::clone(self);
+            ctx.spawn(async move {
+                let period = Duration::from_secs(30);
+                let mut interval = interval_at(Instant::now() + period, period);
+                interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => break,
+                        _ = interval.tick() => {}
+                    }
+                    // Finish any in-flight write before exiting so the final
+                    // shutdown flush runs strictly after this periodic write.
+                    if let Err(err) = this.flush_smart_stats(&cache_store).await {
+                        error!("failed to persist smart stats batch: {err:#}");
+                    }
+                }
+            });
+        }
+    }
+
+    /// Exports and writes changed smart proxy group stats in one redb transaction.
+    pub(crate) async fn flush_smart_stats(
+        &self, cache_store: &ThreadSafeCacheFile,
+    ) -> Result<()> {
+        let mut entries = Vec::new();
+        let mut dirty = Vec::new();
+        for (name, handler) in &self.smart_groups {
+            if let Some(stats) = handler.take_dirty_stats() {
+                entries.push((name.clone(), stats));
+                dirty.push(handler);
+            }
+        }
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let store = cache_store.clone();
+        let result = spawn_blocking(move || store.set_smart_stats_batch(&entries))
+            .await.unwrap_or_else(|e| Err(e.into()));
+        if result.is_err() {
+            for handler in dirty {
+                handler.retry_stats();
+            }
+        }
+        result
     }
 
     /// Look up a handler by name. Returns `None` when the name is not
@@ -280,7 +341,7 @@ impl OutboundManager {
     /// a wrapper of proxy_manager.url_test so that proxy_manager is not exposed
     pub async fn url_test(
         &self,
-        outbounds: &Vec<OutboundNode>,
+        outbounds: &[OutboundNode],
         url: &str,
         timeout: Duration,
     ) -> Vec<std::io::Result<(Duration, Duration)>> {
@@ -295,16 +356,18 @@ impl OutboundManager {
     pub(crate) fn capture_outbound_snapshots(&self) -> OutboundSnapshots {
         OutboundSnapshots {
             registry: self.registry.load_full(),
-            providers: self.proxy_providers.values()
-                .map(|provider| (provider_identity(provider), provider.proxies()))
+            providers: self
+                .proxy_providers
+                .values()
+                .map(|provider| {
+                    let state = provider.state();
+                    (state.identity(), state.proxies())
+                })
                 .collect(),
         }
     }
 
     pub(crate) fn invalidate_stale_provider_caches(&self) {
-        for provider in self.proxy_providers.values() {
-            provider.invalidate_stale_cache();
-        }
         for node in self.registry.load().values() {
             if let Some(group) = node.as_group() {
                 group.invalidate_stale_provider_caches();
@@ -320,7 +383,7 @@ impl OutboundManager {
         let mut raw: Vec<RouteChange> = self
             .proxy_providers
             .values()
-            .filter_map(|provider| provider.route_changes())
+            .filter_map(|provider| provider.state().route_changes())
             .collect();
         for node in self.registry.load().values() {
             if let Some(group) = node.as_group() {
@@ -467,6 +530,7 @@ impl OutboundManager {
             proxy_providers,
             proxy_manager,
             selector_control: HashMap::new(),
+            smart_groups: Vec::new(),
             ecmp_manager: EcmpManager::new(GlobalEcmpConfig::default()),
             route_state: Arc::new(RouteStateHub::new()),
         }
@@ -477,164 +541,87 @@ impl OutboundManager {
     fn load_single_plain_outbound(
         outbound: OutboundProxyProtocol,
         connector: Option<Arc<RemoteConnector>>,
-    ) -> Option<OutboundNode> {
+    ) -> Result<OutboundNode, Error> {
         match outbound {
             OutboundProxyProtocol::Direct(d) => {
-                Some(OutboundNode::protocol(Arc::new(direct::Handler::new(&d.name))))
+                Ok(OutboundNode::protocol(Arc::new(direct::Handler::new(&d.name))))
             }
             OutboundProxyProtocol::Reject(r) => {
-                Some(OutboundNode::protocol(Arc::new(reject::Handler::new(&r.name))))
+                Ok(OutboundNode::protocol(Arc::new(reject::Handler::new(&r.name))))
             }
             #[cfg(feature = "shadowsocks")]
             OutboundProxyProtocol::Ss(s) => {
-                let name = s.common_opts.name.clone();
-                crate::proxy::converters::shadowsocks::build_handler(&s, connector)
-                    .map(|x: shadowsocks::outbound::Handler| {
-                        OutboundNode::protocol(Arc::new(x))
-                    })
-                    .inspect_err(|e| {
-                        error!(
-                            "failed to load shadowsocks outbound {}: {}",
-                            name, e
-                        );
-                    })
-                    .ok()
+                converters::shadowsocks::build_handler(&s, connector)
+                    .map(|x| OutboundNode::protocol(Arc::new(x)))
             }
             OutboundProxyProtocol::Http(s) => {
-                let name = s.common_opts.name.clone();
-                build_http_handler(&s, connector)
+                converters::http::build_handler(&s, connector)
                     .map(|x| OutboundNode::protocol(Arc::new(x)))
-                    .inspect_err(|e| {
-                        error!("failed to load http outbound {}: {}", name, e);
-                    })
-                    .ok()
             }
             OutboundProxyProtocol::Socks5(s) => {
-                let name = s.common_opts.name.clone();
-                crate::proxy::converters::socks5::build_handler(&s, connector)
-                    .map(|x: socks::outbound::Handler| {
-                        OutboundNode::protocol(Arc::new(x))
-                    })
-                    .inspect_err(|e| {
-                        error!("failed to load socks5 outbound {}: {}", name, e);
-                    })
-                    .ok()
+                converters::socks5::build_handler(&s, connector)
+                    .map(|x| OutboundNode::protocol(Arc::new(x)))
             }
             OutboundProxyProtocol::Anytls(v) => {
-                let name = v.common_opts.name.clone();
-                crate::proxy::converters::anytls::build_handler(&v, connector)
-                    .map(|x: anytls::Handler| OutboundNode::protocol(Arc::new(x)))
-                    .inspect_err(|e| {
-                        error!("failed to load anytls outbound {}: {}", name, e);
-                    })
-                    .ok()
+                converters::anytls::build_handler(&v, connector)
+                    .map(|x| OutboundNode::protocol(Arc::new(x)))
             }
             OutboundProxyProtocol::Vmess(v) => {
-                let name = v.common_opts.name.clone();
-                crate::proxy::converters::vmess::build_handler(&v, connector)
-                    .map(|x: vmess::Handler| OutboundNode::protocol(Arc::new(x)))
-                    .inspect_err(|e| {
-                        error!("failed to load vmess outbound {}: {}", name, e);
-                    })
-                    .ok()
+                converters::vmess::build_handler(&v, connector)
+                    .map(|x| OutboundNode::protocol(Arc::new(x)))
             }
             OutboundProxyProtocol::Vless(v) => {
-                let name = v.common_opts.name.clone();
-                crate::proxy::converters::vless::build_handler(&v, connector)
-                    .map(|x: vless::Handler| OutboundNode::protocol(Arc::new(x)))
-                    .inspect_err(|e| {
-                        error!("failed to load vless outbound {}: {}", name, e);
-                    })
-                    .ok()
+                converters::vless::build_handler(&v, connector)
+                    .map(|x| OutboundNode::protocol(Arc::new(x)))
             }
             OutboundProxyProtocol::Trojan(v) => {
-                let name = v.common_opts.name.clone();
-                crate::proxy::converters::trojan::build_handler(&v, connector)
-                    .map(|x: trojan::Handler| OutboundNode::protocol(Arc::new(x)))
-                    .inspect_err(|e| {
-                        error!("failed to load trojan outbound {}: {}", name, e);
-                    })
-                    .ok()
+                converters::trojan::build_handler(&v, connector)
+                    .map(|x| OutboundNode::protocol(Arc::new(x)))
             }
             OutboundProxyProtocol::Hysteria2(h) => {
-                let name = h.name.clone();
                 h.try_into()
                     .map(|mut x: hysteria2::Handler| {
                         x.connector = connector;
                         OutboundNode::protocol(attach_quic_handler(x))
                     })
-                    .inspect_err(|e| {
-                        error!("failed to load hysteria2 outbound {}: {}", name, e);
-                    })
-                    .ok()
             }
             #[cfg(feature = "wireguard")]
             OutboundProxyProtocol::Wireguard(wg) => {
-                let name = wg.common_opts.name.clone();
-                crate::proxy::converters::wireguard::build_handler(&wg, connector)
-                    .map(|x: wg::Handler| OutboundNode::protocol(Arc::new(x)))
-                    .inspect_err(|e| {
-                        error!("failed to load wireguard outbound {}: {}", name, e);
-                    })
-                    .ok()
+                converters::wireguard::build_handler(&wg, connector)
+                    .map(|x| OutboundNode::protocol(Arc::new(x)))
             }
             #[cfg(feature = "ssh")]
             OutboundProxyProtocol::Ssh(ssh) => {
-                let name = ssh.common_opts.name.clone();
-                crate::proxy::converters::ssh::build_handler(&ssh, connector)
-                    .map(|x: ssh::Handler| OutboundNode::protocol(Arc::new(x)))
-                    .inspect_err(|e| {
-                        error!("failed to load ssh outbound {}: {}", name, e);
-                    })
-                    .ok()
+                converters::ssh::build_handler(&ssh, connector)
+                    .map(|x| OutboundNode::protocol(Arc::new(x)))
             }
             #[cfg(feature = "onion")]
             OutboundProxyProtocol::Tor(tor) => {
-                let name = tor.name.clone();
                 tor.try_into()
                     .map(|x: tor::Handler| OutboundNode::protocol(Arc::new(x)))
-                    .inspect_err(|e| {
-                        error!("failed to load tor outbound {}: {}", name, e);
-                    })
-                    .ok()
             }
             #[cfg(feature = "tuic")]
             OutboundProxyProtocol::Tuic(tuic) => {
-                let name = tuic.common_opts.name.clone();
                 tuic.try_into()
                     .map(|mut x: tuic::Handler| {
                         x.connector = connector;
                         OutboundNode::protocol(attach_quic_handler(x))
                     })
-                    .inspect_err(|e| {
-                        error!("failed to load tuic outbound {}: {}", name, e);
-                    })
-                    .ok()
             }
             #[cfg(feature = "shadowquic")]
             OutboundProxyProtocol::ShadowQuic(sqcfg) => {
-                let name = sqcfg.common_opts.name.clone();
                 sqcfg
                     .try_into()
                     .map(|mut x: shadowquic::Handler| {
                         x.connector = connector;
                         OutboundNode::protocol(attach_quic_handler(x))
                     })
-                    .inspect_err(|e| {
-                        error!("failed to load shadowquic outbound {}: {}", name, e);
-                    })
-                    .ok()
             }
             #[cfg(feature = "tailscale")]
             OutboundProxyProtocol::Tailscale(tscfg) => {
-                let name = tscfg.name.clone();
                 tscfg
                     .try_into()
                     .map(|x: tailscale::Handler| OutboundNode::protocol(Arc::new(x)))
-                    .inspect_err(|e| {
-                        error!("failed to load tailscale outbound {}: {}", name, e);
-                    })
-                    .ok()
             }
         }
     }
@@ -711,7 +698,9 @@ impl OutboundManager {
                 None
             };
             let handler = Self::load_single_plain_outbound(outbound, connector)
-                .ok_or_else(|| Error::InvalidConfig(format!("failed to construct outbound {name}")))?;
+                .map_err(|err| Error::InvalidConfig(format!(
+                    "failed to construct outbound {name}: {err}"
+                )))?;
             if dialer.as_deref() != handler.support_dialer() {
                 return Err(Error::InvalidConfig(format!("dialer-proxy is unsupported for {name}")));
             }
@@ -732,7 +721,7 @@ impl OutboundManager {
         outbounds: Vec<OutboundNode>,
         outbound_groups: Vec<OutboundGroupProtocol>,
         proxy_names: Vec<String>,
-        cache_store: ThreadSafeCacheFile,
+        cache_store: &ThreadSafeCacheFile,
     ) -> Result<(), Error> {
         handlers.extend(outbounds.into_iter().map(|h| {
             let name = h.name().to_owned();
@@ -743,7 +732,7 @@ impl OutboundManager {
             handlers,
             outbound_groups,
             &proxy_names,
-            cache_store.clone(),
+            cache_store,
         )
         .await?;
 
@@ -770,15 +759,15 @@ impl OutboundManager {
         let pd: ArcProxyProvider =
             Arc::new(PlainProvider::new(PROXY_GLOBAL.to_owned(), g, hc)?);
 
-        let stored_selection = cache_store.get_selected(PROXY_GLOBAL);
-        let mut providers: Vec<ArcProxyProvider> = vec![pd.clone()];
+        let stored_selection = cache_store.get_selected(PROXY_GLOBAL)?;
+        let mut providers: Vec<GroupProvider> = vec![pd.state().into()];
         for p in self.proxy_providers.values() {
             let vehicle_type = p.vehicle_type();
             if matches!(
                 vehicle_type,
                 ProviderVehicleType::Http | ProviderVehicleType::File
             ) {
-                providers.push(p.clone());
+                providers.push(p.state().into());
             }
         }
 
@@ -786,7 +775,7 @@ impl OutboundManager {
             selector::HandlerOptions {
                 name: PROXY_GLOBAL.to_owned(),
                 udp: true,
-                common_opts: crate::proxy::HandlerCommonOptions {
+                common_opts: HandlerCommonOptions {
                     icon: None,
                     ..Default::default()
                 },
@@ -805,9 +794,9 @@ impl OutboundManager {
         Ok(())
     }
 
-    /// Common boilerplate: build providers list from proxies and
-    /// use_provider. Returns `Vec<ArcProxyProvider>`
-    /// directly — the caller checks for emptiness.
+    /// Common boilerplate: build group provider views from proxies and
+    /// use_provider. Returns `Vec<GroupProvider>` directly — the caller checks
+    /// for emptiness.
     #[allow(clippy::too_many_arguments)]
     fn build_group_providers(
         group: &OutboundGroupProtocol,
@@ -817,10 +806,10 @@ impl OutboundManager {
         proxy_names: &[String],
         proxy_manager: &ProxyManager,
         provider_registry: &mut HashMap<String, ArcProxyProvider>,
-    ) -> Result<Vec<ArcProxyProvider>, Error> {
+    ) -> Result<Vec<GroupProvider>, Error> {
         let name = group.name();
         let url = group.url().unwrap_or(DEFAULT_LATENCY_TEST_URL);
-        let mut providers: Vec<ArcProxyProvider> = vec![];
+        let mut providers: Vec<GroupProvider> = vec![];
         let include_all = group.include_all().unwrap_or(false);
 
         let filter_re = if let Some(pattern) = group.filter() {
@@ -878,7 +867,7 @@ impl OutboundManager {
                 proxy_manager.clone(),
                 provider_registry,
             )?;
-            providers.push(pd);
+            providers.push(pd.state().into());
         }
 
         let mut group_providers =
@@ -899,20 +888,21 @@ impl OutboundManager {
         }
 
         for provider_name in &group_providers {
-            let provider = provider_registry
-                .get(provider_name)
-                .unwrap_or_else(|| {
-                    print_and_exit!("provider {} not found", provider_name);
-                })
-                .clone();
+            let provider = provider_registry.get(provider_name).ok_or_else(|| {
+                Error::InvalidConfig(format!("provider {provider_name} not found"))
+            })?;
+            let state = provider.state();
             if let Some(re) = &filter_re {
-                providers.push(Arc::new(FilteredProxyProvider::new(
-                    provider,
-                    re.clone(),
-                    fallback_handler.clone(),
-                )));
+                providers.push(
+                    Arc::new(FilteredProviderView::new(
+                        state,
+                        re.clone(),
+                        fallback_handler.clone(),
+                    ))
+                    .into(),
+                );
             } else {
-                providers.push(provider);
+                providers.push(state.into());
             }
         }
 
@@ -932,7 +922,7 @@ impl OutboundManager {
                     })?,
                 );
                 provider_registry.insert(name.to_owned(), pd.clone());
-                providers.push(pd);
+                providers.push(pd.state().into());
             }
         }
 
@@ -991,15 +981,17 @@ impl OutboundManager {
         handlers: &mut HashMap<String, OutboundNode>,
         outbound_groups: Vec<OutboundGroupProtocol>,
         proxy_names: &[String],
-        cache_store: ThreadSafeCacheFile,
+        cache_store: &ThreadSafeCacheFile,
     ) -> Result<(), Error> {
         // Sort outbound groups to ensure dependencies are resolved
         let mut outbound_groups = outbound_groups;
         proxy_groups_dag_sort(&mut outbound_groups)?;
 
         let proxy_manager = &self.proxy_manager;
+        let health = proxy_manager.health();
         let provider_registry = &mut self.proxy_providers;
         let selector_control = &mut self.selector_control;
+        let smart_groups = &mut self.smart_groups;
 
         // Initialize handlers for each outbound group protocol
         for outbound_group in outbound_groups.iter() {
@@ -1024,7 +1016,7 @@ impl OutboundManager {
                     let url_test = urltest::Handler::new(
                         urltest::HandlerOptions {
                             name: proto.name.clone(),
-                            common_opts: crate::proxy::HandlerCommonOptions {
+                            common_opts: HandlerCommonOptions {
                                 icon: proto.icon.clone(),
                                 url: Some(proto.url.clone()),
                                 connector: None,
@@ -1034,7 +1026,7 @@ impl OutboundManager {
                         },
                         proto.tolerance.unwrap_or_default(),
                         providers,
-                        proxy_manager.clone(),
+                        health.clone(),
                     );
 
                     handlers.insert(proto.name.clone(), OutboundNode::group(Arc::new(url_test)));
@@ -1061,7 +1053,7 @@ impl OutboundManager {
                         OutboundNode::group(Arc::new(fallback::Handler::new(
                             fallback::HandlerOptions {
                                 name: proto.name.clone(),
-                                common_opts: crate::proxy::HandlerCommonOptions {
+                                common_opts: HandlerCommonOptions {
                                     icon: proto.icon.clone(),
                                     url: Some(proto.url.clone()),
                                     connector: None,
@@ -1070,7 +1062,7 @@ impl OutboundManager {
                                 ..Default::default()
                             },
                             providers,
-                            proxy_manager.clone(),
+                            health.clone(),
                         ))),
                     );
                 }
@@ -1096,7 +1088,7 @@ impl OutboundManager {
                         OutboundNode::group(Arc::new(loadbalance::Handler::new(
                             loadbalance::HandlerOptions {
                                 name: proto.name.clone(),
-                                common_opts: crate::proxy::HandlerCommonOptions {
+                                common_opts: HandlerCommonOptions {
                                     icon: proto.icon.clone(),
                                     url: Some(proto.url.clone()),
                                     connector: None,
@@ -1105,7 +1097,7 @@ impl OutboundManager {
                                 ..Default::default()
                             },
                             providers,
-                            proxy_manager.clone(),
+                            health.clone(),
                         ))),
                     );
                 }
@@ -1127,13 +1119,13 @@ impl OutboundManager {
                     }
 
                     let stored_selection =
-                        cache_store.get_selected(&proto.name);
+                        cache_store.get_selected(&proto.name)?;
 
                     let selector = selector::Handler::new(
                         selector::HandlerOptions {
                             name: proto.name.clone(),
                             udp: proto.udp.unwrap_or(true),
-                            common_opts: crate::proxy::HandlerCommonOptions {
+                            common_opts: HandlerCommonOptions {
                                 icon: proto.icon.clone(),
                                 url: proto.url.clone(),
                                 connector: None,
@@ -1165,29 +1157,27 @@ impl OutboundManager {
                         )));
                     }
 
+                    let smart_handler = Arc::new(smart::Handler::new_with_cache(
+                        smart::HandlerOptions {
+                            name: proto.name.clone(),
+                            common_opts: HandlerCommonOptions {
+                                icon: proto.icon.clone(),
+                                url: proto.url.clone(),
+                                connector: None,
+                                tfo: false,
+                            },
+                            udp: proto.udp.unwrap_or(true),
+                            max_retries: proto.max_retries,
+                            bandwidth_weight: proto.bandwidth_weight,
+                        },
+                        providers,
+                        health.clone(),
+                        cache_store,
+                    )?);
+                    smart_groups.push((proto.name.clone(), smart_handler.clone()));
                     handlers.insert(
                         proto.name.clone(),
-                        OutboundNode::group(Arc::new(
-                            smart::Handler::new_with_cache(
-                                smart::HandlerOptions {
-                                    name: proto.name.clone(),
-                                    common_opts:
-                                        crate::proxy::HandlerCommonOptions {
-                                            icon: proto.icon.clone(),
-                                            url: proto.url.clone(),
-                                            connector: None,
-                                            tfo: false,
-                                        },
-                                    udp: proto.udp.unwrap_or(true),
-                                    max_retries: proto.max_retries,
-                                    bandwidth_weight: proto.bandwidth_weight,
-                                },
-                                providers,
-                                proxy_manager.clone(),
-                                cache_store.clone(),
-                            )
-                            .await,
-                        )),
+                        OutboundNode::group(smart_handler),
                     );
                 }
             }
@@ -1202,11 +1192,10 @@ impl OutboundManager {
         proxy_providers: HashMap<String, OutboundProxyProviderDef>,
         resolver: ThreadSafeDNSResolver,
         system_resolver: Option<ThreadSafeDNSResolver>,
-    ) -> Result<Vec<Arc<ProxySetProvider>>, Error> {
+    ) -> Result<(), Error> {
         let proxy_manager = &self.proxy_manager;
         let provider_registry = &mut self.proxy_providers;
         let publication = Arc::new(Mutex::new(()));
-        let mut initialized = Vec::with_capacity(proxy_providers.len());
 
         for (name, provider) in proxy_providers.into_iter() {
             let (vehicle, interval_secs, health_check) = match provider {
@@ -1224,15 +1213,21 @@ impl OutboundManager {
                     } else {
                         system_resolver.clone().unwrap_or_else(|| resolver.clone())
                     };
+                    let uri = http.url.parse::<Uri>().map_err(|_| {
+                        Error::InvalidConfig(format!(
+                            "invalid provider url: {}",
+                            http.url
+                        ))
+                    })?;
+                    let outbounds =
+                        http.proxy.is_some().then(|| self.registry.clone());
                     let vehicle = http_vehicle::Vehicle::new(
-                        http.url.parse::<Uri>().unwrap_or_else(|_| {
-                            print_and_exit!("invalid provider url: {}", http.url);
-                        }),
+                        uri,
                         path,
                         Some(cwd.clone()),
                         resolver_to_use,
                         http.proxy,
-                        Some(self.registry.clone()),
+                        outbounds,
                         http.header,
                     );
                     (
@@ -1269,16 +1264,14 @@ impl OutboundManager {
             )
             .map(Arc::new)
             .map_err(|err| Error::InvalidConfig(format!("invalid provider config: {err}")))?;
-            if let Err(err) = provider.load_snapshot().await {
-                error!("failed to initialize proxy provider {}: {}", name, err);
-                continue;
-            }
+            provider.load_snapshot().await.map_err(|err| {
+                Error::InvalidConfig(format!("failed to initialize proxy provider {name}: {err}"))
+            })?;
             info!("initialized provider {}", name);
-            provider_registry.insert(name, provider.clone());
-            initialized.push(provider);
+            provider_registry.insert(name, provider);
         }
 
-        Ok(initialized)
+        Ok(())
     }
 }
 
@@ -1335,17 +1328,17 @@ mod tests {
     }
 
     #[test]
-    fn test_drop_clears_registry_while_readers_keep_their_snapshot() {
-        let handler: OutboundNode = OutboundNode::protocol(Arc::new(direct::Handler::new("node")));
+    fn test_drop_releases_registry_naturally_without_manual_clear() {
+        let handler: OutboundNode =
+            OutboundNode::protocol(Arc::new(direct::Handler::new("node")));
         let weak = handler.downgrade();
-        let manager = OutboundManager::new_for_test(
-            HashMap::from([("node".to_owned(), handler)]),
-        );
-        let registry = manager.registry.clone();
-        let snapshot = registry.load_full();
+        let manager = OutboundManager::new_for_test(HashMap::from([(
+            "node".to_owned(),
+            handler,
+        )]));
+        let snapshot = manager.registry.load_full();
 
         drop(manager);
-        assert!(registry.load().is_empty());
         assert!(snapshot.contains_key("node"));
         assert!(weak.upgrade().is_some());
 
@@ -1394,9 +1387,10 @@ mod tests {
         )]);
         let manager = ProxyManager::new(Arc::new(NoopResolver), None);
         let mut registry = HashMap::new();
-        let providers = OutboundManager::build_group_providers(
+        let _providers = OutboundManager::build_group_providers(
             &group, 0, true, &handlers, &[], &manager, &mut registry,
         ).unwrap();
+        let provider = registry.get("test").unwrap().clone();
         let server = async {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut request = [0; 4096];
@@ -1405,7 +1399,7 @@ mod tests {
             stream.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n").await.unwrap();
         };
         tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::join!(server, providers[0].healthcheck());
+            tokio::join!(server, provider.healthcheck());
         }).await.unwrap();
     }
 

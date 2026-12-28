@@ -51,5 +51,12 @@ mimalloc = { version = "0.1", optional = true }
 sentry = { version = "0.49", default-features = false, features = ["backtrace", "contexts", "panic", "reqwest", "rustls"] }
 human-panic = "2.0"
 
+tokio = { version = "1", features = ["rt-multi-thread", "signal", "sync", "macros"] }
+tokio-util = "0.7"
+
+[target.'cfg(unix)'.dependencies]
+signal-hook-registry = "1.4"
+libc = "0.2"
+
 [lints]
 workspace = true

@@ -10,8 +10,11 @@ use axum::{
 };
 
 use http::{HeaderMap, StatusCode, header};
+use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::json;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
+use tracing::error;
 
 use crate::{
     app::{
@@ -29,15 +32,20 @@ use crate::{
 pub struct ProxyState {
     outbound_manager: ThreadSafeOutboundManager,
     cache_store: ThreadSafeCacheFile,
+    selection_lock: Arc<Mutex<()>>,
+    tracker: TaskTracker,
 }
 
 pub fn routes(
     outbound_manager: ThreadSafeOutboundManager,
     cache_store: ThreadSafeCacheFile,
+    tracker: TaskTracker,
 ) -> Router<Arc<AppState>> {
     let state = ProxyState {
         outbound_manager,
         cache_store,
+        selection_lock: Default::default(),
+        tracker,
     };
     Router::new()
         .route("/", get(get_proxies))
@@ -72,6 +80,7 @@ struct BatchHealthcheck {
 }
 
 async fn batch_healthcheck(
+    Extension(cancel): Extension<CancellationToken>,
     State(state): State<ProxyState>,
     Json(batch): Json<BatchHealthcheck>,
 ) -> Result<Json<HashMap<String, Option<u128>>>, (StatusCode, String)> {
@@ -88,7 +97,10 @@ async fn batch_healthcheck(
     }
 
     let timeout = Duration::from_millis(batch.test.timeout.into());
-    let results = manager.url_test(&nodes, &batch.test.url, timeout).await;
+    let results = cancel
+        .run_until_cancelled(manager.url_test(&nodes, &batch.test.url, timeout))
+        .await
+        .ok_or_else(|| (StatusCode::SERVICE_UNAVAILABLE, "shutting down".to_owned()))?;
     let delays = results.into_iter().map(|result| {
         result.ok().map(|(actual, _)| actual.as_millis())
     });
@@ -131,37 +143,45 @@ async fn update_proxy(
     Extension(proxy): Extension<OutboundNode>,
     Json(payload): Json<UpdateProxyRequest>,
 ) -> impl IntoResponse {
-    let outbound_manager = state.outbound_manager.clone();
-    match outbound_manager.get_selector_control(proxy.name()) {
-        Some(ctrl) => match ctrl.select(&payload.name) {
-            Ok(_) => {
-                let cache_store = state.cache_store;
-                cache_store.set_selected(proxy.name(), &payload.name);
-                (
-                    StatusCode::ACCEPTED,
-                    axum::response::Json(json!({
-                        "message": format!("selected proxy {} for {}", payload.name, proxy.name())
-                    })),
-                )
-                    .into_response()
-            }
+    let group = proxy.name().to_owned();
+    let Some(ctrl) = state.outbound_manager.get_selector_control(&group) else {
+        return (
+            StatusCode::NOT_FOUND,
+            format!("proxy {group} is not a Select"),
+        ).into_response();
+    };
+
+    // Keep the entire write ordered and tracked even if the client disconnects.
+    let name = payload.name;
+    let task = state.tracker.spawn_blocking(move || {
+        let result = {
+            let _guard = state.selection_lock.lock();
+            ctrl.select(&name).map(|()| state.cache_store.set_selected(&group, &name))
+        };
+        match result {
             Err(err) => (
                 StatusCode::BAD_REQUEST,
-                format!(
-                    "select {} for {} failed with error: {}",
-                    payload.name,
-                    proxy.name(),
-                    err
-                ),
-            )
-                .into_response(),
-        },
-        _ => (
-            StatusCode::NOT_FOUND,
-            format!("proxy {} is not a Select", proxy.name()),
-        )
-            .into_response(),
-    }
+                format!("select {name} for {group} failed with error: {err}"),
+            ).into_response(),
+            Ok(Err(err)) => {
+                error!(%group, "failed to persist proxy selection: {err:#}");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({
+                        "message": format!("selection applied but persistence failed: {err}")
+                    })),
+                ).into_response()
+            }
+            Ok(Ok(())) => (
+                StatusCode::ACCEPTED,
+                Json(json!({"message": format!("selected proxy {name} for {group}")})),
+            ).into_response(),
+        }
+    });
+    task.await.unwrap_or_else(|err| {
+        error!("proxy selection task failed: {err}");
+        StatusCode::INTERNAL_SERVER_ERROR.into_response()
+    })
 }
 
 async fn get_proxy_delay(
@@ -189,7 +209,7 @@ async fn get_proxy_delay(
         }
     } else {
         let result = outbound_manager
-            .url_test(&vec![proxy], &q.url, timeout)
+            .url_test(&[proxy], &q.url, timeout)
             .await;
         match result.first().expect("there must be at least one proxy") {
             Ok(latency) => *latency,

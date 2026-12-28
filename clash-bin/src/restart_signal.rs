@@ -37,7 +37,7 @@ pub(crate) fn install() -> io::Result<()> {
 }
 
 /// Commit a CLI restart after all cleanup. Returns false if a stop was requested.
-pub fn commit_process_restart() -> bool {
+pub(crate) fn commit_process_restart() -> bool {
     RESTART_STATE.compare_exchange(
         RUNNING, RESTART_COMMITTED, Ordering::Relaxed, Ordering::Relaxed,
     ).is_ok()

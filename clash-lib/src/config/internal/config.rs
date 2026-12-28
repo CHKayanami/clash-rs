@@ -19,13 +19,13 @@ use anyhow::anyhow;
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     str::FromStr,
 };
 
 use super::{
-    listener::{InboundOpts, InboundProviderDef},
+    listener::{InboundProviderDef, StaticListeners},
     proxy::OutboundProxyProviderDef,
 };
 
@@ -48,7 +48,7 @@ pub struct Config {
     pub(crate) proxies: HashMap<String, OutboundProxy>,
     pub(crate) proxy_groups: HashMap<String, OutboundProxy>,
     pub(crate) proxy_providers: HashMap<String, OutboundProxyProviderDef>,
-    pub(crate) listeners: HashSet<InboundOpts>,
+    pub(crate) listeners: StaticListeners,
     pub(crate) inbound_providers: HashMap<String, InboundProviderDef>,
 }
 
@@ -99,7 +99,7 @@ impl Config {
             }
         }
         // Check for duplicate AnyTLS user passwords
-        for opts in &self.listeners {
+        for opts in &self.listeners.custom {
             if let crate::config::internal::listener::InboundOpts::Anytls {
                 common_opts,
                 users,
@@ -480,6 +480,17 @@ mod tests {
     };
 
     #[test]
+    fn duplicate_static_listeners_fail_conversion() {
+        let raw = r#"
+listeners:
+  - &one {type: socks, name: repeated, listen: 127.0.0.1, port: 9001}
+  - *one
+"#;
+        let err = convert(raw.parse::<def::Config>().unwrap()).err().unwrap();
+        assert!(err.to_string().contains("duplicate inbound"));
+    }
+
+    #[test]
     fn from_def_config() {
         let cfg = r#"
         port: 9090
@@ -490,11 +501,11 @@ mod tests {
         assert_eq!(c.mixed_port.map(|x| x.into()), Some(9091));
         let cc = convert(c).expect("should convert");
 
-        assert!(cc.listeners.iter().any(|listener| match listener {
+        assert!(cc.listeners.basic.iter().any(|listener| match listener {
             InboundOpts::Http { common_opts, .. } => common_opts.port == 9090,
             _ => false,
         }));
-        assert!(cc.listeners.iter().any(|listener| match listener {
+        assert!(cc.listeners.basic.iter().any(|listener| match listener {
             InboundOpts::Mixed { common_opts, .. } => common_opts.port == 9091,
             _ => false,
         }));

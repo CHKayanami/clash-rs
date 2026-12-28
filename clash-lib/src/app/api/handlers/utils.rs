@@ -37,7 +37,7 @@ pub async fn group_url_test(
             .map(|(batch_url, members)| outbound_manager.url_test(members, batch_url, timeout)),
     )
     .await;
-    let results = outbound_manager.url_test(&vec![proxy], url, timeout).await;
+    let results = outbound_manager.url_test(&[proxy], url, timeout).await;
     match results.into_iter().next() {
         Some(result) => result,
         None => Err(io::Error::other("missing latency result for group")),
@@ -65,7 +65,7 @@ mod tests {
             remote_content_manager::{
                 ProxyManager,
                 healthcheck::HealthCheck,
-                providers::proxy_provider::PlainProvider,
+                providers::proxy_provider::{PlainProvider, ProxyProvider},
             },
         },
         proxy::{
@@ -166,8 +166,8 @@ mod tests {
                 ..Default::default()
             },
             0,
-            vec![provider],
-            pm.clone(),
+            vec![provider.state().into()],
+            pm.health(),
         ));
         let group_node = OutboundNode::group(group.clone());
 
@@ -255,7 +255,7 @@ mod tests {
                     name: "GLOBAL".to_owned(),
                     ..Default::default()
                 },
-                vec![provider],
+                vec![provider.state().into()],
                 Some("hk-1".to_owned()),
             )
             .await,

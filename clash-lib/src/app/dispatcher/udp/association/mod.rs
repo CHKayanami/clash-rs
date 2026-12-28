@@ -41,6 +41,7 @@ use std::{
     time::Duration,
 };
 use futures::future::BoxFuture;
+use tokio_util::task::TaskTracker;
 use parking_lot::Mutex;
 use tokio::{sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, mpsc, oneshot}};
 
@@ -115,6 +116,7 @@ pub(crate) struct AssociationConfig {
 /// Scoped to an inbound namespace. Shards affect establishment only; packet
 /// processing uses neither the pool lock nor a shared routing-table lock.
 pub(crate) struct UdpAssociationPool {
+    pub(super) tracker: TaskTracker,
     slots: [Mutex<HashMap<AssociationKey, Arc<Slot>>>; POOL_SHARDS],
     config: AssociationConfig,
 }
@@ -176,8 +178,13 @@ impl Drop for EmptySlotGuard {
 }
 
 impl UdpAssociationPool {
+    #[cfg(any(test, feature = "allocation-tests"))]
     pub(crate) fn new(config: AssociationConfig) -> Arc<Self> {
-        Arc::new(Self { slots: std::array::from_fn(|_| Mutex::new(HashMap::new())), config })
+        Self::with_tracker(config, TaskTracker::new())
+    }
+
+    pub(super) fn with_tracker(config: AssociationConfig, tracker: TaskTracker) -> Arc<Self> {
+        Arc::new(Self { tracker, slots: std::array::from_fn(|_| Mutex::new(HashMap::new())), config })
     }
 
     fn shard(&self, key: &AssociationKey) -> &Mutex<HashMap<AssociationKey, Arc<Slot>>> {
@@ -387,7 +394,7 @@ impl UdpAssociationPool {
                 _ = relay(inner, context) => {},
             }
         }));
-        let task = tokio::spawn(future).into();
+        let task = self.tracker.spawn(future).into();
         Ok(Arc::new(Association { id, outgoing, control, #[cfg(feature = "tun")] direct: None, chain: sess.proxy_chain.shared_names(), task }))
     }
 

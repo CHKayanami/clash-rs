@@ -2,6 +2,7 @@ use std::{collections::HashMap, sync::Arc};
 
 use async_trait::async_trait;
 use erased_serde::Serialize;
+use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
 use crate::{
@@ -13,15 +14,15 @@ use crate::{
     proxy::OutboundNode,
 };
 
-use super::ProxyProvider;
+use super::{ProviderState, ProxyProvider};
 
-/// A plain provider that holds a list of outbound handlers (proxies).
-/// No vehicle no background update.
-/// Used in GroupOutbounds to manage proxy health checks.
+/// A plain provider that holds a static list of outbound nodes.
+/// No vehicle and no background polling; owns its `HealthCheck` and exposes
+/// data-only `ProviderState` to proxy groups.
 pub struct PlainProvider {
     name: String,
-    proxies: Arc<Vec<OutboundNode>>,
-    hc: Arc<HealthCheck>,
+    state: Arc<ProviderState>,
+    hc: HealthCheck,
 }
 
 impl PlainProvider {
@@ -30,27 +31,21 @@ impl PlainProvider {
         proxies: Vec<OutboundNode>,
         hc: HealthCheck,
     ) -> anyhow::Result<Self> {
-        let hc = Arc::new(hc);
-
         if proxies.is_empty() {
             return Err(
                 Error::InvalidConfig(format!("{name}: proxies is empty")).into()
             );
         }
 
-        if hc.auto() {
-            debug!("kicking off healthcheck: {}", name);
-            let hc = hc.clone();
-            tokio::spawn(async move {
-                hc.kick_off().await;
-            });
-        }
+        let healthcheck_url =
+            (!hc.url().is_empty()).then(|| Arc::<str>::from(hc.url()));
+        let state = Arc::new(ProviderState::new_static(
+            Arc::new(proxies),
+            healthcheck_url,
+            hc.activity(),
+        ));
 
-        Ok(Self {
-            name,
-            proxies: Arc::new(proxies),
-            hc,
-        })
+        Ok(Self { name, state, hc })
     }
 }
 
@@ -72,8 +67,8 @@ impl Provider for PlainProvider {
         Ok(())
     }
 
-    async fn update(&self) -> std::io::Result<()> {
-        Ok(())
+    async fn update(&self, _cancel: &CancellationToken) -> std::io::Result<bool> {
+        Ok(true)
     }
 
     async fn as_map(&self) -> HashMap<String, Box<dyn Serialize + Send>> {
@@ -92,17 +87,25 @@ impl Provider for PlainProvider {
 
 #[async_trait]
 impl ProxyProvider for PlainProvider {
-    fn proxies(&self) -> Arc<Vec<OutboundNode>> {
-        self.proxies.clone()
-    }
-
-    fn touch(&self) {
-        self.hc.touch();
+    fn state(&self) -> Arc<ProviderState> {
+        Arc::clone(&self.state)
     }
 
     fn healthcheck_url(&self) -> Option<&str> {
         let url = self.hc.url();
         (!url.is_empty()).then_some(url)
+    }
+
+    fn has_background_work(&self) -> bool {
+        self.hc.auto()
+    }
+
+    async fn run(&self, cancel: CancellationToken) {
+        if self.hc.auto() {
+            debug!("starting healthcheck for plain provider: {}", self.name);
+            self.hc.notify_refresh();
+            self.hc.run(cancel).await;
+        }
     }
 
     async fn healthcheck(&self) {

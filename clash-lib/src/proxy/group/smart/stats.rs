@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::app::remote_content_manager::TrafficStats;
+use super::tuning::TrafficStats;
 use serde::{Deserialize, Serialize};
 
 /// Unified site statistics and preference tracking

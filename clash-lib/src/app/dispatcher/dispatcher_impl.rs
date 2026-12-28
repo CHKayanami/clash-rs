@@ -12,6 +12,7 @@ use crate::{
         internal::proxy::{PROXY_DIRECT, PROXY_GLOBAL},
     },
     proxy::{AnyStream, OutboundNode, RouteChange, reject::is_reject_error},
+    runner::ServiceContext,
     session::{Session, SocksAddr},
 };
 #[cfg(all(target_os = "linux", feature = "ebpf"))]
@@ -67,6 +68,7 @@ use crate::proxy::ebpf::offloader::DirectOffloader;
 pub(super) type RouteOffloadSlot = Arc<ArcSwapOption<DirectOffloader>>;
 
 pub struct Dispatcher {
+    pub(crate) connections: ServiceContext,
     pub(super) outbound_manager: ThreadSafeOutboundManager,
     pub(super) router: ArcRouter,
     pub(super) resolver: ThreadSafeDNSResolver,
@@ -90,6 +92,7 @@ impl Debug for Dispatcher {
 
 impl Dispatcher {
     pub fn new(
+        connections: ServiceContext,
         outbound_manager: ThreadSafeOutboundManager,
         router: ArcRouter,
         resolver: ThreadSafeDNSResolver,
@@ -100,6 +103,7 @@ impl Dispatcher {
         allow_quic: bool,
     ) -> Self {
         Self {
+            connections,
             outbound_manager,
             router,
             resolver,
@@ -601,6 +605,9 @@ mod route_offload_tests {
         app::{
             dns::MockClashResolver,
             outbound::manager::OutboundManager,
+            remote_content_manager::providers::proxy_provider::{
+                GroupProvider, ProviderState, TestProviderSource,
+            },
             router::Router,
         },
         config::internal::rule::RuleType,
@@ -609,19 +616,13 @@ mod route_offload_tests {
             direct::Handler as DirectHandler,
             ebpf::offloader::{RoutingAction, evaluate_dns_offload},
             group::selector::{self, SelectorControl},
-            mocks::MockDummyProxyProvider,
             reject::Handler as RejectHandler,
         },
         session::Network,
     };
 
-    fn test_provider(nodes: Vec<OutboundNode>) -> Arc<MockDummyProxyProvider> {
-        let mut provider = MockDummyProxyProvider::new();
-        let proxies = Arc::new(nodes);
-        provider.expect_proxies().returning(move || proxies.clone());
-        provider.expect_touch().return_const(());
-        provider.expect_route_changes().return_const(None);
-        Arc::new(provider)
+    fn test_provider(nodes: Vec<OutboundNode>) -> GroupProvider {
+        GroupProvider::from_proxies(nodes)
     }
 
     async fn test_dispatcher(
@@ -650,6 +651,7 @@ mod route_offload_tests {
         .await
         .unwrap();
         Dispatcher::new(
+            Default::default(),
             Arc::new(OutboundManager::new_for_test(handlers)),
             Arc::new(router),
             resolver,
@@ -751,15 +753,38 @@ mod route_offload_tests {
         let reject_ip: IpAddr = "203.0.113.50".parse().unwrap();
         let empty_ip: IpAddr = "203.0.113.51".parse().unwrap();
 
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingSource {
+            members: Arc<Vec<OutboundNode>>,
+            reads: Arc<AtomicUsize>,
+            touches: Arc<AtomicUsize>,
+        }
+        impl TestProviderSource for CountingSource {
+            fn proxies(&self) -> Arc<Vec<OutboundNode>> {
+                self.reads.fetch_add(1, Ordering::Relaxed);
+                self.members.clone()
+            }
+            fn touch(&self) {
+                self.touches.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
         let direct = OutboundNode::protocol(Arc::new(DirectHandler::new("DIRECT")));
-        let members = Arc::new(vec![direct.clone()]);
-        let mut provider = MockDummyProxyProvider::new();
-        // One read during construction and one per routed TCP connection.
-        provider.expect_proxies().times(3).returning(move || members.clone());
-        provider.expect_touch().times(2).return_const(());
+        let reads = Arc::new(AtomicUsize::new(0));
+        let touches = Arc::new(AtomicUsize::new(0));
+        let provider = ProviderState::from_custom(
+            Arc::new(CountingSource {
+                members: Arc::new(vec![direct.clone()]),
+                reads: reads.clone(),
+                touches: touches.clone(),
+            }),
+            None,
+            None,
+        );
         let auto = selector::Handler::new(
             selector::HandlerOptions { name: "AUTO".into(), ..Default::default() },
-            vec![Arc::new(provider)], None,
+            vec![provider.into()], None,
         ).await;
 
         let mut handlers = HashMap::new();
@@ -883,12 +908,14 @@ mod route_offload_tests {
         assert_eq!(events[3].outbound.as_ref(), "EMPTY");
         assert_eq!(events[3].action, RouteOffloadAction::Proxy);
         assert!(!events[3].rule_offloadable);
+        assert_eq!(reads.load(Ordering::Relaxed), 3);
+        assert_eq!(touches.load(Ordering::Relaxed), 2);
     }
 
     #[tokio::test]
     async fn dynamic_preparation_emits_proxy_veto() {
         use crate::{
-            app::remote_content_manager::ProxyManager,
+            app::remote_content_manager::ProxyHealth,
             config::internal::proxy::LoadBalanceStrategy,
             proxy::group::loadbalance,
         };
@@ -902,7 +929,7 @@ mod route_offload_tests {
                 ..Default::default()
             },
             vec![test_provider(vec![direct, reject])],
-            ProxyManager::new(Arc::new(MockClashResolver::new()), None),
+            ProxyHealth::new(),
         )));
         let outer = OutboundNode::group(Arc::new(selector::Handler::new(
             selector::HandlerOptions { name: "AUTO".into(), ..Default::default() },

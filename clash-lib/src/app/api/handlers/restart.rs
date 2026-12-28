@@ -1,17 +1,13 @@
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
 use axum::{Json, Router, extract::State, response::IntoResponse, routing::post};
 use http::StatusCode;
 use serde_json::{Map, json};
-use tokio::{
-    sync::{Mutex, oneshot},
-    time::sleep,
-};
+use parking_lot::Mutex;
+use tokio::sync::oneshot;
 use tracing::info;
 
 use crate::app::api::AppState;
-
-const RESTART_RESPONSE_GRACE: Duration = Duration::from_millis(150);
 
 /// Signals a graceful shutdown so the outer CLI process can `exec` a fresh
 /// instance with the current configuration.
@@ -26,16 +22,12 @@ impl RestartController {
         }
     }
 
-    async fn trigger(&self) -> Result<(), (StatusCode, &'static str)> {
-        let mut guard = self.tx.lock().await;
-        let Some(tx) = guard.take() else {
+    fn trigger(&self) -> Result<(), (StatusCode, &'static str)> {
+        let Some(tx) = self.tx.lock().take() else {
             return Err((StatusCode::CONFLICT, "restart already in progress"));
         };
         info!("graceful process restart scheduled");
-        tokio::spawn(async move {
-            sleep(RESTART_RESPONSE_GRACE).await;
-            let _ = tx.send(());
-        });
+        let _ = tx.send(());
         Ok(())
     }
 }
@@ -67,7 +59,7 @@ async fn handle(State(state): State<RestartState>) -> impl IntoResponse {
             .into_response();
     };
 
-    match restart.trigger().await {
+    match restart.trigger() {
         Ok(()) => {
             let mut map = Map::new();
             map.insert("status".to_owned(), "ok".into());

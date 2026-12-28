@@ -1,11 +1,14 @@
 use super::{GroupHandler, GroupProxyAPIResponse, UdpPolicy, selector};
 use crate::{
-    app::dns::ThreadSafeDNSResolver,
+    app::{
+        dns::ThreadSafeDNSResolver,
+        remote_content_manager::providers::proxy_provider::{
+            GroupProvider, ProviderState,
+        },
+    },
     proxy::{
-        AnyOutboundDatagram, OutboundNode, AnyStream,
-        DialWithConnector, OutboundHandler, OutboundType,
-        mocks::MockDummyProxyProvider,
-        utils::test_utils::noop::NoopResolver,
+        AnyOutboundDatagram, AnyStream, DialWithConnector, OutboundHandler,
+        OutboundNode, OutboundType, utils::test_utils::noop::NoopResolver,
     },
     session::Session,
 };
@@ -73,13 +76,9 @@ impl GroupProxyAPIResponse for RetryGroup {
 }
 
 async fn selector(name: &str, members: Vec<OutboundNode>) -> selector::Handler {
-    let snapshot = Arc::new(members);
-    let mut provider = MockDummyProxyProvider::new();
-    provider.expect_proxies().returning(move || snapshot.clone());
-    provider.expect_touch().return_const(());
     selector::Handler::new(selector::HandlerOptions {
         name: name.to_owned(), udp: true, ..Default::default()
-    }, vec![Arc::new(provider)], None).await
+    }, vec![GroupProvider::from_proxies(members)], None).await
 }
 
 #[tokio::test]
@@ -132,17 +131,15 @@ async fn nested_retry_finishes_before_parent_reselects() {
 async fn prepared_round_robin_connects_without_advancing_the_cursor_again() {
     use super::loadbalance;
     use crate::{
-        app::remote_content_manager::ProxyManager,
+        app::remote_content_manager::ProxyHealth,
         config::internal::proxy::LoadBalanceStrategy,
     };
 
     let a = Arc::new(Leaf { name: "a", fail: false, calls: AtomicUsize::new(0) });
     let b = Arc::new(Leaf { name: "b", fail: false, calls: AtomicUsize::new(0) });
-    let members = Arc::new(vec![
+    let members = vec![
         OutboundNode::protocol(a.clone()), OutboundNode::protocol(b.clone()),
-    ]);
-    let mut provider = MockDummyProxyProvider::new();
-    provider.expect_proxies().returning(move || members.clone());
+    ];
     let resolver = Arc::new(NoopResolver);
     let node = OutboundNode::group(Arc::new(loadbalance::Handler::new(
         loadbalance::HandlerOptions {
@@ -150,8 +147,8 @@ async fn prepared_round_robin_connects_without_advancing_the_cursor_again() {
             strategy: LoadBalanceStrategy::RoundRobin,
             ..Default::default()
         },
-        vec![Arc::new(provider)],
-        ProxyManager::new(resolver.clone(), None),
+        vec![GroupProvider::from_proxies(members)],
+        ProxyHealth::new(),
     )));
     let sess = Session::default();
 
@@ -172,16 +169,13 @@ async fn prepared_round_robin_connects_without_advancing_the_cursor_again() {
 async fn udp_capability_preserves_group_selection_policies() {
     use super::{fallback, urltest};
     use crate::{
-        app::remote_content_manager::{ProxyManager, providers::proxy_provider::ArcProxyProvider},
+        app::remote_content_manager::ProxyHealth,
         proxy::{direct, reject},
     };
-    let providers = |members: Vec<OutboundNode>| -> Vec<ArcProxyProvider> {
-        let snapshot = Arc::new(members);
-        let mut provider = MockDummyProxyProvider::new();
-        provider.expect_proxies().returning(move || snapshot.clone());
-        vec![Arc::new(provider)]
+    let providers = |members: Vec<OutboundNode>| -> Vec<GroupProvider> {
+        vec![GroupProvider::from_proxies(members)]
     };
-    let manager = ProxyManager::new(Arc::new(NoopResolver), None);
+    let health = ProxyHealth::new();
     let direct = OutboundNode::protocol(Arc::new(direct::Handler::new("direct")));
     let reject = OutboundNode::protocol(Arc::new(reject::Handler::new("reject")));
 
@@ -192,11 +186,11 @@ async fn udp_capability_preserves_group_selection_policies() {
         for udp in [false, true] {
             let fallback = OutboundNode::group(Arc::new(fallback::Handler::new(
                 fallback::HandlerOptions { name: "fallback".to_owned(), udp, ..Default::default() },
-                providers(vec![leaf.clone()]), manager.clone(),
+                providers(vec![leaf.clone()]), health.clone(),
             )));
             let urltest = OutboundNode::group(Arc::new(urltest::Handler::new(
                 urltest::HandlerOptions { name: "urltest".to_owned(), udp, ..Default::default() },
-                0, providers(vec![leaf.clone()]), manager.clone(),
+                0, providers(vec![leaf.clone()]), health.clone(),
             )));
             assert_eq!(fallback.support_udp().await, udp || supported);
             assert_eq!(urltest.support_udp().await, udp || supported);
@@ -250,13 +244,14 @@ async fn dialer_group_retry_discards_failed_branch_and_its_subscriptions() {
 async fn dialer_group_rolls_back_selection_failure_cancellation_and_exhaustion() {
     use super::loadbalance;
     use crate::{
-        app::remote_content_manager::ProxyManager,
+        app::remote_content_manager::ProxyHealth,
         config::internal::proxy::LoadBalanceStrategy,
         proxy::{
             ProtocolOperation, ProtocolOutbound, RouteChange,
-            utils::dial_trace::{self, PooledRoute},
+            utils::{ProviderSnapshot, dial_trace::{self, PooledRoute}},
         },
     };
+    use arc_swap::ArcSwap;
     use futures::poll;
     use std::future::pending;
 
@@ -284,18 +279,15 @@ async fn dialer_group_rolls_back_selection_failure_cancellation_and_exhaustion()
     let members = RouteChange::default();
     let partial = RouteChange::default();
     let dynamic = |nodes: Vec<OutboundNode>| {
-        let mut provider = MockDummyProxyProvider::new();
-        let snapshot = Arc::new(nodes);
-        provider.expect_proxies().returning(move || snapshot.clone());
-        let source = members.clone();
-        provider.expect_route_changes().returning(move || Some(source.clone()));
+        let reg = Arc::new(ArcSwap::from_pointee(ProviderSnapshot::new(nodes)));
+        let state = ProviderState::from_dynamic(reg, Some(members.clone()));
         OutboundNode::group(Arc::new(loadbalance::Handler::new(
             loadbalance::HandlerOptions {
                 name: "dynamic".into(), strategy: LoadBalanceStrategy::RoundRobin,
                 ..Default::default()
             },
-            vec![Arc::new(provider)],
-            ProxyManager::new(Arc::new(NoopResolver), None),
+            vec![state.into()],
+            ProxyHealth::new(),
         )))
     };
 

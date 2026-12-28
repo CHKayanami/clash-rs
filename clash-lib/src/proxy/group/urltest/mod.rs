@@ -16,8 +16,8 @@ use tracing::trace;
 use super::{GroupHandler, UdpPolicy, health_cache::GroupHealthCache};
 use crate::{
     app::remote_content_manager::{
-        HealthInterest, ProxyHealthHandle, ProxyManager,
-        providers::proxy_provider::ArcProxyProvider,
+        HealthInterest, ProxyHealth, ProxyHealthHandle,
+        providers::proxy_provider::GroupProvider,
     },
     proxy::{
         HandlerCommonOptions, OutboundNode, OutboundType, RouteChange,
@@ -51,7 +51,7 @@ pub struct Handler {
     tolerance: u16,
 
     providers: Providers,
-    proxy_manager: ProxyManager,
+    health: ProxyHealth,
     /// Name of the proxy the tolerance hysteresis is currently sticky to.
     /// Tracking a list position instead silently retargeted the selection
     /// whenever a provider refresh reordered the members.
@@ -160,7 +160,7 @@ impl Handler {
             proxies,
             urls,
             self.opts.common_opts.url.as_deref(),
-            &self.proxy_manager,
+            &self.health,
             sources,
         );
     }
@@ -168,17 +168,17 @@ impl Handler {
     pub fn new(
         opts: HandlerOptions,
         tolerance: u16,
-        providers: Vec<ArcProxyProvider>,
-        proxy_manager: ProxyManager,
+        providers: Vec<GroupProvider>,
+        health: ProxyHealth,
     ) -> Self {
         if let Some(url) = opts.common_opts.url.as_deref() {
-            proxy_manager.register_probe_url(url);
+            health.register_probe_url(url);
         }
         Self {
             opts,
             tolerance,
             providers: Providers::new(providers),
-            proxy_manager,
+            health,
             sticky: RwLock::new(StickySelection {
                 name: None,
                 version: 0,
@@ -297,7 +297,7 @@ impl Handler {
             proxies,
             urls,
             self.opts.common_opts.url.as_deref(),
-            &self.proxy_manager,
+            &self.health,
             allow_replace_live,
         );
 
@@ -469,21 +469,21 @@ mod tests {
     use std::{sync::Arc, time::Duration};
 
     use crate::{
-        app::remote_content_manager::ProxyManager,
+        app::remote_content_manager::{
+            ProxyManager,
+            providers::proxy_provider::{
+                FilteredProviderView, GroupProvider, ProviderState, ProxyProvider,
+            },
+        },
         proxy::{
             OutboundNode,
             group::GroupProxyAPIResponse,
-            mocks::MockDummyProxyProvider,
             utils::test_utils::noop::{NoopOutboundHandler, NoopResolver},
         },
     };
 
     #[tokio::test]
     async fn test_empty_provider_returns_none_active_proxy() {
-        let mut provider = MockDummyProxyProvider::new();
-        provider.expect_name().return_const("provider1".to_owned());
-        provider.expect_proxies().returning(|| Arc::new(Vec::new()));
-
         let proxy_manager = ProxyManager::new(Arc::new(NoopResolver), None);
         let handler = super::Handler::new(
             super::HandlerOptions {
@@ -492,8 +492,8 @@ mod tests {
                 ..Default::default()
             },
             0,
-            vec![Arc::new(provider)],
-            proxy_manager,
+            vec![GroupProvider::from_proxies(Vec::new())],
+            proxy_manager.health(),
         );
 
         assert!(handler.get_active_proxy().await.is_none());
@@ -505,11 +505,6 @@ mod tests {
             OutboundNode::protocol(Arc::new(NoopOutboundHandler { name: "a".into() })),
             OutboundNode::protocol(Arc::new(NoopOutboundHandler { name: "b".into() })),
         ];
-        let mut provider = MockDummyProxyProvider::new();
-        provider.expect_proxies().returning({
-            let proxies = proxies.clone();
-            move || Arc::new(proxies.clone())
-        });
 
         let proxy_manager = ProxyManager::new(Arc::new(NoopResolver), None);
         proxy_manager
@@ -524,8 +519,8 @@ mod tests {
                 ..Default::default()
             },
             20,
-            vec![Arc::new(provider)],
-            proxy_manager.clone(),
+            vec![GroupProvider::from_proxies(proxies.clone())],
+            proxy_manager.health(),
         );
 
         assert_eq!(handler.fastest(false, true).unwrap().name(), "b");
@@ -639,16 +634,16 @@ mod tests {
                 ..Default::default()
             },
             0,
-            vec![prov_a.clone()],
-            pm.clone(),
+            vec![prov_a.state().into()],
+            pm.health(),
         );
         let group_b = fallback::Handler::new(
             fallback::HandlerOptions {
                 name: "GROUP-B".to_owned(),
                 ..Default::default()
             },
-            vec![prov_b.clone()],
-            pm.clone(),
+            vec![prov_b.state().into()],
+            pm.health(),
         );
 
         // Probe healthy prov_a first, then failing prov_b (same node name "HK-1").
@@ -710,16 +705,16 @@ mod tests {
                 ..Default::default()
             },
             0,
-            vec![prov_url_b],
-            pm.clone(),
+            vec![prov_url_b.state().into()],
+            pm.health(),
         );
         let group_url_fail = fallback::Handler::new(
             fallback::HandlerOptions {
                 name: "GROUP-URL-FAIL".to_owned(),
                 ..Default::default()
             },
-            vec![prov_url_fail],
-            pm.clone(),
+            vec![prov_url_fail.state().into()],
+            pm.health(),
         );
 
         pm.check(&vec![shared.clone(), slow_other.clone()], url_b, Some(Duration::from_secs(2)))
@@ -756,12 +751,7 @@ mod tests {
         let c = make_node("c");
         let a_weak = a.downgrade();
         let slot = Arc::new(ArcSwap::from_pointee(vec![a.clone(), b.clone(), c.clone()]));
-
-        let mut provider = MockDummyProxyProvider::new();
-        provider.expect_proxies().returning({
-            let slot = slot.clone();
-            move || slot.load_full()
-        });
+        let provider = ProviderState::from_swap(slot.clone(), None);
 
         let pm = ProxyManager::new(Arc::new(NoopResolver), None);
         // Equal delay on a and b: member order must keep earlier member `a`.
@@ -775,8 +765,8 @@ mod tests {
                 ..Default::default()
             },
             20,
-            vec![Arc::new(provider)],
-            pm.clone(),
+            vec![provider.into()],
+            pm.health(),
         );
 
         // Read-only queries scan once, reuse cache on repeat, and do NOT commit sticky state.
@@ -905,8 +895,8 @@ mod tests {
                 ..Default::default()
             },
             0,
-            vec![prov_a],
-            pm.clone(),
+            vec![prov_a.state().into()],
+            pm.health(),
         );
 
         pm.check(&vec![a.clone(), b.clone()], url_a, Some(Duration::from_secs(2)))
@@ -935,8 +925,6 @@ mod tests {
         let _ = pm
             .check(&vec![b.clone()], url_a, Some(Duration::from_secs(2)))
             .await;
-        // Wait: b's delay may differ from its previous sample; force a definite
-        // state transition on (a, url_a) via a failing probe or delay change.
         let mut failing = MockDummyOutboundHandler::new();
         failing.expect_name().return_const("fail-check".to_owned());
         let fail_node = OutboundNode::protocol(Arc::new(failing));
@@ -960,8 +948,8 @@ mod tests {
                 ..Default::default()
             },
             0,
-            vec![prov_no_url],
-            pm.clone(),
+            vec![prov_no_url.state().into()],
+            pm.health(),
         );
         assert_eq!(group_no_url.select_cached().unwrap().name(), "fail-check");
         assert_eq!(group_no_url.scan_count.load(Ordering::Relaxed), 1);
@@ -984,9 +972,6 @@ mod tests {
         use std::collections::HashMap;
         use arc_swap::ArcSwap;
         use fancy_regex::Regex;
-        use crate::app::remote_content_manager::providers::proxy_provider::{
-            ArcProxyProvider, FilteredProxyProvider, provider_identity,
-        };
 
         let make_node = |name: &str| {
             OutboundNode::protocol(Arc::new(NoopOutboundHandler {
@@ -997,27 +982,15 @@ mod tests {
         let slot1 = Arc::new(ArcSwap::from_pointee(vec![make_node("HK-1")]));
         let slot2 = Arc::new(ArcSwap::from_pointee(vec![make_node("US-1")]));
 
-        let mut p1_mock = MockDummyProxyProvider::new();
-        p1_mock.expect_proxies().returning({
-            let slot1 = slot1.clone();
-            move || slot1.load_full()
-        });
-        p1_mock.expect_route_changes().returning(|| None);
-        let p1: ArcProxyProvider = Arc::new(p1_mock);
+        let p1 = ProviderState::from_swap(slot1.clone(), None);
+        let p2 = ProviderState::from_swap(slot2.clone(), None);
 
-        let mut p2_mock = MockDummyProxyProvider::new();
-        p2_mock.expect_proxies().returning({
-            let slot2 = slot2.clone();
-            move || slot2.load_full()
-        });
-        p2_mock.expect_route_changes().returning(|| None);
-        let p2: ArcProxyProvider = Arc::new(p2_mock);
-
-        let filtered_p1: ArcProxyProvider = Arc::new(FilteredProxyProvider::new(
+        let filtered_p1: GroupProvider = Arc::new(FilteredProviderView::new(
             p1.clone(),
             Arc::new(Regex::new(r"^HK-").unwrap()),
             None,
-        ));
+        ))
+        .into();
 
         let pm = ProxyManager::new(Arc::new(NoopResolver), None);
         let handler = super::Handler::new(
@@ -1026,8 +999,8 @@ mod tests {
                 ..Default::default()
             },
             0,
-            vec![filtered_p1, p2.clone()],
-            pm.clone(),
+            vec![filtered_p1, p2.clone().into()],
+            pm.health(),
         );
 
         // Simulate provider refresh + tracker running rebuild_topology BEFORE traffic.
@@ -1035,8 +1008,8 @@ mod tests {
         handler.invalidate_stale_cache();
 
         let mut provider_snaps = HashMap::new();
-        provider_snaps.insert(provider_identity(&p1), p1.proxies());
-        provider_snaps.insert(provider_identity(&p2), p2.proxies());
+        provider_snaps.insert(p1.identity(), p1.proxies());
+        provider_snaps.insert(p2.identity(), p2.proxies());
 
         let inputs = handler.providers().input_snapshots_from(&provider_snaps);
         let (tracker_members, tracker_urls) =

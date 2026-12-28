@@ -37,10 +37,19 @@ static GLOBAL: MiMalloc = MiMalloc;
 extern crate clash_lib as clash;
 
 use clap::Parser;
-use clash::{RunExit, TokioRuntime};
+use clash::{RunExit, app::logging::{EventCollector, setup_logging}};
+use tokio::{runtime::Builder, sync::broadcast};
+use tokio_util::sync::CancellationToken;
+#[cfg(unix)]
+use tokio::signal::unix::{SignalKind, signal};
+
+#[cfg(not(unix))]
+use tokio::signal::ctrl_c;
+#[cfg(unix)]
+mod restart_signal;
 use sentry::ClientOptions;
 #[cfg(unix)]
-use std::os::unix::process::CommandExt;
+use std::{io, os::unix::process::CommandExt};
 #[cfg(windows)]
 use std::process::Stdio;
 use std::{
@@ -206,7 +215,7 @@ fn main() -> anyhow::Result<()> {
     }
 
     let initial_cwd = std::env::current_dir()?;
-    let mut effective_dir = cli.directory.as_ref().map(|dir| {
+    let effective_dir = cli.directory.as_ref().map(|dir| {
         if dir.is_absolute() {
             dir.clone()
         } else {
@@ -293,7 +302,6 @@ fn main() -> anyhow::Result<()> {
         if let Some(dir) = &effective_dir {
             let abs = fs::canonicalize(dir)?;
             std::env::set_current_dir(&abs)?;
-            effective_dir = Some(abs);
         }
         if config.general.mmdb.is_none() {
             config.general.mmdb = Some("Country.mmdb".to_string());
@@ -303,24 +311,53 @@ fn main() -> anyhow::Result<()> {
         }
     }
 
-    // When compatibility mode called set_current_dir the process cwd is
-    // already the directory; pass None so start_scaffold uses ".".
-    let cwd = if cli.compatibility && effective_dir.is_some() {
-        None
+    // Compatibility mode has already changed the process working directory.
+    let cwd = if cli.compatibility {
+        ".".to_owned()
     } else {
-        effective_dir
-            .as_ref()
-            .map(|x| x.to_string_lossy().to_string())
+        effective_dir.unwrap_or_else(|| PathBuf::from(".")).to_string_lossy().into_owned()
     };
-
-    let exit_reason = clash::start_scaffold(clash::Options {
-        config: clash::Config::Internal(config),
-        cwd,
-        rt: Some(TokioRuntime::MultiThread),
-        log_file: cli.log_file.clone(),
-        enable_restart: true,
-    })
-    .inspect_err(|err| eprintln!("Failed to start clash: {err}"))?;
+    let (log_tx, _) = broadcast::channel(100);
+    let logging = setup_logging(
+        config.general.log_level,
+        EventCollector::new(vec![log_tx.clone()]),
+        &cwd,
+        cli.log_file,
+    )?;
+    let rt = Builder::new_multi_thread().enable_all().build()?;
+    let exit_reason = rt.block_on(async {
+        let cancel = CancellationToken::new();
+        #[cfg(unix)]
+        let stop = {
+            restart_signal::install()?;
+            let mut term = signal(SignalKind::terminate())?;
+            let mut interrupt = signal(SignalKind::interrupt())?;
+            async move {
+                tokio::select! {
+                    _ = term.recv() => {},
+                    _ = interrupt.recv() => {},
+                }
+                Ok::<_, io::Error>(())
+            }
+        };
+        #[cfg(not(unix))]
+        let stop = ctrl_c();
+        let core = clash::start(config, cwd, true, log_tx, cancel.clone());
+        tokio::pin!(core);
+        tokio::select! {
+            biased;
+            signal = stop => {
+                cancel.cancel();
+                core.await?;
+                signal?;
+                Ok(RunExit::Shutdown)
+            }
+            result = &mut core => result,
+        }
+    });
+    drop(rt);
+    drop(logging);
+    let exit_reason = exit_reason?;
 
     if exit_reason == RunExit::Restart {
         drop(_guard);
@@ -339,7 +376,7 @@ fn exec_restart(initial_cwd: &Path) -> anyhow::Result<()> {
 
     #[cfg(unix)]
     {
-        if !clash::commit_process_restart() {
+        if !restart_signal::commit_process_restart() {
             return Ok(());
         }
         let err = cmd.exec();

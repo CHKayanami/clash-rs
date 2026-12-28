@@ -77,7 +77,7 @@ impl tower::Service<Uri> for Connector {
                 ..Default::default()
             };
 
-            tokio::spawn(async move {
+            dispatcher.connections.clone().spawn_connection(async move {
                 dispatcher
                     .dispatch_stream(sess, AnyStream::new(right))
                     .await;

@@ -1,7 +1,7 @@
 #![allow(unused_imports)]
 
-use clash_lib::{Config, Options};
-use common::{ClashInstance, Socks5UdpSession, start_clash, wait_port_ready};
+use clash_lib::Config;
+use common::{ClashInstance, Socks5UdpSession, Options, wait_port_ready};
 use std::path::PathBuf;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -30,27 +30,23 @@ async fn integration_test() {
         client_config.to_string_lossy()
     );
 
-    std::thread::spawn(move || {
-        start_clash(Options {
+    let _server = ClashInstance::start(
+        Options {
             config: Config::File(server_config.to_string_lossy().to_string()),
             cwd: Some(wd_server.to_string_lossy().to_string()),
-            rt: None,
-            log_file: None,
             enable_restart: false,
-        })
-        .expect("Failed to start server");
-    });
+        },
+        vec![9091],
+    ).expect("Failed to start server");
 
-    std::thread::spawn(move || {
-        start_clash(Options {
+    let _client = ClashInstance::start(
+        Options {
             config: Config::File(client_config.to_string_lossy().to_string()),
             cwd: Some(wd_client.to_string_lossy().to_string()),
-            rt: None,
-            log_file: None,
             enable_restart: false,
-        })
-        .expect("Failed to start client");
-    });
+        },
+        vec![9090],
+    ).expect("Failed to start client");
 
     let mock_server = httpmock::MockServer::start();
     let mock = mock_server.mock(|when, then| {
@@ -141,8 +137,6 @@ async fn integration_test_anytls() {
         Options {
             config: Config::File(server_config.to_string_lossy().to_string()),
             cwd: Some(wd_server.to_string_lossy().to_string()),
-            rt: None,
-            log_file: None,
             enable_restart: false,
         },
         vec![8902, 9092],
@@ -153,8 +147,6 @@ async fn integration_test_anytls() {
         Options {
             config: Config::File(client_config.to_string_lossy().to_string()),
             cwd: Some(wd_client.to_string_lossy().to_string()),
-            rt: None,
-            log_file: None,
             enable_restart: false,
         },
         vec![8998, 9095],
@@ -228,8 +220,6 @@ async fn integration_test_anytls_udp() {
         Options {
             config: Config::File(server_config.to_string_lossy().to_string()),
             cwd: Some(wd_server.to_string_lossy().to_string()),
-            rt: None,
-            log_file: None,
             enable_restart: false,
         },
         vec![8902, 9092],
@@ -240,8 +230,6 @@ async fn integration_test_anytls_udp() {
         Options {
             config: Config::File(client_config.to_string_lossy().to_string()),
             cwd: Some(wd_client.to_string_lossy().to_string()),
-            rt: None,
-            log_file: None,
             enable_restart: false,
         },
         vec![8998, 9095],
@@ -317,21 +305,19 @@ async fn integration_test_anytls_udp() {
 // ── Direct UDP tests
 // ──────────────────────────────────────────────────────────
 
-fn start_direct_udp_clash() {
+fn start_direct_udp_clash() -> ClashInstance {
     let wd =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/config/client");
     let config = wd.join("direct_udp.yaml");
-    std::thread::spawn(move || {
-        start_clash(Options {
+    let instance = ClashInstance::start(
+        Options {
             config: Config::File(config.to_string_lossy().to_string()),
             cwd: Some(wd.to_string_lossy().to_string()),
-            rt: None,
-            log_file: None,
             enable_restart: false,
-        })
-        .expect("Failed to start direct-UDP clash instance");
-    });
-    wait_port_ready(19901).expect("direct-UDP clash port 19901 not ready");
+        },
+        vec![19901],
+    ).expect("Failed to start direct-UDP clash instance");
+    instance
 }
 
 /// Spin up a loopback UDP echo server; returns its port.
@@ -355,7 +341,7 @@ async fn spawn_echo_server() -> u16 {
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial]
 async fn integration_test_udp_multi_dest_1_to_n() {
-    start_direct_udp_clash();
+    let _instance = start_direct_udp_clash();
 
     let port_a = spawn_echo_server().await;
     let port_b = spawn_echo_server().await;
@@ -411,7 +397,7 @@ async fn integration_test_udp_multi_dest_1_to_n() {
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial]
 async fn integration_test_udp_session_isolation() {
-    start_direct_udp_clash();
+    let _instance = start_direct_udp_clash();
 
     let echo_port = spawn_echo_server().await;
     let client_a = Socks5UdpSession::connect(19901).await;

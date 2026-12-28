@@ -21,7 +21,7 @@ use enum_dispatch::enum_dispatch;
 mod file_store;
 mod mem_store;
 
-pub use file_store::FileStore;
+pub use file_store::{FakeIpPersistWorker, FileStore};
 pub use mem_store::InMemStore;
 
 const DEFAULT_CACHE_CAPACITY: usize = 20_000;
@@ -178,7 +178,17 @@ impl Opts {
 }
 
 impl FakeDns {
+    #[cfg(test)]
     pub fn new(opt: Opts) -> Result<Self, Error> {
+        Self::build(opt, false).map(|(dns, _)| dns)
+    }
+
+    // Without a runtime to own the worker, persist mutations synchronously.
+    pub(super) fn build(
+        opt: Opts,
+        async_store: bool,
+    ) -> Result<(Self, Option<FakeIpPersistWorker>), Error> {
+        let mut persistence = None;
         let (min, max) = compute_v4_range(&opt.ipnet)?;
         let (prefix, prefix_len6, min_host, max_host) =
             compute_v6_range(&opt.ipnet6)?;
@@ -187,23 +197,23 @@ impl FakeDns {
             u128::from(max) - u128::from(min) + 1,
             max_host - min_host + 1,
         );
-        let store = match opt.store {
-            Some(s) => s,
-            None => match opt.cache_file {
-                Some(cache_file) => FakeStore::File(
-                    FileStore::new(cache_file, opt.ipnet, opt.ipnet6).map_err(
-                        |e| {
-                            Error::ProfileError(format!(
-                                "restore fake-ip cache: {e:#}"
-                            ))
-                        },
-                    )?,
-                ),
-                None => FakeStore::Memory(InMemStore::with_capacities(
-                    v4_capacity,
-                    v6_capacity,
-                )),
-            },
+        let store = match (opt.store, opt.cache_file) {
+            (Some(store), _) => store,
+            (None, Some(file)) => {
+                let restore_error = |e| Error::ProfileError(format!("restore fake-ip cache: {e:#}"));
+                let store = if async_store {
+                    let (store, worker) = FileStore::new_async(file, opt.ipnet, opt.ipnet6)
+                        .map_err(restore_error)?;
+                    persistence = Some(worker);
+                    store
+                } else {
+                    FileStore::new(file, opt.ipnet, opt.ipnet6).map_err(restore_error)?
+                };
+                FakeStore::File(store)
+            }
+            (None, None) => FakeStore::Memory(InMemStore::with_capacities(
+                v4_capacity, v6_capacity,
+            )),
         };
 
         let initial_offset_v4 = store.initial_offset_v4(min, max);
@@ -223,14 +233,14 @@ impl FakeDns {
             offset: Mutex::new(initial_offset_v6),
         });
 
-        Ok(Self {
+        Ok((Self {
             v4_pool,
             v6_pool,
             domain_filter: opt.domain_filter,
             filter_mode: opt.filter_mode,
             store,
             skip_cache: Arc::new(quick_cache::sync::Cache::new(1000)),
-        })
+        }, persistence))
     }
 
     pub fn lookup(&self, host: &str) -> net::IpAddr {
@@ -1212,9 +1222,6 @@ mod tests {
             assert!(pool.exist(v4_ip));
             assert!(pool.exist(v6_ip));
         }
-
-        // 等待阶段 1 实例 drop 后的后台 worker 完成最后落盘
-        tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
 
         // 阶段 2：重启并创建全新实例，验证启动时预热加载至内存
         {

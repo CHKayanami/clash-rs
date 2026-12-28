@@ -128,7 +128,9 @@ impl InboundHandlerTrait for MixedInbound {
                 }
             }
         };
-        serve_tcp(self.addr, self.allow_lan, "mixed inbound", ready, handle).await
+        serve_tcp(self.addr, self.allow_lan, "mixed inbound", ready,
+            &self.dispatcher.connections, handle,
+        ).await
     }
 
     async fn listen_udp(&self, _ready: ListenerReady) -> io::Result<()> {

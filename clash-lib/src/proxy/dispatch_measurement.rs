@@ -8,7 +8,15 @@ use tokio::sync::{mpsc, Semaphore};
 use futures::future::BoxFuture;
 use crate::{
     common::io::{copy_bidirectional, copy_buf_bidirectional, copy_state_layout},
-    app::{net::OutboundInterface, dns::{SystemResolver, ThreadSafeDNSResolver}, remote_content_manager::{ProxyManager, healthcheck::HealthCheck, providers::proxy_provider::PlainProvider}},
+    app::{
+        dns::{SystemResolver, ThreadSafeDNSResolver},
+        net::OutboundInterface,
+        remote_content_manager::{
+            ProxyHealth, ProxyManager,
+            healthcheck::HealthCheck,
+            providers::proxy_provider::{PlainProvider, ProxyProvider},
+        },
+    },
     config::internal::proxy::LoadBalanceStrategy,
     proxy::{
         AnyStream, OutboundHandler, OutboundNode, ProtocolOutbound, direct::{self, datagram::OutboundDatagramImpl, native::NativeDatagram}, socks, selector, loadbalance, reject,
@@ -149,14 +157,15 @@ pub async fn measure_dispatch_futures(start: impl Fn(), finish: impl Fn(&str, us
         "smart-probes".into(), vec![slow.clone(), fast.clone()],
         HealthCheck::new(vec![], probe_url.into(), 0, true, manager.clone()),
     ).unwrap());
-    let merged = Providers::new(vec![provider.clone(), provider.clone()]);
+    let state = provider.state();
+    let merged = Providers::new(vec![state.clone().into(), state.clone().into()]);
     let initial = merged.get_proxies(false);
     (measurement.start)();
     let cached = merged.get_proxies(false);
     (measurement.finish)("merged provider cache hit", size_of_val(&cached), Some(0));
     assert!(Arc::ptr_eq(&initial, &cached));
 
-    let smart = smart::Handler::measurement_fixture(manager.clone(), vec![provider]);
+    let smart = smart::Handler::measurement_fixture(manager.health(), vec![state.into()]);
     for (node, delay) in [(&slow, 100), (&fast, 10)] {
         let delay = Duration::from_millis(delay);
         manager.report_probe_delay(node, probe_url, delay).await;
@@ -164,7 +173,7 @@ pub async fn measure_dispatch_futures(start: impl Fn(), finish: impl Fn(&str, us
     }
     assert!(smart.select(&smart_session, &excluded).unwrap().unwrap().ptr_eq(&fast));
     (measurement.start)();
-    let health = manager.health_metrics_for(&fast, Some(probe_url));
+    let health = manager.health().health_metrics_for(&fast, Some(probe_url));
     (measurement.finish)("borrowed probe health lookup", size_of_val(&health), Some(0));
     assert_eq!(health, (true, Some(Duration::from_millis(10)), Some((0.0, 10.0))));
 
@@ -239,13 +248,14 @@ pub async fn measure_dispatch_futures(start: impl Fn(), finish: impl Fn(&str, us
     let rejected = OutboundNode::protocol(Arc::new(reject::Handler::new("REJECT")));
     let hc = HealthCheck::new(vec![], "invalid-url".to_owned(), 0, true, ProxyManager::new(resolver.clone(), None));
     let provider = Arc::new(PlainProvider::new("fixed".to_owned(), vec![rejected.clone()], hc).unwrap());
+    let state = provider.state();
     let selected = OutboundNode::group(Arc::new(selector::Handler::new(
         selector::HandlerOptions { name: "fixed-selector".to_owned(), ..Default::default() },
-        vec![provider.clone()], None,
+        vec![state.clone().into()], None,
     ).await));
     let balanced = loadbalance::Handler::new(
         loadbalance::HandlerOptions { name: "fixed-rr".to_owned(), strategy: LoadBalanceStrategy::RoundRobin, ..Default::default() },
-        vec![provider], ProxyManager::new(resolver.clone(), None),
+        vec![state.into()], ProxyHealth::new(),
     );
     // ArcSwap initializes its thread-local read slots on the first load.
     // Warm the actual selection path before counting steady-state execution.

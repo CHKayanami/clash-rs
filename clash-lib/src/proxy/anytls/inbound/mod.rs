@@ -135,7 +135,7 @@ impl InboundHandlerTrait for AnytlsInbound {
                     let fw_mark = self.fw_mark;
                     let fallback = self.fallback.clone();
 
-                    tokio::spawn(async move {
+                    self.dispatcher.connections.spawn_connection(async move {
                         handle_connection(
                             stream, src_addr, acceptor, dispatcher, map, fw_mark,
                             fallback,

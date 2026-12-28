@@ -10,7 +10,7 @@ listeners:
       - name: "user1"
         password: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
       - name: "user2"
-        password: "AQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQID"
+        password: "AQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQIDAQI="
 
 allow-lan: true
 mode: rule

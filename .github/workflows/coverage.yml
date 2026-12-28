@@ -38,7 +38,7 @@ jobs:
         with:
           tool: cross
           command: "llvm-cov"
-          args: --workspace --exclude clash-ffi -F "plus" --codecov --output-path codecov.json
+          args: --workspace -F "plus" --codecov --output-path codecov.json
         env:
           CROSS_CONTAINER_OPTS: "--network host"
           CLASH_DOCKER_TEST: ${{ startsWith(matrix.os, 'ubuntu') && 'true' || 'false' }}

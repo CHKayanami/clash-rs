@@ -16,8 +16,8 @@ use crate::{
         config::RuleProviderDef,
         rule::{RuleType, validate_domain_rule},
     },
-    print_and_exit,
     proxy::utils::OutboundNodeRegistry,
+    runner::ServiceContext,
     session::{Session, SocksAddr},
 };
 
@@ -143,6 +143,20 @@ impl Router {
 
     pub fn get_rule_providers(&self) -> &HashMap<String, ThreadSafeRuleProvider> {
         &self.rule_providers
+    }
+
+    pub(crate) fn run_providers(&self, ctx: &ServiceContext) {
+        let cancel = ctx.cancellation_token().clone();
+        for provider in self.rule_providers.values() {
+            if !provider.has_background_work() {
+                continue;
+            }
+            let provider = provider.clone();
+            let cancel = cancel.clone();
+            ctx.spawn(async move {
+                provider.run(cancel).await;
+            });
+        }
     }
 
     pub fn referenced_outbounds(&self) -> HashSet<String> {
@@ -320,15 +334,22 @@ impl Router {
                         system_resolver.clone().unwrap_or_else(|| resolver.clone())
                     };
 
+                    let uri = http.url.parse::<Uri>().map_err(|err| {
+                        Error::InvalidConfig(format!(
+                            "invalid provider url {}: {}",
+                            http.url, err
+                        ))
+                    })?;
+                    let proxy_registry =
+                        http.proxy.is_some().then(|| outbound_registry.clone()).flatten();
+
                     let vehicle = http_vehicle::Vehicle::new(
-                        http.url.parse::<Uri>().unwrap_or_else(|_| {
-                            print_and_exit!("invalid provider url: {}", http.url)
-                        }),
+                        uri,
                         http.path,
                         Some(cwd.clone()),
                         resolver_to_use,
                         http.proxy,
-                        outbound_registry.clone(),
+                        proxy_registry,
                         http.header,
                     );
 

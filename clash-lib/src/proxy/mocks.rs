@@ -1,47 +1,12 @@
-use crate::proxy::RouteChange;
-use std::{collections::HashMap, io};
+use std::io;
 
-use erased_serde::Serialize;
 use mockall::mock;
 
 use super::{
-    AnyOutboundDatagram, OutboundNode, AnyStream, DialWithConnector,
-    OutboundHandler, OutboundType,
+    AnyOutboundDatagram, AnyStream, DialWithConnector, OutboundHandler,
+    OutboundType,
 };
-use crate::{
-    app::{
-        dns::ThreadSafeDNSResolver,
-        remote_content_manager::providers::{
-            Provider, ProviderType, ProviderVehicleType,
-            proxy_provider::ProxyProvider,
-        },
-    },
-    session::Session,
-};
-
-mock! {
-    pub DummyProxyProvider {}
-
-    #[async_trait::async_trait]
-    impl Provider for DummyProxyProvider {
-        fn name(&self) -> &str;
-        fn vehicle_type(&self) -> ProviderVehicleType;
-        fn typ(&self) -> ProviderType;
-        async fn initialize(&self) -> std::io::Result<()>;
-        async fn update(&self) -> std::io::Result<()>;
-
-        async fn as_map(&self) -> HashMap<String, Box<dyn Serialize + Send>>;
-
-    }
-
-    #[async_trait::async_trait]
-    impl ProxyProvider for DummyProxyProvider {
-        fn proxies(&self) -> std::sync::Arc<Vec<OutboundNode>>;
-        fn touch(&self);
-        fn route_changes(&self) -> Option<RouteChange>;
-        async fn healthcheck(&self);
-    }
-}
+use crate::{app::dns::ThreadSafeDNSResolver, session::Session};
 
 mock! {
     #[derive(Debug)]

@@ -8,7 +8,7 @@ use arc_swap::ArcSwapOption;
 use parking_lot::Mutex;
 
 use crate::{
-    app::remote_content_manager::providers::proxy_provider::ArcProxyProvider,
+    app::remote_content_manager::providers::proxy_provider::GroupProvider,
     proxy::OutboundNode,
 };
 
@@ -48,7 +48,7 @@ struct AggregatedSnapshot {
 
 #[derive(Clone)]
 pub struct Providers {
-    providers: Vec<ArcProxyProvider>,
+    providers: Vec<GroupProvider>,
     /// Pre-cached per-provider healthcheck URLs so `get_proxies()` and
     /// `get_members()` never allocate `Arc<str>` per call.
     provider_urls: Arc<Vec<Option<Arc<str>>>>,
@@ -60,10 +60,10 @@ pub struct Providers {
 }
 
 impl Providers {
-    pub fn new(providers: Vec<ArcProxyProvider>) -> Self {
+    pub fn new(providers: Vec<GroupProvider>) -> Self {
         let provider_urls: Vec<Option<Arc<str>>> = providers
             .iter()
-            .map(|p| p.healthcheck_url().map(Arc::<str>::from))
+            .map(GroupProvider::healthcheck_url)
             .collect();
         let uniform_url = if provider_urls
             .first()
@@ -277,31 +277,27 @@ impl Providers {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proxy::mocks::{MockDummyOutboundHandler, MockDummyProxyProvider};
+    use crate::{
+        app::remote_content_manager::providers::proxy_provider::{
+            ProviderState, TestProviderSource,
+        },
+        proxy::mocks::MockDummyOutboundHandler,
+    };
 
     #[test]
     fn test_providers_merged_snapshot_cache() {
-        let mut p1 = MockDummyProxyProvider::new();
-        let mut p2 = MockDummyProxyProvider::new();
-
         let mut h1 = MockDummyOutboundHandler::new();
         h1.expect_name().return_const("p1-node1".to_owned());
-        let h1: OutboundNode = OutboundNode::protocol(Arc::new(h1));
+        let h1 = OutboundNode::protocol(Arc::new(h1));
 
         let mut h2 = MockDummyOutboundHandler::new();
         h2.expect_name().return_const("p2-node1".to_owned());
-        let h2: OutboundNode = OutboundNode::protocol(Arc::new(h2));
+        let h2 = OutboundNode::protocol(Arc::new(h2));
 
-        let snap1 = Arc::new(vec![h1.clone()]);
-        let snap2 = Arc::new(vec![h2.clone()]);
-
-        let snap1_clone = snap1.clone();
-        p1.expect_proxies().returning(move || snap1_clone.clone());
-
-        let snap2_clone = snap2.clone();
-        p2.expect_proxies().returning(move || snap2_clone.clone());
-
-        let providers = Providers::new(vec![Arc::new(p1), Arc::new(p2)]);
+        let providers = Providers::new(vec![
+            GroupProvider::from_proxies(vec![h1]),
+            GroupProvider::from_proxies(vec![h2]),
+        ]);
 
         // 第一次获取：构建聚合快照
         let res1 = providers.get_proxies(false);
@@ -316,6 +312,30 @@ mod tests {
     fn concurrent_refresh_during_merge_does_not_cache_stale_snapshot() {
         use arc_swap::ArcSwap;
         use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct SlotSource(Arc<ArcSwap<Vec<OutboundNode>>>);
+        impl TestProviderSource for SlotSource {
+            fn proxies(&self) -> Arc<Vec<OutboundNode>> {
+                self.0.load_full()
+            }
+        }
+
+        struct TriggerSource {
+            slot1: Arc<ArcSwap<Vec<OutboundNode>>>,
+            snap2: Arc<Vec<OutboundNode>>,
+            swapped: AtomicBool,
+            h_new: OutboundNode,
+        }
+        impl TestProviderSource for TriggerSource {
+            fn proxies(&self) -> Arc<Vec<OutboundNode>> {
+                // Deterministically trigger a refresh of p1 right between
+                // `get_merged_members` reading p1 and publishing cached_merged.
+                if !self.swapped.swap(true, Ordering::SeqCst) {
+                    self.slot1.store(Arc::new(vec![self.h_new.clone()]));
+                }
+                self.snap2.clone()
+            }
+        }
 
         let mut h_old = MockDummyOutboundHandler::new();
         h_old.expect_name().return_const("p1-old".to_owned());
@@ -332,31 +352,23 @@ mod tests {
         let h2 = OutboundNode::protocol(Arc::new(h2));
 
         let slot1 = Arc::new(ArcSwap::from_pointee(vec![h_old]));
-        let mut p1 = MockDummyProxyProvider::new();
-        p1.expect_proxies().returning({
-            let slot1 = slot1.clone();
-            move || slot1.load_full()
-        });
+        let p1 = ProviderState::from_custom(
+            Arc::new(SlotSource(slot1.clone())),
+            None,
+            None,
+        );
+        let p2 = ProviderState::from_custom(
+            Arc::new(TriggerSource {
+                slot1,
+                snap2: Arc::new(vec![h2]),
+                swapped: AtomicBool::new(false),
+                h_new,
+            }),
+            None,
+            None,
+        );
 
-        let snap2 = Arc::new(vec![h2]);
-        let swapped = Arc::new(AtomicBool::new(false));
-        let mut p2 = MockDummyProxyProvider::new();
-        p2.expect_proxies().returning({
-            let slot1 = slot1.clone();
-            let snap2 = snap2.clone();
-            let swapped = swapped.clone();
-            let h_new = h_new.clone();
-            move || {
-                // Deterministically trigger a refresh of p1 right between
-                // `get_merged_members` reading p1 and publishing cached_merged.
-                if !swapped.swap(true, Ordering::SeqCst) {
-                    slot1.store(Arc::new(vec![h_new.clone()]));
-                }
-                snap2.clone()
-            }
-        });
-
-        let providers = Providers::new(vec![Arc::new(p1), Arc::new(p2)]);
+        let providers = Providers::new(vec![p1.into(), p2.into()]);
         let stale_merged = providers.get_proxies(false);
         assert_eq!(stale_merged[0].name(), "p1-old");
         drop(stale_merged);

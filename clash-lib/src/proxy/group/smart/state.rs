@@ -7,9 +7,10 @@
 use std::collections::HashMap;
 
 use crate::{
-    app::remote_content_manager::TrafficStats, common::utils::current_timestamp_secs,
+    common::utils::current_timestamp_secs,
     session::Session,
 };
+use super::tuning::TrafficStats;
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -31,6 +32,7 @@ pub struct SmartStateData {
 /// Coordinates all stateful components of the smart proxy group including
 /// penalties, site statistics, traffic monitoring, and preferences.
 pub struct SmartState {
+    pub(super) dirty: bool,
     /// Penalty tracking per proxy
     penalty: HashMap<String, ProxyPenalty>,
     /// Site-specific statistics per proxy
@@ -46,6 +48,7 @@ impl SmartState {
     /// New SmartState instance with default settings
     pub fn new() -> Self {
         Self {
+            dirty: false,
             penalty: HashMap::new(),
             site_stats: HashMap::new(),
             traffic_collector: TrafficStatsCollector::new(),
@@ -67,6 +70,7 @@ impl SmartState {
                 }
             }
             Self {
+                dirty: false,
                 penalty: imported_data.penalty,
                 site_stats: imported_data.site_stats,
                 traffic_collector: TrafficStatsCollector::new(),
@@ -133,6 +137,7 @@ impl SmartState {
         success: bool,
     ) {
         let now = current_timestamp_secs();
+        self.dirty = true;
         let penalty = self.penalty.entry(proxy_name.to_owned())
             .or_insert_with(|| ProxyPenalty::new(now));
         if success {
@@ -218,7 +223,9 @@ impl SmartState {
         let now = current_timestamp_secs();
         // Clean up stale site statistics and remove empty proxy entries
         self.site_stats.retain(|_proxy, sites| {
+            let before = sites.len();
             sites.retain(|_, site_stat| !site_stat.is_stale_at(now));
+            self.dirty |= sites.len() != before;
             !sites.is_empty() // Remove proxy entry if no sites left
         });
 
@@ -228,6 +235,7 @@ impl SmartState {
         // Clean up penalties: decay and remove negligible ones
         self.penalty.retain(|_, penalty| {
             penalty.decay_at(now);
+            self.dirty |= penalty.value() == 0.0;
             penalty.value() > 0.0
         });
     }

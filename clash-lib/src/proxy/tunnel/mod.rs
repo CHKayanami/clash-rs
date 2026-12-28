@@ -93,7 +93,9 @@ impl InboundHandlerTrait for TunnelInbound {
                     .await;
             }
         };
-        serve_tcp(self.listen, self.allow_lan, "[Tunnel-TCP]", ready, handle).await
+        serve_tcp(self.listen, self.allow_lan, "[Tunnel-TCP]", ready,
+            &self.dispatcher.connections, handle,
+        ).await
     }
 
     async fn listen_udp(&self, ready: ListenerReady) -> std::io::Result<()> {

@@ -9,7 +9,7 @@ use crate::Error;
 use crate::app::dns::ClashResolver;
 use crate::app::dns::config::{EdnsClientSubnet, NameServer};
 use crate::app::dns::domain::proxy_server_domain_matcher;
-use crate::app::dns::fakeip::{FakeDns, Opts as FakeDnsOpts};
+use crate::app::dns::fakeip::{FakeDns, FakeIpPersistWorker, Opts as FakeDnsOpts};
 use crate::app::dns::resolver::{BootstrapResolver, DnsCache, ReverseLookupCache};
 use crate::app::dns::singleflight::Singleflight;
 use crate::app::dns::upstream_pool::{UpstreamEntry, UpstreamPool};
@@ -82,7 +82,8 @@ impl RouterResolver {
         store: Option<ThreadSafeCacheFile>,
         outbounds: OutboundNodeRegistry,
     ) -> Result<Self, Error> {
-        Self::new_with_route_state(cfg, fw_mark, store, outbounds, None).await
+        Self::new_with_route_state(cfg, fw_mark, store, outbounds, None, false)
+            .await.map(|(resolver, _)| resolver)
     }
 
     pub async fn new_with_route_state(
@@ -91,7 +92,9 @@ impl RouterResolver {
         store: Option<ThreadSafeCacheFile>,
         outbounds: OutboundNodeRegistry,
         route_state: Option<Arc<RouteStateHub>>,
-    ) -> Result<Self, Error> {
+        async_store: bool,
+    ) -> Result<(Self, Option<FakeIpPersistWorker>), Error> {
+        let mut worker = None;
         cfg.validate()?;
         let referenced_outbounds = cfg.referenced_outbounds();
 
@@ -182,14 +185,16 @@ impl RouterResolver {
                     pending.push(PendingUpstream::Ready(transport));
                 }
                 UpstreamType::FakeIp => {
-                    let fake = Arc::new(FakeDns::new(FakeDnsOpts {
+                    let (fake, persistence) = FakeDns::build(FakeDnsOpts {
                         ipnet: u.inet4_range,
                         ipnet6: u.inet6_range,
                         domain_filter: None,
                         filter_mode: FakeIpFilterMode::Blacklist,
                         cache_file: store.clone(),
                         store: None,
-                    })?);
+                    }, async_store)?;
+                    worker = persistence;
+                    let fake = Arc::new(fake);
                     fake_dns = Some(Arc::clone(&fake));
                     fake_ip_upstream = Some(UpstreamId(index));
                     let transport = Transport::FakeIp(FakeIpTransport::new(
@@ -270,7 +275,7 @@ impl RouterResolver {
                 "__real_dns",
                 None,
                 real_keys,
-                pool,
+                Arc::clone(&pool),
                 cache.clone(),
                 singleflight.scoped(),
                 cache_policy,
@@ -296,7 +301,8 @@ impl RouterResolver {
             upstreams.len()
         );
 
-        Ok(Self {
+        Ok((Self {
+            pool,
             ipv6: AtomicBool::new(cfg.ipv6),
             upstreams,
             referenced_outbounds,
@@ -309,6 +315,6 @@ impl RouterResolver {
             notifier,
             real_fallback,
             response_policy,
-        })
+        }, worker))
     }
 }

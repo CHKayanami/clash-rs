@@ -3,13 +3,15 @@ use std::{
     fs,
     path::Path,
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 use redb::{
     CompactionMode, Database, ReadableDatabase, ReadableTable, TableDefinition,
 };
-use tracing::{debug, info, warn};
+use serde_json::{from_slice, to_vec};
+use tracing::{debug, info};
+
+use crate::proxy::group::smart::state::SmartStateData;
 
 const TABLE_SELECTED: TableDefinition<&str, &str> = TableDefinition::new("selected");
 const TABLE_IP_TO_HOST: TableDefinition<&str, &str> =
@@ -51,18 +53,7 @@ impl ThreadSafeCacheFile {
             }
         }
 
-        let mut db = match open_or_init_db(path) {
-            Ok(db) => db,
-            Err(redb::DatabaseError::Storage(redb::StorageError::Corrupted(
-                reason,
-            ))) => {
-                warn!("cache database is corrupt: {}", reason);
-                reset_corrupt_db(path)?;
-                Database::create(path)?
-            }
-            Err(e) => return Err(e.into()),
-        };
-
+        let mut db = open_or_init_db(path)?;
         let write_txn = db.begin_write()?;
         write_txn.open_table(TABLE_SELECTED)?;
         write_txn.open_table(TABLE_IP_TO_HOST)?;
@@ -71,21 +62,10 @@ impl ThreadSafeCacheFile {
         write_txn.commit()?;
 
         // 启动时整理压缩数据库以回收碎片和空闲空间
-        let size_before = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-        match db.compact(CompactionMode::Balanced) {
-            Ok(true) => {
-                let size_after = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-                info!(
-                    "compacted cache database at {}: {} -> {} bytes",
-                    path, size_before, size_after
-                );
-            }
-            Ok(false) => {
-                debug!("cache database at {} does not require compaction", path);
-            }
-            Err(e) => {
-                warn!("failed to compact cache database at {}: {}", path, e);
-            }
+        let size_before = fs::metadata(path)?.len();
+        if db.compact(CompactionMode::Balanced)? {
+            let size_after = fs::metadata(path)?.len();
+            info!("compacted cache database at {path}: {size_before} -> {size_after} bytes");
         }
 
         Ok(Self {
@@ -94,29 +74,22 @@ impl ThreadSafeCacheFile {
         })
     }
 
-    pub fn set_selected(&self, group: &str, server: &str) {
-        if !self.store_selected {
-            return;
+    pub fn set_selected(&self, group: &str, server: &str) -> anyhow::Result<()> {
+        if self.store_selected {
+            let txn = self.db.begin_write()?;
+            txn.open_table(TABLE_SELECTED)?.insert(group, server)?;
+            txn.commit()?;
         }
-        if let Ok(write_txn) = self.db.begin_write() {
-            if let Ok(mut table) = write_txn.open_table(TABLE_SELECTED) {
-                if let Err(e) = table.insert(group, server) {
-                    warn!("failed to set selected for {}: {}", group, e);
-                }
-            }
-            if let Err(e) = write_txn.commit() {
-                warn!("failed to commit selected write: {}", e);
-            }
-        }
+        Ok(())
     }
 
-    pub fn get_selected(&self, group: &str) -> Option<String> {
+    pub fn get_selected(&self, group: &str) -> anyhow::Result<Option<String>> {
         if !self.store_selected {
-            return None;
+            return Ok(None);
         }
-        let read_txn = self.db.begin_read().ok()?;
-        let table = read_txn.open_table(TABLE_SELECTED).ok()?;
-        table.get(group).ok()?.map(|v| v.value().to_string())
+        let txn = self.db.begin_read()?;
+        let table = txn.open_table(TABLE_SELECTED)?;
+        Ok(table.get(group)?.map(|v| v.value().to_owned()))
     }
 
     #[cfg(test)]
@@ -249,29 +222,34 @@ impl ThreadSafeCacheFile {
         Ok(())
     }
 
-    pub fn set_smart_stats(
+    pub fn set_smart_stats_batch(
         &self,
-        group_name: &str,
-        stats: crate::proxy::group::smart::state::SmartStateData,
-    ) {
-        if let Ok(bytes) = serde_json::to_vec(&stats) {
-            if let Ok(write_txn) = self.db.begin_write() {
-                if let Ok(mut table) = write_txn.open_table(TABLE_SMART_STATS) {
-                    let _ = table.insert(group_name, bytes.as_slice());
-                }
-                let _ = write_txn.commit();
+        entries: &[(String, SmartStateData)],
+    ) -> anyhow::Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let encoded: Vec<(&str, Vec<u8>)> = entries
+            .iter()
+            .map(|(name, stats)| {
+                to_vec(stats).map(|bytes| (name.as_str(), bytes))
+            })
+            .collect::<serde_json::Result<_>>()?;
+        let write_txn = self.db.begin_write()?;
+        {
+            let mut table = write_txn.open_table(TABLE_SMART_STATS)?;
+            for (group_name, bytes) in &encoded {
+                table.insert(*group_name, bytes.as_slice())?;
             }
         }
+        write_txn.commit()?;
+        Ok(())
     }
 
-    pub fn get_smart_stats(
-        &self,
-        group_name: &str,
-    ) -> Option<crate::proxy::group::smart::state::SmartStateData> {
-        let read_txn = self.db.begin_read().ok()?;
-        let table = read_txn.open_table(TABLE_SMART_STATS).ok()?;
-        let raw = table.get(group_name).ok()??;
-        serde_json::from_slice(raw.value()).ok()
+    pub fn get_smart_stats(&self, group: &str) -> anyhow::Result<Option<SmartStateData>> {
+        let txn = self.db.begin_read()?;
+        let table = txn.open_table(TABLE_SMART_STATS)?;
+        table.get(group)?.map(|v| from_slice(v.value())).transpose().map_err(Into::into)
     }
 }
 
@@ -341,16 +319,6 @@ fn migrate_legacy_json(
     Ok(())
 }
 
-fn reset_corrupt_db(path: &str) -> std::io::Result<()> {
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let corrupt_path = format!("{}.corrupt-{}", path, ts);
-    warn!("moving corrupt database {} to {}", path, corrupt_path);
-    fs::rename(path, corrupt_path)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -394,17 +362,43 @@ mod tests {
     }
 
     #[test]
+    fn selected_write_reports_table_errors() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("wrong-type.db");
+        let cache = ThreadSafeCacheFile::new(path.to_str().unwrap(), true).unwrap();
+        let txn = cache.db.begin_write().unwrap();
+        txn.delete_table(TABLE_SELECTED).unwrap();
+        txn.open_table(TableDefinition::<&str, u64>::new("selected")).unwrap();
+        txn.commit().unwrap();
+        assert!(cache.set_selected("group", "node").is_err());
+        assert!(cache.get_selected("group").is_err());
+    }
+
+    #[test]
+    fn corrupt_smart_stats_are_not_missing_stats() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("cache.db");
+        let cache = ThreadSafeCacheFile::new(path.to_str().unwrap(), true).unwrap();
+        assert!(cache.get_smart_stats("group").unwrap().is_none());
+        let txn = cache.db.begin_write().unwrap();
+        txn.open_table(TABLE_SMART_STATS).unwrap()
+            .insert("group", &b"{"[..]).unwrap();
+        txn.commit().unwrap();
+        assert!(cache.get_smart_stats("group").is_err());
+    }
+
+    #[test]
     fn test_open_database_twice_preserves_file() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("locked.db");
         let cache = ThreadSafeCacheFile::new(path.to_str().unwrap(), true).unwrap();
-        cache.set_selected("PROXY", "Node");
+        cache.set_selected("PROXY", "Node").unwrap();
         assert!(ThreadSafeCacheFile::new(path.to_str().unwrap(), true).is_err());
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
         drop(cache);
         let reopened =
             ThreadSafeCacheFile::new(path.to_str().unwrap(), true).unwrap();
-        assert_eq!(reopened.get_selected("PROXY").as_deref(), Some("Node"));
+        assert_eq!(reopened.get_selected("PROXY").unwrap().as_deref(), Some("Node"));
     }
 
     #[test]
@@ -481,13 +475,13 @@ mod tests {
         let path_str = db_path.to_str().unwrap();
 
         let cache = ThreadSafeCacheFile::new(path_str, true).unwrap();
-        assert_eq!(cache.get_selected("PROXY"), None);
+        assert_eq!(cache.get_selected("PROXY").unwrap(), None);
 
-        cache.set_selected("PROXY", "Node-1");
-        assert_eq!(cache.get_selected("PROXY"), Some("Node-1".to_string()));
+        cache.set_selected("PROXY", "Node-1").unwrap();
+        assert_eq!(cache.get_selected("PROXY").unwrap(), Some("Node-1".to_string()));
 
-        cache.set_selected("PROXY", "Node-2");
-        assert_eq!(cache.get_selected("PROXY"), Some("Node-2".to_string()));
+        cache.set_selected("PROXY", "Node-2").unwrap();
+        assert_eq!(cache.get_selected("PROXY").unwrap(), Some("Node-2".to_string()));
 
         let map = cache.get_selected_map();
         assert_eq!(map.get("PROXY"), Some(&"Node-2".to_string()));
@@ -500,8 +494,8 @@ mod tests {
         let path_str = db_path.to_str().unwrap();
 
         let cache = ThreadSafeCacheFile::new(path_str, false).unwrap();
-        cache.set_selected("PROXY", "Node-1");
-        assert_eq!(cache.get_selected("PROXY"), None);
+        cache.set_selected("PROXY", "Node-1").unwrap();
+        assert_eq!(cache.get_selected("PROXY").unwrap(), None);
         assert!(cache.get_selected_map().is_empty());
     }
 
@@ -537,14 +531,14 @@ mod tests {
 
         {
             let cache = ThreadSafeCacheFile::new(path_str, true).unwrap();
-            cache.set_selected("AUTO", "HK-01");
+            cache.set_selected("AUTO", "HK-01").unwrap();
             cache.set_ip_to_host("198.18.0.2", "github.com");
         }
 
         // Reopen database from disk
         {
             let cache = ThreadSafeCacheFile::new(path_str, true).unwrap();
-            assert_eq!(cache.get_selected("AUTO"), Some("HK-01".to_string()));
+            assert_eq!(cache.get_selected("AUTO").unwrap(), Some("HK-01".to_string()));
             assert_eq!(
                 cache.get_fake_ip("198.18.0.2"),
                 Some("github.com".to_string())
@@ -569,7 +563,7 @@ host_to_ip:
         fs::write(&db_path, yaml_content).unwrap();
 
         let cache = ThreadSafeCacheFile::new(path_str, true).unwrap();
-        assert_eq!(cache.get_selected("PROXY"), Some("Legacy-Node".to_string()));
+        assert_eq!(cache.get_selected("PROXY").unwrap(), Some("Legacy-Node".to_string()));
         assert_eq!(
             cache.get_fake_ip("198.18.0.99"),
             Some("legacy.com".to_string())
@@ -606,7 +600,7 @@ host_to_ip:
                     &format!("host-{}.com#v4", i),
                 );
             }
-            cache.set_selected("PROXY", "Node-Main");
+            cache.set_selected("PROXY", "Node-Main").unwrap();
         }
 
         let size_before = fs::metadata(&db_path).unwrap().len();
@@ -619,7 +613,7 @@ host_to_ip:
         assert!(size_after <= size_before);
 
         // 验证未删除的数据完好保留
-        assert_eq!(cache.get_selected("PROXY"), Some("Node-Main".to_string()));
+        assert_eq!(cache.get_selected("PROXY").unwrap(), Some("Node-Main".to_string()));
         assert_eq!(
             cache.get_fake_ip("198.18.0.0"),
             Some("host-0.com".to_string())

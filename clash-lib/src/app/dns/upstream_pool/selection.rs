@@ -126,7 +126,12 @@ mod tests {
                 NOTIFY_COALESCE_WINDOW, RouteStateHub,
                 run_registry_publication_tracker,
             },
-            remote_content_manager::ProxyManager,
+            remote_content_manager::{
+                ProxyManager,
+                providers::proxy_provider::{
+                    GroupProvider, ProviderState, TestProviderSource,
+                },
+            },
         },
         proxy::{
             OutboundNode, RouteChange,
@@ -138,10 +143,31 @@ mod tests {
                 },
                 urltest::{Handler as UrlTest, HandlerOptions as UrlTestOptions},
             },
-            mocks::MockDummyProxyProvider,
             utils::test_utils::noop::NoopResolver,
         },
     };
+
+    struct NeverTouchSource(Arc<Vec<OutboundNode>>);
+    impl TestProviderSource for NeverTouchSource {
+        fn proxies(&self) -> Arc<Vec<OutboundNode>> {
+            self.0.clone()
+        }
+        fn touch(&self) {
+            panic!("background route publication must not touch provider");
+        }
+    }
+
+    fn no_touch_provider(
+        nodes: Vec<OutboundNode>,
+        changes: Option<RouteChange>,
+    ) -> GroupProvider {
+        ProviderState::from_custom(
+            Arc::new(NeverTouchSource(Arc::new(nodes))),
+            changes,
+            None,
+        )
+        .into()
+    }
 
     async fn settle() {
         for _ in 0..8 {
@@ -151,20 +177,12 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn shared_hub_publishes_selector_switches_without_extra_tasks_and_cleans_up() {
-        let nodes: Arc<Vec<OutboundNode>> = Arc::new(
-            ["a", "b", "c"]
-                .into_iter()
-                .map(|name| OutboundNode::protocol(Arc::new(DirectHandler::new(name))))
-                .collect(),
-        );
+        let nodes: Vec<OutboundNode> = ["a", "b", "c"]
+            .into_iter()
+            .map(|name| OutboundNode::protocol(Arc::new(DirectHandler::new(name))))
+            .collect();
         let prov_changes = RouteChange::default();
-        let mut provider = MockDummyProxyProvider::new();
-        provider.expect_proxies().returning(move || nodes.clone());
-        let changes_clone = prov_changes.clone();
-        provider
-            .expect_route_changes()
-            .returning(move || Some(changes_clone.clone()));
-        provider.expect_touch().never();
+        let provider = no_touch_provider(nodes, Some(prov_changes.clone()));
 
         let group = Arc::new(
             Selector::new(
@@ -173,7 +191,7 @@ mod tests {
                     udp: true,
                     ..Default::default()
                 },
-                vec![Arc::new(provider)],
+                vec![provider],
                 None,
             )
             .await,
@@ -223,11 +241,7 @@ mod tests {
     async fn background_urltest_refresh_does_not_self_trigger_while_traffic_commits_sticky() {
         let a = OutboundNode::protocol(Arc::new(DirectHandler::new("a")));
         let b = OutboundNode::protocol(Arc::new(DirectHandler::new("b")));
-        let nodes = Arc::new(vec![a.clone(), b.clone()]);
-        let mut provider = MockDummyProxyProvider::new();
-        provider.expect_proxies().returning(move || nodes.clone());
-        provider.expect_route_changes().return_const(None);
-        provider.expect_touch().never();
+        let provider = no_touch_provider(vec![a.clone(), b.clone()], None);
 
         let pm = ProxyManager::new(Arc::new(NoopResolver), None);
         pm.report_delay(&a, true, Duration::from_millis(100)).await;
@@ -240,8 +254,8 @@ mod tests {
                 ..Default::default()
             },
             50,
-            vec![Arc::new(provider)],
-            pm.clone(),
+            vec![provider],
+            pm.health(),
         ));
         let group_node = OutboundNode::group(group);
         let registry = Arc::new(ArcSwap::from_pointee(HashMap::from([(
@@ -320,11 +334,8 @@ mod tests {
         pm.report_delay(&alt_leaf, true, Duration::from_millis(150)).await;
 
         let make_urltest = |name: &str| {
-            let members = Arc::new(vec![shared_leaf.clone(), alt_leaf.clone()]);
-            let mut prov = MockDummyProxyProvider::new();
-            prov.expect_proxies().returning(move || members.clone());
-            prov.expect_route_changes().return_const(None);
-            prov.expect_touch().never();
+            let prov =
+                no_touch_provider(vec![shared_leaf.clone(), alt_leaf.clone()], None);
             Arc::new(UrlTest::new(
                 UrlTestOptions {
                     name: name.to_owned(),
@@ -332,8 +343,8 @@ mod tests {
                     ..Default::default()
                 },
                 50,
-                vec![Arc::new(prov)],
-                pm.clone(),
+                vec![prov],
+                pm.health(),
             ))
         };
 
@@ -342,11 +353,8 @@ mod tests {
         let ut_a_node = OutboundNode::group(ut_a.clone());
         let ut_b_node = OutboundNode::group(ut_b.clone());
 
-        let sel_members = Arc::new(vec![ut_a_node.clone(), ut_b_node.clone()]);
-        let mut sel_prov = MockDummyProxyProvider::new();
-        sel_prov.expect_proxies().returning(move || sel_members.clone());
-        sel_prov.expect_route_changes().return_const(None);
-        sel_prov.expect_touch().never();
+        let sel_prov =
+            no_touch_provider(vec![ut_a_node.clone(), ut_b_node.clone()], None);
         let selector = Arc::new(
             Selector::new(
                 SelectorOptions {
@@ -354,7 +362,7 @@ mod tests {
                     udp: true,
                     ..Default::default()
                 },
-                vec![Arc::new(sel_prov)],
+                vec![sel_prov],
                 Some("ut-a".to_owned()),
             )
             .await,
@@ -443,11 +451,7 @@ mod tests {
 
         let a = OutboundNode::protocol(Arc::new(DirectHandler::new("a")));
         let b = OutboundNode::protocol(Arc::new(DirectHandler::new("b")));
-        let nodes = Arc::new(vec![a.clone(), b.clone()]);
-        let mut provider = MockDummyProxyProvider::new();
-        provider.expect_proxies().returning(move || nodes.clone());
-        provider.expect_route_changes().return_const(None);
-        provider.expect_touch().never();
+        let provider = no_touch_provider(vec![a.clone(), b.clone()], None);
 
         let pm = ProxyManager::new(Arc::new(NoopResolver), None);
         pm.report_delay(&a, true, Duration::from_millis(100)).await;
@@ -460,8 +464,8 @@ mod tests {
                 ..Default::default()
             },
             50,
-            vec![Arc::new(provider)],
-            pm.clone(),
+            vec![provider],
+            pm.health(),
         ));
         let group_node = OutboundNode::group(group.clone());
         let hub = Arc::new(RouteStateHub::new());
@@ -507,11 +511,7 @@ mod tests {
     async fn late_older_generation_commit_never_regresses_generation_or_sticky() {
         let a = OutboundNode::protocol(Arc::new(DirectHandler::new("a")));
         let b = OutboundNode::protocol(Arc::new(DirectHandler::new("b")));
-        let nodes = Arc::new(vec![a.clone(), b.clone()]);
-        let mut provider = MockDummyProxyProvider::new();
-        provider.expect_proxies().returning(move || nodes.clone());
-        provider.expect_route_changes().return_const(None);
-        provider.expect_touch().never();
+        let provider = no_touch_provider(vec![a.clone(), b.clone()], None);
 
         let pm = ProxyManager::new(Arc::new(NoopResolver), None);
         pm.report_delay(&a, true, Duration::from_millis(100)).await;
@@ -524,8 +524,8 @@ mod tests {
                 ..Default::default()
             },
             50,
-            vec![Arc::new(provider)],
-            pm.clone(),
+            vec![provider],
+            pm.health(),
         ));
         let group_node = OutboundNode::group(group.clone());
         let registry = Arc::new(ArcSwap::from_pointee(HashMap::from([(

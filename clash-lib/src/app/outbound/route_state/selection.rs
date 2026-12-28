@@ -449,7 +449,10 @@ mod tests {
         resolves_to_direct,
     };
     use crate::{
-        app::outbound::route_state::topology::GroupSnapshot,
+        app::{
+            outbound::route_state::topology::GroupSnapshot,
+            remote_content_manager::providers::proxy_provider::GroupProvider,
+        },
         proxy::{
             OutboundNode,
             direct::Handler as DirectHandler,
@@ -457,7 +460,6 @@ mod tests {
                 ProxyGroup,
                 selector::{Handler as Selector, HandlerOptions as SelectorOptions},
             },
-            mocks::MockDummyProxyProvider,
             utils::provider_helper::MemberUrls,
         },
     };
@@ -470,10 +472,6 @@ mod tests {
         let mut nodes: Vec<OutboundNode> = Vec::with_capacity(total_groups);
         let mut next = direct.clone();
         for i in (0..total_groups).rev() {
-            let members = Arc::new(vec![next.clone()]);
-            let mut prov = MockDummyProxyProvider::new();
-            prov.expect_proxies().returning(move || members.clone());
-            prov.expect_route_changes().returning(|| None);
             let group = Arc::new(
                 Selector::new(
                     SelectorOptions {
@@ -481,7 +479,7 @@ mod tests {
                         udp: true,
                         ..Default::default()
                     },
-                    vec![Arc::new(prov)],
+                    vec![GroupProvider::from_proxies(vec![next.clone()])],
                     None,
                 )
                 .await,

@@ -157,8 +157,10 @@ impl Doh3Client {
         let connection = self.quic.connect(deadline, "DoH3").await?;
 
         let h3_conn = H3QuinnConnection::new(connection.clone());
+        // Keep the large HTTP/3 handshake out of every DNS query future.
+        // This allocation occurs only when creating a pooled session.
         let (driver, sender) =
-            timeout_at(deadline, new_h3_client(h3_conn))
+            timeout_at(deadline, Box::pin(new_h3_client(h3_conn)))
                 .await
                 .map_err(|_| anyhow::anyhow!("DoH3 client setup timed out"))?
                 .context("DoH3 client setup")?;

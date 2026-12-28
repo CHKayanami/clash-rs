@@ -130,4 +130,8 @@ impl ClashResolver for BootstrapResolver {
     fn kind(&self) -> ResolverKind {
         ResolverKind::Clash
     }
+
+    async fn close(&self) {
+        self.pool.close().await;
+    }
 }

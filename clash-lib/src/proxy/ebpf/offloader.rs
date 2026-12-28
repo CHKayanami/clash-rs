@@ -583,13 +583,15 @@ mod tests {
         use crate::app::{
             dispatcher::StatisticsManager,
             outbound::manager::OutboundManager,
+            remote_content_manager::providers::proxy_provider::{
+                GroupProvider, ProviderState, TestProviderSource,
+            },
             router::Router,
         };
         use crate::proxy::{
             OutboundNode,
             direct::Handler as DirectHandler,
             group::selector::{self, SelectorControl},
-            mocks::MockDummyProxyProvider,
             reject::Handler as RejectHandler,
         };
 
@@ -597,20 +599,31 @@ mod tests {
         use tokio::task::yield_now;
         use tokio::time::timeout;
 
-        let direct = OutboundNode::protocol(Arc::new(DirectHandler::new("DIRECT")));
-        let reject = OutboundNode::protocol(Arc::new(RejectHandler::new("REJECT")));
-        let provider = |nodes: Vec<OutboundNode>, lookups: Option<Arc<AtomicUsize>>| {
-            let mut provider = MockDummyProxyProvider::new();
-            let proxies = Arc::new(nodes);
-            provider.expect_proxies().returning(move || {
-                if let Some(lookups) = &lookups {
+        struct CountingSource {
+            proxies: Arc<Vec<OutboundNode>>,
+            lookups: Option<Arc<AtomicUsize>>,
+        }
+        impl TestProviderSource for CountingSource {
+            fn proxies(&self) -> Arc<Vec<OutboundNode>> {
+                if let Some(lookups) = &self.lookups {
                     lookups.fetch_add(1, Ordering::Relaxed);
                 }
-                proxies.clone()
-            });
-            provider.expect_touch().return_const(());
-            provider.expect_route_changes().return_const(None);
-            Arc::new(provider)
+                self.proxies.clone()
+            }
+        }
+
+        let direct = OutboundNode::protocol(Arc::new(DirectHandler::new("DIRECT")));
+        let reject = OutboundNode::protocol(Arc::new(RejectHandler::new("REJECT")));
+        let provider = |nodes: Vec<OutboundNode>, lookups: Option<Arc<AtomicUsize>>| -> GroupProvider {
+            ProviderState::from_custom(
+                Arc::new(CountingSource {
+                    proxies: Arc::new(nodes),
+                    lookups,
+                }),
+                None,
+                None,
+            )
+            .into()
         };
         let other_lookups = Arc::new(AtomicUsize::new(0));
         let other = OutboundNode::group(Arc::new(
@@ -679,6 +692,7 @@ mod tests {
         );
 
         let dispatcher = Arc::new(Dispatcher::new(
+            Default::default(),
             outbound_manager,
             router,
             resolver.clone(),
@@ -831,14 +845,18 @@ mod tests {
         use crate::app::{
             dispatcher::StatisticsManager,
             outbound::manager::OutboundManager,
-            remote_content_manager::ProxyManager,
+            remote_content_manager::{
+                ProxyManager,
+                providers::proxy_provider::{
+                    GroupProvider, ProviderState, TestProviderSource,
+                },
+            },
             router::Router,
         };
         use crate::proxy::{
             OutboundNode,
             direct::Handler as DirectHandler,
             group::{selector, urltest},
-            mocks::MockDummyProxyProvider,
             reject::Handler as RejectHandler,
         };
         use std::{
@@ -846,6 +864,19 @@ mod tests {
             sync::atomic::{AtomicUsize, Ordering},
         };
         use tokio::time::sleep;
+
+        struct CountingSource {
+            proxies: Arc<Vec<OutboundNode>>,
+            lookups: Option<Arc<AtomicUsize>>,
+        }
+        impl TestProviderSource for CountingSource {
+            fn proxies(&self) -> Arc<Vec<OutboundNode>> {
+                if let Some(lookups) = &self.lookups {
+                    lookups.fetch_add(1, Ordering::Relaxed);
+                }
+                self.proxies.clone()
+            }
+        }
 
         let mut mock_resolver = MockClashResolver::new();
         mock_resolver.expect_is_fake_ip().returning(|_| false);
@@ -859,18 +890,16 @@ mod tests {
         pm.report_delay(&p1, true, Duration::from_millis(40)).await;
         pm.report_delay(&p2, true, Duration::from_millis(100)).await;
 
-        let provider = |nodes: Vec<OutboundNode>, lookups: Option<Arc<AtomicUsize>>| {
-            let mut provider = MockDummyProxyProvider::new();
-            let proxies = Arc::new(nodes);
-            provider.expect_proxies().returning(move || {
-                if let Some(lookups) = &lookups {
-                    lookups.fetch_add(1, Ordering::Relaxed);
-                }
-                proxies.clone()
-            });
-            provider.expect_touch().return_const(());
-            provider.expect_route_changes().return_const(None);
-            Arc::new(provider)
+        let provider = |nodes: Vec<OutboundNode>, lookups: Option<Arc<AtomicUsize>>| -> GroupProvider {
+            ProviderState::from_custom(
+                Arc::new(CountingSource {
+                    proxies: Arc::new(nodes),
+                    lookups,
+                }),
+                None,
+                None,
+            )
+            .into()
         };
 
         let other_lookups = Arc::new(AtomicUsize::new(0));
@@ -892,7 +921,7 @@ mod tests {
             },
             10,
             vec![provider(vec![p1.clone(), p2.clone()], None)],
-            pm.clone(),
+            pm.health(),
         )));
 
         let mut handlers = HashMap::new();
@@ -920,6 +949,7 @@ mod tests {
             .unwrap(),
         );
         let dispatcher = Arc::new(Dispatcher::new(
+            Default::default(),
             outbound_manager,
             router,
             resolver.clone(),
@@ -964,13 +994,13 @@ mod tests {
         use crate::app::{
             dispatcher::StatisticsManager,
             outbound::manager::OutboundManager,
+            remote_content_manager::providers::proxy_provider::GroupProvider,
             router::Router,
         };
         use crate::proxy::{
             OutboundNode,
             direct::Handler as DirectHandler,
             group::selector,
-            mocks::MockDummyProxyProvider,
             reject::Handler as RejectHandler,
         };
         use std::env::temp_dir;
@@ -978,11 +1008,6 @@ mod tests {
 
         let direct = OutboundNode::protocol(Arc::new(DirectHandler::new("DIRECT")));
         let reject = OutboundNode::protocol(Arc::new(RejectHandler::new("REJECT")));
-        let members = Arc::new(vec![direct.clone(), reject.clone()]);
-        let mut provider = MockDummyProxyProvider::new();
-        provider.expect_proxies().returning(move || members.clone());
-        provider.expect_touch().return_const(());
-        provider.expect_route_changes().return_const(None);
 
         let group = Arc::new(
             selector::Handler::new(
@@ -990,7 +1015,10 @@ mod tests {
                     name: "AUTO".into(),
                     ..Default::default()
                 },
-                vec![Arc::new(provider)],
+                vec![GroupProvider::from_proxies(vec![
+                    direct.clone(),
+                    reject.clone(),
+                ])],
                 Some(initial_member.to_owned()),
             )
             .await,
@@ -1022,6 +1050,7 @@ mod tests {
             .unwrap(),
         );
         let dispatcher = Arc::new(Dispatcher::new(
+            Default::default(),
             outbound_manager,
             router,
             resolver.clone(),
@@ -1193,7 +1222,11 @@ mod tests {
             dispatcher::StatisticsManager,
             outbound::manager::OutboundManager,
             remote_content_manager::{
-                ProxyManager, providers::proxy_provider::ArcProxyProvider,
+                ProxyManager,
+                providers::proxy_provider::{
+                    ArcProxyProvider, ProviderState, TestProviderSource,
+                    TestProxyProvider,
+                },
             },
             router::Router,
         };
@@ -1201,9 +1234,23 @@ mod tests {
             OutboundNode, RouteChange,
             direct::Handler as DirectHandler,
             group::fallback,
-            mocks::MockDummyProxyProvider,
             reject::Handler as RejectHandler,
         };
+
+        struct InjectSource {
+            slot: Arc<ArcSwap<Vec<OutboundNode>>>,
+            inject: Arc<AtomicBool>,
+            old_alive_change: RouteChange,
+        }
+        impl TestProviderSource for InjectSource {
+            fn proxies(&self) -> Arc<Vec<OutboundNode>> {
+                let captured = self.slot.load_full();
+                if self.inject.swap(false, Ordering::AcqRel) {
+                    self.old_alive_change.notify();
+                }
+                captured
+            }
+        }
 
         let mut mock_resolver = MockClashResolver::new();
         mock_resolver.expect_is_fake_ip().returning(|_| false);
@@ -1222,33 +1269,25 @@ mod tests {
         ]));
         let prov_changes = RouteChange::default();
         let inject_old_fire = Arc::new(AtomicBool::new(false));
-        let mut prov_mock = MockDummyProxyProvider::new();
-        prov_mock.expect_proxies().returning({
-            let slot = slot.clone();
-            let inject = inject_old_fire.clone();
-            let old_alive_change = old_alive_change.clone();
-            move || {
-                let captured = slot.load_full();
-                if inject.swap(false, Ordering::AcqRel) {
-                    old_alive_change.notify();
-                }
-                captured
-            }
-        });
-        prov_mock.expect_route_changes().returning({
-            let prov_changes = prov_changes.clone();
-            move || Some(prov_changes.clone())
-        });
-        prov_mock.expect_touch().return_const(());
-        let prov: ArcProxyProvider = Arc::new(prov_mock);
+        let prov_state = ProviderState::from_custom(
+            Arc::new(InjectSource {
+                slot: slot.clone(),
+                inject: inject_old_fire.clone(),
+                old_alive_change: old_alive_change.clone(),
+            }),
+            Some(prov_changes.clone()),
+            None,
+        );
+        let prov: ArcProxyProvider =
+            TestProxyProvider::new("sub", prov_state.clone());
 
         let fb = Arc::new(fallback::Handler::new(
             fallback::HandlerOptions {
                 name: "AUTO".into(),
                 ..Default::default()
             },
-            vec![prov.clone()],
-            pm.clone(),
+            vec![prov_state.into()],
+            pm.health(),
         ));
         let mut handlers = HashMap::new();
         handlers.insert("DIRECT".to_owned(), direct.clone());
@@ -1276,6 +1315,7 @@ mod tests {
             .unwrap(),
         );
         let dispatcher = Arc::new(Dispatcher::new(
+            Default::default(),
             outbound_manager,
             router,
             resolver.clone(),

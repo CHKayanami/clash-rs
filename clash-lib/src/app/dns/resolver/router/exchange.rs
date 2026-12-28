@@ -136,7 +136,7 @@ impl RouterResolver {
             None => RefreshPolicy::Direct,
         };
         let notifier = self.notifier.clone();
-        tokio::spawn(async move {
+        self.pool.spawn_refresh(async move {
             let qname = ticket.query().qdomain_arc().unwrap_or_default();
             let qtype = ticket.query().qtype().unwrap_or(QType::A);
             let Ok(refreshed) = ticket.run().await else {

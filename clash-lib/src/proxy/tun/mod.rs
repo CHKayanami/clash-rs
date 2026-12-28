@@ -32,18 +32,25 @@ mod tests {
     use serial_test::serial;
     use tempfile::tempdir;
 
-    use crate::{Config, Options, shutdown, start_scaffold};
+    use crate::{Config, app::logging::{EventCollector, setup_logging}, start};
+    use tokio::{runtime::Builder, sync::broadcast};
+    use tokio_util::sync::CancellationToken;
 
     fn run_tun(conf: &str, exercise: impl FnOnce() + UnwindSafe) -> String {
         let dir = tempdir().unwrap();
-        let options = Options {
-            config: Config::Str(conf.to_owned()),
-            cwd: Some(dir.path().to_str().unwrap().to_owned()),
-            rt: None,
-            log_file: Some("tun.log".to_owned()),
-            enable_restart: false,
-        };
-        let handle = thread::spawn(move || start_scaffold(options).unwrap());
+        let config = Config::Str(conf.to_owned()).try_parse().unwrap();
+        let cwd = dir.path().display().to_string();
+        let token = CancellationToken::new();
+        let cancel = token.clone();
+        let handle = thread::spawn(move || {
+            let (tx, _) = broadcast::channel(100);
+            let _logging = setup_logging(
+                config.general.log_level, EventCollector::new(vec![tx.clone()]),
+                &cwd, Some("tun.log".into()),
+            ).unwrap();
+            Builder::new_multi_thread().enable_all().build().unwrap()
+                .block_on(start(config, cwd, false, tx, cancel)).unwrap()
+        });
         let ready = (0..300).any(|_| {
             if handle.is_finished() || TcpStream::connect(("127.0.0.1", 7891)).is_ok() {
                 return true;
@@ -60,12 +67,12 @@ mod tests {
             assert!(ready, "timed out waiting for the SOCKS listener");
             exercise();
         });
-        let stopped = shutdown();
-        let joined = stopped.then(|| handle.join());
+        token.cancel();
+        let joined = handle.join();
         if let Err(panic) = result {
             resume_unwind(panic);
         }
-        joined.expect("TUN shutdown was not available").unwrap();
+        joined.unwrap();
         read_to_string(dir.path().join("tun.log")).unwrap()
     }
 

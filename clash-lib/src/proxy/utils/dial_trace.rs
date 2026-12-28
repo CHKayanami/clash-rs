@@ -193,9 +193,11 @@ impl PooledRoute {
 #[tokio::test]
 async fn dialer_tracks_selection_instead_of_each_probe() {
     use crate::{
-        app::remote_content_manager::ProxyManager,
+        app::remote_content_manager::{
+            ProxyManager, providers::proxy_provider::GroupProvider,
+        },
         proxy::{
-            fallback, mocks::MockDummyProxyProvider, urltest,
+            fallback, urltest,
             utils::test_utils::noop::{NoopOutboundHandler, NoopResolver},
         },
     };
@@ -204,19 +206,16 @@ async fn dialer_tracks_selection_instead_of_each_probe() {
     let node = |name: &str| OutboundNode::protocol(Arc::new(NoopOutboundHandler {
         name: name.into(),
     }));
-    let nodes = Arc::new(vec![node("a"), node("b")]);
-    let mut provider = MockDummyProxyProvider::new();
-    let members = nodes.clone();
-    provider.expect_proxies().returning(move || members.clone());
-    let provider = Arc::new(provider);
+    let nodes = vec![node("a"), node("b")];
+    let provider = GroupProvider::from_proxies(nodes.clone());
     let pm = ProxyManager::new(Arc::new(NoopResolver), None);
     pm.report_delay(&nodes[0], true, Duration::from_millis(50)).await;
     pm.report_delay(&nodes[1], true, Duration::from_millis(100)).await;
     let fastest = ProxyGroup::UrlTest(Arc::new(urltest::Handler::new(
-        Default::default(), 20, vec![provider.clone()], pm.clone(),
+        Default::default(), 20, vec![provider.clone()], pm.health(),
     )));
     let fallback = ProxyGroup::Fallback(Arc::new(fallback::Handler::new(
-        Default::default(), vec![provider], pm.clone(),
+        Default::default(), vec![provider], pm.health(),
     )));
     let (_, route) = PooledRoute::record(true, async {
         for group in [&fastest, &fallback] {

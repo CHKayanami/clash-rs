@@ -10,7 +10,11 @@ use crate::{
 
 pub(super) fn convert(c: &def::Config) -> Result<General, crate::Error> {
     Ok(General {
-        tcp_keepalive: c.tcp_keepalive,
+        tcp_keepalive: def::TcpKeepaliveConfig {
+            disable_keep_alive: c.disable_keep_alive,
+            keep_alive_idle: c.keep_alive_idle,
+            keep_alive_interval: c.keep_alive_interval,
+        },
         controller: Controller {
             external_controller: c.external_controller.clone(),
             external_ui: c.external_ui.clone(),

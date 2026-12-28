@@ -99,12 +99,11 @@ impl AsyncService for DnsRunner {
 mod tests {
     use super::*;
     use std::sync::Arc;
-    use tokio_util::sync::CancellationToken;
     use crate::app::dns::MockClashResolver;
 
     #[tokio::test]
     async fn enabled_resolver_without_listeners_does_not_spawn_server() {
-        let ctx = ServiceContext::new(CancellationToken::new());
+        let ctx = ServiceContext::default();
         let runner = DnsRunner::new(
             true,
             DNSListenAddr::default(),

@@ -218,7 +218,6 @@ fn build_handler(
                 cipher: cipher.clone(),
                 allow_lan: common_opts.allow_lan,
                 dispatcher,
-                authenticator,
                 fw_mark: common_opts.fw_mark,
                 users_rx: rx,
             })))

@@ -16,6 +16,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     app::{
@@ -112,10 +113,12 @@ async fn get_provider(
 }
 
 async fn update_provider(
+    Extension(cancel): Extension<CancellationToken>,
     Extension(provider): Extension<ArcProxyProvider>,
 ) -> impl IntoResponse {
-    match provider.update().await {
-        Ok(_) => (
+    match provider.update(&cancel).await {
+        Ok(false) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        Ok(true) => (
             StatusCode::ACCEPTED,
             axum::response::Json(json!({"message": "provider update started"})),
         )
@@ -212,7 +215,7 @@ async fn get_proxy_delay(
             .into_response();
     };
     let result = outbound_manager
-        .url_test(&vec![proxy], url, timeout)
+        .url_test(&[proxy], url, timeout)
         .await;
     match result.first() {
         Some(Ok((actual, overall))) => {
@@ -286,12 +289,14 @@ async fn get_rule_provider(
 }
 
 async fn update_rule_provider(
+    Extension(cancel): Extension<CancellationToken>,
     State(state): State<RuleProviderState>,
     Path(RuleProviderNamePath { provider_name }): Path<RuleProviderNamePath>,
 ) -> impl IntoResponse {
     match state.router.get_rule_providers().get(&provider_name) {
-        Some(p) => match p.update().await {
-            Ok(_) => (
+        Some(p) => match p.update(&cancel).await {
+            Ok(false) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            Ok(true) => (
                 StatusCode::ACCEPTED,
                 axum::response::Json(
                     json!({"message": "rule provider update started"}),

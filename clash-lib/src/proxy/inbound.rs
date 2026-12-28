@@ -4,13 +4,13 @@ use std::{
     net::SocketAddr,
     time::Duration,
 };
-use tokio::{spawn, time::sleep};
+use tokio::time::sleep;
 use tokio::net::{TcpListener, TcpStream};
 use tracing::warn;
 
 use crate::{
     proxy::utils::{ToCanonical, apply_tcp_options, try_create_dualstack_tcplistener},
-    runner::ListenerReady,
+    runner::{ListenerReady, ServiceContext},
 };
 
 #[async_trait]
@@ -28,6 +28,7 @@ pub(super) async fn serve_tcp<Fut>(
     allow_lan: bool,
     label: &'static str,
     ready: ListenerReady,
+    connections: &ServiceContext,
     handle: impl Fn(TcpStream, SocketAddr) -> Fut,
 ) -> io::Result<()>
 where
@@ -36,13 +37,14 @@ where
 {
     let listener = try_create_dualstack_tcplistener(addr)?;
     ready.notify();
-    accept_loop(listener, allow_lan, label, handle).await
+    accept_loop(listener, allow_lan, label, connections, handle).await
 }
 
 async fn accept_loop<Fut>(
     listener: TcpListener,
     allow_lan: bool,
     label: &'static str,
+    connections: &ServiceContext,
     handle: impl Fn(TcpStream, SocketAddr) -> Fut,
 ) -> io::Result<()>
 where
@@ -75,7 +77,7 @@ where
         backoff = Duration::ZERO;
         if let Some(src) = accept_tcp(&socket, peer, allow_lan, label) {
             // Client reads (including mixed protocol detection) run off this loop.
-            spawn(handle(socket, src));
+            connections.spawn_connection(handle(socket, src));
         }
     }
 }
@@ -127,7 +129,8 @@ mod tests {
     async fn silent_peer_does_not_block_the_next_connection() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let server = accept_loop(listener, false, "test", |mut socket, src| async move {
+        let ctx = ServiceContext::default();
+        let server = accept_loop(listener, false, "test", &ctx, |mut socket, src| async move {
             if let Ok(byte) = socket.read_u8().await {
                 socket.write_u16(src.port()).await.unwrap();
                 socket.write_u8(byte).await.unwrap();

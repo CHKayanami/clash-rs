@@ -10,6 +10,7 @@ use chrono::{DateTime, Utc};
 use dashmap::{DashMap, mapref::entry::Entry};
 use lru::LruCache;
 use memory_stats::memory_stats;
+use parking_lot::Mutex;
 use portable_atomic::{AtomicU64, AtomicUsize};
 use serde::{Serialize, Serializer, ser::SerializeStruct};
 use tokio::sync::{
@@ -17,6 +18,7 @@ use tokio::sync::{
     oneshot,
 };
 use tokio::time::{MissedTickBehavior, interval};
+use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
 use crate::{
@@ -26,6 +28,7 @@ use crate::{
         },
         router::{Rule, RuleMatcher},
     },
+    runner::ServiceContext,
     session::{Network, Session},
 };
 
@@ -288,6 +291,7 @@ pub struct Manager {
     association_lifetimes: Arc<AssociationRegistry>,
     user_traffic: DashMap<Arc<str>, Arc<UserTrafficCounters>>,
     tx: Sender<StatsCommand>,
+    actor_rx: Mutex<Option<Receiver<StatsCommand>>>,
     upload_blip: AtomicU64,
     download_blip: AtomicU64,
     upload_total: CachePadded<AtomicU64>,
@@ -297,37 +301,58 @@ pub struct Manager {
 impl Manager {
     pub fn new() -> Arc<Self> {
         let (tx, rx) = mpsc::channel(STATS_COMMAND_CAPACITY);
-        tokio::spawn(Self::run_actor(rx));
 
-        let v = Arc::new(Self {
+        Arc::new(Self {
             connections: DashMap::new(),
             connection_count: CachePadded(AtomicUsize::new(0)),
             association_lifetimes: Arc::new(AssociationRegistry::default()),
             user_traffic: DashMap::new(),
             tx,
+            actor_rx: Mutex::new(Some(rx)),
             upload_blip: AtomicU64::new(0),
             download_blip: AtomicU64::new(0),
             upload_total: CachePadded(AtomicU64::new(0)),
             download_total: CachePadded(AtomicU64::new(0)),
-        });
-        // Hold a *weak* reference: a strong one would make the ticker task own
-        // the Manager it ticks, so the Arc count could never reach zero and the
-        // Manager (plus its task) would live for the whole process. With a Weak
-        // the task exits on the first tick after the last owner goes away.
-        let c = Arc::downgrade(&v);
-        tokio::spawn(async move {
-            Self::kick_off(c).await;
-        });
-        v
+        })
     }
 
-    async fn run_actor(mut rx: Receiver<StatsCommand>) {
+    /// Starts the closed-history actor and periodic rate/shrink ticker under
+    /// `ctx`. Both tasks exit promptly when `ctx.cancellation_token()` cancels.
+    pub fn run(self: &Arc<Self>, ctx: &ServiceContext) {
+        if let Some(rx) = self.actor_rx.lock().take() {
+            let cancel = ctx.cancellation_token().clone();
+            ctx.spawn(Self::run_actor(rx, cancel));
+        }
+        let weak = Arc::downgrade(self);
+        let cancel = ctx.cancellation_token().clone();
+        ctx.spawn(Self::kick_off(weak, cancel));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_for_test(self: &Arc<Self>) -> CancellationToken {
+        let ctx = ServiceContext::default();
+        self.run(&ctx);
+        ctx.cancellation_token().clone()
+    }
+
+    async fn run_actor(
+        mut rx: Receiver<StatsCommand>,
+        cancel: CancellationToken,
+    ) {
         const MAX_CLOSED_FLOWS: usize = 500;
         let mut closed_flows: LruCache<FlowKey, ClosedFlowEntry> =
             LruCache::new(NonZeroUsize::new(MAX_CLOSED_FLOWS).unwrap());
 
         let mut history = VecDeque::new();
-        while let Some(cmd) = rx.recv().await {
+        loop {
+            let cmd = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                cmd = rx.recv() => match cmd {
+                    Some(cmd) => cmd,
+                    None => break,
+                },
+            };
             match cmd {
                 StatsCommand::ConnectionClosed(connection) => {
                     Self::record_closed_flow(&mut closed_flows, &connection.info);
@@ -606,7 +631,7 @@ impl Manager {
         counters.download.fetch_add(download, Ordering::Relaxed);
     }
 
-    async fn kick_off(this: Weak<Self>) {
+    async fn kick_off(this: Weak<Self>, cancel: CancellationToken) {
         let mut ticker = interval(Duration::from_secs(1));
         ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut shrink_controller = ShrinkController::new();
@@ -614,7 +639,11 @@ impl Manager {
         let mut prev_download = 0u64;
 
         loop {
-            ticker.tick().await;
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                _ = ticker.tick() => {}
+            }
             // Last owner gone — nothing left to tick for.
             let Some(me) = this.upgrade() else { break };
             let cur_upload = me.upload_total.0.load(Ordering::Relaxed);
@@ -808,6 +837,7 @@ mod tests {
     #[tokio::test]
     async fn closed_history_is_bounded_and_newest_first() {
         let mgr = Manager::new();
+        let _guard = mgr.start_for_test().drop_guard();
         track_connection(&mgr, 0);
         for id in 1..=MAX_CLOSED_CONNECTIONS as u64 + 1 {
             track_connection(&mgr, id);
@@ -826,6 +856,7 @@ mod tests {
         use chrono::TimeDelta;
 
         let mgr = Manager::new();
+        let _guard = mgr.start_for_test().drop_guard();
         let now = Utc::now();
         let old = ClosedConnection {
             info: Arc::new(TrackerInfo { id: 1, ..Default::default() }),
@@ -868,6 +899,7 @@ mod tests {
         use std::net::SocketAddr;
 
         let mgr = Manager::new();
+        let _guard = mgr.start_for_test().drop_guard();
 
         let mut sess1 = Session::default();
         sess1.destination = SocksAddr::Domain("example.com".into(), 443);

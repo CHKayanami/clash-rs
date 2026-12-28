@@ -12,7 +12,7 @@ use http::{HeaderMap, StatusCode};
 use serde::Deserialize;
 
 use crate::app::{
-    api::{AppState, StreamSamplers, handlers::utils::is_request_websocket},
+    api::{AppState, StreamSamplers, handlers::utils::is_request_websocket, websocket::serve_frames},
     dispatcher::StatisticsManager,
 };
 
@@ -60,8 +60,7 @@ async fn get_connections(
             let frames = state
                 .samplers
                 .subscribe_connections(state.statistics_manager.clone(), interval);
-            return crate::app::api::websocket::serve_connections(ws, frames)
-                .into_response();
+            return serve_frames(ws, frames, &state.samplers);
         }
     }
 
@@ -128,7 +127,8 @@ mod tests {
     #[tokio::test]
     async fn closed_history_and_close_by_id_share_connections_route() {
         let manager = StatisticsManager::new();
-        let samplers = Arc::new(StreamSamplers::new());
+        let stats_cancel = manager.start_for_test();
+        let samplers = Arc::new(StreamSamplers::default());
         let app: Router = Router::new()
             .nest("/connections", routes(manager.clone(), samplers.clone()))
             .with_state(Arc::new(AppState {
@@ -176,5 +176,6 @@ mod tests {
         let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
         let records: Vec<Value> = from_slice(&bytes).unwrap();
         assert!(records.is_empty());
+        stats_cancel.cancel();
     }
 }

@@ -192,6 +192,9 @@ pub fn prepare_tcp_socket_with_local_addr(
     let _ = disable_ipv6_autoflowlabel;
 
     if let Some(local) = local_addr {
+        // Windows reports WSAEACCES instead of WSAEADDRINUSE on conflicts
+        // with a listening socket when SO_REUSEADDR is enabled.
+        #[cfg(not(windows))]
         socket.set_reuse_address(true)?;
         socket.bind(&local.into())?;
     }

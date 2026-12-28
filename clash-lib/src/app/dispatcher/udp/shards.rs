@@ -210,7 +210,7 @@ impl RouteShards {
         for _ in 0..UDP_ROUTE_SHARDS {
             let (packet_tx, incoming) = route_channel(limits.per_route_shard);
             let (closed_tx, closed_rx) = mpsc::unbounded_channel();
-            tasks.push(AbortOnDropHandle::new(tokio::spawn(routes::run(
+            tasks.push(AbortOnDropHandle::new(ctx.associations.tracker.spawn(routes::run(
                 sess.clone(), ctx.clone(), sniffer.clone(), allow_quic.clone(),
                 incoming, closed_rx,
             ).instrument(Span::current()))));

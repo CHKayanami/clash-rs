@@ -10,7 +10,7 @@ use tokio::sync::broadcast;
 use tracing::{debug, warn};
 
 use super::handlers::flows::build_flow_records;
-use crate::app::dispatcher::StatisticsManager;
+use crate::{app::dispatcher::StatisticsManager, runner::ServiceContext};
 
 const CHANNEL_CAPACITY: usize = 2;
 pub const FLOW_SAMPLER_INTERVAL: Duration = Duration::from_secs(5);
@@ -67,13 +67,15 @@ impl Drop for FlowSamplerGuard {
 /// query parameters) subscribe to a single shared background polling/aggregation
 /// task, avoiding redundant DashMap scans, sorting, and JSON serializations.
 pub struct StreamSamplers {
+    pub(super) ctx: ServiceContext,
     connections: Mutex<HashMap<Duration, broadcast::Sender<Utf8Bytes>>>,
     flows: Mutex<HashMap<(usize, bool), broadcast::Sender<Utf8Bytes>>>,
 }
 
 impl StreamSamplers {
-    pub fn new() -> Self {
+    pub(crate) fn new(ctx: ServiceContext) -> Self {
         Self {
+            ctx,
             connections: Mutex::new(HashMap::new()),
             flows: Mutex::new(HashMap::new()),
         }
@@ -108,7 +110,7 @@ impl StreamSamplers {
         tx: broadcast::Sender<Utf8Bytes>,
     ) {
         let samplers = Arc::downgrade(self);
-        tokio::spawn(async move {
+        self.ctx.spawn_connection(async move {
             let mut guard = ConnectionSamplerGuard {
                 samplers: samplers.clone(),
                 interval,
@@ -184,7 +186,7 @@ impl StreamSamplers {
     ) {
         let (top, include_closed) = key;
         let samplers = Arc::downgrade(self);
-        tokio::spawn(async move {
+        self.ctx.spawn_connection(async move {
             let mut guard = FlowSamplerGuard {
                 samplers: samplers.clone(),
                 key,
@@ -239,9 +241,10 @@ impl StreamSamplers {
     }
 }
 
+#[cfg(test)]
 impl Default for StreamSamplers {
     fn default() -> Self {
-        Self::new()
+        Self::new(ServiceContext::default())
     }
 }
 
@@ -251,9 +254,24 @@ mod tests {
     use crate::app::dispatcher::Manager;
 
     #[tokio::test]
+    async fn lifecycle_cancels_active_samplers_without_waiting_for_tick() {
+        let samplers = Arc::new(StreamSamplers::default());
+        let mut frames = samplers.subscribe_connections(
+            Manager::new(), Duration::from_secs(3600),
+        );
+        frames.recv().await.unwrap();
+        samplers.ctx.cancellation_token().cancel();
+        samplers.ctx.tracker().close();
+        tokio::time::timeout(Duration::from_secs(1), samplers.ctx.tracker().wait())
+            .await.unwrap();
+        assert_eq!(samplers.active_connection_samplers_count(), 0);
+        assert!(frames.recv().await.is_err());
+    }
+
+    #[tokio::test]
     async fn test_stream_samplers_connections_broadcast() {
         let mgr = Manager::new();
-        let samplers = Arc::new(StreamSamplers::new());
+        let samplers = Arc::new(StreamSamplers::default());
         let interval = Duration::from_millis(50);
 
         let mut sub1 = samplers.subscribe_connections(mgr.clone(), interval);

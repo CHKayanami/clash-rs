@@ -2,7 +2,7 @@ use super::*;
 use arc_swap::ArcSwap;
 use std::collections::HashMap;
 use std::net::IpAddr;
-use tokio::time::{Duration, sleep, timeout};
+use tokio_util::sync::CancellationToken;
 use crate::app::profile::FakeIpOperation;
 use crate::config::def::Config as DefConfig;
 use super::router::config::RequestAction;
@@ -45,7 +45,7 @@ async fn dns2_honors_fakeip_persistence_for_restore_and_new_mappings() {
             host_key: "retained.example#v4".into(),
         }]).unwrap();
         let before = store.get_fake_ip_tables().unwrap();
-        let resolver = new(fake_config(persist), Some(store.clone()), None,
+        let (resolver, worker) = new(fake_config(persist), Some(store.clone()), None,
             Arc::new(ArcSwap::from_pointee(HashMap::new())), None, None,
         ).await.unwrap();
         assert_eq!(resolver.reverse_lookup(retained),
@@ -53,16 +53,13 @@ async fn dns2_honors_fakeip_persistence_for_restore_and_new_mappings() {
         let allocated = resolver.resolve("new.example", true).await.unwrap().unwrap();
         assert_eq!(resolver.reverse_lookup(allocated), Some("new.example".into()));
         drop(resolver);
+        assert_eq!(worker.is_some(), persist);
+        if let Some(worker) = worker {
+            worker.run(CancellationToken::new()).await.unwrap();
+        }
         if persist {
-            timeout(Duration::from_secs(2), async {
-                loop {
-                    let (hosts, _) = store.get_fake_ip_tables().unwrap();
-                    if hosts.get("new.example#v4") == Some(&allocated.to_string()) {
-                        break;
-                    }
-                    sleep(Duration::from_millis(5)).await;
-                }
-            }).await.unwrap();
+            let (hosts, _) = store.get_fake_ip_tables().unwrap();
+            assert_eq!(hosts.get("new.example#v4"), Some(&allocated.to_string()));
         } else {
             assert_eq!(store.get_fake_ip_tables().unwrap(), before);
         }

@@ -78,7 +78,9 @@ impl InboundHandlerTrait for SocksInbound {
                 handle_tcp(&mut sess, socket, dispatcher, authenticator).await
             }
         };
-        serve_tcp(self.addr, self.allow_lan, "socks inbound", ready, handle).await
+        serve_tcp(self.addr, self.allow_lan, "socks inbound", ready,
+            &self.dispatcher.connections, handle,
+        ).await
     }
 
     async fn listen_udp(&self, _ready: ListenerReady) -> std::io::Result<()> {

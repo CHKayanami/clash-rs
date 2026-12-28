@@ -380,6 +380,32 @@ mod tests {
     use crate::config::internal::proxy::XHttpOpt;
 
     #[tokio::test]
+    async fn idle_entry_does_not_own_its_resolver() {
+        use crate::{
+            proxy::{
+                HandlerCommonOptions, transport::TransportDialer,
+                utils::{RemoteConnector, test_utils::noop::NoopResolver},
+            },
+            session::Session,
+        };
+
+        let pool = Pool::new(Some(&XHttpReuseSettings::default())).unwrap();
+        let opts = Options::new(&XHttpOpt::default(), "example.test", false, false, None)
+            .unwrap();
+        let resolver = Arc::new(NoopResolver);
+        let weak = Arc::downgrade(&resolver);
+        let factory = TransportDialer {
+            server: "example.test", port: 443, tls: None,
+            connector: &RemoteConnector::Direct,
+            common: &HandlerCommonOptions::default(), session: &Session::default(),
+            resolver,
+        }.factory().unwrap();
+        drop(pool.acquire(Arc::new(opts), factory).await);
+        assert_eq!(pool.0.entries.lock().len(), 1);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[tokio::test]
     async fn dialer_association_releases_cached_factory_after_last_task() {
         use crate::{
             proxy::{

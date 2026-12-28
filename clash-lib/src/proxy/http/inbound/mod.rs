@@ -74,7 +74,9 @@ impl InboundHandlerTrait for HttpInbound {
                 .await
             }
         };
-        serve_tcp(self.addr, self.allow_lan, "http inbound", ready, handle).await
+        serve_tcp(self.addr, self.allow_lan, "http inbound", ready,
+            &self.dispatcher.connections, handle,
+        ).await
     }
 
     async fn listen_udp(&self, _ready: ListenerReady) -> std::io::Result<()> {

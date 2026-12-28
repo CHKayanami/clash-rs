@@ -188,8 +188,6 @@ pub async fn handle_tcp(
             let bnd = SocksAddr::from(udp_inbound.local_addr()?);
             bnd.write_buf(&mut buf);
 
-            let (close_handle, close_listener) = tokio::sync::oneshot::channel();
-
             let framed = Socks5UdpFramed::new(udp_inbound);
             // Pin the association to the client that requested it. The relay
             // socket is reachable by anything that can route to this host, so
@@ -207,15 +205,8 @@ pub async fn handle_tcp(
                 ..Default::default()
             };
 
-            let dispatcher_cloned = dispatcher.clone();
-
-            tokio::spawn(async move {
-                let handle = dispatcher_cloned
-                    .dispatch_datagram(sess, Box::new(framed))
-                    .await;
-                close_listener.await.ok();
-                handle.send(0).ok();
-            });
+            // Dropping the sender closes the relay on EOF, error or cancellation.
+            let _udp_closer = dispatcher.dispatch_datagram(sess, Box::new(framed)).await;
 
             s.write_all(&buf[..]).await?;
 
@@ -228,8 +219,6 @@ pub async fn handle_tcp(
                     warn!("SOCKS client closed connection: {}", e);
                 }
             }
-
-            let _ = close_handle.send(1);
 
             Ok(())
         }

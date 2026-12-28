@@ -24,6 +24,7 @@ use crate::app::dns::domain::DomainMatcher;
 use crate::app::dns::fakeip::FakeDns;
 use crate::app::dns::query::{DnsName, QType, QueryContext};
 use crate::app::dns::resolver::{DnsCache, DnsCacheEntryDetail, ReverseLookupCache};
+use crate::app::dns::upstream_pool::UpstreamPool;
 
 #[cfg(test)]
 use crate::app::dns::DnsCacheReport;
@@ -51,6 +52,7 @@ pub(self) struct ProxyServerDns {
 }
 
 pub struct RouterResolver {
+    pool: Arc<UpstreamPool>,
     upstreams: Box<[Transport]>,
     referenced_outbounds: HashSet<String>,
     fake_dns: Option<Arc<FakeDns>>,
@@ -265,6 +267,13 @@ impl ClashResolver for RouterResolver {
 
     fn kind(&self) -> ResolverKind {
         ResolverKind::Clash
+    }
+
+    async fn close(&self) {
+        self.pool.close().await;
+        if let Some(bs) = &self.pool.bootstrap_resolver {
+            bs.close().await;
+        }
     }
 
     fn list_upstreams(&self) -> Vec<DnsUpstreamInfo> {

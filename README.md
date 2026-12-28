@@ -154,21 +154,6 @@ Options:
   -h, --help                       Print help
 ```
 
-## FFI
-
-### Compile for apple platforms
-
-To create a framework for iOS and macOS platforms
-
-```shell
-git clone https://github.com/CHKayanami/clash-rs.git
-cd clash-rs
-chmod +x scripts/build_apple.sh
-./scripts/build_apple.sh
-```
-
-This command will generate a `clashrs.xcframework` file in the `build` directory.
-
 ## 🔗 Links
 
 - [Documentation](https://chkayanami.github.io/clash-rs-alpha-docs)

@@ -1,3 +1,4 @@
+use tokio_util::sync::CancellationToken;
 use crate::runner::ListenerReady;
 use std::net::SocketAddr;
 
@@ -15,6 +16,7 @@ pub async fn serve_tcp(
     auth_secret: String,
     cors_allow_origins: Option<Vec<String>>,
     ready: ListenerReady,
+    cancel: CancellationToken,
 ) -> Result<(), crate::Error> {
     let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
     info!(
@@ -61,6 +63,7 @@ pub async fn serve_tcp(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
+    .with_graceful_shutdown(cancel.cancelled_owned())
     .await
     .map_err(|x| {
         error!("TCP API server error: {}", x);

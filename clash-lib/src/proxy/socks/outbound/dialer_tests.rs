@@ -70,9 +70,14 @@ async fn socks_udp_association(pin_route: bool) {
             use arc_swap::ArcSwap;
             use std::collections::HashMap;
             use crate::{
-                app::remote_content_manager::ProxyManager,
+                app::remote_content_manager::{
+                    ProxyHealth, providers::proxy_provider::GroupProvider,
+                },
                 config::internal::proxy::LoadBalanceStrategy,
-                proxy::{loadbalance, selector, mocks::{MockDummyOutboundHandler, MockDummyProxyProvider}, utils::DialerProxyConnector},
+                proxy::{
+                    loadbalance, mocks::MockDummyOutboundHandler, selector,
+                    utils::DialerProxyConnector,
+                },
             };
             let mut first = MockDummyOutboundHandler::new();
             first.expect_name().return_const("first".to_owned());
@@ -86,19 +91,15 @@ async fn socks_udp_association(pin_route: bool) {
             second.expect_name().return_const("second".to_owned());
             second.expect_connect_stream().times(0);
             second.expect_connect_datagram().times(0);
-            let snapshot = Arc::new(vec![OutboundNode::protocol(Arc::new(first)), OutboundNode::protocol(Arc::new(second))]);
-            let mut provider = MockDummyProxyProvider::new();
-            provider.expect_proxies().returning(move || snapshot.clone());
             let round_robin = OutboundNode::group(Arc::new(loadbalance::Handler::new(loadbalance::HandlerOptions {
                 name: "rr".to_owned(), udp: true, strategy: LoadBalanceStrategy::RoundRobin, ..Default::default()
-            }, vec![Arc::new(provider)], ProxyManager::new(Arc::new(NoopResolver), None))));
-            let snapshot = Arc::new(vec![round_robin]);
-            let mut provider = MockDummyProxyProvider::new();
-            provider.expect_proxies().returning(move || snapshot.clone());
-            provider.expect_touch().return_const(());
+            }, vec![GroupProvider::from_proxies(vec![
+                OutboundNode::protocol(Arc::new(first)),
+                OutboundNode::protocol(Arc::new(second)),
+            ])], ProxyHealth::new())));
             let entry = OutboundNode::group(Arc::new(selector::Handler::new(selector::HandlerOptions {
                 name: "entry".to_owned(), udp: true, ..Default::default()
-            }, vec![Arc::new(provider)], None).await));
+            }, vec![GroupProvider::from_proxies(vec![round_robin])], None).await));
             let registry = Arc::new(ArcSwap::from_pointee(HashMap::from([("entry".to_owned(), entry)])));
             let connector = Arc::new(RemoteConnector::DialerProxy(DialerProxyConnector::new("entry".to_owned(), &registry)));
             (connector, Some(registry))

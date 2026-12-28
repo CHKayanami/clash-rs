@@ -92,9 +92,12 @@ mod tests {
     use crate::proxy::utils::ProviderSnapshot;
     use super::validate;
     use crate::{
-        app::outbound::manager::OutboundManager,
+        app::{
+            outbound::manager::OutboundManager,
+            remote_content_manager::providers::proxy_provider::GroupProvider,
+        },
         config::internal::proxy::OutboundProxyProtocol,
-        proxy::{OutboundNode, direct, mocks::MockDummyProxyProvider, selector},
+        proxy::{OutboundNode, direct, selector},
     };
     use arc_swap::ArcSwap;
     use std::{collections::HashMap, sync::Arc};
@@ -109,12 +112,9 @@ mod tests {
         registry.store(Arc::new(HashMap::from([(
             "entry".to_owned(), OutboundNode::protocol(Arc::new(direct::Handler::new("entry"))),
         )])));
-        let snapshot = Arc::new(vec![exit.clone()]);
-        let mut provider = MockDummyProxyProvider::new();
-        provider.expect_proxies().returning(move || snapshot.clone());
         let entry = selector::Handler::new(selector::HandlerOptions {
             name: "entry".to_owned(), ..Default::default()
-        }, vec![Arc::new(provider)], None).await;
+        }, vec![GroupProvider::from_proxies(vec![exit.clone()])], None).await;
         let handlers = HashMap::from([
             ("exit".to_owned(), exit),
             ("entry".to_owned(), OutboundNode::group(Arc::new(entry))),

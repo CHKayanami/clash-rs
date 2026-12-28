@@ -1421,13 +1421,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "clash-ffi"
-version = "0.20.31-alpha"
-dependencies = [
- "clash-lib",
-]
-
-[[package]]
 name = "clash-lib"
 version = "0.20.31-alpha"
 dependencies = [
@@ -1528,7 +1521,6 @@ dependencies = [
  "serial_test",
  "sha1 0.11.0",
  "sha2 0.11.3",
- "signal-hook-registry",
  "smoltcp",
  "sock2proc",
  "socket2",
@@ -1599,10 +1591,14 @@ dependencies = [
  "clash-lib",
  "dhat",
  "human-panic",
+ "libc",
  "mimalloc",
  "sentry",
+ "signal-hook-registry",
  "tikv-jemalloc-ctl",
  "tikv-jemallocator",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]

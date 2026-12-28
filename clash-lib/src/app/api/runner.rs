@@ -2,11 +2,14 @@ use std::{path::PathBuf, sync::Arc};
 
 use async_trait::async_trait;
 use axum::{
-    Router, middleware,
-    response::Redirect,
+    Extension, Router, extract::Request,
+    middleware::{self, Next},
+    response::{IntoResponse, Redirect, Response},
     routing::get,
 };
-use http::{Method, header};
+use futures::future::try_join_all;
+use http::{Method, StatusCode, header};
+use tokio_util::sync::CancellationToken;
 use tokio::sync::broadcast::Sender;
 use tower::ServiceBuilder;
 use tower_http::{
@@ -20,12 +23,26 @@ use uuid::Uuid;
 use super::context::RuntimeContext;
 use crate::{
     app::{
-        api::{AppState, handlers, ipc, middlewares, websocket},
+        api::{AppState, StreamSamplers, handlers, ipc, middlewares, websocket},
         logging::LogEvent,
     },
     config::config::Controller,
     runner::{AsyncService, ServiceContext, prepare_service},
 };
+
+// Stop pending reads (including probes) without interrupting mutations or
+// the response to POST /restart. Provider downloads observe the same token.
+async fn cancel_reads(
+    Extension(cancel): Extension<CancellationToken>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if request.method() != Method::GET && request.method() != Method::HEAD {
+        return next.run(request).await;
+    }
+    cancel.run_until_cancelled(next.run(request)).await
+        .unwrap_or_else(|| StatusCode::SERVICE_UNAVAILABLE.into_response())
+}
 
 pub struct ApiRunner {
     controller_cfg: Controller,
@@ -99,7 +116,7 @@ impl AsyncService for ApiRunner {
 
         let cors = self.build_cors_layer();
         let instance_id = Uuid::new_v4().to_string();
-        let samplers = Arc::new(crate::app::api::StreamSamplers::new());
+        let samplers = Arc::new(StreamSamplers::new(ctx.clone()));
         let app_state = Arc::new(AppState {
             instance_id: instance_id.clone(),
             log_source_tx: self.log_source.clone(),
@@ -125,7 +142,7 @@ impl AsyncService for ApiRunner {
                 handlers::config::routes(
                     current_ctx.inbound_manager.clone(),
                     current_ctx.dispatcher.clone(),
-                    current_ctx.global_state.clone(),
+                    current_ctx.log_level.clone(),
                     current_ctx.dns_resolver.clone(),
                     current_ctx.dns_listen_addr.clone(),
                     current_ctx.dns_enabled,
@@ -141,6 +158,7 @@ impl AsyncService for ApiRunner {
                 handlers::proxy::routes(
                     current_ctx.outbound_manager.clone(),
                     current_ctx.cache_store.clone(),
+                    ctx.tracker().clone(),
                 ),
             )
             .nest(
@@ -218,6 +236,9 @@ impl AsyncService for ApiRunner {
             }
         }
 
+        let router = router
+            .layer(middleware::from_fn(cancel_reads))
+            .layer(Extension(ctx.cancellation_token().clone()));
         let mut listeners = Vec::new();
         if let Some(bind_addr) = tcp_addr {
             let bind_addr = if bind_addr.starts_with(':') {
@@ -228,31 +249,49 @@ impl AsyncService for ApiRunner {
             let auth_secret = controller_cfg.secret.clone().unwrap_or_default();
             let origins = controller_cfg.cors_allow_origins.clone();
             let router = router.clone();
+            let cancel = ctx.cancellation_token().clone();
             listeners.push(prepare_service(move |ready| async move {
                 super::tcp::serve_tcp(
-                    bind_addr, router, auth_secret, origins, ready,
+                    bind_addr, router, auth_secret, origins, ready, cancel,
                 ).await
             }).await?);
         }
         if let Some(path) = ipc_addr {
+            let cancel = ctx.cancellation_token().clone();
             listeners.push(prepare_service(move |ready| async move {
-                ipc::serve_ipc(router, &path, ready).await
+                ipc::serve_ipc(router, &path, ready, cancel).await
             }).await?);
         }
 
-        let ctx_cancel = ctx.cancellation_token().clone();
         ctx.spawn_critical("api_server", async move {
-            tokio::select! {
-                result = futures::future::try_join_all(listeners) => {
-                    if let Err(e) = result {
-                        error!("API server failed: {}", e);
-                    }
-                }
-                _ = ctx_cancel.cancelled() => {
-                    info!("API server closed gracefully");
-                }
+            if let Err(e) = try_join_all(listeners).await {
+                error!("API server failed: {e}");
             }
         });
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use futures::poll;
+    use std::{future::pending, time::Duration};
+    use tokio::time::timeout;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn shutdown_interrupts_pending_api_reads() {
+        let cancel = CancellationToken::new();
+        let router = Router::new()
+            .route("/", get(pending::<StatusCode>))
+            .layer(middleware::from_fn(cancel_reads))
+            .layer(Extension(cancel.clone()));
+        let mut request = Box::pin(router.oneshot(Request::new(Body::empty())));
+        assert!(poll!(&mut request).is_pending());
+        cancel.cancel();
+        let response = timeout(Duration::from_secs(1), request).await.unwrap().unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 }

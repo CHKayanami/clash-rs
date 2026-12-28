@@ -89,7 +89,7 @@ impl Drop for CriticalTaskGuard {
 /// It combines a [`CancellationToken`] for cooperative shutdown signalling,
 /// a [`TaskTracker`] for tracking background tasks, and an optional fatal channel
 /// for critical task supervisory alerting.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct ServiceContext {
     cancellation_token: CancellationToken,
     tracker: TaskTracker,
@@ -97,14 +97,6 @@ pub struct ServiceContext {
 }
 
 impl ServiceContext {
-    pub fn new(cancellation_token: CancellationToken) -> Self {
-        Self {
-            cancellation_token,
-            tracker: TaskTracker::new(),
-            fatal_tx: None,
-        }
-    }
-
     pub fn with_fatal_tx(
         cancellation_token: CancellationToken,
         fatal_tx: tokio::sync::mpsc::Sender<crate::Error>,
@@ -126,6 +118,7 @@ impl ServiceContext {
         &self.tracker
     }
 
+    #[cfg(all(target_os = "macos", feature = "tun"))]
     pub(crate) fn report_fatal(&self, message: String) {
         if let Some(tx) = &self.fatal_tx {
             let _ = tx.try_send(Error::Operation(message));
@@ -140,6 +133,20 @@ impl ServiceContext {
         F::Output: Send + 'static,
     {
         self.tracker.spawn(future)
+    }
+
+    /// Connections may outlive a listener rebind, but never the dispatcher.
+    pub(crate) fn spawn_connection<F>(&self, future: F)
+    where
+        F: Future + Send + 'static,
+    {
+        let cancel = self.cancellation_token.clone();
+        self.spawn(async move {
+            tokio::select! {
+                _ = cancel.cancelled() => {},
+                _ = future => {},
+            }
+        });
     }
 
     /// Spawns a critical task tied to the service context's cancellation token.

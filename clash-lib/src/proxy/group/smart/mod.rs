@@ -8,33 +8,42 @@
 //! - [`stats`] - Statistics collection and performance metrics
 //! - [`state`] - Centralized state management
 
-use super::UdpPolicy;
-use std::{borrow::Cow, cmp::Ordering, collections::HashSet, time::Duration};
-use super::GroupHandler;
-use std::{io, sync::Arc};
-use tracing::{debug, info};
+use super::{GroupHandler, UdpPolicy};
+use std::{
+    borrow::Cow,
+    cmp::Ordering,
+    collections::HashSet,
+    io,
+    sync::Arc,
+    time::Duration,
+};
 use parking_lot::Mutex;
-use tokio::time::{Instant, MissedTickBehavior, interval_at};
+use tracing::{debug, info};
 
 use crate::{
-    app::remote_content_manager::{
-        ProxyManager, providers::proxy_provider::ArcProxyProvider,
+    app::{
+        profile::ThreadSafeCacheFile,
+        remote_content_manager::{
+            ProxyHealth, providers::proxy_provider::GroupProvider,
+        },
     },
+    common::utils::current_timestamp_secs,
     proxy::{
         HandlerCommonOptions, OutboundNode, OutboundType, RouteChange,
         utils::provider_helper::Providers,
     },
-    common::utils::current_timestamp_secs,
     session::{Session, SocksAddr},
 };
 
 pub mod penalty;
 pub mod state;
 pub mod stats;
+pub mod tuning;
 
 use crate::proxy::group::GroupProxyAPIResponse;
-pub use state::SmartState;
+pub use state::{SmartState, SmartStateData};
 use stats::{SiteStats, SiteSummary};
+use tuning::get_site_tuning;
 
 #[derive(Default, Clone)]
 pub struct HandlerOptions {
@@ -56,10 +65,10 @@ pub struct Handler {
     opts: HandlerOptions,
     /// Proxy providers for obtaining available proxies
     providers: Providers,
-    /// Proxy manager for health checks and metrics
-    proxy_manager: ProxyManager,
+    /// Shared read-only proxy health state
+    health: ProxyHealth,
     /// Centralized state management
-    smart_state: Arc<Mutex<SmartState>>,
+    smart_state: Mutex<SmartState>,
 }
 
 impl std::fmt::Debug for Handler {
@@ -75,34 +84,29 @@ impl std::fmt::Debug for Handler {
 impl Handler {
     #[cfg(feature = "allocation-tests")]
     pub(crate) fn measurement_fixture(
-        proxy_manager: ProxyManager, providers: Vec<ArcProxyProvider>,
+        health: ProxyHealth,
+        providers: Vec<GroupProvider>,
     ) -> Self {
         Self {
             opts: HandlerOptions::default(),
             providers: Providers::new(providers),
-            proxy_manager,
-            smart_state: Arc::new(Mutex::new(SmartState::new())),
+            health,
+            smart_state: Mutex::new(SmartState::new()),
         }
     }
 
-    /// Create a new smart proxy group handler with persistence support
-    /// Load persisted stats and build the handler.
-    ///
-    /// This used to be a sync fn that spawned an OS thread, stood up a second
-    /// Tokio runtime inside it just to `block_on` the cache read, and then
-    /// blocked the calling thread on a rendezvous channel — all while running
-    /// on a Tokio worker, with three `expect`s on the way. Every caller is
-    /// async, so load the cache with a normal `.await` instead.
-    pub async fn new_with_cache(
+    /// Create a new smart proxy group handler and load persisted stats from
+    /// cache. Periodic persistence is driven centrally by `OutboundManager`.
+    pub fn new_with_cache(
         opts: HandlerOptions,
-        providers: Vec<ArcProxyProvider>,
-        proxy_manager: ProxyManager,
-        cache_store: crate::app::profile::ThreadSafeCacheFile,
-    ) -> Self {
-        let group_name = opts.name.clone();
+        providers: Vec<GroupProvider>,
+        health: ProxyHealth,
+        cache_store: &ThreadSafeCacheFile,
+    ) -> anyhow::Result<Self> {
+        let group_name = &opts.name;
 
         // Load persisted smart stats from cache
-        let stored_data = cache_store.get_smart_stats(&group_name);
+        let stored_data = cache_store.get_smart_stats(group_name)?;
         if stored_data.is_some() {
             info!("{} successfully loaded smart stats from cache", group_name);
         } else {
@@ -112,43 +116,33 @@ impl Handler {
             );
         }
         if let Some(url) = opts.common_opts.url.as_deref() {
-            proxy_manager.register_probe_url(url);
+            health.register_probe_url(url);
         }
         let mut smart_state = SmartState::new_with_imported_data(stored_data);
         smart_state.cleanup_stale();
 
-        let handler = Self {
+        Ok(Self {
             opts,
             providers: Providers::new(providers),
-            proxy_manager,
-            smart_state: Arc::new(Mutex::new(smart_state)),
-        };
+            health,
+            smart_state: Mutex::new(smart_state),
+        })
+    }
 
-        // Set up periodic persistence for smart_stats
-        let cache_store_clone = cache_store;
-        let group_name_clone = group_name;
-        let weak_state = Arc::downgrade(&handler.smart_state);
+    // Clear under the same lock as the snapshot. A concurrent result marks
+    // the next batch dirty even while this batch is still being committed.
+    pub(crate) fn take_dirty_stats(&self) -> Option<SmartStateData> {
+        let mut state = self.smart_state.lock();
+        state.cleanup_stale();
+        if !state.dirty {
+            return None;
+        }
+        state.dirty = false;
+        Some(state.export_data())
+    }
 
-        let period = Duration::from_secs(30);
-        let first_persist = Instant::now() + period;
-        tokio::spawn(async move {
-            let mut interval = interval_at(first_persist, period);
-            interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
-            loop {
-                interval.tick().await;
-                let Some(state) = weak_state.upgrade() else { break; };
-                let data_to_save = {
-                    let mut state = state.lock();
-                    state.cleanup_stale();
-                    state.export_data()
-                };
-
-                cache_store_clone
-                    .set_smart_stats(&group_name_clone, data_to_save);
-            }
-        });
-
-        handler
+    pub(crate) fn retry_stats(&self) {
+        self.smart_state.lock().dirty = true;
     }
 
     pub(crate) fn providers(&self) -> &Providers {
@@ -208,9 +202,7 @@ impl Handler {
                 self.name(), SmartState::generate_session_id(sess)
             );
         }
-        let site_tuning = self.proxy_manager.get_site_tuning(
-            sess, traffic_stats.as_ref(),
-        );
+        let site_tuning = get_site_tuning(sess, traffic_stats.as_ref());
         let mut histories = Vec::with_capacity(proxies.len());
         {
             let mut state = self.smart_state.lock();
@@ -253,9 +245,9 @@ impl Handler {
             let name = proxy.name();
             let probe_url = urls.url_at(index, fallback_url);
 
-            // Get basic metrics from proxy manager
+            // Get basic metrics from shared proxy health
             let (alive, last_delay, metrics) =
-                self.proxy_manager.health_metrics_for(proxy, probe_url);
+                self.health.health_metrics_for(proxy, probe_url);
             let delay = if alive { last_delay } else { None }
                 .map(|d| d.as_millis_f64())
                 .unwrap_or(9999.0);
@@ -481,31 +473,34 @@ impl GroupProxyAPIResponse for Handler {
 
 #[cfg(test)]
 mod unit_tests {
-    use crate::proxy::{AnyStream, direct};
     use super::*;
-    use crate::proxy::{
-        mocks::{MockDummyOutboundHandler, MockDummyProxyProvider},
-        utils::test_utils::noop::NoopResolver,
+    use crate::{
+        app::remote_content_manager::ProxyManager,
+        proxy::{
+            AnyStream, direct,
+            mocks::MockDummyOutboundHandler,
+            utils::test_utils::noop::NoopResolver,
+        },
     };
 
     #[tokio::test]
     async fn selection_preserves_score_order_ties_and_exclusions() {
-        let proxies = Arc::new(["slow", "first-fast", "second-fast"].map(|name| {
-            let mut proxy = MockDummyOutboundHandler::new();
-            proxy.expect_name().return_const(name.to_owned());
-            OutboundNode::protocol(Arc::new(proxy))
-        }).to_vec());
-        let mut provider = MockDummyProxyProvider::new();
+        let proxies: Vec<OutboundNode> = ["slow", "first-fast", "second-fast"]
+            .map(|name| {
+                let mut proxy = MockDummyOutboundHandler::new();
+                proxy.expect_name().return_const(name.to_owned());
+                OutboundNode::protocol(Arc::new(proxy))
+            })
+            .to_vec();
         let manager = ProxyManager::new(Arc::new(NoopResolver), None);
         for (node, delay) in proxies.iter().zip([100, 10, 10]) {
             manager.report_delay(node, true, Duration::from_millis(delay)).await;
         }
-        provider.expect_proxies().returning(move || proxies.clone());
         let mut handler = Handler {
             opts: HandlerOptions::default(),
-            providers: Providers::new(vec![Arc::new(provider)]),
-            proxy_manager: manager,
-            smart_state: Arc::new(Mutex::new(SmartState::new())),
+            providers: Providers::new(vec![GroupProvider::from_proxies(proxies)]),
+            health: manager.health(),
+            smart_state: Mutex::new(SmartState::new()),
         };
         let sess = Session::default();
         let mut excluded = HashSet::new();
@@ -526,13 +521,30 @@ mod unit_tests {
         assert_eq!(handler.select(&sess, &excluded).unwrap().unwrap().name(), "slow");
     }
 
+    #[test]
+    fn smart_flush_skips_idle_groups_and_retries_failed_snapshots() {
+        let handler = Handler {
+            opts: HandlerOptions::default(),
+            providers: Providers::new(Vec::new()),
+            health: ProxyHealth::new(),
+            smart_state: Mutex::new(SmartState::new()),
+        };
+        assert!(handler.take_dirty_stats().is_none());
+        handler.record_result(&Session::default(), "direct", Duration::ZERO, true);
+        assert!(handler.take_dirty_stats().is_some());
+        assert!(handler.take_dirty_stats().is_none());
+        handler.retry_stats();
+        assert!(handler.take_dirty_stats().is_some());
+        assert!(handler.take_dirty_stats().is_none());
+    }
+
     #[tokio::test]
     async fn result_history_controls_adaptive_retry_budget() {
         let handler = Handler {
             opts: HandlerOptions::default(),
             providers: Providers::new(Vec::new()),
-            proxy_manager: ProxyManager::new(Arc::new(NoopResolver), None),
-            smart_state: Arc::new(Mutex::new(SmartState::new())),
+            health: ProxyHealth::new(),
+            smart_state: Mutex::new(SmartState::new()),
         };
         let sess = Session::default();
         assert_eq!(handler.attempts(&sess), 5);
@@ -586,31 +598,29 @@ mod unit_tests {
             Ok(AnyStream::new(stream))
         });
 
-        let proxies: Arc<Vec<OutboundNode>> = Arc::new(vec![
+        let proxies: Vec<OutboundNode> = vec![
             OutboundNode::protocol(Arc::new(failing)),
             OutboundNode::protocol(Arc::new(working)),
-        ]);
-        let mut provider = MockDummyProxyProvider::new();
+        ];
 
         let resolver = Arc::new(NoopResolver);
         let manager = ProxyManager::new(resolver.clone(), None);
         manager
-            .report_delay(&proxies[0], true, std::time::Duration::from_millis(1))
+            .report_delay(&proxies[0], true, Duration::from_millis(1))
             .await;
         manager
-            .report_delay(&proxies[1], true, std::time::Duration::from_secs(60))
+            .report_delay(&proxies[1], true, Duration::from_secs(60))
             .await;
 
-        provider.expect_proxies().returning(move || proxies.clone());
         let handler = Handler {
             opts: HandlerOptions {
                 name: "smart".to_owned(),
                 max_retries: Some(2),
                 ..Default::default()
             },
-            providers: Providers::new(vec![Arc::new(provider)]),
-            proxy_manager: manager,
-            smart_state: Arc::new(Mutex::new(SmartState::new())),
+            providers: Providers::new(vec![GroupProvider::from_proxies(proxies)]),
+            health: manager.health(),
+            smart_state: Mutex::new(SmartState::new()),
         };
         let sess = Session::default();
         OutboundNode::group(Arc::new(handler)).connect_stream(&sess, resolver).await.unwrap();
@@ -624,17 +634,15 @@ mod tests {
     use super::*;
     use crate::{
         SystemResolver,
+        app::remote_content_manager::ProxyManager,
         profile::ThreadSafeCacheFile,
-        proxy::{
-            mocks::MockDummyProxyProvider,
-            utils::test_utils::{
-                Suite,
-                consts::*,
-                docker_runner::{
-                    DockerTestRunner, DockerTestRunnerBuilder, alloc_docker_port,
-                },
-                run_test_suites_and_cleanup,
+        proxy::utils::test_utils::{
+            Suite,
+            consts::*,
+            docker_runner::{
+                DockerTestRunner, DockerTestRunnerBuilder, alloc_docker_port,
             },
+            run_test_suites_and_cleanup,
         },
         tests::initialize,
     };
@@ -675,16 +683,11 @@ mod tests {
             plugin: Default::default(),
             udp: true,
         };
-        let ss_handler: OutboundNode =
-            OutboundNode::protocol(Arc::new(crate::proxy::shadowsocks::outbound::Handler::new(ss_opts, None)));
+        let ss_handler: OutboundNode = OutboundNode::protocol(Arc::new(
+            crate::proxy::shadowsocks::outbound::Handler::new(ss_opts, None),
+        ));
 
-        let mut provider = MockDummyProxyProvider::new();
-        provider.expect_touch().returning(|| ());
-        provider.expect_healthcheck().returning(|| ());
-        provider
-            .expect_proxies()
-            .returning(move || Arc::new(vec![ss_handler.clone()]));
-        let thread_safe_provider: ArcProxyProvider = Arc::new(provider);
+        let group_provider = GroupProvider::from_proxies(vec![ss_handler]);
 
         // Setup HandlerOptions for Smart group
         let smart_opts = super::HandlerOptions {
@@ -711,11 +714,10 @@ mod tests {
 
         let smart_handler_instance = super::Handler::new_with_cache(
             smart_opts,
-            vec![thread_safe_provider],
-            proxy_manager,
-            cache_store,
-        )
-        .await;
+            vec![group_provider],
+            proxy_manager.health(),
+            &cache_store,
+        )?;
         let any_smart_handler: OutboundNode = OutboundNode::group(Arc::new(smart_handler_instance));
 
         run_test_suites_and_cleanup(any_smart_handler, docker_runner, Suite::all())

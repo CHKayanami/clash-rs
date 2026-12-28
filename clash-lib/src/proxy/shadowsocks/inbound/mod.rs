@@ -8,7 +8,7 @@ use auth::Authentication;
 
 use crate::{
     Dispatcher,
-    common::{auth::ThreadSafeAuthenticator, errors::new_io_error},
+    common::errors::new_io_error,
     config::internal::listener::InboundUser,
     proxy::{
         inbound::{InboundHandlerTrait, accept_tcp},
@@ -55,8 +55,6 @@ pub struct ShadowsocksInbound {
     cipher: String,
     allow_lan: bool,
     dispatcher: Arc<Dispatcher>,
-    #[allow(unused)]
-    authenticator: ThreadSafeAuthenticator,
     fw_mark: Option<u32>,
     /// Watch receiver for the user list. The manager pushes updated user lists
     /// here without restarting the listener; TCP picks them up between accepts
@@ -79,7 +77,6 @@ pub struct InboundOptions {
     pub cipher: String,
     pub allow_lan: bool,
     pub dispatcher: Arc<Dispatcher>,
-    pub authenticator: ThreadSafeAuthenticator,
     pub fw_mark: Option<u32>,
     /// Watch receiver for the live user list. Pass the receiver half of a
     /// `tokio::sync::watch::channel(initial_users)` created by the caller.
@@ -95,7 +92,6 @@ impl ShadowsocksInbound {
             cipher: opts.cipher,
             allow_lan: opts.allow_lan,
             dispatcher: opts.dispatcher,
-            authenticator: opts.authenticator,
             fw_mark: opts.fw_mark,
             users_rx: opts.users_rx,
             udp_closer: Default::default(),
@@ -167,7 +163,7 @@ impl InboundHandlerTrait for ShadowsocksInbound {
                     let index = Arc::clone(&auth.index);
                     let fw_mark = self.fw_mark;
 
-                    tokio::spawn(async move {
+                    self.dispatcher.connections.spawn_connection(async move {
                         let mut socket =
                             ProxyServerStream::from_stream_with_user_manager(
                                 context,

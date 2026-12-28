@@ -15,7 +15,7 @@ pub use reverse_cache::ReverseLookupCache;
 pub use router::RouterResolver;
 pub(crate) use system::SystemResolver;
 
-use super::{Config, ThreadSafeDNSResolver};
+use super::{Config, FakeIpPersistWorker, ThreadSafeDNSResolver};
 use crate::{
     Error,
     app::{outbound::route_state::RouteStateHub, profile::ThreadSafeCacheFile},
@@ -30,43 +30,43 @@ pub async fn new(
     outbounds: OutboundNodeRegistry,
     rule_dispatch: Option<Arc<RuleDispatch>>,
     route_state: Option<Arc<RouteStateHub>>,
-) -> Result<ThreadSafeDNSResolver, Error> {
+) -> Result<(ThreadSafeDNSResolver, Option<FakeIpPersistWorker>), Error> {
     if let Some(ref d2) = cfg.dns2 {
         if d2.enable {
             let dns2_cfg = cfg.dns2.take().unwrap();
             let store = store.filter(|_| cfg.store_fake_ip);
-            return Ok(Arc::new(
-                RouterResolver::new_with_route_state(
-                    dns2_cfg,
-                    cfg.fw_mark,
-                    store,
-                    outbounds,
-                    route_state,
-                )
-                .await?,
-            ));
+            let (resolver, worker) = RouterResolver::new_with_route_state(
+                dns2_cfg,
+                cfg.fw_mark,
+                store,
+                outbounds,
+                route_state,
+                true,
+            )
+            .await?;
+            return Ok((Arc::new(resolver), worker));
         }
     }
 
     if cfg.enable {
-        let store = store.ok_or_else(|| Error::InvalidConfig(
-            "enhanced resolver requires cache store".into(),
-        ))?;
-        Ok(Arc::new(
-            EnhancedResolver::new_with_route_state(
-                cfg,
-                store,
-                mmdb,
-                outbounds,
-                rule_dispatch,
-                route_state,
-            )
-            .await,
-        ))
+        let store = store.ok_or_else(|| {
+            Error::InvalidConfig("enhanced resolver requires cache store".into())
+        })?;
+        let (resolver, worker) = EnhancedResolver::new_with_route_state(
+            cfg,
+            store,
+            mmdb,
+            outbounds,
+            rule_dispatch,
+            route_state,
+            true,
+        )
+        .await?;
+        Ok((Arc::new(resolver), worker))
     } else {
         let resolver = SystemResolver::new(cfg.ipv6)
             .map_err(|error| Error::DNSError(error.to_string()))?;
-        Ok(Arc::new(resolver))
+        Ok((Arc::new(resolver), None))
     }
 }
 

@@ -13,7 +13,7 @@ use tracing::warn;
 
 use crate::{
     Error,
-    app::remote_content_manager::providers::proxy_provider::ArcProxyProvider,
+    app::remote_content_manager::providers::proxy_provider::GroupProvider,
     proxy::{
         HandlerCommonOptions, OutboundNode, OutboundType, WeakOutboundNode,
         group::GroupProxyAPIResponse,
@@ -85,7 +85,7 @@ impl Handler {
 
     pub async fn new(
         opts: HandlerOptions,
-        providers: Vec<ArcProxyProvider>,
+        providers: Vec<GroupProvider>,
         selected: Option<String>,
     ) -> Self {
         // Resolve against every provider, the same set `selected_proxy` reads.
@@ -278,9 +278,14 @@ impl GroupProxyAPIResponse for Handler {
 mod tests {
     use std::sync::Arc;
 
-    use crate::proxy::{
-        OutboundNode, group::selector::ThreadSafeSelectorControl,
-        mocks::{MockDummyOutboundHandler, MockDummyProxyProvider},
+    use crate::{
+        app::remote_content_manager::providers::proxy_provider::{
+            GroupProvider, ProviderState, TestProviderSource,
+        },
+        proxy::{
+            OutboundNode, group::selector::ThreadSafeSelectorControl,
+            mocks::MockDummyOutboundHandler,
+        },
     };
 
     #[tokio::test]
@@ -295,17 +300,17 @@ mod tests {
             ))];
             OutboundNode::attach_provider(&mut nodes, source);
             let id = nodes[0].api_id();
-            let members = Arc::new(nodes);
-            let mut provider = MockDummyProxyProvider::new();
-            provider.expect_proxies().returning(move || members.clone());
-            (Arc::new(provider), id)
+            (GroupProvider::from_proxies(nodes), id)
         };
         let (a, first) = make("A");
         let (b, second) = make("B");
         assert_ne!(first, second);
         let selector = Handler::new(
-            HandlerOptions::default(), vec![a, b], Some("shared".to_owned()),
-        ).await;
+            HandlerOptions::default(),
+            vec![a, b],
+            Some("shared".to_owned()),
+        )
+        .await;
         selector.select("shared").unwrap();
         let map = to_value(selector.as_map().await).unwrap();
         assert_eq!(map["all"], json!(["shared"]));
@@ -316,18 +321,14 @@ mod tests {
 
     #[tokio::test]
     async fn test_selector_control() {
-        let mut mock_provider = MockDummyProxyProvider::new();
-        mock_provider
-            .expect_name()
-            .return_const("provider1".to_owned());
-
-        mock_provider.expect_proxies().returning(|| {
-            let mut proxy1 = MockDummyOutboundHandler::new();
-            proxy1.expect_name().return_const("provider1".to_owned());
-            let mut proxy2 = MockDummyOutboundHandler::new();
-            proxy2.expect_name().return_const("provider2".to_owned());
-            Arc::new(vec![OutboundNode::protocol(Arc::new(proxy1)), OutboundNode::protocol(Arc::new(proxy2))])
-        });
+        let mut proxy1 = MockDummyOutboundHandler::new();
+        proxy1.expect_name().return_const("provider1".to_owned());
+        let mut proxy2 = MockDummyOutboundHandler::new();
+        proxy2.expect_name().return_const("provider2".to_owned());
+        let provider = GroupProvider::from_proxies(vec![
+            OutboundNode::protocol(Arc::new(proxy1)),
+            OutboundNode::protocol(Arc::new(proxy2)),
+        ]);
 
         let handler = super::Handler::new(
             super::HandlerOptions {
@@ -335,7 +336,7 @@ mod tests {
                 udp: false,
                 ..Default::default()
             },
-            vec![Arc::new(mock_provider)],
+            vec![provider],
             None,
         )
         .await;
@@ -364,11 +365,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_selector_empty_provider() {
-        let mut mock_provider = MockDummyProxyProvider::new();
-        mock_provider
-            .expect_name()
-            .return_const("provider1".to_owned());
-        mock_provider.expect_proxies().returning(|| Arc::new(Vec::new()));
+        let provider = GroupProvider::from_proxies(Vec::new());
 
         let handler = super::Handler::new(
             super::HandlerOptions {
@@ -376,7 +373,7 @@ mod tests {
                 udp: true,
                 ..Default::default()
             },
-            vec![Arc::new(mock_provider)],
+            vec![provider],
             None,
         )
         .await;
@@ -403,19 +400,8 @@ mod tests {
         let old_weak = old_node.downgrade();
         let slot = Arc::new(ArcSwap::from_pointee(vec![old_node]));
 
-        let mut p1 = MockDummyProxyProvider::new();
-        p1.expect_proxies().returning({
-            let slot = slot.clone();
-            move || slot.load_full()
-        });
-
-        let static_node = make_node("static-1");
-        let static_snap = Arc::new(vec![static_node]);
-        let mut p2 = MockDummyProxyProvider::new();
-        p2.expect_proxies().returning({
-            let static_snap = static_snap.clone();
-            move || static_snap.clone()
-        });
+        let p1 = ProviderState::from_swap(slot.clone(), None);
+        let p2 = ProviderState::from_static(vec![make_node("static-1")]);
 
         // Multi-provider selector (like GLOBAL) exercises both ActiveSelection
         // and Providers::cached_merged.
@@ -424,7 +410,7 @@ mod tests {
                 name: "GLOBAL".to_owned(),
                 ..Default::default()
             },
-            vec![Arc::new(p1), Arc::new(p2)],
+            vec![p1.into(), p2.into()],
             Some("hk-1".to_owned()),
         )
         .await;
@@ -464,11 +450,7 @@ mod tests {
             make_plain("node-a"),
             make_plain("node-b"),
         ]));
-        let mut provider = MockDummyProxyProvider::new();
-        provider.expect_proxies().returning({
-            let slot = slot.clone();
-            move || slot.load_full()
-        });
+        let provider = ProviderState::from_swap(slot.clone(), None);
 
         let handler = Arc::new(
             super::Handler::new(
@@ -476,7 +458,7 @@ mod tests {
                     name: "PROXY".to_owned(),
                     ..Default::default()
                 },
-                vec![Arc::new(provider)],
+                vec![provider.into()],
                 Some("node-a".to_owned()),
             )
             .await,
@@ -541,24 +523,12 @@ mod tests {
 
     #[tokio::test]
     async fn stale_old_snapshot_without_new_member_cannot_overwrite_manual_select_and_fallback_notifies() {
-        use std::{
-            collections::HashMap,
-            io,
-            sync::atomic::{AtomicBool, AtomicUsize, Ordering},
-        };
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use arc_swap::ArcSwap;
-        use async_trait::async_trait;
-        use erased_serde::Serialize;
         use parking_lot::Mutex;
-        use crate::{
-            app::remote_content_manager::providers::{
-                Provider, ProviderType, ProviderVehicleType,
-                proxy_provider::ProxyProvider,
-            },
-            proxy::group::selector::SelectorControl,
-        };
+        use crate::proxy::group::selector::SelectorControl;
 
-        struct RacingProvider {
+        struct RacingSource {
             slot: Arc<ArcSwap<Vec<OutboundNode>>>,
             trigger_race: Arc<AtomicBool>,
             old_snap: Arc<Vec<OutboundNode>>,
@@ -567,30 +537,7 @@ mod tests {
             handler_slot: Arc<Mutex<Option<Arc<super::Handler>>>>,
         }
 
-        #[async_trait]
-        impl Provider for RacingProvider {
-            fn name(&self) -> &str {
-                "racing-provider"
-            }
-            fn vehicle_type(&self) -> ProviderVehicleType {
-                ProviderVehicleType::Compatible
-            }
-            fn typ(&self) -> ProviderType {
-                ProviderType::Proxy
-            }
-            async fn initialize(&self) -> io::Result<()> {
-                Ok(())
-            }
-            async fn update(&self) -> io::Result<()> {
-                Ok(())
-            }
-            async fn as_map(&self) -> HashMap<String, Box<dyn Serialize + Send>> {
-                HashMap::new()
-            }
-        }
-
-        #[async_trait]
-        impl ProxyProvider for RacingProvider {
+        impl TestProviderSource for RacingSource {
             fn proxies(&self) -> Arc<Vec<OutboundNode>> {
                 if self.trigger_race.swap(false, Ordering::SeqCst) {
                     // Simulate provider refresh adding "node-b" + user manually
@@ -604,10 +551,10 @@ mod tests {
                 }
                 self.slot.load_full()
             }
+
             fn touch(&self) {
                 self.touch_calls.fetch_add(1, Ordering::SeqCst);
             }
-            async fn healthcheck(&self) {}
         }
 
         let make_plain = |name: &str| {
@@ -628,14 +575,18 @@ mod tests {
         let handler_slot: Arc<Mutex<Option<Arc<super::Handler>>>> =
             Arc::new(Mutex::new(None));
 
-        let provider = Arc::new(RacingProvider {
-            slot: slot.clone(),
-            trigger_race: trigger_race.clone(),
-            old_snap: mid_snap.clone(),
-            new_snap,
-            touch_calls: touch_calls.clone(),
-            handler_slot: handler_slot.clone(),
-        });
+        let provider = ProviderState::from_custom(
+            Arc::new(RacingSource {
+                slot: slot.clone(),
+                trigger_race: trigger_race.clone(),
+                old_snap: mid_snap.clone(),
+                new_snap,
+                touch_calls: touch_calls.clone(),
+                handler_slot: handler_slot.clone(),
+            }),
+            None,
+            None,
+        );
 
         let handler = Arc::new(
             super::Handler::new(
@@ -643,7 +594,7 @@ mod tests {
                     name: "PROXY".to_owned(),
                     ..Default::default()
                 },
-                vec![provider],
+                vec![provider.into()],
                 Some("node-a".to_owned()),
             )
             .await,
@@ -710,18 +661,14 @@ mod tests {
         let a1 = make_plain("node-a");
         let b1 = make_plain("node-b");
         let slot = Arc::new(ArcSwap::from_pointee(vec![a1.clone(), b1.clone()]));
-        let mut provider = MockDummyProxyProvider::new();
-        provider.expect_proxies().returning({
-            let slot = slot.clone();
-            move || slot.load_full()
-        });
+        let provider = ProviderState::from_swap(slot.clone(), None);
 
         let handler = Handler::new(
             HandlerOptions {
                 name: "PROXY".to_owned(),
                 ..Default::default()
             },
-            vec![Arc::new(provider)],
+            vec![provider.into()],
             Some("node-a".to_owned()),
         )
         .await;

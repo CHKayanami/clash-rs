@@ -120,7 +120,7 @@ async fn proxy(
     if req.method() == Method::CONNECT {
         match maybe_socks_addr(req.uri()) {
             Some(addr) => {
-                tokio::task::spawn(async move {
+                dispatcher.connections.clone().spawn_connection(async move {
                     match hyper::upgrade::on(req).await {
                         Ok(upgraded) => {
                             let stream = match recover_connect_stream(upgraded) {

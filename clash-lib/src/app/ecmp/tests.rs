@@ -1002,7 +1002,7 @@ async fn ecmp_scheduler_eagerly_probes_registered_target_and_serves_api() {
         instance_id: "test".to_string(),
         log_source_tx: log_tx,
         statistics_manager: StatisticsManager::new(),
-        samplers: Arc::new(StreamSamplers::new()),
+        samplers: Arc::new(StreamSamplers::default()),
     });
     let app = handlers::ecmp::routes(Arc::clone(&manager)).with_state(app_state);
 
@@ -1356,7 +1356,7 @@ async fn ecmp_target_disable_stops_probing_bypasses_preferred_port_and_api_toggl
         instance_id: "test-toggle".to_string(),
         log_source_tx: log_tx,
         statistics_manager: StatisticsManager::new(),
-        samplers: Arc::new(StreamSamplers::new()),
+        samplers: Arc::new(StreamSamplers::default()),
     });
     let app = handlers::ecmp::routes(Arc::clone(&manager)).with_state(app_state);
 

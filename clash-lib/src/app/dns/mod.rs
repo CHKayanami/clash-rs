@@ -28,6 +28,7 @@ use crate::app::router::Router;
 use query::QueryContext;
 pub(crate) use config::Config;
 
+pub(crate) use fakeip::FakeIpPersistWorker;
 pub use filters::PendingMmdb;
 #[cfg(test)]
 pub(crate) use resolver::EnhancedResolver;
@@ -97,6 +98,9 @@ pub trait ClashResolver: Sync + Send {
     fn set_ipv6(&self, enable: bool);
 
     fn kind(&self) -> ResolverKind;
+
+    /// Closes upstream transport pools and stops internal selection trackers.
+    async fn close(&self) {}
 
     /// Returns outbound proxy / group names explicitly configured on DNS
     /// upstreams so idle-connection tracking keeps them warm even when routing

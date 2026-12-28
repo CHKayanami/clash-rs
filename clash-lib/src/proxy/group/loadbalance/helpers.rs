@@ -13,7 +13,7 @@ use murmur3::murmur3_32;
 use public_suffix::{DEFAULT_PROVIDER, EffectiveTLDProvider};
 
 use crate::{
-    app::remote_content_manager::ProxyManager,
+    app::remote_content_manager::ProxyHealth,
     proxy::{OutboundNode, utils::provider_helper::MemberUrls},
     session::Session,
 };
@@ -53,7 +53,7 @@ pub enum Strategy {
     RoundRobin(AtomicUsize),
     ConsistentHashing,
     StickySession {
-        manager: ProxyManager,
+        health: ProxyHealth,
         cache: moka::sync::Cache<u64, String>,
         snapshot_index: ArcSwapOption<StickySnapshotIndex>,
         #[cfg(test)]
@@ -105,13 +105,13 @@ const CACHE_HIT: usize = 1;
 #[cfg(test)]
 const CACHE_UPDATE: usize = 2;
 
-pub fn strategy_sticky_session(manager: ProxyManager) -> Strategy {
+pub fn strategy_sticky_session(health: ProxyHealth) -> Strategy {
     let cache = moka::sync::Cache::builder()
         .max_capacity(1024)
         .time_to_live(std::time::Duration::from_secs(60 * 10))
         .build();
     Strategy::StickySession {
-        manager,
+        health,
         cache,
         snapshot_index: ArcSwapOption::new(None),
         #[cfg(test)]
@@ -152,7 +152,7 @@ impl Strategy {
                 Ok(proxies[jump_hash(key, proxies.len() as i32) as usize].clone())
             }
             Self::StickySession {
-                manager,
+                health,
                 cache,
                 snapshot_index,
                 #[cfg(test)]
@@ -165,7 +165,7 @@ impl Strategy {
                     #[cfg(test)]
                     index_builds,
                 );
-                sticky_pick(proxies, urls, fallback_url, key, manager, cache, &index)
+                sticky_pick(proxies, urls, fallback_url, key, health, cache, &index)
             }
         }
     }
@@ -208,7 +208,7 @@ fn sticky_pick(
     urls: &MemberUrls,
     fallback_url: Option<&str>,
     key: u64,
-    manager: &ProxyManager,
+    health: &ProxyHealth,
     cache: &moka::sync::Cache<u64, String>,
     snapshot_index: &StickySnapshotIndex,
 ) -> std::io::Result<OutboundNode> {
@@ -240,7 +240,7 @@ fn sticky_pick(
     for offset in 0..proxies.len() {
         let index = (start_index + offset) % proxies.len();
         let proxy = &proxies[index];
-        if manager.alive_for(proxy, urls.url_at(index, fallback_url)) {
+        if health.alive_for(proxy, urls.url_at(index, fallback_url)) {
             // now it's a valid proxy
             // check if it's the same as the last one(likely)
             // update the cache if:
@@ -313,7 +313,7 @@ mod tests {
             manager.report_alive(node, false, None).await;
         }
 
-        let strategy_fn = strategy_sticky_session(manager.clone());
+        let strategy_fn = strategy_sticky_session(manager.health());
         let no_urls = MemberUrls::Uniform(None);
 
         // all proxies is not alive since we have not setup the proxy manager
@@ -378,7 +378,7 @@ mod tests {
     #[serial_test::serial]
     async fn test_sticky_session_survives_reorder_and_checks_all_members() {
         let manager = ProxyManager::new(Arc::new(NoopResolver), None);
-        let strategy = strategy_sticky_session(manager.clone());
+        let strategy = strategy_sticky_session(manager.health());
         let no_urls = MemberUrls::Uniform(None);
         let make_proxy = |name: &str| -> OutboundNode {
             OutboundNode::protocol(Arc::new(NoopOutboundHandler {
@@ -456,7 +456,7 @@ mod tests {
     #[serial_test::serial]
     async fn sticky_session_reuses_snapshot_index_handles_duplicates_and_does_not_pin_old_snapshot() {
         let manager = ProxyManager::new(Arc::new(NoopResolver), None);
-        let strategy = strategy_sticky_session(manager.clone());
+        let strategy = strategy_sticky_session(manager.health());
         let no_urls = MemberUrls::Uniform(None);
         let make_proxy = |name: &str| -> OutboundNode {
             OutboundNode::protocol(Arc::new(NoopOutboundHandler {

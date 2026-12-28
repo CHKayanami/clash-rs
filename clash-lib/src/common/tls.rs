@@ -240,7 +240,7 @@ impl DefaultTlsVerifier {
 mod fingerprint_tests {
     use super::*;
     use ::boring::{hash::MessageDigest, pkey::PKey, sign::Signer};
-    use rcgen::{CertificateParams, KeyPair};
+    use rcgen::{CertificateParams, KeyPair, PKCS_ECDSA_P256_SHA256};
     use rustls::{DigitallySignedStruct, internal::msgs::codec::Codec};
     use std::time::Duration;
 
@@ -259,7 +259,7 @@ mod fingerprint_tests {
     #[test]
     fn skip_cert_verify_still_verifies_handshake_signatures() {
         crate::tests::initialize();
-        let key = KeyPair::generate().unwrap();
+        let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
         let params = CertificateParams::new(vec!["localhost".into()]).unwrap();
         let cert = params.self_signed(&key).unwrap();
         let pkey = PKey::private_key_from_pem(key.serialize_pem().as_bytes()).unwrap();

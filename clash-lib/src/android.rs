@@ -74,6 +74,7 @@ pub fn register_tun_fd(fd: OwnedFd) -> TunFdGuard {
     TunFdGuard { fd: number, pending }
 }
 
+#[cfg(any(feature = "tun", test))]
 pub(crate) fn take_registered_tun_fd(fd: RawFd) -> io::Result<Option<OwnedFd>> {
     let pending = TUN_FDS.lock().unwrap().get(&fd).and_then(Weak::upgrade);
     match pending {

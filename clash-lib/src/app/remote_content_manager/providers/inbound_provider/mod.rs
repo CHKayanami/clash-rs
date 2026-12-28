@@ -6,10 +6,10 @@ use crate::{
     config::internal::listener::InboundOpts,
 };
 use futures::future::BoxFuture;
-use tracing::error;
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 use yaml_serde::Value;
-use std::{sync::{Arc, atomic::{AtomicBool, Ordering}}, time::Duration};
 
 /// The YAML structure expected at the provider URL / file.
 ///
@@ -29,16 +29,12 @@ struct ProviderScheme {
 }
 
 type InboundUpdater =
-    Box<dyn Fn(Vec<InboundOpts>) -> BoxFuture<'static, ()> + Send + Sync + 'static>;
-type ListenerUpdater =
-    dyn Fn(Vec<InboundOpts>) -> BoxFuture<'static, Result<()>>
-    + Send + Sync + 'static;
+    Box<dyn Fn(Vec<InboundOpts>) -> BoxFuture<'static, Result<()>> + Send + Sync>;
 type InboundParser =
     Box<dyn Fn(&[u8]) -> anyhow::Result<Vec<InboundOpts>> + Send + Sync + 'static>;
 
 pub struct InboundSetProvider {
     fetcher: Fetcher<InboundUpdater, InboundParser, Vec<InboundOpts>>,
-    on_update: Arc<ListenerUpdater>,
 }
 
 impl InboundSetProvider {
@@ -50,7 +46,7 @@ impl InboundSetProvider {
         + Send
         + Sync
         + 'static,
-    ) -> anyhow::Result<Self> {
+    ) -> Self {
         let n = name.clone();
         let parser: InboundParser = Box::new(move |input: &[u8]| {
             let mut val: Value =
@@ -67,55 +63,44 @@ impl InboundSetProvider {
                     anyhow::anyhow!("inbound provider {n} parse error: {e}")
                 })?;
             let opts = scheme.listeners.unwrap_or_default();
+            InboundOpts::validate_unique(&opts)?;
             Ok(opts)
         });
 
-        let on_update: Arc<ListenerUpdater> = Arc::new(on_update);
-        let update = on_update.clone();
-        let retry = Arc::new(AtomicBool::new(false));
-        let update_retry = retry.clone();
-        let updater: InboundUpdater = Box::new(move |opts| {
-            let future = update(opts);
-            let retry = update_retry.clone();
-            Box::pin(async move {
-                let result = future.await;
-                retry.store(result.is_err(), Ordering::Release);
-                if let Err(e) = result {
-                    error!("inbound provider update failed: {e}");
-                }
-            })
-        });
-
-        Ok(Self {
-            fetcher: Fetcher::new(name, interval, vehicle, parser, Some(updater))
-                .with_update_retry(retry),
-            on_update,
-        })
+        let updater: InboundUpdater = Box::new(on_update);
+        Self {
+            fetcher: Fetcher::new(name, interval, vehicle, parser, Some(updater)),
+        }
     }
 
-    pub async fn initialize(&self) -> anyhow::Result<Vec<InboundOpts>> {
+    pub async fn load_initial(&self) -> anyhow::Result<usize> {
         let items = self.fetcher.load_initial().await?;
-        (self.on_update)(items.clone()).await?;
-        self.fetcher.start_polling();
-        Ok(items)
+        let count = items.len();
+        self.fetcher.publish(items).await?;
+        Ok(count)
     }
 
-    pub async fn stop(&self) {
-        self.fetcher.stop_and_wait().await;
+    pub fn has_background_work(&self) -> bool {
+        !self.fetcher.interval().is_zero()
+    }
+
+    pub async fn run(&self, cancel: CancellationToken) {
+        self.fetcher.run(cancel).await;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::remote_content_manager::providers::file_vehicle::Vehicle;
-    use std::io::Write;
-    use std::sync::mpsc::channel;
+    use crate::app::remote_content_manager::providers::{
+        MockProviderVehicle, ProviderVehicleType, file_vehicle::Vehicle,
+    };
+    use std::{fs, io::Write, sync::{Arc, mpsc::channel}};
     use tempfile::NamedTempFile;
 
     async fn initialize(
         yaml: &[u8],
-    ) -> (anyhow::Result<Vec<InboundOpts>>, Option<Vec<InboundOpts>>) {
+    ) -> (anyhow::Result<usize>, Option<Vec<InboundOpts>>) {
         let mut file = NamedTempFile::new().unwrap();
         file.write_all(yaml).unwrap();
         let vehicle = Arc::new(Vehicle::new(file.path().to_str().unwrap()));
@@ -128,10 +113,8 @@ mod tests {
                 tx.send(opts).unwrap();
                 Box::pin(async { Ok(()) })
             },
-        )
-        .unwrap();
-        let initial = provider.initialize().await;
-        provider.stop().await;
+        );
+        let initial = provider.load_initial().await;
         let update = rx.try_recv().ok();
         assert!(rx.try_recv().is_err(), "unexpected second update");
         (initial, update)
@@ -148,11 +131,35 @@ listeners:
     udp: true
 ";
         let (initial, update) = initialize(yaml).await;
-        assert_eq!(initial.unwrap().len(), 1);
+        assert_eq!(initial.unwrap(), 1);
         let called = update.unwrap();
         assert_eq!(called.len(), 1);
         assert_eq!(called[0].common_opts().name, "socks-test");
         assert_eq!(called[0].common_opts().port, 1080);
+    }
+
+    #[tokio::test]
+    async fn duplicate_http_listeners_are_rejected_before_cache_write() {
+        let cache = NamedTempFile::new().unwrap();
+        let original = b"listeners: []\n";
+        fs::write(cache.path(), original).unwrap();
+        let mut vehicle = MockProviderVehicle::new();
+        vehicle.expect_path().return_const(cache.path().to_str().unwrap().to_owned());
+        vehicle.expect_typ().return_const(ProviderVehicleType::Http);
+        vehicle.expect_read().times(1).returning(|| {
+            Ok(b"listeners:
+  - &node {name: repeated, type: socks, listen: 127.0.0.1, port: 1080}
+  - *node
+".to_vec())
+        });
+        let provider = InboundSetProvider::new(
+            "test".into(), Duration::ZERO, Arc::new(vehicle),
+            |_| panic!("duplicate listeners reached publication"),
+        );
+
+        let err = provider.fetcher.update(&CancellationToken::new()).await.unwrap_err();
+        assert!(err.to_string().contains("duplicate inbound 'repeated'"));
+        assert_eq!(fs::read(cache.path()).unwrap(), original);
     }
 
     #[tokio::test]
@@ -178,7 +185,7 @@ listeners:
     async fn test_empty_listeners_calls_on_update_with_empty_vec() {
         let yaml = b"listeners:\n";
         let (initial, update) = initialize(yaml).await;
-        assert!(initial.unwrap().is_empty());
+        assert_eq!(initial.unwrap(), 0);
         assert!(update.unwrap().is_empty());
     }
 
@@ -196,10 +203,10 @@ listeners:
     <<: *common
 "#;
         let (initial, update) = initialize(yaml).await;
-        for opts in [initial.unwrap(), update.unwrap()] {
-            assert_eq!(opts.len(), 1);
-            assert_eq!(opts[0].common_opts().name, "test-socks");
-            assert_eq!(opts[0].common_opts().port, 1080);
-        }
+        assert_eq!(initial.unwrap(), 1);
+        let opts = update.unwrap();
+        assert_eq!(opts.len(), 1);
+        assert_eq!(opts[0].common_opts().name, "test-socks");
+        assert_eq!(opts[0].common_opts().port, 1080);
     }
 }

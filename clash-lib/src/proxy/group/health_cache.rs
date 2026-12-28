@@ -11,7 +11,7 @@ use std::sync::{
 use arc_swap::{ArcSwapOption, Guard};
 
 use crate::{
-    app::remote_content_manager::{HealthInterest, ProxyHealthHandle, ProxyManager},
+    app::remote_content_manager::{HealthInterest, ProxyHealth, ProxyHealthHandle},
     proxy::{OutboundNode, RouteChange, utils::provider_helper::MemberUrls},
 };
 
@@ -91,7 +91,7 @@ impl<S> GroupHealthCache<S> {
         proxies: &Arc<Vec<OutboundNode>>,
         urls: &MemberUrls,
         fallback_url: Option<&str>,
-        proxy_manager: &ProxyManager,
+        health: &ProxyHealth,
         allow_replace_live: bool,
     ) -> Arc<GroupHealthSnapshot<S>> {
         if let Some(cached) = self.cached.load_full()
@@ -109,7 +109,7 @@ impl<S> GroupHealthCache<S> {
             .iter()
             .enumerate()
             .map(|(index, proxy)| {
-                let handle = proxy_manager
+                let handle = health
                     .health_handle_for(proxy, urls.url_at(index, fallback_url));
                 handle.register_version(self.interest, weak_version.clone());
                 handle
@@ -152,11 +152,10 @@ impl<S> GroupHealthCache<S> {
         proxies: &Arc<Vec<OutboundNode>>,
         urls: &MemberUrls,
         fallback_url: Option<&str>,
-        proxy_manager: &ProxyManager,
+        health: &ProxyHealth,
         sources: &mut Vec<RouteChange>,
     ) {
-        let cache =
-            self.get_or_build(proxies, urls, fallback_url, proxy_manager, false);
+        let cache = self.get_or_build(proxies, urls, fallback_url, health, false);
         let delay = matches!(self.interest, HealthInterest::AliveOrDelay);
         sources.extend(
             cache

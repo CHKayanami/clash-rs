@@ -46,7 +46,7 @@ async fn nftables_address_sets_follow_provider_updates() {
     };
     assert!(listing().contains("198.18.0.0/16"));
     fs::write(&path, "203.0.113.0/24\nffff::/16\n").unwrap();
-    provider.update().await.unwrap();
+    provider.update(&Default::default()).await.unwrap();
     timeout(Duration::from_secs(5), async {
         loop {
             let rules = listing();
@@ -63,7 +63,7 @@ async fn nftables_address_sets_follow_provider_updates() {
     // restoring the table so this genuinely exercises a failed nft transaction.
     super::nft(&format!("delete table inet {table}\n")).unwrap();
     fs::write(&path, "192.0.2.0/24\n").unwrap();
-    provider.update().await.unwrap();
+    provider.update(&Default::default()).await.unwrap();
     timeout(Duration::from_secs(5), async {
         while !logs_contain("TUN address set update failed") {
             sleep(Duration::from_millis(20)).await;
@@ -79,7 +79,7 @@ async fn nftables_address_sets_follow_provider_updates() {
         }
     }).await.unwrap();
     fs::write(&path, "\n").unwrap();
-    provider.update().await.unwrap();
+    provider.update(&Default::default()).await.unwrap();
     timeout(Duration::from_secs(5), async {
         loop {
             let rules = listing();

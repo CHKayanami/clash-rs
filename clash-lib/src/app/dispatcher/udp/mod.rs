@@ -305,7 +305,7 @@ impl Dispatcher {
             // A connected inbound already isolates one client; wide UDP listeners
             // partition their route caches so different clients progress in parallel.
             let sharded = sess.source.port() == 0;
-            tokio::spawn(async move {
+            self.connections.spawn_connection(async move {
                 let mut local = InboundIo::new(udp_inbound, reply_rx);
                 if !sharded {
                     tokio::select! {
@@ -351,12 +351,12 @@ impl Dispatcher {
         #[cfg(feature = "tun")] direct: Option<Arc<DirectPath>>,
     ) -> (UdpDispatchContext, mpsc::UnboundedReceiver<FlowClosed>) {
         let (closed_flows, closed_rx) = mpsc::unbounded_channel();
-        let associations = UdpAssociationPool::new(AssociationConfig {
+        let associations = UdpAssociationPool::with_tracker(AssociationConfig {
             replies: replies.clone(), #[cfg(feature = "tun")] direct, closed_flows, manager: self.manager.clone(),
             allow_quic: self.allow_quic.clone(),
             timeout: sess.udp_timeout.unwrap_or_else(|| Duration::from_secs(DEFAULT_UDP_SESSION_TIMEOUT_SECS)),
             capacity: self.udp_association_semaphore.clone(),
-        });
+        }, self.connections.tracker().clone());
         let ctx = UdpDispatchContext {
             outbound_manager: self.outbound_manager.clone(), router: self.router.clone(),
             resolver: self.resolver.clone(), mode: self.mode.clone(),
@@ -441,7 +441,8 @@ fn spawn_establish_session(
     let established_tx = established_tx.clone();
     let sess_id = sess.id;
 
-    tokio::spawn(async move {
+    let tracker = ctx.associations.tracker.clone();
+    tracker.spawn(async move {
         let outcome = match establish_outbound_session(
             session_key,
             sess,

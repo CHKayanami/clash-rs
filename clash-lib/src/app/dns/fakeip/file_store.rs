@@ -1,12 +1,20 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
+    mem::take,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    time::Duration,
 };
-use tokio::sync::mpsc;
-use tracing::{error, info, warn};
+#[cfg(test)]
+use anyhow::bail;
+use tokio::{pin, sync::mpsc, task::spawn_blocking, time::sleep};
+use tokio_util::sync::CancellationToken;
+use tracing::{error, info};
 
 use super::{InMemStore, Store};
 use crate::app::profile::{FakeIpOperation, ThreadSafeCacheFile};
+
+const FLUSH_WINDOW: Duration = Duration::from_secs(2);
+const FLUSH_BATCH_SIZE: usize = 512;
 
 enum FakeIpCommand {
     Operation(FakeIpOperation),
@@ -16,45 +24,148 @@ enum FakeIpCommand {
     },
 }
 
-fn flush_pending(
-    pending: &mut Vec<FakeIpOperation>,
-    mut commit: impl FnMut(&[FakeIpOperation]) -> anyhow::Result<()>,
-) -> bool {
-    match commit(pending) {
-        Ok(()) => {
-            pending.clear();
-            true
+/// Event-driven background persistence worker for [`FileStore`].
+///
+/// Sleeps without timers when idle; when dirty operations arrive, batches them
+/// for up to [`FLUSH_WINDOW`] measured from the first pending operation (or
+/// flushes immediately on [`FLUSH_BATCH_SIZE`] / `DeleteBatch`) and commits via
+/// `spawn_blocking`. Drains and commits remaining operations once all
+/// `FileStore` senders drop.
+pub struct FakeIpPersistWorker {
+    file: ThreadSafeCacheFile,
+    rx: mpsc::UnboundedReceiver<FakeIpCommand>,
+    pending: Vec<FakeIpOperation>,
+    #[cfg(test)]
+    fail_writes: usize,
+}
+
+impl FakeIpPersistWorker {
+    fn push_command(&mut self, command: FakeIpCommand) -> bool {
+        match command {
+            FakeIpCommand::Operation(op) => {
+                self.pending.push(op);
+                false
+            }
+            FakeIpCommand::Operations(ops) => {
+                self.pending.extend(ops);
+                false
+            }
+            FakeIpCommand::DeleteBatch { items } => {
+                self.pending.extend(items.into_iter().map(|(ip, host_key)| {
+                    FakeIpOperation::Delete { ip, host_key }
+                }));
+                true
+            }
         }
-        Err(e) => {
-            warn!(
-                "failed to persist fake-ip batch, retaining for retry: {}",
-                e
-            );
-            false
+    }
+
+    async fn collect_batch(&mut self, retrying: bool) -> bool {
+        if self.pending.is_empty() {
+            let Some(first) = self.rx.recv().await else { return false };
+            if self.push_command(first) {
+                return true;
+            }
         }
+        let deadline = sleep(FLUSH_WINDOW);
+        pin!(deadline);
+        while retrying || self.pending.len() < FLUSH_BATCH_SIZE {
+            tokio::select! {
+                biased;
+                _ = &mut deadline => break,
+                command = self.rx.recv() => {
+                    let Some(command) = command else { return false };
+                    if self.push_command(command) && !retrying {
+                        break;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    async fn flush(&mut self) -> anyhow::Result<()> {
+        #[cfg(test)]
+        if self.fail_writes > 0 {
+            self.fail_writes -= 1;
+            bail!("injected write failure");
+        }
+        let file = self.file.clone();
+        let mut batch = take(&mut self.pending);
+        let (pending, result) = spawn_blocking(move || {
+            let result = file.apply_fake_ip_batch(&batch);
+            if result.is_ok() {
+                batch.clear();
+            } else {
+                compact_failed_batch(&mut batch);
+            }
+            (batch, result)
+        }).await?;
+        self.pending = pending;
+        result
+    }
+
+    pub async fn run(mut self, finish: CancellationToken) -> anyhow::Result<()> {
+        let mut retrying = false;
+        loop {
+            tokio::select! {
+                biased;
+                _ = finish.cancelled() => break,
+                ready = self.collect_batch(retrying) => {
+                    if !ready {
+                        break;
+                    }
+                }
+            }
+            retrying = match self.flush().await {
+                Ok(()) => false,
+                Err(err) if !self.pending.is_empty() => {
+                    error!("fake-ip write failed, retrying: {err:#}");
+                    true
+                }
+                Err(err) => return Err(err),
+            };
+        }
+
+        // A connection may still retain a resolver clone. Stop accepting new
+        // writes and commit everything queued before the shutdown boundary.
+        self.rx.close();
+        while let Some(cmd) = self.rx.recv().await {
+            self.push_command(cmd);
+        }
+        if !self.pending.is_empty() {
+            for _ in 0..2 {
+                match self.flush().await {
+                    Ok(()) => return Ok(()),
+                    Err(err) if !self.pending.is_empty() => {
+                        error!("fake-ip final write failed, retrying: {err:#}");
+                        sleep(FLUSH_WINDOW).await;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            return self.flush().await;
+        }
+        Ok(())
     }
 }
 
-// Bound retries after channel closure so a permanently failing database cannot
-// keep the worker (and its database handle) alive forever.
-async fn flush_on_close(
-    pending: &mut Vec<FakeIpOperation>,
-    mut commit: impl FnMut(&[FakeIpOperation]) -> anyhow::Result<()>,
-) {
-    const MAX_ATTEMPTS: usize = 3;
-    for attempt in 1..=MAX_ATTEMPTS {
-        if flush_pending(pending, &mut commit) {
-            return;
-        }
-        if attempt < MAX_ATTEMPTS {
-            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-        }
-    }
-    error!(
-        attempts = MAX_ATTEMPTS,
-        pending_operations = pending.len(),
-        "fake-ip worker exiting with unpersisted operations after final flush failed"
-    );
+// Only compact on failure. The two indexes can be overwritten separately:
+// discard an operation only if every key it touches has a later write.
+fn compact_failed_batch(batch: &mut Vec<FakeIpOperation>) {
+    let mut ips = HashSet::new();
+    let mut hosts = HashSet::new();
+    batch.reverse();
+    batch.retain(|op| {
+        let (ip, host) = match op {
+            FakeIpOperation::Prune { .. } => return true,
+            FakeIpOperation::Put { ip, host_key, .. } => (ip, Some(host_key)),
+            FakeIpOperation::Delete { ip, host_key } => (ip, host_key.as_ref()),
+        };
+        let new_ip = ips.insert(ip.clone());
+        let new_host = host.is_some_and(|key| hosts.insert(key.clone()));
+        new_ip || new_host
+    });
+    batch.reverse();
 }
 
 // Reconcile indexes independently: removing an obsolete host key must not
@@ -98,7 +209,6 @@ pub struct FileStore {
     cache: InMemStore,
     file: ThreadSafeCacheFile,
     tx: Option<mpsc::UnboundedSender<FakeIpCommand>>,
-    pending: parking_lot::Mutex<Vec<FakeIpOperation>>,
     // Keep persistent commands in the same order as in-memory mutations.
     mutations: parking_lot::Mutex<()>,
     initial_v4_offset: u32,
@@ -114,13 +224,75 @@ impl FileStore {
         Self::with_capacity(store, super::DEFAULT_CACHE_CAPACITY, ipnet, ipnet6)
     }
 
-    /// Total mapping budget across IPv4 and IPv6, also enforced on restore.
+    pub fn new_async(
+        store: ThreadSafeCacheFile,
+        ipnet: ipnet::Ipv4Net,
+        ipnet6: ipnet::Ipv6Net,
+    ) -> anyhow::Result<(Self, FakeIpPersistWorker)> {
+        Self::with_capacity_async(
+            store,
+            super::DEFAULT_CACHE_CAPACITY,
+            ipnet,
+            ipnet6,
+        )
+    }
+
+    /// Synchronous store constructor (commits directly on each mutation without
+    /// spawning background tasks).
     pub fn with_capacity(
         store: ThreadSafeCacheFile,
         capacity: usize,
         ipnet: ipnet::Ipv4Net,
         ipnet6: ipnet::Ipv6Net,
     ) -> anyhow::Result<Self> {
+        let (cache, initial_v4_offset, initial_v6_offset) =
+            Self::restore(&store, capacity, ipnet, ipnet6)?;
+
+        Ok(Self {
+            cache,
+            mutations: parking_lot::Mutex::new(()),
+            file: store,
+            tx: None,
+            initial_v4_offset,
+            initial_v6_offset,
+        })
+    }
+
+    /// Async-backed store constructor that returns an explicit
+    /// [`FakeIpPersistWorker`] without spawning any task during construction.
+    pub fn with_capacity_async(
+        store: ThreadSafeCacheFile,
+        capacity: usize,
+        ipnet: ipnet::Ipv4Net,
+        ipnet6: ipnet::Ipv6Net,
+    ) -> anyhow::Result<(Self, FakeIpPersistWorker)> {
+        let (cache, initial_v4_offset, initial_v6_offset) =
+            Self::restore(&store, capacity, ipnet, ipnet6)?;
+        let (tx, rx) = mpsc::unbounded_channel::<FakeIpCommand>();
+        let worker = FakeIpPersistWorker {
+            file: store.clone(),
+            rx,
+            pending: Vec::new(),
+            #[cfg(test)]
+            fail_writes: 0,
+        };
+        let file_store = Self {
+            cache,
+            mutations: parking_lot::Mutex::new(()),
+            file: store,
+            tx: Some(tx),
+            initial_v4_offset,
+            initial_v6_offset,
+        };
+        Ok((file_store, worker))
+    }
+
+    fn restore(
+        store: &ThreadSafeCacheFile,
+        capacity: usize,
+        ipnet: ipnet::Ipv4Net,
+        ipnet6: ipnet::Ipv6Net,
+    ) -> anyhow::Result<(InMemStore, u32, u128)> {
         let (min_v4, max_v4) =
             super::compute_v4_range(&ipnet).unwrap_or((u32::MAX, 0));
         let (prefix_v6, prefix_len_v6, min_host_v6, max_host_v6) =
@@ -241,7 +413,7 @@ impl FileStore {
             }
         }
         let valid_count = v4_count + v6_count;
-        let mut initial_pending = reconciliation_operations(
+        let initial_pending = reconciliation_operations(
             &host_to_ip,
             &ip_to_host,
             &desired_hosts,
@@ -253,11 +425,7 @@ impl FileStore {
         drop(ip_to_host);
         drop(desired_hosts);
         drop(desired_ips);
-        if !initial_pending.is_empty() {
-            flush_pending(&mut initial_pending, |ops| {
-                store.apply_fake_ip_batch(ops)
-            });
-        }
+        store.apply_fake_ip_batch(&initial_pending)?;
         info!("loaded {} fake-ip entries from cache file", valid_count);
 
         let pool_size_v4 = (max_v4 - min_v4).saturating_add(1);
@@ -274,78 +442,26 @@ impl FileStore {
             0
         };
 
-        // 启动后台异步定时批量持久化 Worker
-        let tx = if tokio::runtime::Handle::try_current().is_ok() {
-            let (tx, mut rx) = mpsc::unbounded_channel::<FakeIpCommand>();
-            let file_clone = store.clone();
-            let mut pending = std::mem::take(&mut initial_pending);
-            tokio::spawn(async move {
-                let mut interval =
-                    tokio::time::interval(std::time::Duration::from_secs(2));
-                interval.tick().await;
-                let mut retrying = false;
-                loop {
-                    tokio::select! {
-                        cmd = rx.recv() => {
-                            let force = match cmd {
-                                Some(FakeIpCommand::Operation(op)) => { pending.push(op); false }
-                                Some(FakeIpCommand::Operations(ops)) => { pending.extend(ops); false }
-                                Some(FakeIpCommand::DeleteBatch { items }) => {
-                                    pending.extend(items.into_iter().map(|(ip, host_key)| FakeIpOperation::Delete { ip, host_key }));
-                                    true
-                                }
-                                None => {
-                                    flush_on_close(&mut pending, |ops| file_clone.apply_fake_ip_batch(ops)).await;
-                                    break;
-                                }
-                            };
-                            if !retrying && (force || pending.len() >= 512) {
-                                retrying = !flush_pending(&mut pending, |ops| file_clone.apply_fake_ip_batch(ops));
-                            }
-                        }
-                        _ = interval.tick() => {
-                            retrying = !flush_pending(&mut pending, |ops| file_clone.apply_fake_ip_batch(ops));
-                        }
-                    }
-                }
-            });
-            Some(tx)
-        } else {
-            None
-        };
-
-        Ok(Self {
-            cache,
-            pending: parking_lot::Mutex::new(initial_pending),
-            mutations: parking_lot::Mutex::new(()),
-            file: store,
-            tx,
-            initial_v4_offset,
-            initial_v6_offset,
-        })
+        Ok((cache, initial_v4_offset, initial_v6_offset))
     }
 
     fn submit_operation(&self, operation: FakeIpOperation) {
         if let Some(tx) = &self.tx {
             if let Err(e) = tx.send(FakeIpCommand::Operation(operation)) {
-                warn!("fake-ip persistence worker unavailable: {}", e);
+                error!("fake-ip persistence worker unavailable: {}", e);
             }
-        } else {
-            let mut pending = self.pending.lock();
-            pending.push(operation);
-            flush_pending(&mut pending, |ops| self.file.apply_fake_ip_batch(ops));
+        } else if let Err(err) = self.file.apply_fake_ip_batch(&[operation]) {
+            error!("failed to persist fake-ip operation: {err:#}");
         }
     }
 
     fn submit(&self, operations: Vec<FakeIpOperation>) {
         if let Some(tx) = &self.tx {
             if let Err(e) = tx.send(FakeIpCommand::Operations(operations)) {
-                warn!("fake-ip persistence worker unavailable: {}", e);
+                error!("fake-ip persistence worker unavailable: {}", e);
             }
-        } else {
-            let mut pending = self.pending.lock();
-            pending.extend(operations);
-            flush_pending(&mut pending, |ops| self.file.apply_fake_ip_batch(ops));
+        } else if let Err(err) = self.file.apply_fake_ip_batch(&operations) {
+            error!("failed to persist fake-ip operations: {err:#}");
         }
     }
 
@@ -469,19 +585,15 @@ impl Store for FileStore {
 
         if let Some(tx) = &self.tx {
             if let Err(e) = tx.send(FakeIpCommand::DeleteBatch { items: deletes }) {
-                warn!(
+                error!(
                     "failed to send fakeip delete batch to background worker: {}",
                     e
                 );
             }
         } else {
-            let mut pending = self.pending.lock();
-            pending.extend(
-                deletes
-                    .into_iter()
-                    .map(|(ip, host_key)| FakeIpOperation::Delete { ip, host_key }),
-            );
-            flush_pending(&mut pending, |ops| self.file.apply_fake_ip_batch(ops));
+            self.submit(deletes.into_iter()
+                .map(|(ip, host_key)| FakeIpOperation::Delete { ip, host_key })
+                .collect());
         }
 
         count
@@ -505,6 +617,63 @@ impl Store for FileStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures::poll;
+    use tempfile::{TempDir, tempdir};
+    use tokio::time::{Instant, advance};
+
+    fn worker_fixture() -> (TempDir, FileStore, FakeIpPersistWorker) {
+        let dir = tempdir().unwrap();
+        let file = ThreadSafeCacheFile::new(
+            dir.path().join("worker.db").to_str().unwrap(), true,
+        ).unwrap();
+        let (store, worker) = FileStore::new_async(
+            file, "198.18.0.0/16".parse().unwrap(), "fc00::/64".parse().unwrap(),
+        ).unwrap();
+        (dir, store, worker)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn batch_window_starts_on_first_write_and_never_slides() {
+        let (_dir, store, mut worker) = worker_fixture();
+        let mut batch = Box::pin(worker.collect_batch(false));
+        assert!(poll!(&mut batch).is_pending());
+        advance(FLUSH_WINDOW).await;
+        store.put_by_ip("198.18.0.2".parse().unwrap(), "one.example");
+        assert!(poll!(&mut batch).is_pending());
+        advance(FLUSH_WINDOW / 2).await;
+        store.put_by_ip("198.18.0.3".parse().unwrap(), "two.example");
+        assert!(poll!(&mut batch).is_pending());
+        advance(FLUSH_WINDOW / 2).await;
+        assert!(poll!(&mut batch).is_ready());
+        drop(batch);
+        assert_eq!(worker.pending.len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn initial_pending_starts_timer_and_full_batch_flushes_immediately() {
+        let (_dir, store, mut worker) = worker_fixture();
+        let delete = || FakeIpOperation::Delete {
+            ip: "198.18.0.2".into(), host_key: None,
+        };
+        worker.pending.push(delete());
+        let start = Instant::now();
+        assert!(worker.collect_batch(false).await);
+        assert_eq!(start.elapsed(), FLUSH_WINDOW);
+        store.submit((1..FLUSH_BATCH_SIZE).map(|_| delete()).collect());
+        assert!(worker.collect_batch(false).await);
+        assert_eq!(worker.pending.len(), FLUSH_BATCH_SIZE);
+        assert_eq!(start.elapsed(), FLUSH_WINDOW);
+    }
+
+    #[tokio::test]
+    async fn finish_drains_commands_with_a_live_sender() {
+        let (_dir, store, worker) = worker_fixture();
+        let finish = CancellationToken::new();
+        store.put_by_ip("198.18.0.2".parse().unwrap(), "queued.example");
+        finish.cancel();
+        worker.run(finish).await.unwrap();
+        assert_eq!(store.file.get_fake_ip("queued.example#v4").as_deref(), Some("198.18.0.2"));
+    }
 
     #[test]
     fn reconciliation_leaves_unchanged_mappings_and_repairs_only_differences() {
@@ -627,41 +796,44 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn final_flush_stops_after_three_failed_attempts() {
-        let mut pending = vec![FakeIpOperation::Delete {
-            ip: "198.18.0.2".into(),
-            host_key: None,
-        }];
-        let mut attempts = 0;
-        let started = tokio::time::Instant::now();
-        flush_on_close(&mut pending, |_| {
-            attempts += 1;
-            Err(anyhow::anyhow!("read-only filesystem"))
-        })
-        .await;
-        assert_eq!(attempts, 3);
-        assert_eq!(pending.len(), 1);
-        assert_eq!(started.elapsed(), std::time::Duration::from_secs(4));
+        let (_dir, store, mut worker) = worker_fixture();
+        store.put_by_ip("198.18.0.2".parse().unwrap(), "retry.example");
+        worker.fail_writes = 3;
+        let finish = CancellationToken::new();
+        finish.cancel();
+        let started = Instant::now();
+        let err = worker.run(finish).await.unwrap_err();
+        assert_eq!(err.to_string(), "injected write failure");
+        assert_eq!(started.elapsed(), FLUSH_WINDOW * 2);
     }
 
     #[tokio::test(start_paused = true)]
     async fn final_flush_stops_as_soon_as_retry_succeeds() {
-        let mut pending = vec![FakeIpOperation::Delete {
-            ip: "198.18.0.2".into(),
-            host_key: None,
-        }];
-        let mut attempts = 0;
-        flush_on_close(&mut pending, |ops| {
-            assert_eq!(ops.len(), 1);
-            attempts += 1;
-            if attempts == 1 {
-                Err(anyhow::anyhow!("temporary failure"))
-            } else {
-                Ok(())
-            }
-        })
-        .await;
-        assert_eq!(attempts, 2);
-        assert!(pending.is_empty());
+        let (_dir, store, mut worker) = worker_fixture();
+        store.put_by_ip("198.18.0.2".parse().unwrap(), "retry.example");
+        worker.fail_writes = 1;
+        let finish = CancellationToken::new();
+        finish.cancel();
+        let started = Instant::now();
+        worker.run(finish).await.unwrap();
+        assert_eq!(started.elapsed(), FLUSH_WINDOW);
+        assert_eq!(store.file.get_fake_ip("retry.example#v4").as_deref(), Some("198.18.0.2"));
+    }
+
+    #[test]
+    fn failed_batch_keeps_independent_host_and_ip_writes() {
+        let put = |ip: &str, host: &str| FakeIpOperation::Put {
+            ip: ip.into(), host: host.into(), host_key: format!("{host}#v4"),
+        };
+        let mut ops = vec![
+            put("198.18.0.1", "one"), put("198.18.0.1", "two"),
+            put("198.18.0.1", "two"), put("198.18.0.2", "two"),
+        ];
+        compact_failed_batch(&mut ops);
+        assert_eq!(ops.len(), 3);
+        assert!(matches!(&ops[0], FakeIpOperation::Put { host, .. } if host == "one"));
+        assert!(matches!(&ops[1], FakeIpOperation::Put { ip, .. } if ip == "198.18.0.1"));
+        assert!(matches!(&ops[2], FakeIpOperation::Put { ip, .. } if ip == "198.18.0.2"));
     }
 
     #[test]
@@ -871,54 +1043,34 @@ mod tests {
             true,
         )
         .unwrap();
-        let store = FileStore::with_capacity(
+        let (store, worker) = FileStore::with_capacity_async(
             file.clone(),
             2,
             "198.18.0.0/16".parse().unwrap(),
             "fc00::/64".parse().unwrap(),
         )
         .unwrap();
+        let worker_task = tokio::spawn(worker.run(CancellationToken::new()));
         store.put_by_ip("198.18.0.2".parse().unwrap(), "old.com");
         store.put_by_ip("198.18.0.3".parse().unwrap(), "new.com");
         store.put_by_ip("fc00::2".parse().unwrap(), "v6.com");
         assert_eq!(store.del_by_wildcard("v6.com"), 1); // triggers flush
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        tokio::time::timeout(Duration::from_secs(2), async {
             loop {
                 if file.get_fake_ip("new.com#v4").is_some() {
                     break;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
         .unwrap();
+        drop(store);
+        worker_task.await.unwrap().unwrap();
         let (hosts, ips) = file.get_fake_ip_tables().unwrap();
         assert_eq!(hosts.len(), 1);
         assert_eq!(ips.len(), 1);
         assert_eq!(file.get_fake_ip("old.com#v4"), None);
         assert_eq!(file.get_fake_ip("198.18.0.3").as_deref(), Some("new.com"));
-    }
-
-    #[test]
-    fn failed_batch_is_retained_until_commit_succeeds() {
-        let mut pending = vec![FakeIpOperation::Delete {
-            ip: "198.18.0.1".into(),
-            host_key: None,
-        }];
-        assert!(!flush_pending(&mut pending, |_| Err(anyhow::anyhow!(
-            "disk full"
-        ))));
-        assert_eq!(pending.len(), 1);
-        pending.push(FakeIpOperation::Put {
-            ip: "198.18.0.1".into(),
-            host: "new.com".into(),
-            host_key: "new.com#v4".into(),
-        });
-        assert!(flush_pending(&mut pending, |ops| {
-            assert!(matches!(ops[0], FakeIpOperation::Delete { .. }));
-            assert!(matches!(ops[1], FakeIpOperation::Put { .. }));
-            Ok(())
-        }));
-        assert!(pending.is_empty());
     }
 }

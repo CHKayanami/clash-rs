@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use std::fs;
+use tokio::fs;
 
 use super::{ProviderVehicle, ProviderVehicleType};
 
@@ -16,7 +16,7 @@ impl Vehicle {
 #[async_trait]
 impl ProviderVehicle for Vehicle {
     async fn read(&self) -> std::io::Result<Vec<u8>> {
-        fs::read(&self.path)
+        fs::read(&self.path).await
     }
 
     fn path(&self) -> &str {

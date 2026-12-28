@@ -27,8 +27,11 @@ use crate::{
         ecmp::{EcmpManager, GlobalEcmpConfig},
         outbound::manager::OutboundManager,
         remote_content_manager::{
-            ProxyManager,
-            providers::proxy_provider::{ArcProxyProvider, FilteredProxyProvider},
+            ProxyHealth, ProxyManager,
+            providers::proxy_provider::{
+                ArcProxyProvider, FilteredProviderView, GroupProvider,
+                ProviderState, TestProviderSource, TestProxyProvider,
+            },
         },
         router::Router,
     },
@@ -48,7 +51,7 @@ use crate::{
             selector::{self, SelectorControl},
             urltest,
         },
-        mocks::{MockDummyOutboundHandler, MockDummyProxyProvider},
+        mocks::MockDummyOutboundHandler,
         socks::outbound::{
             Handler as SocksHandler, HandlerOptions as SocksHandlerOptions,
         },
@@ -60,6 +63,18 @@ use crate::{
     },
     session::{Session, SocksAddr},
 };
+
+struct CountingSource {
+    nodes: Arc<Vec<OutboundNode>>,
+    reads: Arc<AtomicUsize>,
+}
+
+impl TestProviderSource for CountingSource {
+    fn proxies(&self) -> Arc<Vec<OutboundNode>> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.nodes.clone()
+    }
+}
 
 async fn sync_idle_keepers(
     outbound_manager: &OutboundManager,
@@ -102,11 +117,16 @@ fn make_tracked_leaf(name: &str, keep_flag: Arc<AtomicBool>) -> OutboundNode {
 #[tokio::test]
 async fn topology_rebuild_reads_the_provider_snapshot_once() {
     let live = make_tracked_leaf("live", Arc::new(AtomicBool::new(false)));
-    let nodes = Arc::new(vec![live.clone()]);
-    let mut provider = MockDummyProxyProvider::new();
-    provider.expect_proxies().once().returning(move || nodes.clone());
-    provider.expect_route_changes().returning(|| None);
-    let provider: ArcProxyProvider = Arc::new(provider);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let state = ProviderState::from_custom(
+        Arc::new(CountingSource {
+            nodes: Arc::new(vec![live.clone()]),
+            reads: reads.clone(),
+        }),
+        None,
+        None,
+    );
+    let provider: ArcProxyProvider = TestProxyProvider::new("provider", state);
 
     let proxy_manager = ProxyManager::new(Arc::new(NoopResolver), None);
     proxy_manager.report_alive(&live, false, None).await;
@@ -124,6 +144,7 @@ async fn topology_rebuild_reads_the_provider_snapshot_once() {
         || (&[], &[], RunMode::Rule),
     );
 
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
     assert!(!proxy_manager.alive(&live));
 }
 
@@ -134,17 +155,13 @@ async fn sync_idle_keepers_tracks_selector_switch() {
     let node_a = make_tracked_leaf("node-a", keep_a.clone());
     let node_b = make_tracked_leaf("node-b", keep_b.clone());
 
-    let members = Arc::new(vec![node_a.clone(), node_b.clone()]);
-    let mut provider = MockDummyProxyProvider::new();
-    provider.expect_proxies().returning(move || members.clone());
-
     let selector = Arc::new(
         selector::Handler::new(
             selector::HandlerOptions {
                 name: "PROXY".to_owned(),
                 ..Default::default()
             },
-            vec![Arc::new(provider)],
+            vec![GroupProvider::from_proxies(vec![node_a.clone(), node_b.clone()])],
             Some("node-a".to_owned()),
         )
         .await,
@@ -180,11 +197,6 @@ async fn sync_idle_keepers_does_not_commit_urltest_sticky_selection() {
     let node_a = make_tracked_leaf("node-a", keep_a.clone());
     let node_b = make_tracked_leaf("node-b", keep_b.clone());
 
-    let members = Arc::new(vec![node_a.clone(), node_b.clone()]);
-    let mut provider = MockDummyProxyProvider::new();
-    provider.expect_proxies().returning(move || members.clone());
-    provider.expect_touch().returning(|| {});
-
     let pm = ProxyManager::new(Arc::new(NoopResolver), None);
     pm.report_delay(&node_a, true, Duration::from_millis(100))
         .await;
@@ -195,8 +207,8 @@ async fn sync_idle_keepers_does_not_commit_urltest_sticky_selection() {
             ..Default::default()
         },
         50,
-        vec![Arc::new(provider)],
-        pm.clone(),
+        vec![GroupProvider::from_proxies(vec![node_a.clone(), node_b.clone()])],
+        pm.health(),
     ));
 
     let mut handlers = HashMap::new();
@@ -313,18 +325,13 @@ async fn tracker_reacts_to_mode_switch_and_coalesces_burst_notifications() {
     }
     let node_a = OutboundNode::protocol(Arc::new(mock));
 
-    let members = Arc::new(vec![node_a.clone()]);
-    let mut provider = MockDummyProxyProvider::new();
-    provider.expect_proxies().returning(move || members.clone());
-    provider.expect_route_changes().returning(|| None);
-
     let global = Arc::new(
         selector::Handler::new(
             selector::HandlerOptions {
                 name: PROXY_GLOBAL.to_owned(),
                 ..Default::default()
             },
-            vec![Arc::new(provider)],
+            vec![GroupProvider::from_proxies(vec![node_a.clone()])],
             Some("node-a".to_owned()),
         )
         .await,
@@ -350,6 +357,7 @@ async fn tracker_reacts_to_mode_switch_and_coalesces_burst_notifications() {
         .unwrap(),
     );
     let dispatcher = Arc::new(Dispatcher::new(
+        Default::default(),
         manager.clone(),
         router.clone(),
         Arc::new(NoopResolver),
@@ -418,18 +426,15 @@ async fn incremental_tracker_reuses_fixed_snapshots_and_skips_unchanged_traversa
     let node_a = make_tracked_leaf("node-a", keep_a.clone());
     let node_b = make_tracked_leaf("node-b", keep_b.clone());
 
-    let members = Arc::new(vec![node_a.clone(), node_b.clone()]);
     let proxies_reads = Arc::new(AtomicUsize::new(0));
-    let mut provider = MockDummyProxyProvider::new();
-    provider.expect_proxies().returning({
-        let members = members.clone();
-        let proxies_reads = proxies_reads.clone();
-        move || {
-            proxies_reads.fetch_add(1, Ordering::SeqCst);
-            members.clone()
-        }
-    });
-    provider.expect_route_changes().returning(|| None);
+    let provider = ProviderState::from_custom(
+        Arc::new(CountingSource {
+            nodes: Arc::new(vec![node_a.clone(), node_b.clone()]),
+            reads: proxies_reads.clone(),
+        }),
+        None,
+        None,
+    );
 
     let pm = ProxyManager::new(Arc::new(NoopResolver), None);
     pm.report_delay(&node_a, true, Duration::from_millis(20))
@@ -443,8 +448,8 @@ async fn incremental_tracker_reuses_fixed_snapshots_and_skips_unchanged_traversa
             ..Default::default()
         },
         0,
-        vec![Arc::new(provider)],
-        pm.clone(),
+        vec![provider.into()],
+        pm.health(),
     ));
 
     let mut handlers = HashMap::new();
@@ -504,20 +509,13 @@ async fn dialer_proxy_global_node_and_group_stay_warm() {
     let group_a = make_tracked_leaf("front-group-a", keep_group_a.clone());
     let group_b = make_tracked_leaf("front-group-b", keep_group_b.clone());
 
-    let group_members = Arc::new(vec![group_a.clone(), group_b.clone()]);
-    let mut group_provider = MockDummyProxyProvider::new();
-    group_provider
-        .expect_proxies()
-        .returning(move || group_members.clone());
-    group_provider.expect_route_changes().returning(|| None);
-
     let front_group = Arc::new(
         selector::Handler::new(
             selector::HandlerOptions {
                 name: "FRONT_GROUP".to_owned(),
                 ..Default::default()
             },
-            vec![Arc::new(group_provider)],
+            vec![GroupProvider::from_proxies(vec![group_a.clone(), group_b.clone()])],
             Some("front-group-a".to_owned()),
         )
         .await,
@@ -668,38 +666,25 @@ async fn rebuild_reuses_unchanged_group_snapshots_and_updates_keep_idle_by_diff(
     let changes_a = RouteChange::default();
     let changes_b = RouteChange::default();
 
-    let mut prov_a_mock = MockDummyProxyProvider::new();
-    prov_a_mock.expect_proxies().returning({
-        let slot_a = slot_a.clone();
-        move || slot_a.load_full()
-    });
-    prov_a_mock.expect_route_changes().returning({
-        let changes_a = changes_a.clone();
-        move || Some(changes_a.clone())
-    });
-    let prov_a: ArcProxyProvider = Arc::new(prov_a_mock);
+    let prov_a_state = ProviderState::from_swap(slot_a.clone(), Some(changes_a.clone()));
+    let prov_b_state = ProviderState::from_swap(slot_b.clone(), Some(changes_b.clone()));
+    let prov_a: ArcProxyProvider =
+        TestProxyProvider::new("prov_a", prov_a_state.clone());
+    let prov_b: ArcProxyProvider =
+        TestProxyProvider::new("prov_b", prov_b_state.clone());
 
-    let mut prov_b_mock = MockDummyProxyProvider::new();
-    prov_b_mock.expect_proxies().returning({
-        let slot_b = slot_b.clone();
-        move || slot_b.load_full()
-    });
-    prov_b_mock.expect_route_changes().returning({
-        let changes_b = changes_b.clone();
-        move || Some(changes_b.clone())
-    });
-    let prov_b: ArcProxyProvider = Arc::new(prov_b_mock);
-
-    let filtered_a: ArcProxyProvider = Arc::new(FilteredProxyProvider::new(
-        prov_a.clone(),
+    let filtered_a: GroupProvider = Arc::new(FilteredProviderView::new(
+        prov_a_state,
         Arc::new(Regex::new(r"^HK-").unwrap()),
         None,
-    ));
-    let filtered_b: ArcProxyProvider = Arc::new(FilteredProxyProvider::new(
-        prov_b.clone(),
+    ))
+    .into();
+    let filtered_b: GroupProvider = Arc::new(FilteredProviderView::new(
+        prov_b_state,
         Arc::new(Regex::new(r"^US-").unwrap()),
         None,
-    ));
+    ))
+    .into();
 
     let group_a = Arc::new(
         selector::Handler::new(
@@ -832,17 +817,13 @@ async fn dialer_dependency_outside_topology_turns_keep_idle_off_after_rebuild() 
     assert!(exit.dialer_dependency().unwrap().ptr_eq(&entry));
 
     let plain = make_tracked_leaf("plain", Arc::new(AtomicBool::new(true)));
-    let members = Arc::new(vec![exit, plain]);
-    let mut provider = MockDummyProxyProvider::new();
-    provider.expect_proxies().returning(move || members.clone());
-    provider.expect_route_changes().returning(|| None);
     let group = Arc::new(
         selector::Handler::new(
             selector::HandlerOptions {
                 name: "PROXY".to_owned(),
                 ..Default::default()
             },
-            vec![Arc::new(provider)],
+            vec![GroupProvider::from_proxies(vec![exit, plain])],
             Some("exit".to_owned()),
         )
         .await,
@@ -908,33 +889,25 @@ async fn ecmp_selected_priority_tracks_selector_and_excludes_direct_dns_and_lb()
         lb_b.clone(),
     ]);
 
-    let sel_members = Arc::new(vec![sel_a.clone(), sel_b.clone()]);
-    let mut sel_prov = MockDummyProxyProvider::new();
-    sel_prov.expect_proxies().returning(move || sel_members.clone());
-    sel_prov.expect_route_changes().returning(|| None);
     let selector_group = Arc::new(
         selector::Handler::new(
             selector::HandlerOptions {
                 name: "PROXY".to_owned(),
                 ..Default::default()
             },
-            vec![Arc::new(sel_prov)],
+            vec![GroupProvider::from_proxies(vec![sel_a.clone(), sel_b.clone()])],
             Some("sel-a".to_owned()),
         )
         .await,
     );
 
-    let lb_members = Arc::new(vec![lb_a.clone(), lb_b.clone()]);
-    let mut lb_prov = MockDummyProxyProvider::new();
-    lb_prov.expect_proxies().returning(move || lb_members.clone());
-    lb_prov.expect_route_changes().returning(|| None);
     let lb_group = Arc::new(loadbalance::Handler::new(
         loadbalance::HandlerOptions {
             name: "LB".to_owned(),
             ..Default::default()
         },
-        vec![Arc::new(lb_prov)],
-        ProxyManager::new(Arc::new(NoopResolver), None),
+        vec![GroupProvider::from_proxies(vec![lb_a.clone(), lb_b.clone()])],
+        ProxyHealth::new(),
     ));
 
     let mut handlers = HashMap::new();
@@ -1011,17 +984,13 @@ async fn ecmp_selection_traversal_skipped_when_no_ecmp_targets_registered() {
 
     let node_a = make_tracked_leaf("node-a", Arc::new(AtomicBool::new(false)));
     let node_b = make_tracked_leaf("node-b", Arc::new(AtomicBool::new(false)));
-    let members = Arc::new(vec![node_a.clone(), node_b.clone()]);
-    let mut prov = MockDummyProxyProvider::new();
-    prov.expect_proxies().returning(move || members.clone());
-    prov.expect_route_changes().returning(|| None);
     let selector_group = Arc::new(
         selector::Handler::new(
             selector::HandlerOptions {
                 name: "PROXY".to_owned(),
                 ..Default::default()
             },
-            vec![Arc::new(prov)],
+            vec![GroupProvider::from_proxies(vec![node_a.clone(), node_b.clone()])],
             Some("node-a".to_owned()),
         )
         .await,
@@ -1055,37 +1024,25 @@ async fn unreachable_group_switch_skips_reachability_bfs() {
     let u1 = make_tracked_leaf("u1", keep_u1.clone());
     let u2 = make_tracked_leaf("u2", keep_u2.clone());
 
-    let active_members = Arc::new(vec![active_leaf.clone()]);
-    let mut active_prov = MockDummyProxyProvider::new();
-    active_prov
-        .expect_proxies()
-        .returning(move || active_members.clone());
-    active_prov.expect_route_changes().returning(|| None);
     let active_group = Arc::new(
         selector::Handler::new(
             selector::HandlerOptions {
                 name: "ACTIVE".to_owned(),
                 ..Default::default()
             },
-            vec![Arc::new(active_prov)],
+            vec![GroupProvider::from_proxies(vec![active_leaf.clone()])],
             Some("active-leaf".to_owned()),
         )
         .await,
     );
 
-    let unused_members = Arc::new(vec![u1.clone(), u2.clone()]);
-    let mut unused_prov = MockDummyProxyProvider::new();
-    unused_prov
-        .expect_proxies()
-        .returning(move || unused_members.clone());
-    unused_prov.expect_route_changes().returning(|| None);
     let unused_group = Arc::new(
         selector::Handler::new(
             selector::HandlerOptions {
                 name: "UNUSED".to_owned(),
                 ..Default::default()
             },
-            vec![Arc::new(unused_prov)],
+            vec![GroupProvider::from_proxies(vec![u1.clone(), u2.clone()])],
             Some("u1".to_owned()),
         )
         .await,
@@ -1128,10 +1085,6 @@ async fn unreachable_group_switch_skips_reachability_bfs() {
 async fn urltest_delay_change_with_same_winner_emits_zero_downstream_publications() {
     let a = make_tracked_leaf("a", Arc::new(AtomicBool::new(false)));
     let b = make_tracked_leaf("b", Arc::new(AtomicBool::new(false)));
-    let members = Arc::new(vec![a.clone(), b.clone()]);
-    let mut prov = MockDummyProxyProvider::new();
-    prov.expect_proxies().returning(move || members.clone());
-    prov.expect_route_changes().returning(|| None);
 
     let pm = ProxyManager::new(Arc::new(NoopResolver), None);
     pm.report_delay(&a, true, Duration::from_millis(20)).await;
@@ -1143,8 +1096,8 @@ async fn urltest_delay_change_with_same_winner_emits_zero_downstream_publication
             ..Default::default()
         },
         0,
-        vec![Arc::new(prov)],
-        pm.clone(),
+        vec![GroupProvider::from_proxies(vec![a.clone(), b.clone()])],
+        pm.health(),
     ));
     let group_node = OutboundNode::group(group);
 
@@ -1209,29 +1162,20 @@ async fn nested_group_leaf_change_propagates_to_parent_and_direct_publication() 
     let proxy_leaf = make_tracked_leaf("proxy-1", Arc::new(AtomicBool::new(false)));
     let pm = ProxyManager::new(Arc::new(NoopResolver), None);
 
-    let child_members = Arc::new(vec![direct_leaf.clone(), proxy_leaf.clone()]);
-    let mut child_prov = MockDummyProxyProvider::new();
-    child_prov
-        .expect_proxies()
-        .returning(move || child_members.clone());
-    child_prov.expect_route_changes().returning(|| None);
     let child_group = Arc::new(fallback::Handler::new(
         fallback::HandlerOptions {
             name: "CHILD".to_owned(),
             udp: true,
             ..Default::default()
         },
-        vec![Arc::new(child_prov)],
-        pm.clone(),
+        vec![GroupProvider::from_proxies(vec![
+            direct_leaf.clone(),
+            proxy_leaf.clone(),
+        ])],
+        pm.health(),
     ));
     let child_node = OutboundNode::group(child_group);
 
-    let parent_members = Arc::new(vec![child_node.clone()]);
-    let mut parent_prov = MockDummyProxyProvider::new();
-    parent_prov
-        .expect_proxies()
-        .returning(move || parent_members.clone());
-    parent_prov.expect_route_changes().returning(|| None);
     let parent_group = Arc::new(
         selector::Handler::new(
             selector::HandlerOptions {
@@ -1239,7 +1183,7 @@ async fn nested_group_leaf_change_propagates_to_parent_and_direct_publication() 
                 udp: true,
                 ..Default::default()
             },
-            vec![Arc::new(parent_prov)],
+            vec![GroupProvider::from_proxies(vec![child_node.clone()])],
             Some("CHILD".to_owned()),
         )
         .await,
@@ -1298,16 +1242,9 @@ async fn provider_same_name_replacement_publishes_new_group_state() {
     let n1_id = n1.identity();
     let slot = Arc::new(ArcSwap::from_pointee(vec![n1]));
     let prov_changes = RouteChange::default();
-    let mut prov_mock = MockDummyProxyProvider::new();
-    prov_mock.expect_proxies().returning({
-        let slot = slot.clone();
-        move || slot.load_full()
-    });
-    prov_mock.expect_route_changes().returning({
-        let prov_changes = prov_changes.clone();
-        move || Some(prov_changes.clone())
-    });
-    let prov: ArcProxyProvider = Arc::new(prov_mock);
+    let prov_state =
+        ProviderState::from_swap(slot.clone(), Some(prov_changes.clone()));
+    let prov: ArcProxyProvider = TestProxyProvider::new("sub", prov_state.clone());
 
     let group = Arc::new(
         selector::Handler::new(
@@ -1316,7 +1253,7 @@ async fn provider_same_name_replacement_publishes_new_group_state() {
                 udp: true,
                 ..Default::default()
             },
-            vec![prov.clone()],
+            vec![prov_state.into()],
             Some("HK-1".to_owned()),
         )
         .await,
@@ -1374,10 +1311,6 @@ async fn pure_proxy_health_fluctuation_skips_epoch_watchers_and_direct_publicati
     pm.report_alive(&direct_leaf, true, None).await;
     pm.report_alive(&p1, true, None).await;
 
-    let pure_members = Arc::new(vec![p1.clone(), p2.clone()]);
-    let mut pure_prov = MockDummyProxyProvider::new();
-    pure_prov.expect_proxies().returning(move || pure_members.clone());
-    pure_prov.expect_route_changes().returning(|| None);
     let pure_proxy_group = Arc::new(urltest::Handler::new(
         urltest::HandlerOptions {
             name: "PURE_AUTO".to_owned(),
@@ -1385,22 +1318,21 @@ async fn pure_proxy_health_fluctuation_skips_epoch_watchers_and_direct_publicati
             ..Default::default()
         },
         10,
-        vec![Arc::new(pure_prov)],
-        pm.clone(),
+        vec![GroupProvider::from_proxies(vec![p1.clone(), p2.clone()])],
+        pm.health(),
     ));
 
-    let fb_members = Arc::new(vec![direct_leaf.clone(), p1.clone()]);
-    let mut fb_prov = MockDummyProxyProvider::new();
-    fb_prov.expect_proxies().returning(move || fb_members.clone());
-    fb_prov.expect_route_changes().returning(|| None);
     let direct_fallback = Arc::new(fallback::Handler::new(
         fallback::HandlerOptions {
             name: "DIRECT_FB".to_owned(),
             udp: true,
             ..Default::default()
         },
-        vec![Arc::new(fb_prov)],
-        pm.clone(),
+        vec![GroupProvider::from_proxies(vec![
+            direct_leaf.clone(),
+            p1.clone(),
+        ])],
+        pm.health(),
     ));
 
     let pure_node = OutboundNode::group(pure_proxy_group);
@@ -1494,12 +1426,6 @@ async fn dialer_proxy_switch_prunes_active_dependent_stale_idle_connections_and_
 
     let relay1 = make_tracked_leaf("relay-1", Arc::new(AtomicBool::new(false)));
     let relay2 = make_tracked_leaf("relay-2", Arc::new(AtomicBool::new(false)));
-    let relay_members = Arc::new(vec![relay1.clone(), relay2.clone()]);
-    let mut relay_prov = MockDummyProxyProvider::new();
-    relay_prov
-        .expect_proxies()
-        .returning(move || relay_members.clone());
-    relay_prov.expect_route_changes().returning(|| None);
     let relay_group = Arc::new(
         selector::Handler::new(
             selector::HandlerOptions {
@@ -1507,7 +1433,7 @@ async fn dialer_proxy_switch_prunes_active_dependent_stale_idle_connections_and_
                 udp: true,
                 ..Default::default()
             },
-            vec![Arc::new(relay_prov)],
+            vec![GroupProvider::from_proxies(vec![relay1.clone(), relay2.clone()])],
             Some("relay-1".to_owned()),
         )
         .await,
@@ -1638,10 +1564,6 @@ async fn incremental_batch_does_not_acknowledge_switch_after_drain() {
         let name = name.to_owned();
         let initial = initial.to_owned();
         async move {
-            let members = Arc::new(members);
-            let mut prov = MockDummyProxyProvider::new();
-            prov.expect_proxies().returning(move || members.clone());
-            prov.expect_route_changes().returning(|| None);
             Arc::new(
                 selector::Handler::new(
                     selector::HandlerOptions {
@@ -1649,7 +1571,7 @@ async fn incremental_batch_does_not_acknowledge_switch_after_drain() {
                         udp: true,
                         ..Default::default()
                     },
-                    vec![Arc::new(prov)],
+                    vec![GroupProvider::from_proxies(members)],
                     Some(initial),
                 )
                 .await,
@@ -1740,28 +1662,36 @@ async fn provider_refresh_after_snapshot_capture_is_not_acknowledged_by_stale_re
     let prov_changes = RouteChange::default();
     let inject_refresh_on_capture = Arc::new(AtomicBool::new(false));
 
-    let mut prov_mock = MockDummyProxyProvider::new();
-    prov_mock.expect_proxies().returning({
-        let slot = slot.clone();
-        let prov_changes = prov_changes.clone();
-        let inject = inject_refresh_on_capture.clone();
-        let proxy_leaf = proxy_leaf.clone();
-        move || {
-            let captured = slot.load_full();
+    struct InjectRefreshSource {
+        slot: Arc<ArcSwap<Vec<OutboundNode>>>,
+        prov_changes: RouteChange,
+        inject: Arc<AtomicBool>,
+        proxy_leaf: OutboundNode,
+    }
+    impl TestProviderSource for InjectRefreshSource {
+        fn proxies(&self) -> Arc<Vec<OutboundNode>> {
+            let captured = self.slot.load_full();
             // Simulate a concurrent provider refresh committed right after
             // `capture_outbound_snapshots()` grabbed the old snapshot.
-            if inject.swap(false, Ordering::AcqRel) {
-                slot.store(Arc::new(vec![proxy_leaf.clone()]));
-                prov_changes.notify();
+            if self.inject.swap(false, Ordering::AcqRel) {
+                self.slot.store(Arc::new(vec![self.proxy_leaf.clone()]));
+                self.prov_changes.notify();
             }
             captured
         }
-    });
-    prov_mock.expect_route_changes().returning({
-        let prov_changes = prov_changes.clone();
-        move || Some(prov_changes.clone())
-    });
-    let prov: ArcProxyProvider = Arc::new(prov_mock);
+    }
+
+    let prov_state = ProviderState::from_custom(
+        Arc::new(InjectRefreshSource {
+            slot: slot.clone(),
+            prov_changes: prov_changes.clone(),
+            inject: inject_refresh_on_capture.clone(),
+            proxy_leaf,
+        }),
+        Some(prov_changes.clone()),
+        None,
+    );
+    let prov: ArcProxyProvider = TestProxyProvider::new("sub", prov_state.clone());
 
     let group = Arc::new(
         selector::Handler::new(
@@ -1770,7 +1700,7 @@ async fn provider_refresh_after_snapshot_capture_is_not_acknowledged_by_stale_re
                 udp: true,
                 ..Default::default()
             },
-            vec![prov.clone()],
+            vec![prov_state.into()],
             None,
         )
         .await,
@@ -1825,10 +1755,6 @@ async fn independent_route_state_hubs_do_not_couple_direct_epochs() {
     let make_instance = || async {
         let direct_leaf = OutboundNode::protocol(Arc::new(direct::Handler::new("DIRECT")));
         let proxy_leaf = make_tracked_leaf("proxy-1", Arc::new(AtomicBool::new(false)));
-        let members = Arc::new(vec![direct_leaf.clone(), proxy_leaf.clone()]);
-        let mut prov = MockDummyProxyProvider::new();
-        prov.expect_proxies().returning(move || members.clone());
-        prov.expect_route_changes().returning(|| None);
         let group = Arc::new(
             selector::Handler::new(
                 selector::HandlerOptions {
@@ -1836,7 +1762,10 @@ async fn independent_route_state_hubs_do_not_couple_direct_epochs() {
                     udp: true,
                     ..Default::default()
                 },
-                vec![Arc::new(prov)],
+                vec![GroupProvider::from_proxies(vec![
+                    direct_leaf.clone(),
+                    proxy_leaf.clone(),
+                ])],
                 Some("DIRECT".to_owned()),
             )
             .await,
@@ -1922,26 +1851,32 @@ async fn removed_old_health_source_during_rebuild_recovers_epoch_via_catchup_bat
     let prov_changes = RouteChange::default();
     let inject_old_fire = Arc::new(AtomicBool::new(false));
 
-    let mut prov_mock = MockDummyProxyProvider::new();
-    prov_mock.expect_proxies().returning({
-        let slot = slot.clone();
-        let inject = inject_old_fire.clone();
-        let old_alive_change = old_alive_change.clone();
-        move || {
-            let captured = slot.load_full();
+    struct InjectOldFireSource {
+        slot: Arc<ArcSwap<Vec<OutboundNode>>>,
+        inject: Arc<AtomicBool>,
+        old_alive_change: RouteChange,
+    }
+    impl TestProviderSource for InjectOldFireSource {
+        fn proxies(&self) -> Arc<Vec<OutboundNode>> {
+            let captured = self.slot.load_full();
             // Fires between `pre_snapshot_epoch` sampling and dropping the old
             // source's epoch subscription + receiver in `waits.sync()`.
-            if inject.swap(false, Ordering::AcqRel) {
-                old_alive_change.notify();
+            if self.inject.swap(false, Ordering::AcqRel) {
+                self.old_alive_change.notify();
             }
             captured
         }
-    });
-    prov_mock.expect_route_changes().returning({
-        let prov_changes = prov_changes.clone();
-        move || Some(prov_changes.clone())
-    });
-    let prov: ArcProxyProvider = Arc::new(prov_mock);
+    }
+
+    let prov_state = ProviderState::from_custom(
+        Arc::new(InjectOldFireSource {
+            slot: slot.clone(),
+            inject: inject_old_fire.clone(),
+            old_alive_change: old_alive_change.clone(),
+        }),
+        Some(prov_changes.clone()),
+        None,
+    );
 
     let fb = Arc::new(fallback::Handler::new(
         fallback::HandlerOptions {
@@ -1949,8 +1884,8 @@ async fn removed_old_health_source_during_rebuild_recovers_epoch_via_catchup_bat
             udp: true,
             ..Default::default()
         },
-        vec![prov],
-        pm,
+        vec![prov_state.into()],
+        pm.health(),
     ));
     let registry = Arc::new(ArcSwap::from_pointee(HashMap::from([
         ("DIRECT".to_owned(), direct_leaf.clone()),
@@ -2019,10 +1954,6 @@ async fn removed_old_health_source_during_rebuild_recovers_epoch_via_catchup_bat
 async fn shared_group_subscription_shares_arc_snapshot_and_cleans_up_on_drop() {
     let a = make_tracked_leaf("a", Arc::new(AtomicBool::new(false)));
     let b = make_tracked_leaf("b", Arc::new(AtomicBool::new(false)));
-    let members = Arc::new(vec![a.clone(), b.clone()]);
-    let mut prov = MockDummyProxyProvider::new();
-    prov.expect_proxies().returning(move || members.clone());
-    prov.expect_route_changes().returning(|| None);
     let group = Arc::new(
         selector::Handler::new(
             selector::HandlerOptions {
@@ -2030,7 +1961,7 @@ async fn shared_group_subscription_shares_arc_snapshot_and_cleans_up_on_drop() {
                 udp: true,
                 ..Default::default()
             },
-            vec![Arc::new(prov)],
+            vec![GroupProvider::from_proxies(vec![a.clone(), b.clone()])],
             Some("a".to_owned()),
         )
         .await,
@@ -2095,19 +2026,16 @@ async fn dialer_reverse_indices_are_built_on_demand_and_traverse_multihop_chains
     //    reverse indices (including zero `proto_to_parent_groups` entries).
     let plain_a = make_tracked_leaf("plain-a", Arc::new(AtomicBool::new(false)));
     let plain_b = make_tracked_leaf("plain-b", Arc::new(AtomicBool::new(false)));
-    let plain_members = Arc::new(vec![plain_a.clone(), plain_b.clone()]);
-    let mut plain_prov = MockDummyProxyProvider::new();
-    plain_prov
-        .expect_proxies()
-        .returning(move || plain_members.clone());
-    plain_prov.expect_route_changes().returning(|| None);
     let plain_group = Arc::new(
         selector::Handler::new(
             selector::HandlerOptions {
                 name: "PLAIN".to_owned(),
                 ..Default::default()
             },
-            vec![Arc::new(plain_prov)],
+            vec![GroupProvider::from_proxies(vec![
+                plain_a.clone(),
+                plain_b.clone(),
+            ])],
             Some("plain-a".to_owned()),
         )
         .await,
@@ -2135,17 +2063,13 @@ async fn dialer_reverse_indices_are_built_on_demand_and_traverse_multihop_chains
     let hop_a = make_tracked_leaf("hop-a", Arc::new(AtomicBool::new(false)));
     let hop_b = make_tracked_leaf("hop-b", Arc::new(AtomicBool::new(false)));
     let noise = make_tracked_leaf("noise", Arc::new(AtomicBool::new(false)));
-    let g0_members = Arc::new(vec![hop_a.clone(), hop_b.clone()]);
-    let mut g0_prov = MockDummyProxyProvider::new();
-    g0_prov.expect_proxies().returning(move || g0_members.clone());
-    g0_prov.expect_route_changes().returning(|| None);
     let g0 = Arc::new(
         selector::Handler::new(
             selector::HandlerOptions {
                 name: "G0".to_owned(),
                 ..Default::default()
             },
-            vec![Arc::new(g0_prov)],
+            vec![GroupProvider::from_proxies(vec![hop_a.clone(), hop_b.clone()])],
             Some("hop-a".to_owned()),
         )
         .await,
@@ -2168,34 +2092,29 @@ async fn dialer_reverse_indices_are_built_on_demand_and_traverse_multihop_chains
     };
 
     let mid_proto = make_socks("mid", "G0");
-    let g1_members = Arc::new(vec![mid_proto.clone(), noise.clone()]);
-    let mut g1_prov = MockDummyProxyProvider::new();
-    g1_prov.expect_proxies().returning(move || g1_members.clone());
-    g1_prov.expect_route_changes().returning(|| None);
     let g1 = Arc::new(
         selector::Handler::new(
             selector::HandlerOptions {
                 name: "G1".to_owned(),
                 ..Default::default()
             },
-            vec![Arc::new(g1_prov)],
+            vec![GroupProvider::from_proxies(vec![
+                mid_proto.clone(),
+                noise.clone(),
+            ])],
             Some("mid".to_owned()),
         )
         .await,
     );
     let g1_node = OutboundNode::group(g1);
 
-    let g2_members = Arc::new(vec![g1_node.clone()]);
-    let mut g2_prov = MockDummyProxyProvider::new();
-    g2_prov.expect_proxies().returning(move || g2_members.clone());
-    g2_prov.expect_route_changes().returning(|| None);
     let g2 = Arc::new(
         selector::Handler::new(
             selector::HandlerOptions {
                 name: "G2".to_owned(),
                 ..Default::default()
             },
-            vec![Arc::new(g2_prov)],
+            vec![GroupProvider::from_proxies(vec![g1_node.clone()])],
             Some("G1".to_owned()),
         )
         .await,
@@ -2256,10 +2175,6 @@ async fn dialer_reverse_indices_are_built_on_demand_and_traverse_multihop_chains
 async fn direct_tracking_and_epoch_subscriptions_activate_and_cleanup_on_demand() {
     let direct_leaf = OutboundNode::protocol(Arc::new(direct::Handler::new("DIRECT")));
     let proxy_leaf = make_tracked_leaf("proxy-1", Arc::new(AtomicBool::new(false)));
-    let members = Arc::new(vec![direct_leaf.clone(), proxy_leaf.clone()]);
-    let mut prov = MockDummyProxyProvider::new();
-    prov.expect_proxies().returning(move || members.clone());
-    prov.expect_route_changes().returning(|| None);
     let group = Arc::new(
         selector::Handler::new(
             selector::HandlerOptions {
@@ -2267,7 +2182,10 @@ async fn direct_tracking_and_epoch_subscriptions_activate_and_cleanup_on_demand(
                 udp: true,
                 ..Default::default()
             },
-            vec![Arc::new(prov)],
+            vec![GroupProvider::from_proxies(vec![
+                direct_leaf.clone(),
+                proxy_leaf.clone(),
+            ])],
             Some("DIRECT".to_owned()),
         )
         .await,
@@ -2359,18 +2277,15 @@ async fn direct_tracking_and_epoch_subscriptions_activate_and_cleanup_on_demand(
 #[tokio::test]
 async fn pre_registered_main_tracker_prevents_fallback_tracker_during_startup() {
     let direct_leaf = OutboundNode::protocol(Arc::new(direct::Handler::new("DIRECT")));
-    let members = Arc::new(vec![direct_leaf.clone()]);
     let reads = Arc::new(AtomicUsize::new(0));
-    let mut prov = MockDummyProxyProvider::new();
-    prov.expect_proxies().returning({
-        let members = members.clone();
-        let reads = reads.clone();
-        move || {
-            reads.fetch_add(1, Ordering::SeqCst);
-            members.clone()
-        }
-    });
-    prov.expect_route_changes().returning(|| None);
+    let prov = ProviderState::from_custom(
+        Arc::new(CountingSource {
+            nodes: Arc::new(vec![direct_leaf.clone()]),
+            reads: reads.clone(),
+        }),
+        None,
+        None,
+    );
     let group = Arc::new(
         selector::Handler::new(
             selector::HandlerOptions {
@@ -2378,7 +2293,7 @@ async fn pre_registered_main_tracker_prevents_fallback_tracker_during_startup() 
                 udp: true,
                 ..Default::default()
             },
-            vec![Arc::new(prov)],
+            vec![prov.into()],
             Some("DIRECT".to_owned()),
         )
         .await,
@@ -2420,6 +2335,7 @@ async fn pre_registered_main_tracker_prevents_fallback_tracker_during_startup() 
         .unwrap(),
     );
     let dispatcher = Arc::new(Dispatcher::new(
+        Default::default(),
         manager.clone(),
         router.clone(),
         Arc::new(NoopResolver),

@@ -22,7 +22,7 @@ use tracing::{debug, instrument, trace};
 
 use crate::app::dns::config::{Config, NameServer};
 use crate::app::dns::domain::{DomainMatcher, proxy_server_domain_matcher};
-use crate::app::dns::fakeip::{self, ThreadSafeFakeDns};
+use crate::app::dns::fakeip::{self, FakeIpPersistWorker, ThreadSafeFakeDns};
 use crate::app::dns::filters::{BlackDomainFilter, DomainFilter, FallbackFilter, PendingMmdb};
 use crate::app::dns::query::{DnsName, QType, QueryContext};
 use crate::app::dns::response::{
@@ -42,6 +42,7 @@ use crate::app::dns::{
     DnsUpstreamInfo, ResolverKind, RuleDispatch,
     parse_ip_literal,
 };
+use crate::Error;
 use crate::app::outbound::route_state::RouteStateHub;
 use crate::app::profile::ThreadSafeCacheFile;
 use crate::app::router::Router;
@@ -101,8 +102,9 @@ impl EnhancedResolver {
         outbounds: OutboundNodeRegistry,
         rule_dispatch: Option<Arc<RuleDispatch>>,
     ) -> Self {
-        Self::new_with_route_state(cfg, store, mmdb, outbounds, rule_dispatch, None)
+        Self::new_with_route_state(cfg, store, mmdb, outbounds, rule_dispatch, None, false)
             .await
+            .expect("failed to create enhanced resolver").0
     }
 
     pub async fn new_with_route_state(
@@ -112,7 +114,8 @@ impl EnhancedResolver {
         outbounds: OutboundNodeRegistry,
         rule_dispatch: Option<Arc<RuleDispatch>>,
         route_state: Option<Arc<RouteStateHub>>,
-    ) -> Self {
+        async_store: bool,
+    ) -> Result<(Self, Option<FakeIpPersistWorker>), Error> {
         let referenced_outbounds = cfg.referenced_outbounds();
         let mut entries = HashMap::new();
 
@@ -223,9 +226,9 @@ impl EnhancedResolver {
             route_state,
         );
 
-        let fake_dns = match cfg.enhance_mode {
-            DNSMode::FakeIp => Some(Arc::new(
-                fakeip::FakeDns::new(fakeip::Opts {
+        let (fake_dns, worker) = match cfg.enhance_mode {
+            DNSMode::FakeIp => {
+                let (fake, worker) = fakeip::FakeDns::build(fakeip::Opts {
                     ipnet: cfg.fake_ip_range,
                     ipnet6: cfg.fake_ip_range6,
                     domain_filter: if cfg.fake_ip_filter.is_empty() {
@@ -236,10 +239,10 @@ impl EnhancedResolver {
                     filter_mode: cfg.fake_ip_filter_mode,
                     cache_file: if cfg.store_fake_ip { Some(store) } else { None },
                     store: None,
-                })
-                .expect("failed to create fake ip"),
-            )),
-            _ => None,
+                }, async_store)?;
+                (Some(Arc::new(fake)), worker)
+            }
+            _ => (None, None),
         };
 
         let fallback_filter = {
@@ -316,7 +319,7 @@ impl EnhancedResolver {
             referenced_outbounds,
         });
 
-        Self { inner }
+        Ok((Self { inner }, worker))
     }
 
     fn is_blacklisted(&self, host: &str) -> bool {
@@ -557,7 +560,7 @@ impl EnhancedResolver {
                         let query_clone = query.clone();
                         let this = self.clone();
 
-                        tokio::spawn(async move {
+                        self.pool.spawn_refresh(async move {
                             if let Ok(fresh_resp) = this.exchange_no_cache(&query_clone).await {
                                 let fresh_template = ResponseTemplate::validate(&query_clone, &fresh_resp)
                                     .ok()
@@ -797,6 +800,13 @@ impl ClashResolver for EnhancedResolver {
 
     fn kind(&self) -> ResolverKind {
         ResolverKind::Clash
+    }
+
+    async fn close(&self) {
+        self.pool.close().await;
+        if let Some(bs) = &self.pool.bootstrap_resolver {
+            bs.close().await;
+        }
     }
 
     fn list_upstreams(&self) -> Vec<DnsUpstreamInfo> {

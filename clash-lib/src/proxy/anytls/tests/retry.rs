@@ -409,9 +409,12 @@ async fn peer_fin_and_ack_timeout_preserve_sibling_stream() {
 async fn dialer_switch_replaces_carrier_and_preserves_open_streams() {
     use arc_swap::ArcSwap;
     use std::collections::HashMap;
-    use crate::proxy::{
-        OutboundNode, mocks::{MockDummyOutboundHandler, MockDummyProxyProvider},
-        selector::{self, SelectorControl}, utils::DialerProxyConnector,
+    use crate::{
+        app::remote_content_manager::providers::proxy_provider::GroupProvider,
+        proxy::{
+            OutboundNode, mocks::MockDummyOutboundHandler,
+            selector::{self, SelectorControl}, utils::DialerProxyConnector,
+        },
     };
 
     let upstream = |name: &'static str| {
@@ -430,14 +433,9 @@ async fn dialer_switch_replaces_carrier_and_preserves_open_streams() {
         });
         OutboundNode::protocol(Arc::new(leaf))
     };
-    let nodes = Arc::new(vec![upstream("a"), upstream("b")]);
-    let mut provider = MockDummyProxyProvider::new();
-    provider.expect_proxies().returning(move || nodes.clone());
-    provider.expect_touch().return_const(());
-    provider.expect_route_changes().returning(|| None);
     let group = Arc::new(selector::Handler::new(selector::HandlerOptions {
         name: "entry".to_owned(), ..Default::default()
-    }, vec![Arc::new(provider)], None).await);
+    }, vec![GroupProvider::from_proxies(vec![upstream("a"), upstream("b")])], None).await);
     let registry = Arc::new(ArcSwap::from_pointee(HashMap::from([
         ("entry".to_owned(), OutboundNode::group(group.clone())),
     ])));

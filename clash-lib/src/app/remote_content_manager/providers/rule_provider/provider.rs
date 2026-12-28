@@ -5,12 +5,13 @@ use async_trait::async_trait;
 use erased_serde::Serialize as ESerialize;
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
-use yaml_serde::Value;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, trace};
+use yaml_serde::Value;
 
 use super::cidr_trie::CidrTrie;
 use crate::{
-    Error,
+    Error, Result as ClashResult,
     app::{
         remote_content_manager::providers::{
             Provider, ProviderType, ProviderVehicleType, ThreadSafeProviderVehicle,
@@ -192,13 +193,21 @@ pub trait RuleProvider: Provider {
     fn get_ip_cidrs(&self) -> Vec<ipnet::IpNet> {
         vec![]
     }
+
+    /// Whether `run()` performs background polling.
+    fn has_background_work(&self) -> bool {
+        false
+    }
+
+    /// Runs background polling until `cancel` is triggered.
+    async fn run(&self, _cancel: CancellationToken) {}
 }
 
 pub type ThreadSafeRuleProvider = Arc<dyn RuleProvider + Send + Sync>;
 pub type WeakRuleProvider = Weak<dyn RuleProvider + Send + Sync>;
 
 type RuleUpdater =
-    Box<dyn Fn(RuleContent) -> BoxFuture<'static, ()> + Send + Sync + 'static>;
+    Box<dyn Fn(RuleContent) -> BoxFuture<'static, ClashResult<()>> + Send + Sync + 'static>;
 type RuleParser =
     Box<dyn Fn(&[u8]) -> anyhow::Result<RuleContent> + Send + Sync + 'static>;
 
@@ -243,7 +252,7 @@ impl RuleProviderImpl {
 
         let n = name.clone();
         let updater: RuleUpdater =
-            Box::new(move |input: RuleContent| -> BoxFuture<'static, ()> {
+            Box::new(move |input: RuleContent| -> BoxFuture<'static, ClashResult<()>> {
                 let n = n.clone(); // Clone name for the async block
                 let content = content_clone.clone();
                 let subscribers = subscribers_clone.clone();
@@ -252,6 +261,7 @@ impl RuleProviderImpl {
                     content.store(Arc::new(input));
                     // Publish before notifying callbacks that read the provider.
                     notify_subscribers(&subscribers);
+                    Ok(())
                 })
             });
 
@@ -476,6 +486,18 @@ impl RuleProvider for RuleProviderImpl {
             _ => vec![],
         }
     }
+
+    fn has_background_work(&self) -> bool {
+        self.fetcher
+            .as_ref()
+            .is_some_and(|fetcher| !fetcher.interval().is_zero())
+    }
+
+    async fn run(&self, cancel: CancellationToken) {
+        if let Some(fetcher) = &self.fetcher {
+            fetcher.run(cancel).await;
+        }
+    }
 }
 
 #[async_trait]
@@ -502,10 +524,7 @@ impl Provider for RuleProviderImpl {
         if let Some(fetcher) = &self.fetcher {
             trace!("initializing rule provider {} with fetcher", self.name());
             let ele = fetcher.load_initial().await.map_err(map_io_error)?;
-            if let Some(updater) = fetcher.on_update.as_ref() {
-                updater(ele).await;
-            }
-            fetcher.start_polling();
+            fetcher.publish(ele).await.map_err(map_io_error)?;
         } else {
             trace!("initializing inline rule provider {}", self.name());
             let rules = make_rules(
@@ -534,14 +553,12 @@ impl Provider for RuleProviderImpl {
         Ok(())
     }
 
-    async fn update(&self) -> std::io::Result<()> {
+    async fn update(&self, cancel: &CancellationToken) -> std::io::Result<bool> {
         if let Some(fetcher) = &self.fetcher {
-            fetcher.update().await.map_err(map_io_error)?;
-        } else {
-            trace!("no fetcher for rule provider {}", self.name());
+            return fetcher.update(cancel).await.map_err(map_io_error);
         }
-
-        Ok(())
+        trace!("no fetcher for rule provider {}", self.name());
+        Ok(true)
     }
 
     async fn as_map(&self) -> HashMap<String, Box<dyn ESerialize + Send>> {

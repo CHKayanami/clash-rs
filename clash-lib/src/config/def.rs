@@ -596,9 +596,12 @@ impl Default for TcpKeepaliveConfig {
 #[serde(rename_all = "kebab-case", default)]
 #[educe(Default)]
 pub struct Config {
-    /// Outbound TCP keepalive settings (durations in seconds).
-    #[serde(flatten)]
-    pub tcp_keepalive: TcpKeepaliveConfig,
+    // Keep these fields explicit so serde_ignored sees unknown top-level keys.
+    pub disable_keep_alive: bool,
+    #[educe(Default = TcpKeepaliveConfig::default().keep_alive_idle)]
+    pub keep_alive_idle: NonZeroU32,
+    #[educe(Default = TcpKeepaliveConfig::default().keep_alive_interval)]
+    pub keep_alive_interval: NonZeroU32,
     /// The HTTP proxy port
     #[serde(alias = "http_port")]
     pub port: Option<Port>,
@@ -1314,16 +1317,16 @@ mod tests {
     #[test]
     fn parse_tcp_keepalive() {
         let default: Config = yaml_serde::from_str("{}").unwrap();
-        assert!(!default.tcp_keepalive.disable_keep_alive);
-        assert_eq!(default.tcp_keepalive.keep_alive_idle.get(), 180);
-        assert_eq!(default.tcp_keepalive.keep_alive_interval.get(), 30);
+        assert!(!default.disable_keep_alive);
+        assert_eq!(default.keep_alive_idle.get(), 180);
+        assert_eq!(default.keep_alive_interval.get(), 30);
         let configured: Config = yaml_serde::from_str(
             "disable-keep-alive: true\nkeep-alive-idle: 60\nkeep-alive-interval: 10",
         )
         .unwrap();
-        assert!(configured.tcp_keepalive.disable_keep_alive);
-        assert_eq!(configured.tcp_keepalive.keep_alive_idle.get(), 60);
-        assert_eq!(configured.tcp_keepalive.keep_alive_interval.get(), 10);
+        assert!(configured.disable_keep_alive);
+        assert_eq!(configured.keep_alive_idle.get(), 60);
+        assert_eq!(configured.keep_alive_interval.get(), 10);
         for yaml in [
             "keep-alive-idle: 0",
             "keep-alive-interval: 0",
@@ -1460,6 +1463,9 @@ dns:
     fn check_unknown_fields_accepts_valid_config() {
         let cfg = r#"
 port: 9090
+disable-keep-alive: true
+keep-alive-idle: 60
+keep-alive-interval: 10
 dns:
   enable: true
   nameserver:

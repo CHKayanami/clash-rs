@@ -17,7 +17,7 @@ use std::{
 };
 use routes::RouteCache;
 use selection::SelectionCache;
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 pub(super) use admission::AdmissionGate;
 pub(crate) use entries::UpstreamEntry;
@@ -41,6 +41,8 @@ pub struct UpstreamPool {
     local_route_state: OnceLock<(Arc<RouteStateHub>, CancellationToken)>,
     pub entries: HashMap<String, UpstreamEntry>,
     pub admission: AdmissionGate,
+    refreshes: TaskTracker,
+    stop_refresh: CancellationToken,
     pub outbounds: OutboundNodeRegistry,
     pub bootstrap_resolver: Option<Arc<dyn ClashResolver>>,
     pub active_transport_tasks: Arc<AtomicUsize>,
@@ -114,6 +116,8 @@ impl UpstreamPool {
         route_state: Option<Arc<RouteStateHub>>,
     ) -> Arc<Self> {
         Arc::new(Self {
+            refreshes: TaskTracker::new(),
+            stop_refresh: CancellationToken::new(),
             entries,
             selections: Arc::new(RouteCache::default()),
             route_state,
@@ -143,11 +147,21 @@ impl UpstreamPool {
         self.query_entry(entry, query, outbound).await
     }
 
-    // The runtime currently drops its resolver. Keep explicit draining for pool owners.
-    #[cfg_attr(not(test), expect(dead_code))]
+    pub(super) fn spawn_refresh(&self, refresh: impl Future<Output = ()> + Send + 'static) {
+        // Register before close can finish waiting for admitted work.
+        let Some(_permit) = self.admission.admit() else { return };
+        let cancel = self.stop_refresh.clone();
+        self.refreshes.spawn(async move {
+            cancel.run_until_cancelled(refresh).await;
+        });
+    }
+
     pub(crate) async fn close(&self) {
         if let Some(close_permit) = self.admission.acquire_close().await {
+            self.stop_refresh.cancel();
             self.admission.wait_for_idle().await;
+            self.refreshes.close();
+            self.refreshes.wait().await;
             drop(self.selections.take());
             if let Some((_, cancel)) = self.local_route_state.get() {
                 cancel.cancel();

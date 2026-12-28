@@ -1,10 +1,11 @@
 use crate::{
+    Error,
     common::utils::default_bool_true,
     config::utils::deserialize_map_string_or_seq,
 };
 use serde::{Deserialize, Serialize};
 use yaml_serde::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::config::BindAddress;
 
@@ -266,7 +267,28 @@ impl std::hash::Hash for InboundOpts {
     }
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct StaticListeners {
+    pub basic: Vec<InboundOpts>,
+    pub custom: Vec<InboundOpts>,
+}
+
 impl InboundOpts {
+    pub(crate) fn validate_unique<'a>(
+        opts: impl IntoIterator<Item = &'a Self>,
+    ) -> Result<(), Error> {
+        let opts = opts.into_iter();
+        let mut seen = HashSet::with_capacity(opts.size_hint().0);
+        for opt in opts {
+            if !seen.insert(opt) {
+                return Err(Error::InvalidConfig(format!(
+                    "duplicate inbound '{}'", opt.common_opts().name
+                )));
+            }
+        }
+        Ok(())
+    }
+
     pub fn common_opts(&self) -> &CommonInboundOpts {
         match self {
             InboundOpts::Http { common_opts, .. } => common_opts,

@@ -6,10 +6,15 @@ use std::{
     sync::atomic::{AtomicU16, Ordering},
 };
 
-/// Backward-compatible wrapper used by integration_tests.rs.
-#[allow(dead_code)]
-pub fn start_clash(options: clash_lib::Options) -> Result<(), clash_lib::Error> {
-    clash_lib::start_scaffold(options).map(|_| ())
+use clash_lib::{Config, Error, RunExit, start};
+use tempfile::tempdir_in;
+use tokio::{runtime::Builder, sync::broadcast};
+use tokio_util::sync::CancellationToken;
+
+pub struct Options {
+    pub config: Config,
+    pub cwd: Option<String>,
+    pub enable_restart: bool,
 }
 
 /// Global port counter. Each test claims a contiguous block starting here.
@@ -49,10 +54,18 @@ pub fn make_client_config_str(port_base: u16) -> String {
         .replace("127.0.0.1:53555", &format!("127.0.0.1:{}", port_base + 6))
 }
 
-pub fn wait_port_ready(port: u16) -> Result<(), clash_lib::Error> {
+pub fn wait_port_ready(port: u16) -> Result<(), Error> {
+    wait_for_listener(port, || Ok(()))
+}
+
+fn wait_for_listener(
+    port: u16,
+    mut check_running: impl FnMut() -> Result<(), Error>,
+) -> Result<(), Error> {
     let addr = format!("127.0.0.1:{}", port);
     let mut attempts = 0;
     while attempts < 300 {
+        check_running()?;
         if let Ok(stream) = TcpStream::connect(&addr) {
             stream.shutdown(Shutdown::Both).ok();
             return Ok(());
@@ -61,14 +74,14 @@ pub fn wait_port_ready(port: u16) -> Result<(), clash_lib::Error> {
         // 100ms polling instead of 2s for faster startup detection
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    Err(clash_lib::Error::Io(std::io::Error::new(
+    Err(Error::Io(std::io::Error::new(
         std::io::ErrorKind::TimedOut,
         format!("Port {} is not ready after 300 attempts (30s)", port),
     )))
 }
 
 #[allow(dead_code)]
-fn wait_port_closed(port: u16) -> Result<(), clash_lib::Error> {
+fn wait_port_closed(port: u16) -> Result<(), Error> {
     let addr = format!("127.0.0.1:{}", port);
     let mut attempts = 0;
     while attempts < 30 {
@@ -78,7 +91,7 @@ fn wait_port_closed(port: u16) -> Result<(), clash_lib::Error> {
         attempts += 1;
         std::thread::sleep(std::time::Duration::from_millis(500));
     }
-    Err(clash_lib::Error::Io(std::io::Error::new(
+    Err(Error::Io(std::io::Error::new(
         std::io::ErrorKind::TimedOut,
         format!("Port {} is still open after 15 seconds", port),
     )))
@@ -86,46 +99,61 @@ fn wait_port_closed(port: u16) -> Result<(), clash_lib::Error> {
 
 /// RAII guard for an isolated Clash instance.
 ///
-/// On drop: cancels this instance's shutdown token, waits for all ports to
-/// close, then joins the background thread. Does NOT touch the global
-/// SHUTDOWN_TOKEN, so concurrent instances are unaffected.
 #[allow(dead_code)]
 pub struct ClashInstance {
     ports: Vec<u16>,
-    handle: Option<std::thread::JoinHandle<Result<clash_lib::RunExit, clash_lib::Error>>>,
-    token: tokio_util::sync::CancellationToken,
+    handle: Option<std::thread::JoinHandle<Result<RunExit, Error>>>,
+    token: CancellationToken,
 }
 
 impl ClashInstance {
     #[allow(dead_code)]
     pub fn start(
-        options: clash_lib::Options,
+        options: Options,
         ports: Vec<u16>,
-    ) -> Result<Self, clash_lib::Error> {
-        let (handle, token) = clash_lib::start_scaffold_instance(options)?;
-
-        // Wait for the main port (API) to be ready
-        if let Some(&main_port) = ports.first() {
-            wait_port_ready(main_port)?;
+    ) -> Result<Self, Error> {
+        let config = options.config.try_parse()?;
+        let token = CancellationToken::new();
+        let cancel = token.clone();
+        let handle = std::thread::spawn(move || {
+            // Keep the same depth as client/ and server/ for relative DNS
+            // certificate paths, with a private cache.db per instance.
+            let temp_dir;
+            let cwd = match options.cwd {
+                Some(cwd) => cwd,
+                None => {
+                    temp_dir = tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/config"))?;
+                    temp_dir.path().display().to_string()
+                }
+            };
+            Builder::new_multi_thread().enable_all().build()?.block_on(start(
+                config, cwd, options.enable_restart, broadcast::channel(100).0, cancel,
+            ))
+        });
+        let mut instance = Self { ports, handle: Some(handle), token };
+        if let Some(&main_port) = instance.ports.first() {
+            wait_for_listener(main_port, || {
+                if instance.handle.as_ref().unwrap().is_finished() {
+                    let exit = instance.join()?;
+                    return Err(Error::Operation(format!(
+                        "instance exited before listener startup: {exit:?}"
+                    )));
+                }
+                Ok(())
+            })?;
         }
+        Ok(instance)
+    }
 
-        Ok(Self {
-            ports,
-            handle: Some(handle),
-            token,
-        })
+    fn join(&mut self) -> Result<RunExit, Error> {
+        self.handle.take().unwrap().join().expect("clash instance thread panicked")
     }
 
     /// Wait for the instance to exit on its own (e.g. after a restart request),
     /// verify all tracked ports are released, and return its exit reason.
     #[allow(dead_code)]
-    pub fn wait_exit(mut self) -> Result<clash_lib::RunExit, clash_lib::Error> {
-        let result = self
-            .handle
-            .take()
-            .expect("instance handle already taken")
-            .join()
-            .expect("clash instance thread panicked");
+    pub fn wait_exit(mut self) -> Result<RunExit, Error> {
+        let result = self.join();
         for &port in &self.ports {
             wait_port_closed(port)?;
         }
@@ -139,17 +167,6 @@ impl Drop for ClashInstance {
             // Cancel only this instance — does not affect sibling instances.
             self.token.cancel();
 
-            // Wait for all ports to be released.
-            for &port in &self.ports {
-                if let Err(e) = wait_port_closed(port) {
-                    eprintln!(
-                        "Warning: Failed to wait for port {} to close: {}",
-                        port, e
-                    );
-                }
-            }
-
-            // Join the thread to ensure it has fully exited.
             let _ = handle.join();
         }
     }

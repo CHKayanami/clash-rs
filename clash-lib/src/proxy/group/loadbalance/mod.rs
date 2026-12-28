@@ -9,7 +9,7 @@ use std::{io, sync::Arc};
 use self::helpers::{Strategy, strategy_consistent_hashring, strategy_rr};
 use crate::{
     app::remote_content_manager::{
-        ProxyManager, providers::proxy_provider::ArcProxyProvider,
+        ProxyHealth, providers::proxy_provider::GroupProvider,
     },
     config::internal::proxy::LoadBalanceStrategy,
     proxy::{
@@ -47,18 +47,16 @@ impl std::fmt::Debug for Handler {
 impl Handler {
     pub fn new(
         opts: HandlerOptions,
-        providers: Vec<ArcProxyProvider>,
-        proxy_manager: ProxyManager,
+        providers: Vec<GroupProvider>,
+        health: ProxyHealth,
     ) -> Self {
         if let Some(url) = opts.common_opts.url.as_deref() {
-            proxy_manager.register_probe_url(url);
+            health.register_probe_url(url);
         }
         let strategy_fn = match opts.strategy {
             LoadBalanceStrategy::ConsistentHashing => strategy_consistent_hashring(),
             LoadBalanceStrategy::RoundRobin => strategy_rr(),
-            LoadBalanceStrategy::StickySession => {
-                strategy_sticky_session(proxy_manager)
-            }
+            LoadBalanceStrategy::StickySession => strategy_sticky_session(health),
         };
 
         Self {

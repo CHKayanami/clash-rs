@@ -1,15 +1,38 @@
 use std::{io, collections::HashMap, sync::{Arc, atomic::{AtomicUsize, Ordering}}, time::Duration};
 use arc_swap::ArcSwap;
+use std::future::pending;
+use tokio::sync::oneshot;
 use bytes::Bytes;
 use tokio::{io::{AsyncReadExt, AsyncWriteExt, duplex}, sync::{mpsc, Notify}};
 use crate::{
-    app::{dns::{config::{DNSNetMode, NameServer}, query::{DnsName, IngressProfile, QType, QueryContext, build_dns_query_wire}},
-        remote_content_manager::ProxyManager},
+    app::{
+        dns::{
+            config::{DNSNetMode, NameServer},
+            query::{
+                DnsName, IngressProfile, QType, QueryContext,
+                build_dns_query_wire,
+            },
+        },
+        remote_content_manager::{
+            ProxyHealth, ProxyManager,
+            providers::proxy_provider::{
+                GroupProvider, ProviderState as RealProviderState,
+                TestProviderSource,
+            },
+        },
+    },
     config::internal::proxy::LoadBalanceStrategy,
-    proxy::{RouteChange, AnyOutboundDatagram, OutboundNode, OutboundType,
-        datagram::{ChannelDatagram, UdpPacket}, group::{selector, selector::ThreadSafeSelectorControl, fallback, urltest, loadbalance, outbound_tests::RetryGroup},
-        mocks::{MockDummyOutboundHandler, MockDummyProxyProvider},
-        utils::test_utils::noop::NoopResolver},
+    proxy::{
+        AnyOutboundDatagram, OutboundNode, OutboundType, RouteChange,
+        datagram::{ChannelDatagram, UdpPacket},
+        group::{
+            fallback, loadbalance, outbound_tests::RetryGroup,
+            selector::{self, ThreadSafeSelectorControl},
+            urltest,
+        },
+        mocks::MockDummyOutboundHandler,
+        utils::test_utils::noop::NoopResolver,
+    },
 };
 use super::{UdpUpstream, UpstreamEntry, UpstreamPool, UpstreamState};
 
@@ -76,15 +99,23 @@ fn leaf(name: &str, marker: u8, gate: Option<Arc<Gate>>) -> (OutboundNode, Arc<A
     (OutboundNode::protocol(Arc::new(handler)), count)
 }
 
-fn provider(snapshot: &Snapshot) -> Arc<MockDummyProxyProvider> {
-    let mut provider = MockDummyProxyProvider::new();
-    let changes = snapshot.changes.clone();
-    provider.expect_route_changes().returning(move || Some(changes.clone()));
-    let touched = snapshot.clone();
-    provider.expect_touch().returning(move || { touched.touches.fetch_add(1, Ordering::Relaxed); });
-    let snapshot = snapshot.clone();
-    provider.expect_proxies().returning(move || snapshot.load_full());
-    Arc::new(provider)
+impl TestProviderSource for ProviderState {
+    fn proxies(&self) -> Arc<Vec<OutboundNode>> {
+        self.load_full()
+    }
+
+    fn touch(&self) {
+        self.touches.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn provider(snapshot: &Snapshot) -> GroupProvider {
+    RealProviderState::from_custom(
+        snapshot.clone(),
+        Some(snapshot.changes.clone()),
+        None,
+    )
+    .into()
 }
 
 fn pool(net: DNSNetMode, node: OutboundNode) -> Arc<UpstreamPool> {
@@ -95,6 +126,25 @@ fn pool(net: DNSNetMode, node: OutboundNode) -> Arc<UpstreamPool> {
     UpstreamPool::new(HashMap::from([("dns".to_owned(), entry)]),
         Arc::new(ArcSwap::from_pointee(HashMap::from([("dns-group".to_owned(), node)]))),
         Some(Arc::new(NoopResolver)), None, None, None)
+}
+
+#[tokio::test]
+async fn close_cancels_and_joins_stale_refreshes() {
+    let pool = pool(DNSNetMode::Udp, leaf("node", 1, None).0);
+    let (tx, started) = oneshot::channel();
+    let owner = Arc::new(());
+    let weak = Arc::downgrade(&owner);
+    pool.spawn_refresh(async move {
+        tx.send(()).unwrap();
+        pending::<()>().await;
+        drop(owner);
+    });
+    started.await.unwrap();
+    pool.close().await;
+    assert!(weak.upgrade().is_none());
+    let (tx, rejected) = oneshot::channel();
+    pool.spawn_refresh(async move { tx.send(()).unwrap() });
+    assert!(rejected.await.is_err());
 }
 
 async fn selected(pool: &UpstreamPool, name: &str, node: Option<&OutboundNode>) {
@@ -175,7 +225,7 @@ async fn load_balance_selects_per_query_and_reuses_each_leaf_pool() {
         let group = loadbalance::Handler::new(loadbalance::HandlerOptions {
             name: "dns-group".to_owned(), udp: true,
             strategy: LoadBalanceStrategy::RoundRobin, ..Default::default()
-        }, vec![provider(&snapshot)], ProxyManager::new(Arc::new(NoopResolver), None));
+        }, vec![provider(&snapshot)], ProxyHealth::new());
         let pool = pool(net, OutboundNode::group(Arc::new(group)));
         let mut responses = Vec::new();
         for _ in 0..6 { responses.push(query(&pool).await); }
@@ -223,11 +273,11 @@ async fn health_changes_publish_routes_without_another_query() {
             let group = if use_urltest {
                 OutboundNode::group(Arc::new(urltest::Handler::new(urltest::HandlerOptions {
                     name: "dns-group".to_owned(), udp: true, ..Default::default()
-                }, 10, vec![provider(&snapshot)], manager.clone())))
+                }, 10, vec![provider(&snapshot)], manager.health())))
             } else {
                 OutboundNode::group(Arc::new(fallback::Handler::new(fallback::HandlerOptions {
                     name: "dns-group".to_owned(), udp: true, ..Default::default()
-                }, vec![provider(&snapshot)], manager.clone())))
+                }, vec![provider(&snapshot)], manager.health())))
             };
             let pool = pool(net, group);
             assert_eq!(query(&pool).await, 1);
