@@ -1328,6 +1328,7 @@ version = "0.20.31-alpha"
 dependencies = [
  "anyhow",
  "arc-swap",
+ "arrayvec",
  "arti-client",
  "async-recursion",
  "async-trait",

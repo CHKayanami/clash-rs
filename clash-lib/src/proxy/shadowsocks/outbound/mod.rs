@@ -24,7 +24,7 @@ use crate::{
 use erased_serde::Serialize as ErasedSerialize;
 use shadowsocks::{
     net::UdpSocket as ShadowsocksUdpSocket, relay::Address,
-    ProxyClientStream, ProxySocket, ServerConfig, config::ServerType,
+    ProxyClientStream, ProxySocket, ServerConfig,
     context::Context, relay::udprelay::proxy_socket::UdpSocketType,
 };
 use std::{collections::HashMap, fmt::Debug, io, net::SocketAddr, sync::Arc};
@@ -71,7 +71,7 @@ impl Handler {
 
         Self {
             opts,
-            ctx: Context::new_shared(ServerType::Local),
+            ctx: Context::new_shared(),
             connector,
             cfg: std::sync::OnceLock::new(),
             mux,

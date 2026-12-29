@@ -72,7 +72,9 @@ pub(super) fn decode_inbound_packet(
     let client = sessions.accept_packet(src, ctrl, now)?;
     let dst_addr = SocksAddr::from(target);
     let src_addr = client.logical_addr.into();
-    let inbound_user = client.inbound_user.clone();
+    let inbound_user = client.aead.as_ref()
+        .and_then(|state| state.ctrl.user.as_ref())
+        .map(|user| user.shared_name());
     Some((range, src_addr, dst_addr, inbound_user))
 }
 
@@ -94,9 +96,11 @@ pub(super) fn encode_inbound_response(
         debug!("dropping Shadowsocks UDP response to expired session {logical_addr}");
         return FreshEncode::Skip;
     };
+    let mut legacy = Default::default();
+    let control = client.aead.as_mut().map_or(&mut legacy, |state| &mut state.ctrl);
     match codec.encode_next_packet_into_at(
         AddressRef::from(&packet.src_addr),
-        &mut client.ctrl,
+        control,
         &packet.data,
         dst,
         now_secs,
@@ -105,7 +109,7 @@ pub(super) fn encode_inbound_response(
             dst_addr: client.client_addr,
             meta: PendingResponse {
                 session,
-                server_session_id: client.ctrl.server_session_id,
+                generation: client.generation,
             },
         },
         Err(error) => FreshEncode::Error(error.into()),
@@ -183,13 +187,9 @@ impl futures::Stream for InboundShadowsocksDatagram {
         let this = self.get_mut();
         this.sessions.poll_expirations(cx);
 
-        if this.buf.capacity() < MAX_UDP_DATAGRAM_SIZE {
-            this.buf.reserve(MAX_UDP_DATAGRAM_SIZE - this.buf.len());
-        }
-
+        this.buf.resize(MAX_UDP_DATAGRAM_SIZE, 0);
         let mut empty_reads = 0usize;
         while empty_reads < MAX_EMPTY_RECV_BATCHES_PER_POLL {
-            this.buf.resize(MAX_UDP_DATAGRAM_SIZE, 0);
             let mut read_buf = ReadBuf::new(&mut this.buf);
             let (io, codec) = this.socket.split_mut();
             let mtu = io.mtu();

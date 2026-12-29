@@ -3,22 +3,18 @@ use shadowsocks::{
     config::{ServerUser, ServerUserManager},
     crypto::CipherKind,
 };
-use std::{collections::HashMap, io, sync::Arc};
+use std::{io, sync::Arc};
 
 pub(super) struct Authentication {
     method: CipherKind,
-    multi_user: bool,
     pub manager: Option<Arc<ServerUserManager>>,
-    pub index: Arc<HashMap<Vec<u8>, Arc<str>>>,
 }
 
 impl Authentication {
     pub fn new(method: CipherKind, users: &[InboundUser]) -> io::Result<Self> {
         let mut auth = Self {
             method,
-            multi_user: false,
             manager: None,
-            index: Arc::new(HashMap::new()),
         };
         auth.update(users)?;
         Ok(auth)
@@ -27,8 +23,7 @@ impl Authentication {
     // Build a complete snapshot before publishing it. Once enabled, multi-user
     // authentication stays enabled even when the last user is removed.
     pub fn update(&mut self, users: &[InboundUser]) -> io::Result<()> {
-        let multi_user = self.multi_user || !users.is_empty();
-        if !multi_user {
+        if self.manager.is_none() && users.is_empty() {
             return Ok(());
         }
         let key_len = match self.method {
@@ -39,7 +34,6 @@ impl Authentication {
             )),
         };
         let mut manager = ServerUserManager::new();
-        let mut index = HashMap::new();
         for entry in users {
             let user = ServerUser::with_encoded_key(&entry.name, &entry.password)
                 .map_err(|_| io::Error::other(format!(
@@ -51,16 +45,11 @@ impl Authentication {
                     entry.name,
                 )));
             }
-            if index.insert(user.key().to_vec(), Arc::from(user.name()))
-                .is_some()
-            {
+            if !manager.add_user(user) {
                 return Err(io::Error::other("duplicate Shadowsocks user key"));
             }
-            manager.add_user(user);
         }
         self.manager = Some(Arc::new(manager));
-        self.index = Arc::new(index);
-        self.multi_user = true;
         Ok(())
     }
 }
@@ -91,7 +80,6 @@ mod tests {
         auth.update(&[]).unwrap();
         assert!(auth.manager.is_some());
         assert_eq!(auth.manager.as_ref().unwrap().users_iter().count(), 0);
-        assert!(auth.index.is_empty());
     }
 
     #[test]

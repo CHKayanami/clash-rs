@@ -1,7 +1,6 @@
 use std::{
     collections::{HashMap, HashSet, hash_map::Entry},
     net::SocketAddr,
-    sync::Arc,
     task::{Context, Poll},
     time::Duration,
 };
@@ -32,18 +31,22 @@ pub(super) enum ClientSessionKey {
 
 pub(super) struct PendingResponse {
     pub(super) session: ClientSessionKey,
-    pub(super) server_session_id: u64,
+    pub(super) generation: u64,
 }
 
-/// A client's control block and last authenticated activity.
-pub(super) struct ClientControl {
-    // Allocated once for this authenticated client session, shared by its packets.
-    pub(super) inbound_user: Option<Arc<str>>,
+pub(super) struct AeadSession {
     pub(super) ctrl: UdpSocketControlData,
+    window: PacketWindow,
+}
+
+pub(super) struct ClientControl {
+    pub(super) aead: Option<Box<AeadSession>>,
+    // SS2022 uses its server ID. Legacy only needs a local generation
+    // to discard queued responses after an address is reused.
+    pub(super) generation: u64,
     pub(super) logical_addr: SocketAddr,
     pub(super) client_addr: SocketAddr,
     pub(super) last_seen: Instant,
-    pub(super) window: PacketWindow,
 }
 
 /// Per-client session table keyed by authenticated SS2022 identity or legacy
@@ -57,14 +60,15 @@ pub(super) struct SessionTable {
     pub(super) client_controls: HashMap<ClientSessionKey, ClientControl>,
     pub(super) address_sessions: HashMap<SocketAddr, ClientSessionKey>,
     pub(super) server_session_ids: HashSet<u64>,
+    legacy_generation: u64,
     pub(super) expirations: DelayQueue<ClientSessionKey>,
 }
 
 impl SessionTable {
-    fn new_server_session_id(server_session_ids: &HashSet<u64>) -> u64 {
+    fn new_server_session_id(server_session_ids: &mut HashSet<u64>) -> u64 {
         loop {
             let id = rand::random::<u64>();
-            if !server_session_ids.contains(&id) {
+            if server_session_ids.insert(id) {
                 return id;
             }
         }
@@ -103,7 +107,9 @@ impl SessionTable {
             }
             let client = entry.remove();
             self.address_sessions.remove(&client.logical_addr);
-            self.server_session_ids.remove(&client.ctrl.server_session_id);
+            if client.aead.is_some() {
+                self.server_session_ids.remove(&client.generation);
+            }
         }
         // Bound cleanup work without leaving ready timers stranded on idle UDP.
         cx.waker().wake_by_ref();
@@ -134,31 +140,34 @@ impl SessionTable {
                     debug!("no free Shadowsocks UDP logical port");
                     return None;
                 };
-                let mut response = UdpSocketControlData::default();
-                response.server_session_id = Self::new_server_session_id(&self.server_session_ids);
-                let mut window = PacketWindow::new();
-                // The session key fixes the user and client ID. Keep the first
-                // authenticated user and a separate server packet counter.
-                if let Some(control) = ctrl {
-                    window.check_and_set(control.packet_id);
+                let (generation, aead) = if let Some(control) = ctrl {
+                    let mut response = UdpSocketControlData::default();
+                    response.server_session_id =
+                        Self::new_server_session_id(&mut self.server_session_ids);
                     response.client_session_id = control.client_session_id;
-                    response.user = control.user.map(Arc::clone);
-                }
+                    response.user = control.user.cloned();
+                    let state = AeadSession {
+                        ctrl: response,
+                        window: PacketWindow::new(),
+                    };
+                    (state.ctrl.server_session_id, Some(Box::new(state)))
+                } else {
+                    self.legacy_generation = self.legacy_generation.wrapping_add(1);
+                    (self.legacy_generation, None)
+                };
                 self.expirations.insert_at(key, now + CLIENT_CONTROL_TTL);
                 self.address_sessions.insert(logical_addr, key);
-                self.server_session_ids.insert(response.server_session_id);
-                return Some(entry.insert(ClientControl {
-                    inbound_user: response.user.as_ref().map(|u| Arc::from(u.name())),
-                    ctrl: response,
+                entry.insert(ClientControl {
+                    aead,
+                    generation,
                     logical_addr,
                     client_addr: src,
                     last_seen: now,
-                    window,
-                }));
+                })
             }
         };
-        if let Some(control) = ctrl
-            && client.window.check_and_set(control.packet_id)
+        if let (Some(control), Some(state)) = (ctrl, &mut client.aead)
+            && state.window.check_and_set(control.packet_id)
         {
             debug!(
                 "shadowsocks inbound udp replay detected: client_session_id={}, packet_id={}",
@@ -187,7 +196,7 @@ impl SessionTable {
     pub(super) fn live_addr(&self, pending: &PendingResponse) -> Option<SocketAddr> {
         self.client_controls
             .get(&pending.session)
-            .filter(|client| client.ctrl.server_session_id == pending.server_session_id)
+            .filter(|client| client.generation == pending.generation)
             .map(|client| client.client_addr)
     }
 
@@ -196,7 +205,7 @@ impl SessionTable {
         if let Some(client) = self
             .client_controls
             .get_mut(&pending.session)
-            .filter(|client| client.ctrl.server_session_id == pending.server_session_id)
+            .filter(|client| client.generation == pending.generation)
         {
             client.last_seen = now;
         }

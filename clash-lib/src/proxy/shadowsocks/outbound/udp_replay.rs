@@ -12,12 +12,31 @@ use shadowsocks::security::replay::PacketWindow;
 const SESSION_TTL: Duration = Duration::from_secs(120);
 const MAX_SERVER_SESSIONS: usize = 64;
 
+pub(super) struct ServerWindow {
+    window: PacketWindow,
+    last_seen: Instant,
+}
+
+impl ServerWindow {
+    fn new(now: Instant) -> Self {
+        Self { window: PacketWindow::new(), last_seen: now }
+    }
+
+    fn check_and_set(&mut self, packet_id: u64, now: Instant) -> bool {
+        if self.window.check_and_set(packet_id) {
+            return true;
+        }
+        self.last_seen = now;
+        false
+    }
+}
+
 #[derive(Default)]
 pub(super) enum ServerSessions {
     #[default]
     Empty,
-    Single(Box<(u64, PacketWindow, Instant)>),
-    Multi(HashMap<u64, (PacketWindow, Instant)>),
+    Single { id: u64, state: Box<ServerWindow> },
+    Multi(HashMap<u64, ServerWindow>),
 }
 
 impl ServerSessions {
@@ -25,7 +44,7 @@ impl ServerSessions {
     fn len(&self) -> usize {
         match self {
             Self::Empty => 0,
-            Self::Single(_) => 1,
+            Self::Single { .. } => 1,
             Self::Multi(windows) => windows.len(),
         }
     }
@@ -37,55 +56,36 @@ impl ServerSessions {
         now: Instant,
     ) -> bool {
         match self {
-            Self::Empty => {
-                let mut window = PacketWindow::new();
-                window.check_and_set(packet_id);
-                *self = Self::Single(Box::new((session_id, window, now)));
-                false
-            }
-            Self::Single(entry) => {
-                if entry.0 == session_id {
-                    if entry.1.check_and_set(packet_id) {
-                        return true;
-                    }
-                    entry.2 = now;
-                    return false;
-                }
-                let Self::Single(prev) = mem::take(self) else {
-                    unreachable!("checked single session state");
-                };
-                let (prev_id, prev_window, prev_last_seen) = *prev;
-                let mut windows = HashMap::with_capacity(2);
-                windows.insert(prev_id, (prev_window, prev_last_seen));
-                let mut new_window = PacketWindow::new();
-                new_window.check_and_set(packet_id);
-                windows.insert(session_id, (new_window, now));
-                *self = Self::Multi(windows);
-                false
+            Self::Single { id, state } if *id == session_id => {
+                return state.check_and_set(packet_id, now);
             }
             Self::Multi(windows) => {
                 if windows.len() >= MAX_SERVER_SESSIONS
                     && !windows.contains_key(&session_id)
                 {
-                    windows.retain(|_, (_, last_seen)| {
-                        now.duration_since(*last_seen) < SESSION_TTL
+                    windows.retain(|_, state| {
+                        now.duration_since(state.last_seen) < SESSION_TTL
                     });
-                    // Do not evict live windows: that would allow replays simply
-                    // by alternating enough authenticated server sessions.
+                    // Evicting a live window would allow replays across sessions.
                     if windows.len() >= MAX_SERVER_SESSIONS {
                         return true;
                     }
                 }
-                let (window, last_seen) = windows
-                    .entry(session_id)
-                    .or_insert_with(|| (PacketWindow::new(), now));
-                if window.check_and_set(packet_id) {
-                    return true;
-                }
-                *last_seen = now;
-                false
+                return windows.entry(session_id)
+                    .or_insert_with(|| ServerWindow::new(now))
+                    .check_and_set(packet_id, now);
             }
+            _ => {}
         }
+
+        let mut state = ServerWindow::new(now);
+        state.window.check_and_set(packet_id);
+        *self = if let Self::Single { id, state: previous } = mem::take(self) {
+            Self::Multi(HashMap::from([(id, *previous), (session_id, state)]))
+        } else {
+            Self::Single { id: session_id, state: Box::new(state) }
+        };
+        false
     }
 }
 
@@ -99,10 +99,10 @@ mod tests {
         assert!(matches!(sessions, ServerSessions::Empty));
         let now = Instant::now();
         assert!(!sessions.check_and_set(1, 10, now));
-        assert!(matches!(sessions, ServerSessions::Single(_)));
+        assert!(matches!(sessions, ServerSessions::Single { .. }));
         assert!(sessions.check_and_set(1, 10, now));
         assert!(!sessions.check_and_set(1, 9, now));
-        assert!(matches!(sessions, ServerSessions::Single(_)));
+        assert!(matches!(sessions, ServerSessions::Single { .. }));
 
         let later = now + Duration::from_secs(10);
         assert!(!sessions.check_and_set(2, 5, later));

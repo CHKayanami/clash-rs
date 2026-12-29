@@ -15,7 +15,6 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use super::write::{PendingWrite, Plaintext};
 use crate::{
-    context::Context,
     crypto::{CipherKind, v1::Cipher},
 };
 
@@ -88,7 +87,6 @@ impl DecryptedReader {
     pub fn poll_read_decrypted<S>(
         &mut self,
         cx: &mut task::Context<'_>,
-        context: &Context,
         stream: &mut S,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<ProtocolResult<()>>
@@ -99,7 +97,7 @@ impl DecryptedReader {
             match self.state {
                 DecryptReadState::WaitIv { ref key } => {
                     let key = unsafe { &*(key.as_ref() as *const _) };
-                    ready!(self.poll_read_iv(cx, context, stream, key))?;
+                    ready!(self.poll_read_iv(cx, stream, key))?;
 
                     self.buffer.clear();
                     self.buffer.truncate(0);
@@ -130,7 +128,6 @@ impl DecryptedReader {
     fn poll_read_iv<S>(
         &mut self,
         cx: &mut task::Context<'_>,
-        context: &Context,
         stream: &mut S,
         key: &[u8],
     ) -> Poll<ProtocolResult<()>>
@@ -145,7 +142,6 @@ impl DecryptedReader {
         }
 
         let iv = &self.buffer[..iv_len];
-        context.check_nonce_replay(self.method, iv)?;
 
         trace!("got stream iv {:?}", ByteStr::new(iv));
 

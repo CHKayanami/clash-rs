@@ -9,7 +9,7 @@ default = ["zero_copy", "dashboard"]
 standard = ["zero_copy"]
 
 # Protos
-shadowsocks = ["dep:shadowsocks"]
+shadowsocks = ["dep:shadowsocks", "dep:arrayvec"]
 tuic = []
 ssh = ["dep:russh", "dep:dirs", "dep:totp-rs"]
 onion = ["dep:arti-client", "dep:tor-rtcompat", "arti-client/onion-service-client"]
@@ -39,6 +39,7 @@ name = "dispatch_allocations"
 required-features = ["allocation-tests"]
 
 [dependencies]
+arrayvec = { version = "0.7", optional = true }
 clash-common = { path = "../clash-common" }
 # Async
 tokio = { version = "1", features = ["full"] }

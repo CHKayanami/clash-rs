@@ -4,7 +4,6 @@ mod tests {
 
     use clash_shadowsocks::{
         ProxyClientStream, ServerConfig,
-        config::ServerType,
         context::Context,
         crypto::CipherKind,
         relay::{Address, tcprelay::ProxyServerStream},
@@ -51,7 +50,7 @@ mod tests {
             let payload = [42; 256];
             poll_fn(|cx| tx.poll_write_encrypted(cx, &mut wire, &payload)).await.unwrap();
             let mut stream = Interrupted { input: &wire, interrupt: false };
-            let context = Context::new(ServerType::Server);
+            let context = Context::default();
             let mut out = [0; 256];
             let mut buf = ReadBuf::new(&mut out);
             timeout(Duration::from_secs(2), poll_fn(|cx| {
@@ -60,6 +59,45 @@ mod tests {
             assert_eq!(buf.filled(), payload);
             assert!(stream.input.is_empty());
         }
+    }
+
+    #[cfg(feature = "aead-cipher-2022")]
+    #[tokio::test]
+    async fn authenticated_user_survives_manager_release() {
+        use std::sync::Arc;
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use clash_shadowsocks::config::{ServerUser, ServerUserManager};
+
+        let method = CipherKind::AEAD2022_BLAKE3_AES_128_GCM;
+        let server_key = [1u8; 16];
+        let user_key = [2u8; 16];
+        let password = format!("{}:{}", STANDARD.encode(server_key), STANDARD.encode(user_key));
+        let cfg = ServerConfig::new(("127.0.0.1", 8388), password, method).unwrap();
+        let mut users = ServerUserManager::new();
+        let user = ServerUser::new("alice", user_key.to_vec());
+        let name = user.shared_name();
+        assert!(users.add_user(user));
+        let users = Arc::new(users);
+        let weak = Arc::downgrade(&users);
+        let (client_io, server_io) = duplex(4096);
+        let addr: Address = ("example.test".to_owned(), 443).into();
+        let mut client = ProxyClientStream::from_stream(
+            Context::new_shared(), client_io, &cfg, addr.clone(),
+        );
+        let mut server = ProxyServerStream::from_stream_with_user_manager(
+            Context::new_shared(), server_io, method, &server_key, Some(users),
+        );
+        assert!(server.user().is_none());
+        client.write_all(b"hello").await.unwrap();
+        client.flush().await.unwrap();
+        assert_eq!(server.handshake().await.unwrap(), addr);
+        assert!(weak.upgrade().is_none());
+        assert!(Arc::ptr_eq(&name, &server.user().unwrap().shared_name()));
+        server.write_all(b"ok").await.unwrap();
+        server.flush().await.unwrap();
+        let mut reply = [0; 2];
+        client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"ok");
     }
 
     #[cfg(feature = "aead-cipher-2022")]
@@ -74,7 +112,7 @@ mod tests {
         let cfg = ServerConfig::new(("127.0.0.1", 8388), STANDARD.encode([7; 32]), method).unwrap();
         let (client, mut server) = duplex(4096);
         let mut rx = ProxyClientStream::from_stream(
-            Context::new_shared(ServerType::Local), client, &cfg, ("example.test".to_owned(), 443),
+            Context::new_shared(), client, &cfg, ("example.test".to_owned(), 443),
         );
         poll_fn(|cx| Pin::new(&mut rx).poll_handshake(cx)).await.unwrap();
         let mut salt = [0; 32];
@@ -110,10 +148,10 @@ mod tests {
             // peer reads, exercising the saved first-packet buffer as well.
             let (client_io, server_io) = duplex(64);
             let mut client = ProxyClientStream::from_stream(
-                Context::new_shared(ServerType::Local), client_io, &cfg, addr.clone(),
+                Context::new_shared(), client_io, &cfg, addr.clone(),
             );
             let mut server = ProxyServerStream::from_stream(
-                Context::new_shared(ServerType::Server), server_io, method, cfg.key(),
+                Context::new_shared(), server_io, method, cfg.key(),
             );
             assert_eq!(client.preferred_write_chunk_size(), frame_limit);
             assert_eq!(server.preferred_write_chunk_size(), frame_limit);
@@ -184,7 +222,7 @@ mod tests {
 
         for (split, continued) in [(1, true), (header.len() - 1, true), (header.len() - 1, false)] {
             let (client, server) = tokio::io::duplex(4096);
-            let client_context = Context::new_shared(ServerType::Local);
+            let client_context = Context::new_shared();
             let mut client = CryptoStream::from_stream(&client_context, client, StreamType::Client, method, &key);
             poll_fn(|cx| Pin::new(&mut client).poll_write_encrypted(cx, &header[..split]))
                 .await.unwrap();
@@ -196,7 +234,7 @@ mod tests {
             }
 
             let mut server = ProxyServerStream::from_stream(
-                Context::new_shared(ServerType::Server), server, method, &key,
+                Context::new_shared(), server, method, &key,
             );
             assert!(server.handshake().await.is_err());
         }
@@ -211,10 +249,10 @@ mod tests {
         // Pending writes for its padded request.
         let (client_io, server_io) = duplex(128);
         let mut client = ProxyClientStream::from_stream(
-            Context::new_shared(ServerType::Local), client_io, &cfg, addr.clone(),
+            Context::new_shared(), client_io, &cfg, addr.clone(),
         );
         let mut server = ProxyServerStream::from_stream(
-            Context::new_shared(ServerType::Server), server_io, method, cfg.key(),
+            Context::new_shared(), server_io, method, cfg.key(),
         );
         let send = async {
             use std::pin::Pin;
@@ -266,10 +304,10 @@ mod tests {
         let addr: Address = ("example.test".to_owned(), 443).into();
         let (client_io, server_io) = duplex(1);
         let mut client = ProxyClientStream::from_stream(
-            Context::new_shared(ServerType::Local), client_io, &cfg, addr.clone(),
+            Context::new_shared(), client_io, &cfg, addr.clone(),
         );
         let mut server = ProxyServerStream::from_stream(
-            Context::new_shared(ServerType::Server), server_io, CipherKind::NONE, cfg.key(),
+            Context::new_shared(), server_io, CipherKind::NONE, cfg.key(),
         );
         // Leave a partially written explicit handshake before writing data.
         poll_fn(|cx| {
@@ -308,10 +346,10 @@ mod tests {
         let addr: Address = ("example.test".to_owned(), 80).into();
         let (client_io, server_io) = duplex(256);
         let client = ProxyClientStream::from_stream(
-            Context::new_shared(ServerType::Local), client_io, &cfg, addr.clone(),
+            Context::new_shared(), client_io, &cfg, addr.clone(),
         );
         let mut server = ProxyServerStream::from_stream(
-            Context::new_shared(ServerType::Server), server_io, CipherKind::AES_256_GCM, cfg.key(),
+            Context::new_shared(), server_io, CipherKind::AES_256_GCM, cfg.key(),
         );
         let (mut rd, mut wr) = tokio::io::split(client);
         let (polled_tx, polled_rx) = tokio::sync::oneshot::channel();
@@ -355,10 +393,10 @@ mod tests {
         let addr: Address = ("example.test".to_owned(), 443).into();
         let (client_io, server_io) = duplex(128);
         let mut client = ProxyClientStream::from_stream(
-            Context::new_shared(ServerType::Local), client_io, &cfg, addr.clone(),
+            Context::new_shared(), client_io, &cfg, addr.clone(),
         );
         let mut server = ProxyServerStream::from_stream(
-            Context::new_shared(ServerType::Server), server_io, method, cfg.key(),
+            Context::new_shared(), server_io, method, cfg.key(),
         );
         assert!(server.is_write_vectored());
         let payload: Vec<u8> = (0..20_000).map(|i| (i % 251) as u8).collect();
@@ -485,7 +523,7 @@ mod tests {
                     calls: 0,
                 };
                 let mut client = ProxyClientStream::from_stream(
-                    Context::new_shared(ServerType::Local), io, &cfg, addr.clone(),
+                    Context::new_shared(), io, &cfg, addr.clone(),
                 );
                 let n = client.write(payload).await.expect("consumed payload must be acknowledged");
                 assert_eq!(n, payload.len());
@@ -565,7 +603,7 @@ mod tests {
                 calls: 0,
             };
             let mut client = ProxyClientStream::from_stream(
-                Context::new_shared(ServerType::Local), io, &cfg, addr.clone(),
+                Context::new_shared(), io, &cfg, addr.clone(),
             );
             let n = client.write(payload).await.expect("encrypted first payload must be acknowledged");
             assert_eq!(n, payload.len());
@@ -584,7 +622,7 @@ mod tests {
             tx.write_all(&wire).await.unwrap();
             tx.shutdown().await.unwrap();
             let mut server = ProxyServerStream::from_stream(
-                Context::new_shared(ServerType::Server), rx, method, cfg.key(),
+                Context::new_shared(), rx, method, cfg.key(),
             );
             assert_eq!(server.handshake().await.unwrap(), addr);
             let mut decoded = Vec::new();

@@ -54,7 +54,7 @@ pub(crate) fn encrypt_payload_stream(
     let iv = &mut dst[start..start + iv_len];
 
     if iv_len > 0 {
-        context.generate_nonce(method, iv);
+        context.generate_nonce(iv);
         trace!("UDP packet generated stream iv {:?}", ByteStr::new(iv));
     }
 
@@ -81,7 +81,6 @@ pub(super) fn decrypt_payload_stream_ref<'a>(
     }
 
     let (iv, data) = payload.split_at_mut(iv_len);
-    // context.check_nonce_replay(iv)?;
 
     trace!("UDP packet got stream IV {:?}", ByteStr::new(iv));
     let mut cipher = Cipher::new(method, key, iv);

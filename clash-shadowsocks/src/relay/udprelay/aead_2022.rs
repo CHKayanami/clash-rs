@@ -603,7 +603,7 @@ pub(super) fn encrypt_client_payload_aead_2022_cached(
         dst.resize(start + nonce_size, 0);
         let nonce = &mut dst[start..];
 
-        context.generate_nonce(method, nonce);
+        context.generate_nonce(nonce);
         trace!("UDP packet generated aead nonce {:?}", ByteStr::new(nonce));
     }
 
@@ -726,7 +726,7 @@ pub(super) fn encrypt_server_payload_aead_2022(
         dst.resize(start + nonce_size, 0);
         let nonce = &mut dst[start..];
 
-        context.generate_nonce(method, nonce);
+        context.generate_nonce(nonce);
         trace!("UDP packet generated aead nonce {:?}", ByteStr::new(nonce));
     }
 
@@ -823,7 +823,7 @@ mod tests {
 
     #[test]
     fn unaligned_packets_decrypt_for_aes_and_chacha() {
-        let context = Context::new(crate::config::ServerType::Local);
+        let context = Context::default();
         let key = [7_u8; 32];
         let addr = AddressRef::SocketAddress("127.0.0.1:53".parse().unwrap());
         let mut control = UdpSocketControlData::default();
@@ -954,7 +954,7 @@ mod tests {
         let user = ServerUser::new("alice", vec![9_u8; 32]);
         let mut users = ServerUserManager::new();
         users.add_user(user.clone());
-        let context = Context::new(crate::config::ServerType::Server);
+        let context = Context::default();
         let addr = AddressRef::DomainNameAddress("example.test", 53);
         let mut control = UdpSocketControlData::default();
         control.client_session_id = 77;

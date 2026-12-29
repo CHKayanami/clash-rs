@@ -1,14 +1,16 @@
 use std::{
-    array::from_fn,
     cell::RefCell,
     collections::VecDeque,
     fmt,
     io,
     net::SocketAddr,
     ops::Range,
+    task::{Context, Poll},
 };
 
+use arrayvec::ArrayVec;
 use bytes::{Bytes, BytesMut};
+use shadowsocks::net::UdpSocket;
 use tracing::{debug, error};
 
 use crate::proxy::{
@@ -16,7 +18,7 @@ use crate::proxy::{
         UdpPacket,
         batch::{BatchResult, MAX_BATCH_BYTES, MAX_BATCH_PACKETS, PacketBatch},
     },
-    utils::udp_batch::DatagramSlice,
+    utils::udp_batch::{self, DatagramSlice},
 };
 
 pub(crate) const MAX_SEND_SCRATCH_CAPACITY: usize = 128 * 1024;
@@ -59,52 +61,36 @@ impl RecvErrorTracker {
 }
 
 #[inline]
-pub(crate) fn mtu_exceeded_error() -> io::Error {
+fn mtu_exceeded_error() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
         "encrypted UDP packet exceeds MTU",
     )
 }
 
-#[inline]
-pub(crate) fn empty_datagram_slices<'a>() -> [DatagramSlice<'a>; MAX_BATCH_PACKETS] {
-    from_fn(|_| DatagramSlice {
-        header: &[],
-        payload: &[],
-        destination: SocketAddr::from(([0, 0, 0, 0], 0)),
-    })
-}
-
-pub(crate) enum SliceBuild {
-    Ready(usize),
-    Oversized,
-}
-
-/// Populate `slices` from `(payload, destination)` pairs while enforcing `mtu`.
-/// Returns `SliceBuild::Oversized` only when the first item exceeds `mtu`; a
-/// later oversized item ends the current prefix so earlier packets send first.
-pub(crate) fn collect_datagram_slices<'a>(
-    slices: &mut [DatagramSlice<'a>; MAX_BATCH_PACKETS],
-    mtu: Option<usize>,
+/// Callers must supply at least one queued packet.
+/// A later oversized packet waits until the preceding packets have been sent.
+pub(crate) fn poll_send_queued<'a>(
+    socket: &mut UdpSocket,
+    cx: &mut Context<'_>,
     items: impl Iterator<Item = (&'a [u8], SocketAddr)>,
-) -> SliceBuild {
-    let mut count = 0;
+) -> Poll<BatchResult> {
+    let mtu = socket.mtu();
+    let mut slices = ArrayVec::<_, MAX_BATCH_PACKETS>::new();
     for (payload, destination) in items.take(MAX_BATCH_PACKETS) {
         if mtu.is_some_and(|mtu| payload.len() > mtu) {
-            return if count == 0 {
-                SliceBuild::Oversized
-            } else {
-                SliceBuild::Ready(count)
-            };
+            if slices.is_empty() {
+                return Poll::Ready(BatchResult::failed(mtu_exceeded_error()));
+            }
+            break;
         }
-        slices[count] = DatagramSlice {
-            header: &[],
-            payload,
-            destination,
-        };
-        count += 1;
+        slices.push(DatagramSlice { header: &[], payload, destination });
     }
-    SliceBuild::Ready(count)
+    let ipv6 = match socket.local_is_ipv6() {
+        Ok(ipv6) => ipv6,
+        Err(error) => return Poll::Ready(BatchResult::failed(error)),
+    };
+    udp_batch::poll_send_batch(socket, ipv6, cx, &slices)
 }
 
 /// An already-encoded UDP datagram paired with its transport-specific metadata.
@@ -118,7 +104,6 @@ pub(crate) struct PendingPacket<M> {
 /// directly via `DatagramBatch::poll_send_batch`.
 pub(crate) trait PacketQueue<M> {
     fn is_empty(&self) -> bool;
-    fn len(&self) -> usize;
     fn push_pending(&mut self, packet: PendingPacket<M>);
 }
 
@@ -126,11 +111,6 @@ impl<M> PacketQueue<M> for VecDeque<PendingPacket<M>> {
     #[inline]
     fn is_empty(&self) -> bool {
         self.is_empty()
-    }
-
-    #[inline]
-    fn len(&self) -> usize {
-        self.len()
     }
 
     #[inline]
@@ -159,11 +139,6 @@ impl PacketQueue<()> for OutboundPacketBatch {
     #[inline]
     fn is_empty(&self) -> bool {
         self.batch.is_empty()
-    }
-
-    #[inline]
-    fn len(&self) -> usize {
-        self.batch.len()
     }
 
     #[inline]
@@ -210,11 +185,6 @@ impl<M, Q: PacketQueue<M>> SpillQueue<M, Q> {
     }
 
     #[inline]
-    pub(crate) fn retain(&mut self, packet: PendingPacket<M>) {
-        self.packets.push_pending(packet);
-    }
-
-    #[inline]
     pub(crate) fn finish(
         &mut self,
         deferred: Option<PendingPacket<M>>,
@@ -252,11 +222,9 @@ struct ScratchEntry<M> {
 }
 
 struct EncodedBatch<M> {
-    entries: [Option<ScratchEntry<M>>; MAX_BATCH_PACKETS],
-    encoded_count: usize,
+    entries: ArrayVec<ScratchEntry<M>, MAX_BATCH_PACKETS>,
     send_count: usize,
     dropped_prefix: usize,
-    mtu_error: Option<io::Error>,
     prep_error: Option<io::Error>,
     deferred: Option<PendingPacket<M>>,
 }
@@ -278,8 +246,6 @@ fn with_send_scratch<R>(f: impl FnOnce(&mut BytesMut) -> R) -> R {
         let result = f(scratch);
         if scratch.capacity() > MAX_SEND_SCRATCH_CAPACITY {
             *scratch = BytesMut::new();
-        } else {
-            scratch.clear();
         }
         result
     })
@@ -292,41 +258,36 @@ fn encode_batch_into<'a, C, M>(
     existing_packets: usize,
     existing_bytes: usize,
     mtu: Option<usize>,
-    max_packets: usize,
     mut encode: impl FnMut(&mut C, &UdpPacket, &mut BytesMut) -> FreshEncode<M>,
 ) -> EncodedBatch<M> {
-    let mut entries: [Option<ScratchEntry<M>>; MAX_BATCH_PACKETS] = from_fn(|_| None);
-    let mut encoded_count = 0usize;
+    let mut entries = ArrayVec::new();
     let mut send_count = 0usize;
     let mut dropped_prefix = 0usize;
-    let mut mtu_error = None;
     let mut prep_error = None;
     let mut deferred = None;
 
-    let remaining_slots = max_packets
-        .min(MAX_BATCH_PACKETS)
-        .saturating_sub(existing_packets);
+    debug_assert!(existing_packets <= MAX_BATCH_PACKETS);
+    let remaining_slots = MAX_BATCH_PACKETS - existing_packets;
     for packet in packets.take(remaining_slots) {
         let start = dst.len();
         match encode(ctx, packet, dst) {
             FreshEncode::Encoded { dst_addr, meta } => {
                 let end = dst.len();
-                if existing_packets + encoded_count > 0 && existing_bytes + end > MAX_BATCH_BYTES {
+                if existing_packets + entries.len() > 0 && existing_bytes + end > MAX_BATCH_BYTES {
                     let data = Bytes::copy_from_slice(&dst[start..end]);
                     dst.truncate(start);
                     deferred = Some(PendingPacket { data, meta });
                     break;
                 }
                 let pkt_len = end - start;
-                entries[encoded_count] = Some(ScratchEntry {
+                entries.push(ScratchEntry {
                     range: start..end,
                     dst_addr,
                     meta,
                 });
-                encoded_count += 1;
                 if mtu.is_some_and(|mtu| pkt_len > mtu) {
                     if send_count == 0 {
-                        mtu_error = Some(mtu_exceeded_error());
+                        prep_error = Some(mtu_exceeded_error());
                     }
                     break;
                 }
@@ -334,7 +295,7 @@ fn encode_batch_into<'a, C, M>(
             }
             FreshEncode::Skip => {
                 dst.truncate(start);
-                if existing_packets + encoded_count == 0 {
+                if existing_packets + entries.len() == 0 {
                     dropped_prefix += 1;
                 } else {
                     break;
@@ -350,10 +311,8 @@ fn encode_batch_into<'a, C, M>(
 
     EncodedBatch {
         entries,
-        encoded_count,
         send_count,
         dropped_prefix,
-        mtu_error,
         prep_error,
         deferred,
     }
@@ -361,28 +320,18 @@ fn encode_batch_into<'a, C, M>(
 
 fn pack_scratch_entries<M, Q: PacketQueue<M>>(
     scratch: &BytesMut,
-    entries: &mut [Option<ScratchEntry<M>>],
+    entries: ArrayVec<ScratchEntry<M>, MAX_BATCH_PACKETS>,
+    start: usize,
     queue: &mut SpillQueue<M, Q>,
 ) {
-    let Some(first) = entries.first() else {
-        return;
-    };
-    let base = first.as_ref().expect("encoded suffix").range.start;
-    let end = entries
-        .last()
-        .expect("non-empty suffix")
-        .as_ref()
-        .expect("encoded suffix")
-        .range
-        .end;
-    debug_assert!(entries.windows(2).all(|pair| {
-        pair[0].as_ref().expect("encoded suffix").range.end
-            == pair[1].as_ref().expect("encoded suffix").range.start
-    }));
-    let packed = Bytes::copy_from_slice(&scratch[base..end]);
-    for slot in entries.iter_mut() {
-        let entry = slot.take().expect("encoded suffix");
-        queue.retain(PendingPacket {
+    let Some(first) = entries.get(start) else { return };
+    // Encoding appends contiguously and rolls back failed/deferred packets.
+    debug_assert!(entries.windows(2).all(|pair| pair[0].range.end == pair[1].range.start));
+    debug_assert_eq!(scratch.len(), entries.last().unwrap().range.end);
+    let base = first.range.start;
+    let packed = Bytes::copy_from_slice(&scratch[base..]);
+    for entry in entries.into_iter().skip(start) {
+        queue.packets.push_pending(PendingPacket {
             data: packed.slice(entry.range.start - base..entry.range.end - base),
             meta: entry.meta,
         });
@@ -396,7 +345,6 @@ fn pack_scratch_entries<M, Q: PacketQueue<M>>(
 pub(crate) fn encode_outbound_batch_to_queue<C>(
     ctx: &mut C,
     batch: &PacketBatch,
-    max_packets: usize,
     queue: &mut SpillQueue<(), OutboundPacketBatch>,
     mut encode: impl FnMut(&mut C, &UdpPacket, &mut BytesMut) -> io::Result<()>,
 ) {
@@ -417,20 +365,19 @@ pub(crate) fn encode_outbound_batch_to_queue<C>(
     if existing_bytes >= MAX_BATCH_BYTES {
         return;
     }
-    let existing_packets = queue.packets.len();
+    let existing_packets = queue.packets.batch.len();
     let reserve_hint = batch
         .bytes()
         .saturating_add(batch.len() * 128)
         .min(MAX_BATCH_BYTES);
     let mut packed = BytesMut::with_capacity(reserve_hint);
-    let mut encoded = encode_batch_into(
+    let encoded = encode_batch_into(
         ctx,
         packets,
         &mut packed,
         existing_packets,
         existing_bytes,
         None,
-        max_packets,
         |ctx, packet, dst| match encode(ctx, packet, dst) {
             Ok(()) => FreshEncode::Encoded {
                 dst_addr: remote_addr,
@@ -440,11 +387,10 @@ pub(crate) fn encode_outbound_batch_to_queue<C>(
         },
     );
     debug_assert_eq!(encoded.dropped_prefix, 0);
-    if encoded.encoded_count > 0 {
+    if !encoded.entries.is_empty() {
         let packed = packed.freeze();
-        for slot in &mut encoded.entries[..encoded.encoded_count] {
-            let entry = slot.take().expect("encoded entry");
-            queue.retain(PendingPacket {
+        for entry in encoded.entries {
+            queue.packets.push_pending(PendingPacket {
                 data: packed.slice(entry.range),
                 meta: (),
             });
@@ -453,7 +399,7 @@ pub(crate) fn encode_outbound_batch_to_queue<C>(
     queue.finish(encoded.deferred, encoded.prep_error);
 }
 
-/// Encode up to `max_packets` from `batch` into the shared thread-local scratch
+/// Encode a batch into the shared thread-local scratch
 /// buffer, submit via `try_send`, and spill any unsent suffix into `queue`.
 /// Returns `FreshSendOutcome::Ready` whenever progress or a non-WouldBlock
 /// error should be reported immediately to the caller.
@@ -461,7 +407,6 @@ pub(crate) fn send_fresh_in_scratch<C, M, Q>(
     ctx: &mut C,
     batch: &PacketBatch,
     mtu: Option<usize>,
-    max_packets: usize,
     queue: &mut SpillQueue<M, Q>,
     encode: impl FnMut(&mut C, &UdpPacket, &mut BytesMut) -> FreshEncode<M>,
     try_send: impl FnOnce(&[DatagramSlice<'_>]) -> io::Result<BatchResult>,
@@ -471,11 +416,11 @@ where
     Q: PacketQueue<M>,
 {
     with_send_scratch(|scratch| {
-        let mut encoded =
-            encode_batch_into(ctx, batch.packets(), scratch, 0, 0, mtu, max_packets, encode);
+        let encoded =
+            encode_batch_into(ctx, batch.packets(), scratch, 0, 0, mtu, encode);
 
         if encoded.send_count == 0 {
-            let result = if let Some(error) = encoded.mtu_error.or(encoded.prep_error) {
+            let result = if let Some(error) = encoded.prep_error {
                 BatchResult {
                     sent: encoded.dropped_prefix,
                     error: Some(error),
@@ -487,23 +432,19 @@ where
             return FreshSendOutcome::Ready(result);
         }
 
-        let mut slices = empty_datagram_slices();
-        let SliceBuild::Ready(slice_count) = collect_datagram_slices(
-            &mut slices,
-            None,
-            encoded.entries[..encoded.send_count].iter().map(|slot| {
-                let slot = slot.as_ref().expect("encoded slice");
-                (&scratch[slot.range.clone()], slot.dst_addr)
-            }),
-        ) else {
-            unreachable!("MTU already checked during encoding")
-        };
-        debug_assert_eq!(slice_count, encoded.send_count);
+        let mut slices = ArrayVec::<_, MAX_BATCH_PACKETS>::new();
+        for entry in &encoded.entries[..encoded.send_count] {
+            slices.push(DatagramSlice {
+                header: &[],
+                payload: &scratch[entry.range.clone()],
+                destination: entry.dst_addr,
+            });
+        }
 
-        let mut result = match try_send(&slices[..slice_count]) {
+        let mut result = match try_send(&slices) {
             Ok(result) => result,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                pack_scratch_entries(scratch, &mut encoded.entries[..encoded.encoded_count], queue);
+                pack_scratch_entries(scratch, encoded.entries, 0, queue);
                 queue.finish(encoded.deferred, encoded.prep_error);
                 return if encoded.dropped_prefix > 0 {
                     FreshSendOutcome::Ready(BatchResult::sent(encoded.dropped_prefix))
@@ -514,22 +455,16 @@ where
             Err(error) => BatchResult::failed(error),
         };
         for slot in &encoded.entries[..result.sent] {
-            on_sent(ctx, &slot.as_ref().expect("sent slice").meta);
+            on_sent(ctx, &slot.meta);
         }
         let retain_start = result.sent + usize::from(result.error.is_some());
-        if retain_start < encoded.encoded_count {
-            pack_scratch_entries(
-                scratch,
-                &mut encoded.entries[retain_start..encoded.encoded_count],
-                queue,
-            );
+        let drained = retain_start == encoded.entries.len();
+        if !drained {
+            pack_scratch_entries(scratch, encoded.entries, retain_start, queue);
         }
         // A preparation error belongs to the packet after the encoded prefix.
         // Report it only once every earlier packet has been accounted for.
-        if retain_start == encoded.encoded_count
-            && result.error.is_none()
-            && encoded.deferred.is_none()
-        {
+        if drained && result.error.is_none() && encoded.deferred.is_none() {
             result.error = encoded.prep_error;
         } else {
             queue.finish(encoded.deferred, encoded.prep_error);

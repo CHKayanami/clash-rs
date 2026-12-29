@@ -22,7 +22,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 #[cfg(feature = "aead-cipher-2022")]
 use crate::relay::socks5::Address;
 use crate::{
-    config::ServerUserManager,
+    config::{ServerUser, ServerUserManager},
     context::Context,
     crypto::{CipherCategory, CipherKind},
 };
@@ -208,15 +208,14 @@ impl DecryptedReader {
     where
         S: AsyncRead + Unpin + ?Sized,
     {
+        #[cfg(not(feature = "aead-cipher-2022"))]
+        let _ = context;
         match *self {
             #[cfg(feature = "stream-cipher")]
-            Self::Stream(ref mut reader) => reader.poll_read_decrypted(cx, context, stream, buf).map_err(Into::into),
+            Self::Stream(ref mut reader) => reader.poll_read_decrypted(cx, stream, buf).map_err(Into::into),
             #[cfg(feature = "aead-cipher")]
-            Self::Aead(ref mut reader) => reader.poll_read_decrypted(cx, context, stream, buf).map_err(Into::into),
-            Self::None => {
-                let _ = context;
-                Pin::new(stream).poll_read(cx, buf).map_err(Into::into)
-            }
+            Self::Aead(ref mut reader) => reader.poll_read_decrypted(cx, stream, buf).map_err(Into::into),
+            Self::None => Pin::new(stream).poll_read(cx, buf).map_err(Into::into),
             #[cfg(feature = "aead-cipher-2022")]
             Self::Aead2022(ref mut reader) => reader.poll_read_decrypted(cx, context, stream, buf).map_err(Into::into),
         }
@@ -248,8 +247,8 @@ impl DecryptedReader {
         }
     }
 
-    /// Get authenticated user key (AEAD2022)
-    pub fn user_key(&self) -> Option<&[u8]> {
+    /// Get authenticated user (AEAD2022)
+    pub fn user(&self) -> Option<&ServerUser> {
         match *self {
             #[cfg(feature = "stream-cipher")]
             Self::Stream(..) => None,
@@ -257,7 +256,7 @@ impl DecryptedReader {
             Self::Aead(..) => None,
             Self::None => None,
             #[cfg(feature = "aead-cipher-2022")]
-            Self::Aead2022(ref reader) => reader.user_key(),
+            Self::Aead2022(ref reader) => reader.user(),
         }
     }
 
@@ -504,7 +503,7 @@ impl<S> CryptoStream<S> {
             #[cfg(feature = "stream-cipher")]
             CipherCategory::Stream => {
                 heap_iv.resize(prev_len, 0);
-                context.generate_nonce(method, &mut heap_iv);
+                context.generate_nonce(&mut heap_iv);
                 trace!("generated Stream cipher IV {:?}", ByteStr::new(&heap_iv));
                 &heap_iv
             }
@@ -516,7 +515,7 @@ impl<S> CryptoStream<S> {
                     heap_iv.resize(prev_len, 0);
                     &mut heap_iv
                 };
-                context.generate_nonce(method, nonce);
+                context.generate_nonce(nonce);
                 trace!("generated AEAD cipher salt {:?}", ByteStr::new(nonce));
                 nonce
             }
@@ -534,7 +533,7 @@ impl<S> CryptoStream<S> {
                     heap_iv.resize(prev_len, 0);
                     &mut heap_iv
                 };
-                context.generate_nonce(method, nonce);
+                context.generate_nonce(nonce);
                 trace!("generated AEAD cipher salt {:?}", ByteStr::new(nonce));
                 nonce
             }
@@ -580,12 +579,12 @@ impl<S> CryptoStream<S> {
         self.dec.nonce()
     }
 
-    /// Get authenticated user key (AEAD2022).
-    /// Returns the key of the user that was authenticated during the handshake,
+    /// Get authenticated user (AEAD2022).
+    /// Returns the user that was authenticated during the handshake,
     /// or `None` for single-user mode or non-AEAD2022 ciphers.
     #[inline]
-    pub fn user_key(&self) -> Option<&[u8]> {
-        self.dec.user_key()
+    pub fn user(&self) -> Option<&ServerUser> {
+        self.dec.user()
     }
 
     /// Get sent IV (Stream) or Salt (AEAD, AEAD2022)
@@ -679,8 +678,8 @@ impl<S: AsyncRead + Unpin> CryptoStream<S> {
     fn finish_handshake(&mut self) {
         if !self.has_handshaked && self.dec.handshaked() {
             self.has_handshaked = true;
-            if let Some(user_key) = self.dec.user_key() {
-                self.enc.reset_cipher_with_key(user_key);
+            if let Some(user) = self.dec.user() {
+                self.enc.reset_cipher_with_key(user.key());
             }
         }
     }

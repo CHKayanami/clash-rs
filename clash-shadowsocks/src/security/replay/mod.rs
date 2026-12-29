@@ -1,66 +1,17 @@
-use std::{fmt, io};
-
-#[cfg(feature = "aead-cipher-2022")]
 mod nonce;
-#[cfg(feature = "aead-cipher-2022")]
-use nonce::Nonces;
 
-use crate::{config::ServerType, crypto::CipherKind};
+pub use nonce::ReplayProtector;
 
-/// A protector against replay attack (AEAD 2022)
-pub struct ReplayProtector {
-    // AEAD 2022 specific filter.
-    // AEAD 2022 TCP protocol has a timestamp, which can already reject most of the replay requests,
-    // so we only need to remember nonce that are in the valid time range
-    #[cfg(feature = "aead-cipher-2022")]
-    nonce_set: Nonces,
-}
-
-impl fmt::Debug for ReplayProtector {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ReplayProtector").finish()
-    }
-}
-
-impl ReplayProtector {
-    /// Create a new ReplayProtector
-    #[allow(unused_variables)]
-    pub fn new(config_type: ServerType) -> Self {
-        Self {
-            #[cfg(feature = "aead-cipher-2022")]
-            nonce_set: Nonces::default(),
-        }
-    }
-
-    /// Check and retain incoming salts for the complete protocol replay window.
-    pub fn check_nonce_and_set(&self, method: CipherKind, nonce: &[u8]) -> io::Result<()> {
-        if nonce.is_empty() {
-            return Ok(());
-        }
-        #[cfg(feature = "aead-cipher-2022")]
-        if method.is_aead_2022() {
-            return self.nonce_set.check_and_set(nonce);
-        }
-        let _ = method;
-        Ok(())
-    }
-}
-
-#[cfg(feature = "aead-cipher-2022")]
 const UDP_REPLAY_WINDOW_SIZE: u64 = 1024;
-#[cfg(feature = "aead-cipher-2022")]
 const UDP_REPLAY_RING_BLOCKS: usize = 32;
-#[cfg(feature = "aead-cipher-2022")]
 const UDP_REPLAY_BLOCK_MASK: u64 = (UDP_REPLAY_RING_BLOCKS - 1) as u64;
 
-#[cfg(feature = "aead-cipher-2022")]
 #[derive(Debug, Clone)]
 pub struct PacketWindow {
     highest: Option<u64>,
     bitmap: [u64; UDP_REPLAY_RING_BLOCKS],
 }
 
-#[cfg(feature = "aead-cipher-2022")]
 impl Default for PacketWindow {
     fn default() -> Self {
         Self {
@@ -70,7 +21,6 @@ impl Default for PacketWindow {
     }
 }
 
-#[cfg(feature = "aead-cipher-2022")]
 impl PacketWindow {
     pub fn new() -> Self {
         Self::default()
@@ -128,15 +78,14 @@ impl PacketWindow {
     }
 }
 
-#[cfg(all(test, feature = "aead-cipher-2022"))]
+#[cfg(test)]
 mod tests {
     use super::{PacketWindow, ReplayProtector};
-    use crate::{config::ServerType, crypto::CipherKind};
     use std::{sync::{Barrier, atomic::{AtomicUsize, Ordering}}, thread};
 
     #[test]
     fn concurrent_nonce_replays_are_accepted_only_once() {
-        let protector = ReplayProtector::new(ServerType::Server);
+        let protector = ReplayProtector::default();
         let barrier = Barrier::new(8);
         let accepted: Vec<_> = (0..128).map(|_| AtomicUsize::new(0)).collect();
         thread::scope(|scope| {
@@ -146,9 +95,7 @@ mod tests {
                         let mut nonce = [0_u8; 32];
                         nonce[..8].copy_from_slice(&(round as u64).to_be_bytes());
                         barrier.wait();
-                        if protector.check_nonce_and_set(
-                            CipherKind::AEAD2022_BLAKE3_AES_256_GCM, &nonce,
-                        ).is_ok() {
+                        if protector.check_nonce_and_set(&nonce).is_ok() {
                             count.fetch_add(1, Ordering::Relaxed);
                         }
                         barrier.wait();

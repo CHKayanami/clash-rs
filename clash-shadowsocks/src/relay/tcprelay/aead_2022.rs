@@ -55,7 +55,7 @@ use aws_lc_rs::cipher::{DecryptingKey, EncryptingKey};
 use byte_string::ByteStr;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use futures::ready;
-use log::{error, trace};
+use log::trace;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use super::{
@@ -64,7 +64,7 @@ use super::{
     write::{PendingWrite, Plaintext},
 };
 use crate::{
-    config::{ServerUserManager, method_support_eih},
+    config::{ServerUser, ServerUserManager, method_support_eih},
     context::Context,
     crypto::{CipherKind, v2::tcp::TcpCipher},
     relay::aead_2022::{aes_block_key, decrypt_aes_block, encrypt_aes_block},
@@ -100,8 +100,6 @@ pub enum ProtocolError {
     IoError(#[from] io::Error),
     #[error("header too short, expecting {0} bytes, but found {1} bytes")]
     HeaderTooShort(usize, usize),
-    #[error("missing extended identity header")]
-    MissingExtendedIdentityHeader,
     #[error("invalid client user identity {:?}", ByteStr::new(.0))]
     InvalidClientUser(Bytes),
     #[error("decrypt header chunk failed")]
@@ -152,7 +150,7 @@ pub struct DecryptedReader {
     salt: Option<SmallBytes>,
     request_salt: Option<SmallBytes>,
     user_manager: Option<Arc<ServerUserManager>>,
-    user_key: Option<SmallBytes>,
+    user: Option<Arc<ServerUser>>,
     has_handshaked: bool,
 }
 
@@ -179,7 +177,7 @@ impl DecryptedReader {
                 salt: None,
                 request_salt: None,
                 user_manager,
-                user_key: None,
+                user: None,
                 has_handshaked: false,
             }
         } else {
@@ -194,7 +192,7 @@ impl DecryptedReader {
                 salt: None,
                 request_salt: None,
                 user_manager,
-                user_key: None,
+                user: None,
                 has_handshaked: false,
             }
         }
@@ -369,9 +367,10 @@ impl DecryptedReader {
             StreamType::Client => salt_len,
             StreamType::Server => 0,
         };
-        let require_eih =
-            self.stream_ty == StreamType::Server && method_support_eih(self.method) && self.user_manager.is_some();
-        let eih_len = if require_eih { 16 } else { 0 };
+        let manager = self.user_manager.as_ref().filter(|_| {
+            self.stream_ty == StreamType::Server && method_support_eih(self.method)
+        });
+        let eih_len = if manager.is_some() { 16 } else { 0 };
         let header_len = salt_len + eih_len + 1 + 8 + request_salt_len + 2 + self.method.tag_len();
         if self.buffer.len() < header_len {
             self.buffer.resize(header_len, 0);
@@ -392,49 +391,21 @@ impl DecryptedReader {
 
         // Extensible Identity Header
         // https://github.com/Shadowsocks-NET/shadowsocks-specs/blob/main/2022-2-shadowsocks-2022-extensible-identity-headers.md
-        let mut cipher = if require_eih {
-            match self.user_manager {
-                Some(ref user_manager) => {
-                    // Assume we have at least 1 EIH
-                    if header_chunk.len() < 16 {
-                        error!("expecting EIH, but header chunk len: {}", header_chunk.len());
-                        return Err(ProtocolError::MissingExtendedIdentityHeader).into();
-                    }
-
-                    let (eih, remain_header_chunk) = header_chunk.split_at_mut(16);
-                    header_chunk = remain_header_chunk;
-
-                    let identity_sub_key = derive_eih_subkey(key, salt);
-                    let key = aes_block_key(self.method, &identity_sub_key[..self.method.key_len()]);
-                    let cipher = DecryptingKey::ecb(key).expect("AES identity decryption key");
-                    let mut user_hash = <[u8; 16]>::try_from(&*eih).expect("fixed EIH block");
-                    decrypt_aes_block(&cipher, &mut user_hash);
-
-                    let user_hash = user_hash.as_slice();
-                    trace!(
-                        "server EIH {:?}, hash: {:?}",
-                        ByteStr::new(eih),
-                        ByteStr::new(user_hash)
-                    );
-
-                    match user_manager.get_user_by_hash(user_hash) {
-                        None => {
-                            return Err(ProtocolError::InvalidClientUser(Bytes::copy_from_slice(user_hash))).into();
-                        }
-                        Some(user) => {
-                            trace!("{:?} chosen by EIH", user);
-                            self.user_key = Some(SmallBytes::from_slice(user.key()));
-                            TcpCipher::new(self.method, user.key(), salt)
-                        }
-                    }
-                }
-                _ => {
-                    unreachable!("user_manager must not be None")
-                }
-            }
+        let user = if let Some(manager) = manager {
+            // The exact header length checked above includes the EIH block.
+            let (eih, rest) = header_chunk.split_first_chunk_mut::<16>().unwrap();
+            header_chunk = rest;
+            let subkey = derive_eih_subkey(key, salt);
+            let block_key = aes_block_key(self.method, &subkey[..self.method.key_len()]);
+            let cipher = DecryptingKey::ecb(block_key).expect("AES identity decryption key");
+            decrypt_aes_block(&cipher, eih);
+            Some(manager.get_user_arc_by_hash(eih).ok_or_else(|| {
+                ProtocolError::InvalidClientUser(Bytes::copy_from_slice(eih))
+            })?)
         } else {
-            TcpCipher::new(self.method, key, salt)
+            None
         };
+        let mut cipher = TcpCipher::new(self.method, user.map_or(key, |u| u.key()), salt);
 
         // Decrypt the header chunk
         if !cipher.decrypt_packet(header_chunk) {
@@ -486,15 +457,12 @@ impl DecryptedReader {
             self.request_salt.as_ref().map(SmallBytes::as_slice).map(ByteStr::new)
         );
 
-        // Salt doesn't need to be checked in client, because it has request_salt in respond header
+        // Only authenticated request salts belong in the replay cache.
         if self.stream_ty == StreamType::Server {
-            // Check repeated salt after first successful decryption #442
-            //
-            // If we check salt right here will allow attacker to flood our filter and eventually block all of our legitimate clients' requests.
-
-            context.check_nonce_replay(self.method, salt)?;
+            context.check_nonce_replay(salt)?;
         }
-
+        self.user = user.cloned();
+        self.user_manager = None;
         self.salt = Some(SmallBytes::from_slice(salt));
 
         self.cipher = Some(cipher);
@@ -554,9 +522,9 @@ impl DecryptedReader {
         Ok(plen)
     }
 
-    /// Get authenticated user key
-    pub fn user_key(&self) -> Option<&[u8]> {
-        self.user_key.as_ref().map(SmallBytes::as_slice)
+    /// Get authenticated user
+    pub fn user(&self) -> Option<&ServerUser> {
+        self.user.as_deref()
     }
 
     /// Check if handshake finished
@@ -736,7 +704,7 @@ mod tests {
     use super::*;
     use std::{collections::VecDeque, future::poll_fn};
 
-    use crate::{config::ServerType, context::Context as SsContext, relay::Address};
+    use crate::{context::Context as SsContext, relay::Address};
 
     struct ScriptedIo {
         chunks: VecDeque<Vec<u8>>,
@@ -785,7 +753,7 @@ mod tests {
     async fn equal_sized_records_reuse_capacity_after_small_frames() {
         let method = CipherKind::AEAD2022_BLAKE3_AES_256_GCM;
         let key = [7; 32];
-        let context = SsContext::new(ServerType::Server);
+        let context = SsContext::default();
         let mut writer = EncryptedWriter::new(StreamType::Client, method, &key, &[3; 32]);
         let mut reader = DecryptedReader::new(StreamType::Server, method, &key);
         let mut capacity = None;
@@ -809,7 +777,7 @@ mod tests {
     async fn short_fixed_header_still_fails_and_server_request_isolates_read_ahead() {
         let method = CipherKind::AEAD2022_BLAKE3_AES_256_GCM;
         let key = [7u8; 32];
-        let context = SsContext::new(ServerType::Server);
+        let context = SsContext::default();
 
         // SIP022 fixed header must be read in one call.
         let mut short_reader = DecryptedReader::new(StreamType::Server, method, &key);
@@ -913,7 +881,7 @@ mod tests {
         let method = CipherKind::AEAD2022_BLAKE3_AES_256_GCM;
         let key = [7u8; 32];
         let salt = [5u8; 32];
-        let context = SsContext::new(ServerType::Server);
+        let context = SsContext::default();
         let mut writer = EncryptedWriter::new(StreamType::Client, method, &key, &salt);
         let mut capture = ScriptedIo {
             chunks: VecDeque::new(),
@@ -949,7 +917,7 @@ mod tests {
         let method = CipherKind::AEAD2022_BLAKE3_AES_256_GCM;
         let key = [7u8; 32];
         let salt = [5u8; 32];
-        let context = SsContext::new(ServerType::Server);
+        let context = SsContext::default();
         let mut writer = EncryptedWriter::new(StreamType::Client, method, &key, &salt);
         let mut capture = ScriptedIo {
             chunks: VecDeque::new(),
@@ -999,7 +967,7 @@ mod tests {
         let method = CipherKind::AEAD2022_BLAKE3_AES_256_GCM;
         let key = [7u8; 32];
         let salt = [5u8; 32];
-        let context = SsContext::new(ServerType::Server);
+        let context = SsContext::default();
         let mut writer = EncryptedWriter::new(StreamType::Client, method, &key, &salt);
         let mut capture = ScriptedIo {
             chunks: VecDeque::new(),

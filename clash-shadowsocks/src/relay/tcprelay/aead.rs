@@ -45,7 +45,6 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use super::{crypto_io::{advance_frame, poll_read_buffered}, write::{PendingWrite, Plaintext}};
 use crate::{
-    context::Context,
     crypto::{CipherKind, v1::Cipher},
     small_bytes::SmallBytes,
 };
@@ -146,7 +145,6 @@ impl DecryptedReader {
     pub fn poll_read_decrypted<S>(
         &mut self,
         cx: &mut task::Context<'_>,
-        context: &Context,
         stream: &mut S,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<ProtocolResult<()>>
@@ -190,7 +188,7 @@ impl DecryptedReader {
                     if copied && self.buffer.len() < data_len {
                         return Ok(()).into();
                     }
-                    match ready!(self.poll_read_data(cx, context, stream, length)) {
+                    match ready!(self.poll_read_data(cx, stream, length)) {
                         Ok(frame_end) => {
                             self.state = DecryptReadState::BufferedData {
                                 pos: 0,
@@ -239,9 +237,6 @@ impl DecryptedReader {
         }
 
         let salt = &self.buffer[..salt_len];
-        // #442 Remember salt in filter after first successful decryption.
-        //
-        // If we check salt right here will allow attacker to flood our filter and eventually block all of our legitimate clients' requests.
         self.salt = Some(SmallBytes::from_slice(salt));
 
         trace!("got AEAD salt {:?}", ByteStr::new(salt));
@@ -276,7 +271,6 @@ impl DecryptedReader {
     fn poll_read_data<S>(
         &mut self,
         cx: &mut task::Context<'_>,
-        context: &Context,
         stream: &mut S,
         size: usize,
     ) -> Poll<ProtocolResult<usize>>
@@ -295,11 +289,6 @@ impl DecryptedReader {
         let m = &mut self.buffer[..data_len];
         if !cipher.decrypt_packet(m) {
             return Err(ProtocolError::DecryptDataError).into();
-        }
-
-        // Check repeated salt after first successful decryption #442
-        if let Some(salt) = self.salt.take() {
-            context.check_nonce_replay(self.method, salt.as_slice())?;
         }
 
         Ok(data_len).into()
@@ -423,7 +412,6 @@ mod tests {
     use tokio::io::AsyncWriteExt;
 
     use crate::{
-        config::ServerType,
         context::Context as SsContext,
         relay::tcprelay::crypto_io::{CryptoRead, CryptoStream, StreamType},
     };
@@ -508,7 +496,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn received_nonce_available_before_first_payload_decryption() {
+    async fn received_nonce_persists_across_first_payload_decryption() {
         let method = CipherKind::AES_256_GCM;
         let key = [5u8; 32];
         let salt = [9u8; 32];
@@ -539,13 +527,14 @@ mod tests {
             }
         }
 
-        let context = SsContext::new_shared(ServerType::Local);
+        let context = SsContext::new_shared();
         let mut stream = CryptoStream::from_stream(&context, DummyRw(reader), StreamType::Client, method, &key);
         let waker = noop_waker();
         let mut cx = task::Context::from_waker(&waker);
         let mut out = [0u8; 16];
         let mut rb = ReadBuf::new(&mut out);
 
+        assert_eq!(stream.received_nonce(), None);
         assert!(Pin::new(&mut stream).poll_read_decrypted(&mut cx, &context, &mut rb).is_pending());
         assert_eq!(stream.received_nonce(), Some(&salt[..]));
 
@@ -555,7 +544,7 @@ mod tests {
             Poll::Ready(Ok(()))
         ));
         assert_eq!(rb.filled(), b"hello");
-        assert_eq!(stream.received_nonce(), None);
+        assert_eq!(stream.received_nonce(), Some(&salt[..]));
     }
 
     #[tokio::test]
@@ -572,7 +561,6 @@ mod tests {
         assert_eq!(consumed, payload_16k.len());
         assert_eq!(sink.writes.len(), 1);
 
-        let context = SsContext::new(ServerType::Local);
         let mut reader = DecryptedReader::new(method, &key);
         let mut wire = ScriptedReader {
             chunks: VecDeque::from([sink.data]),
@@ -583,7 +571,7 @@ mod tests {
         let mut scratch = [0u8; 4096];
         loop {
             let mut rb = ReadBuf::new(&mut scratch);
-            poll_fn(|cx| reader.poll_read_decrypted(cx, &context, &mut wire, &mut rb)).await.unwrap();
+            poll_fn(|cx| reader.poll_read_decrypted(cx, &mut wire, &mut rb)).await.unwrap();
             if rb.filled().is_empty() {
                 break;
             }
@@ -619,7 +607,7 @@ mod tests {
         decoded.clear();
         loop {
             let mut rb = ReadBuf::new(&mut scratch);
-            poll_fn(|cx| reader.poll_read_decrypted(cx, &context, &mut wire, &mut rb)).await.unwrap();
+            poll_fn(|cx| reader.poll_read_decrypted(cx, &mut wire, &mut rb)).await.unwrap();
             if rb.filled().is_empty() {
                 break;
             }
@@ -641,7 +629,6 @@ mod tests {
 
         let first_frame_end = salt.len() + 2 + method.tag_len() + large_chunk.len() + method.tag_len();
         let mut reader = DecryptedReader::new(method, &key);
-        let context = SsContext::new(ServerType::Local);
         let mut wire_reader = ScriptedReader {
             chunks: VecDeque::from([
                 wire[..first_frame_end].to_vec(),
@@ -655,7 +642,7 @@ mod tests {
         let mut large_buf = [0u8; 4096];
         while out.len() < large_chunk.len() {
             let mut rb = ReadBuf::new(&mut large_buf);
-            poll_fn(|cx| reader.poll_read_decrypted(cx, &context, &mut wire_reader, &mut rb))
+            poll_fn(|cx| reader.poll_read_decrypted(cx, &mut wire_reader, &mut rb))
                 .await
                 .unwrap();
             out.extend_from_slice(rb.filled());
@@ -667,7 +654,7 @@ mod tests {
         let mut tail = Vec::new();
         loop {
             let mut rb = ReadBuf::new(&mut small);
-            poll_fn(|cx| reader.poll_read_decrypted(cx, &context, &mut wire_reader, &mut rb))
+            poll_fn(|cx| reader.poll_read_decrypted(cx, &mut wire_reader, &mut rb))
                 .await
                 .unwrap();
             if rb.filled().is_empty() {
@@ -692,7 +679,7 @@ mod tests {
         let mut err = None;
         loop {
             let mut rb = ReadBuf::new(&mut large_buf);
-            match poll_fn(|cx| reader.poll_read_decrypted(cx, &context, &mut truncated, &mut rb)).await {
+            match poll_fn(|cx| reader.poll_read_decrypted(cx, &mut truncated, &mut rb)).await {
                 Ok(()) if rb.filled().is_empty() => break,
                 Ok(()) => {}
                 Err(e) => {
@@ -715,7 +702,6 @@ mod tests {
 
         let warm_end = salt.len() + 2 + method.tag_len() + warm_chunk.len() + method.tag_len();
         let mut reader = DecryptedReader::new(method, &key);
-        let context = SsContext::new(ServerType::Local);
         let mut wire_reader = ScriptedReader {
             chunks: VecDeque::from([
                 wire[..warm_end].to_vec(),
@@ -729,7 +715,7 @@ mod tests {
         let mut got = Vec::new();
         while got.len() < warm_chunk.len() {
             let mut rb = ReadBuf::new(&mut out);
-            poll_fn(|cx| reader.poll_read_decrypted(cx, &context, &mut wire_reader, &mut rb))
+            poll_fn(|cx| reader.poll_read_decrypted(cx, &mut wire_reader, &mut rb))
                 .await
                 .unwrap();
             got.extend_from_slice(rb.filled());
@@ -740,7 +726,7 @@ mod tests {
         // Read just 1 byte first to trigger one read-ahead that pulls the whole 3500B frame.
         let mut one = [0u8; 1];
         let mut rb = ReadBuf::new(&mut one);
-        poll_fn(|cx| reader.poll_read_decrypted(cx, &context, &mut wire_reader, &mut rb))
+        poll_fn(|cx| reader.poll_read_decrypted(cx, &mut wire_reader, &mut rb))
             .await
             .unwrap();
         assert_eq!(rb.filled(), &[0x22]);
@@ -750,7 +736,7 @@ mod tests {
         got.extend_from_slice(rb.filled());
         loop {
             let mut rb = ReadBuf::new(&mut out);
-            poll_fn(|cx| reader.poll_read_decrypted(cx, &context, &mut wire_reader, &mut rb))
+            poll_fn(|cx| reader.poll_read_decrypted(cx, &mut wire_reader, &mut rb))
                 .await
                 .unwrap();
             if rb.filled().is_empty() {
@@ -769,7 +755,6 @@ mod tests {
         let salt = [9u8; 32];
         let wire = encrypt_chunks(method, &key, &salt, &[b"one-", b"two-", b"three"]).await;
         let mut reader = DecryptedReader::new(method, &key);
-        let context = SsContext::new(ServerType::Local);
         let mut wire_reader = ScriptedReader {
             chunks: VecDeque::from([wire]),
             poll_count: 0,
@@ -777,7 +762,7 @@ mod tests {
         };
         let mut out = [0u8; 64];
         let mut rb = ReadBuf::new(&mut out);
-        poll_fn(|cx| reader.poll_read_decrypted(cx, &context, &mut wire_reader, &mut rb))
+        poll_fn(|cx| reader.poll_read_decrypted(cx, &mut wire_reader, &mut rb))
             .await
             .unwrap();
         assert_eq!(rb.filled(), b"one-two-three");
@@ -794,7 +779,6 @@ mod tests {
         wire[last] ^= 0xff;
 
         let mut reader = DecryptedReader::new(method, &key);
-        let context = SsContext::new(ServerType::Local);
         let mut wire_reader = ScriptedReader {
             chunks: VecDeque::from([wire]),
             poll_count: 0,
@@ -803,20 +787,20 @@ mod tests {
 
         let mut out = [0u8; 64];
         let mut rb = ReadBuf::new(&mut out);
-        poll_fn(|cx| reader.poll_read_decrypted(cx, &context, &mut wire_reader, &mut rb))
+        poll_fn(|cx| reader.poll_read_decrypted(cx, &mut wire_reader, &mut rb))
             .await
             .unwrap();
         assert_eq!(rb.filled(), b"one");
 
         let mut rb = ReadBuf::new(&mut out);
-        let err = poll_fn(|cx| reader.poll_read_decrypted(cx, &context, &mut wire_reader, &mut rb))
+        let err = poll_fn(|cx| reader.poll_read_decrypted(cx, &mut wire_reader, &mut rb))
             .await
             .unwrap_err();
         assert!(matches!(err, ProtocolError::DecryptDataError));
         assert!(rb.filled().is_empty());
 
         let mut rb = ReadBuf::new(&mut out);
-        let err = poll_fn(|cx| reader.poll_read_decrypted(cx, &context, &mut wire_reader, &mut rb))
+        let err = poll_fn(|cx| reader.poll_read_decrypted(cx, &mut wire_reader, &mut rb))
             .await
             .unwrap_err();
         assert!(matches!(err, ProtocolError::IoError(e) if e.kind() == ErrorKind::InvalidData));
@@ -832,7 +816,6 @@ mod tests {
         wire[frame2_len_start] ^= 0xff;
 
         let mut reader = DecryptedReader::new(method, &key);
-        let context = SsContext::new(ServerType::Local);
         let mut wire_reader = ScriptedReader {
             chunks: VecDeque::from([wire]),
             poll_count: 0,
@@ -841,20 +824,20 @@ mod tests {
 
         let mut out = [0u8; 64];
         let mut rb = ReadBuf::new(&mut out);
-        poll_fn(|cx| reader.poll_read_decrypted(cx, &context, &mut wire_reader, &mut rb))
+        poll_fn(|cx| reader.poll_read_decrypted(cx, &mut wire_reader, &mut rb))
             .await
             .unwrap();
         assert_eq!(rb.filled(), b"one");
 
         let mut rb = ReadBuf::new(&mut out);
-        let err = poll_fn(|cx| reader.poll_read_decrypted(cx, &context, &mut wire_reader, &mut rb))
+        let err = poll_fn(|cx| reader.poll_read_decrypted(cx, &mut wire_reader, &mut rb))
             .await
             .unwrap_err();
         assert!(matches!(err, ProtocolError::DecryptLengthError));
         assert!(rb.filled().is_empty());
 
         let mut rb = ReadBuf::new(&mut out);
-        let err = poll_fn(|cx| reader.poll_read_decrypted(cx, &context, &mut wire_reader, &mut rb))
+        let err = poll_fn(|cx| reader.poll_read_decrypted(cx, &mut wire_reader, &mut rb))
             .await
             .unwrap_err();
         assert!(matches!(err, ProtocolError::IoError(e) if e.kind() == ErrorKind::InvalidData));

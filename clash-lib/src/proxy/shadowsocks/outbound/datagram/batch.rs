@@ -5,8 +5,7 @@ use crate::proxy::{
     direct::recv::recv_batch_map,
     shadowsocks::batch::{
         FreshEncode, FreshSendOutcome, MAX_EMPTY_RECV_BATCHES_PER_POLL, OutboundPacketBatch,
-        PacketQueue, SliceBuild, SpillQueue, collect_datagram_slices, empty_datagram_slices,
-        encode_outbound_batch_to_queue, mtu_exceeded_error,
+        PacketQueue, SpillQueue, encode_outbound_batch_to_queue, poll_send_queued,
         send_fresh_in_scratch as shared_send_fresh_in_scratch,
     },
     utils::udp_batch::{self, DatagramSlice},
@@ -72,7 +71,6 @@ pub(in crate::proxy::shadowsocks::outbound) fn send_fresh_in_scratch(
     codec: &mut UdpPacketCodec,
     ss_control: &mut UdpSocketControlData,
     mtu: Option<usize>,
-    max_packets: usize,
     batch: &PacketBatch,
     queue: &mut SpillQueue<(), OutboundPacketBatch>,
     try_send: impl FnOnce(&[DatagramSlice<'_>]) -> io::Result<BatchResult>,
@@ -83,7 +81,6 @@ pub(in crate::proxy::shadowsocks::outbound) fn send_fresh_in_scratch(
         ss_control,
         batch,
         mtu,
-        max_packets,
         queue,
         |ss_control, packet, scratch| {
             match encode_outbound_packet(codec, ss_control, now_secs, packet, scratch) {
@@ -178,25 +175,13 @@ impl EncryptedTransport for ShadowsocksUdpIo {
 
 impl EncryptedTransport for ShadowsocksUdpSocket {
     fn send_batch(&mut self, cx: &mut Context<'_>, batch: &mut PacketBatch) -> Poll<BatchResult> {
-        let mut slices = empty_datagram_slices();
-        let count = match collect_datagram_slices(
-            &mut slices,
-            self.mtu(),
-            batch.packets().map(|packet| {
-                let SocksAddr::Ip(destination) = packet.dst_addr else {
-                    unreachable!("encrypted packet destination")
-                };
-                (packet.data.as_ref(), destination)
-            }),
-        ) {
-            SliceBuild::Ready(count) => count,
-            SliceBuild::Oversized => return Poll::Ready(BatchResult::failed(mtu_exceeded_error())),
-        };
-        let ipv6 = match self.local_is_ipv6() {
-            Ok(ipv6) => ipv6,
-            Err(error) => return Poll::Ready(BatchResult::failed(error)),
-        };
-        udp_batch::poll_send_batch(self, ipv6, cx, &slices[..count])
+        let items = batch.packets().map(|packet| {
+            let SocksAddr::Ip(destination) = packet.dst_addr else {
+                unreachable!("encrypted packet destination")
+            };
+            (packet.data.as_ref(), destination)
+        });
+        poll_send_queued(self, cx, items)
     }
 
     fn send_fresh_batch(
@@ -222,7 +207,6 @@ impl EncryptedTransport for ShadowsocksUdpSocket {
             codec,
             ss_control,
             self.mtu(),
-            MAX_BATCH_PACKETS,
             batch,
             queue,
             |slices| udp_batch::try_send_batch(self, ipv6, slices),
@@ -272,7 +256,6 @@ impl<S: EncryptedTransport> DatagramBatch for OutboundDatagramShadowsocks<S> {
                     encode_outbound_batch_to_queue(
                         &mut self.ss_control,
                         batch,
-                        MAX_BATCH_PACKETS,
                         &mut self.pending_queue,
                         |ss_control, packet, dst| {
                             encode_outbound_packet(codec, ss_control, now_secs, packet, dst)

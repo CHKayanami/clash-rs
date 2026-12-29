@@ -60,7 +60,7 @@ pub(crate) fn encrypt_payload_aead(
     let salt = &mut dst[start..start + salt_len];
 
     if salt_len > 0 {
-        context.generate_nonce(method, salt);
+        context.generate_nonce(salt);
         trace!("UDP packet generated aead salt {:?}", ByteStr::new(salt));
     }
 
@@ -89,7 +89,6 @@ pub(super) fn decrypt_payload_aead_ref<'a>(
     }
 
     let (salt, data) = payload.split_at_mut(salt_len);
-    // context.check_nonce_replay(salt)?;
 
     trace!("UDP packet got AEAD salt {:?}", ByteStr::new(salt));
 

@@ -81,7 +81,6 @@ mod tests {
     };
     use shadowsocks::{
         ProxyClientStream, ServerConfig,
-        config::ServerType,
         context::Context as SsContext,
         crypto::CipherKind,
         relay::{Address, tcprelay::ProxyServerStream},
@@ -164,7 +163,7 @@ mod tests {
         )
         .unwrap();
         let client = ProxyClientStream::from_stream(
-            SsContext::new_shared(ServerType::Local),
+            SsContext::new_shared(),
             AnyStream::dynamic(RecordingStream {
                 inner: client_io,
                 writes: writes.clone(),
@@ -173,7 +172,7 @@ mod tests {
             addr.clone(),
         );
         let server = ProxyServerStream::from_stream(
-            SsContext::new_shared(ServerType::Server),
+            SsContext::new_shared(),
             server_io,
             CipherKind::AES_256_GCM,
             cfg.key(),
@@ -194,7 +193,7 @@ mod tests {
         ).unwrap();
         let wrap = |inner| {
             AnyStream::new(ShadowSocksStream(ProxyClientStream::from_stream(
-                SsContext::new_shared(ServerType::Local), inner, &cfg, addr.clone(),
+                SsContext::new_shared(), inner, &cfg, addr.clone(),
             )))
         };
         let (writer, _peer) = duplex(1024);
@@ -335,11 +334,11 @@ mod tests {
         ).unwrap();
         let (client_io, server_io) = duplex(64);
         let stream = ProxyClientStream::from_stream(
-            SsContext::new_shared(ServerType::Local), AnyStream::new(client_io),
+            SsContext::new_shared(), AnyStream::new(client_io),
             &cfg, addr.clone(),
         );
         let mut server = ProxyServerStream::from_stream(
-            SsContext::new_shared(ServerType::Server), server_io,
+            SsContext::new_shared(), server_io,
             CipherKind::NONE, cfg.key(),
         );
         let mut prefix = SlideBuffer::new(1024);

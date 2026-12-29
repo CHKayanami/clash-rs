@@ -1,6 +1,6 @@
 use std::{
     collections::{HashSet, VecDeque},
-    io,
+    fmt, io,
     sync::Mutex,
     time::{Duration, Instant},
 };
@@ -11,7 +11,13 @@ const CAPACITY: usize = 16_384;
 const RETENTION: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
-pub(super) struct Nonces(Mutex<NonceSet>);
+pub struct ReplayProtector(Mutex<NonceSet>);
+
+impl fmt::Debug for ReplayProtector {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReplayProtector").finish_non_exhaustive()
+    }
+}
 
 #[derive(Default)]
 struct NonceSet {
@@ -19,8 +25,8 @@ struct NonceSet {
     expiry: VecDeque<(Instant, SmallBytes)>,
 }
 
-impl Nonces {
-    pub(super) fn check_and_set(&self, nonce: &[u8]) -> io::Result<()> {
+impl ReplayProtector {
+    pub fn check_nonce_and_set(&self, nonce: &[u8]) -> io::Result<()> {
         self.0.lock().expect("nonce cache lock poisoned")
             .insert(nonce, Instant::now(), CAPACITY)
     }

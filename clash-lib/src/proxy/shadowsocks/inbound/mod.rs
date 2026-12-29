@@ -117,7 +117,7 @@ impl InboundHandlerTrait for ShadowsocksInbound {
     }
 
     async fn listen_tcp(&self, ready: ListenerReady) -> std::io::Result<()> {
-        let context = Context::new_shared(shadowsocks::config::ServerType::Server);
+        let context = Context::new_shared();
         let config = self.build_server_config()?;
         let method = map_cipher(&self.cipher)?;
         let server_key_bytes: Arc<Vec<u8>> = Arc::new(config.key().to_vec());
@@ -160,7 +160,6 @@ impl InboundHandlerTrait for ShadowsocksInbound {
                     let context = context.clone();
                     let key_bytes = Arc::clone(&server_key_bytes);
                     let mgr = auth.manager.clone();
-                    let index = Arc::clone(&auth.index);
                     let fw_mark = self.fw_mark;
 
                     self.dispatcher.connections.spawn_connection(async move {
@@ -178,11 +177,7 @@ impl InboundHandlerTrait for ShadowsocksInbound {
                             return;
                         };
 
-                        // Resolve the authenticated user name from the key
-                        // exposed by the handshake — no manual peek needed.
-                        let inbound_user = socket
-                            .user_key()
-                            .and_then(|key| index.get(key).cloned());
+                        let inbound_user = socket.user().map(|user| user.shared_name());
 
                         debug!("Shadowsocks TCP connection target: {:?}", target);
 
@@ -231,12 +226,11 @@ impl InboundHandlerTrait for ShadowsocksInbound {
 
         loop {
             // Create UDP socket with the current user list.
-            let context =
-                Context::new_shared(shadowsocks::config::ServerType::Server);
+            let context = Context::new_shared();
             let mut config = self.build_server_config()?;
 
             if let Some(manager) = &auth.manager {
-                config.set_user_manager((**manager).clone());
+                config.set_user_manager(Arc::clone(manager));
             }
 
             // Rebinding races the previous socket's close, so a failure here is
@@ -346,12 +340,12 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn stalled_tcp_handshake_times_out() {
-        use shadowsocks::{config::ServerType, crypto::CipherKind};
+        use shadowsocks::crypto::CipherKind;
         use tokio::io::duplex;
 
         let (_peer, stream) = duplex(64);
         let mut socket = ProxyServerStream::from_stream(
-            Context::new_shared(ServerType::Server),
+            Context::new_shared(),
             stream,
             CipherKind::AES_256_GCM,
             &[0; 32],
@@ -366,7 +360,7 @@ mod tests {
         use crate::proxy::shadowsocks::inbound::datagram::InboundShadowsocksDatagram;
         use futures::{SinkExt, StreamExt};
         use shadowsocks::{
-            config::{ServerConfig, ServerType},
+            config::ServerConfig,
             context::Context,
             relay::udprelay::proxy_socket::{ProxySocket, UdpSocketType},
         };
@@ -382,7 +376,7 @@ mod tests {
         let method = shadowsocks::crypto::CipherKind::AES_256_GCM;
         let password = "testpassword";
 
-        let context = Context::new_shared(ServerType::Server);
+        let context = Context::new_shared();
         let config =
             ServerConfig::new(server_local_addr, password.to_owned(), method)?;
 
@@ -396,7 +390,7 @@ mod tests {
         let mut inbound_datagram = InboundShadowsocksDatagram::new(proxy_socket, true)?;
 
         // Client wraps in shadowsocks client ProxySocket
-        let client_context = Context::new_shared(ServerType::Local);
+        let client_context = Context::new_shared();
         let client_proxy_socket: ProxySocket<shadowsocks::net::UdpSocket> =
             ProxySocket::from_socket(
                 UdpSocketType::Client,
@@ -457,7 +451,6 @@ mod tests {
         use crate::proxy::shadowsocks::inbound::datagram::InboundShadowsocksDatagram;
         use futures::StreamExt;
         use shadowsocks::{
-            config::ServerType,
             context::Context,
             relay::udprelay::{
                 options::UdpSocketControlData, proxy_socket::UdpSocketType,
@@ -476,7 +469,7 @@ mod tests {
         config.set_user_manager(users);
         let server = ProxySocket::from_socket(
             UdpSocketType::Server,
-            Context::new_shared(ServerType::Server),
+            Context::new_shared(),
             &config,
             socket.into(),
         );
@@ -486,7 +479,7 @@ mod tests {
         let client: ProxySocket<shadowsocks::net::UdpSocket> =
             ProxySocket::from_socket(
                 UdpSocketType::Client,
-                Context::new_shared(ServerType::Local),
+                Context::new_shared(),
                 &client_config,
                 UdpSocket::bind("127.0.0.1:0").await?.into(),
             );
@@ -522,7 +515,7 @@ mod tests {
         use crate::proxy::shadowsocks::inbound::datagram::InboundShadowsocksDatagram;
         use futures::{SinkExt, StreamExt, future::poll_fn};
         use shadowsocks::{
-            config::{ServerConfig, ServerType},
+            config::ServerConfig,
             context::Context,
             relay::udprelay::{
                 options::UdpSocketControlData,
@@ -541,7 +534,7 @@ mod tests {
         )?;
         let server = ProxySocket::from_socket(
             UdpSocketType::Server,
-            Context::new_shared(ServerType::Server),
+            Context::new_shared(),
             &config,
             server_socket.into(),
         );
@@ -552,7 +545,7 @@ mod tests {
         let client1: ProxySocket<shadowsocks::net::UdpSocket> =
             ProxySocket::from_socket(
                 UdpSocketType::Client,
-                Context::new_shared(ServerType::Local),
+                Context::new_shared(),
                 &config,
                 client1_socket.into(),
             );
@@ -561,7 +554,7 @@ mod tests {
         let client2: ProxySocket<shadowsocks::net::UdpSocket> =
             ProxySocket::from_socket(
                 UdpSocketType::Client,
-                Context::new_shared(ServerType::Local),
+                Context::new_shared(),
                 &config,
                 client2_socket.into(),
             );
@@ -626,7 +619,7 @@ mod tests {
         let migrated: ProxySocket<shadowsocks::net::UdpSocket> =
             ProxySocket::from_socket(
                 UdpSocketType::Client,
-                Context::new_shared(ServerType::Local),
+                Context::new_shared(),
                 &config,
                 migrated_socket.into(),
             );

@@ -8,7 +8,6 @@ use std::{
 
 use clash_shadowsocks::{
     ProxyClientStream, ServerConfig,
-    config::ServerType,
     context::Context,
     crypto::CipherKind,
     relay::{Address, tcprelay::ProxyServerStream},
@@ -86,7 +85,7 @@ fn controlled_client(budget: usize) -> (ProxyClientStream<ControlledIo>, Arc<Mut
     let state = Arc::new(Mutex::new(TransportState { budget, ..Default::default() }));
     let cfg = ServerConfig::new(("127.0.0.1", 8388), "".to_owned(), CipherKind::NONE).unwrap();
     let client = ProxyClientStream::from_stream(
-        Context::new_shared(ServerType::Local), ControlledIo(state.clone()), &cfg, target(),
+        Context::new_shared(), ControlledIo(state.clone()), &cfg, target(),
     );
     (client, state)
 }
@@ -223,10 +222,10 @@ async fn half_close_allows_response(method: CipherKind, password: &str) {
     let cfg = ServerConfig::new(("127.0.0.1", 8388), password.to_owned(), method).unwrap();
     let (client_io, server_io) = duplex(128);
     let mut client = ProxyClientStream::from_stream(
-        Context::new_shared(ServerType::Local), client_io, &cfg, target(),
+        Context::new_shared(), client_io, &cfg, target(),
     );
     let mut server = ProxyServerStream::from_stream(
-        Context::new_shared(ServerType::Server), server_io, method, cfg.key(),
+        Context::new_shared(), server_io, method, cfg.key(),
     );
     let send = async {
         client.shutdown().await?;
@@ -275,10 +274,10 @@ async fn encrypted_backpressure_preserves_only_accepted_data() {
     let cfg = ServerConfig::new(("127.0.0.1", 8388), "test-password", method).unwrap();
     let (client_io, server_io) = duplex(1);
     let mut client = ProxyClientStream::from_stream(
-        Context::new_shared(ServerType::Local), client_io, &cfg, target(),
+        Context::new_shared(), client_io, &cfg, target(),
     );
     let mut server = ProxyServerStream::from_stream(
-        Context::new_shared(ServerType::Server), server_io, method, cfg.key(),
+        Context::new_shared(), server_io, method, cfg.key(),
     );
 
     // With no reader yet, only one byte of the encrypted request can leave.

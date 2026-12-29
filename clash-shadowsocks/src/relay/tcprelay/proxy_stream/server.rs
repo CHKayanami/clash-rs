@@ -16,7 +16,7 @@ use pin_project::pin_project;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::{
-    config::ServerUserManager,
+    config::{ServerUser, ServerUserManager},
     context::SharedContext,
     crypto::CipherKind,
     relay::{
@@ -104,10 +104,10 @@ impl<S> ProxyServerStream<S> {
         self.stream.into_inner()
     }
 
-    /// Get authenticated user key after handshake (AEAD2022 multi-user mode).
+    /// Get authenticated user after handshake (AEAD2022 multi-user mode).
     /// Returns `None` in single-user mode or before the handshake completes.
-    pub fn user_key(&self) -> Option<&[u8]> {
-        self.stream.user_key()
+    pub fn user(&self) -> Option<&ServerUser> {
+        self.stream.user()
     }
 }
 

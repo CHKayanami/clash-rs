@@ -15,9 +15,8 @@ use crate::proxy::{
     },
     direct::recv::recv_batch_map,
     shadowsocks::batch::{
-        FreshSendOutcome, MAX_EMPTY_RECV_BATCHES_PER_POLL, SliceBuild,
-        collect_datagram_slices, empty_datagram_slices, mtu_exceeded_error,
-        send_fresh_in_scratch,
+        FreshSendOutcome, MAX_EMPTY_RECV_BATCHES_PER_POLL,
+        poll_send_queued, send_fresh_in_scratch,
     },
     utils::udp_batch,
 };
@@ -62,8 +61,6 @@ impl InboundShadowsocksDatagram {
             let mut pending_iter = self.pending_queue.packets.iter();
             let first_packet = pending_iter.next().expect("non-empty pending queue");
             let (io, _) = self.socket.split_mut();
-            let mtu = io.mtu();
-            let mut slices = empty_datagram_slices();
             let live_items = once((first_packet.data.as_ref(), first_destination)).chain(
                 pending_iter.map_while(|pending| {
                     self.sessions
@@ -71,21 +68,7 @@ impl InboundShadowsocksDatagram {
                         .map(|destination| (pending.data.as_ref(), destination))
                 }),
             );
-            let count = match collect_datagram_slices(&mut slices, mtu, live_items) {
-                SliceBuild::Ready(count) => count,
-                SliceBuild::Oversized => {
-                    self.pending_queue.packets.pop_front();
-                    return Poll::Ready(BatchResult::failed(mtu_exceeded_error()));
-                }
-            };
-            let ipv6 = match io.local_is_ipv6() {
-                Ok(ipv6) => ipv6,
-                Err(error) => {
-                    self.pending_queue.packets.pop_front();
-                    return Poll::Ready(BatchResult::failed(error));
-                }
-            };
-            let result = ready!(udp_batch::poll_send_batch(io, ipv6, cx, &slices[..count]));
+            let result = ready!(poll_send_queued(io, cx, live_items));
             let now = Instant::now();
             for _ in 0..result.sent {
                 let pending = self
@@ -146,7 +129,6 @@ impl DatagramBatch for InboundShadowsocksDatagram {
             sessions,
             batch,
             mtu,
-            MAX_BATCH_PACKETS,
             &mut self.pending_queue,
             |sessions, packet, scratch| {
                 encode_inbound_response(sessions, codec, packet, scratch, now_secs)

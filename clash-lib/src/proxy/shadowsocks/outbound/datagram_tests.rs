@@ -5,7 +5,7 @@ use std::{collections::VecDeque, ops::Range, sync::Arc};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::BytesMut;
 use shadowsocks::{
-    ServerConfig, config::ServerType, context::Context as SsContext,
+    ServerConfig, context::Context as SsContext,
     crypto::CipherKind,
     relay::{Address, udprelay::{crypto_io::encrypt_server_payload, proxy_socket::UdpSocketType}},
 };
@@ -240,12 +240,12 @@ fn alternating_authenticated_server_sessions_reject_replayed_responses() {
     let cfg = ServerConfig::new(server_addr, STANDARD.encode([7_u8; 32]), method).unwrap();
     let socket = ProxySocket::from_socket(
         UdpSocketType::Client,
-        SsContext::new_shared(ServerType::Local),
+        SsContext::new_shared(),
         &cfg,
         io,
     );
     let mut outbound = OutboundDatagramShadowsocks::new(socket, server_addr);
-    let ctx = SsContext::new(ServerType::Server);
+    let ctx = SsContext::default();
     let target: Address = "1.1.1.1:53".parse::<SocketAddr>().unwrap().into();
     let response = |session_id, packet_id, payload: &[u8]| {
         let mut control = UdpSocketControlData::default();
@@ -281,10 +281,10 @@ fn alternating_authenticated_server_sessions_reject_replayed_responses() {
 fn chained_shadowsocks_receives_can_lease_nested_buffers() {
     let (io, _, server_addr) = fixture();
     let config = ServerConfig::new(server_addr, "synthetic-password", CipherKind::AES_256_GCM).unwrap();
-    let socket = ProxySocket::from_socket(UdpSocketType::Client, SsContext::new_shared(ServerType::Local), &config, io);
+    let socket = ProxySocket::from_socket(UdpSocketType::Client, SsContext::new_shared(), &config, io);
     let inner = OutboundDatagramShadowsocks::new(socket, server_addr);
     let io = ShadowsocksUdpIo::new(AnyOutboundDatagram::dynamic(inner));
-    let socket = ProxySocket::from_socket(UdpSocketType::Client, SsContext::new_shared(ServerType::Local), &config, io);
+    let socket = ProxySocket::from_socket(UdpSocketType::Client, SsContext::new_shared(), &config, io);
     let mut outer = OutboundDatagramShadowsocks::new(socket, server_addr);
     let mut cx = Context::from_waker(futures::task::noop_waker_ref());
     assert!(outer.poll_next_unpin(&mut cx).is_pending());
@@ -316,7 +316,7 @@ fn single_send_retains_ciphertext_across_pending() {
     let method = CipherKind::AEAD2022_BLAKE3_CHACHA20_POLY1305;
     let config = ServerConfig::new(server, STANDARD.encode([7; 32]), method).unwrap();
     let mut outbound = OutboundDatagramShadowsocks::new(ProxySocket::from_socket(
-        UdpSocketType::Client, SsContext::new_shared(ServerType::Local),
+        UdpSocketType::Client, SsContext::new_shared(),
         &config, PendingSend::default(),
     ), server);
     let mut cx = Context::from_waker(noop_waker_ref());
@@ -337,7 +337,7 @@ fn single_send_retains_ciphertext_across_pending() {
 fn batch_pending_keeps_ciphertext_and_reserves_distinct_packet_ids() {
     let (io, probe, server_addr) = fixture();
     let cfg = ServerConfig::new(server_addr, STANDARD.encode([7_u8; 32]), CipherKind::AEAD2022_BLAKE3_AES_256_GCM).unwrap();
-    let socket = ProxySocket::from_socket(UdpSocketType::Client, SsContext::new_shared(ServerType::Local), &cfg, io);
+    let socket = ProxySocket::from_socket(UdpSocketType::Client, SsContext::new_shared(), &cfg, io);
     let mut outbound = OutboundDatagramShadowsocks::new(socket, server_addr);
     let mut batch = PacketBatch::default();
     for payload in [b"one".as_slice(), b"two", b""] {
@@ -368,9 +368,9 @@ fn batch_receive_drops_replays_and_bad_ciphertext() {
     let (io, probe, server_addr) = fixture();
     let method = CipherKind::AEAD2022_BLAKE3_AES_256_GCM;
     let cfg = ServerConfig::new(server_addr, STANDARD.encode([7_u8; 32]), method).unwrap();
-    let socket = ProxySocket::from_socket(UdpSocketType::Client, SsContext::new_shared(ServerType::Local), &cfg, io);
+    let socket = ProxySocket::from_socket(UdpSocketType::Client, SsContext::new_shared(), &cfg, io);
     let mut outbound = OutboundDatagramShadowsocks::new(socket, server_addr);
-    let ctx = SsContext::new(ServerType::Server);
+    let ctx = SsContext::default();
     let address: Address = "1.1.1.1:53".parse::<SocketAddr>().unwrap().into();
     let response = |packet_id, client_session_id| {
         let mut control = UdpSocketControlData::default();
@@ -404,13 +404,13 @@ async fn physical_batch_roundtrip(wrapped: bool, cached_read: bool) {
         let mut outbound = if wrapped {
             let transport = ShadowsocksUdpIo::new(AnyOutboundDatagram::new(Box::new(NativeDatagram::new(client).unwrap())));
             AnyOutboundDatagram::new(OutboundDatagramShadowsocks::new(ProxySocket::from_socket(
-                UdpSocketType::Client, SsContext::new_shared(ServerType::Local), &cfg, transport), server_addr))
+                UdpSocketType::Client, SsContext::new_shared(), &cfg, transport), server_addr))
         } else {
             AnyOutboundDatagram::new(OutboundDatagramShadowsocks::new(ProxySocket::from_socket(
-                UdpSocketType::Client, SsContext::new_shared(ServerType::Local), &cfg,
+                UdpSocketType::Client, SsContext::new_shared(), &cfg,
                 ShadowsocksUdpSocket::new(client, None)), server_addr))
         };
-        let server = ProxySocket::from_socket(UdpSocketType::Server, SsContext::new_shared(ServerType::Server), &cfg,
+        let server = ProxySocket::from_socket(UdpSocketType::Server, SsContext::new_shared(), &cfg,
             ShadowsocksUdpSocket::new(server, None));
         let mut batch = PacketBatch::default();
         for payload in [b"one".as_slice(), b"two", b""] {
@@ -464,7 +464,7 @@ async fn wrapped_encrypted_batch_roundtrip() { physical_batch_roundtrip(true, fa
 fn batch_send_error_keeps_prepared_suffix_and_packet_ids() {
     let (io, probe, server_addr) = fixture();
     let cfg = ServerConfig::new(server_addr, STANDARD.encode([7_u8; 32]), CipherKind::AEAD2022_BLAKE3_AES_256_GCM).unwrap();
-    let socket = ProxySocket::from_socket(UdpSocketType::Client, SsContext::new_shared(ServerType::Local), &cfg, io);
+    let socket = ProxySocket::from_socket(UdpSocketType::Client, SsContext::new_shared(), &cfg, io);
     let mut outbound = OutboundDatagramShadowsocks::new(socket, server_addr);
     let mut batch = PacketBatch::default();
     for _ in 0..3 {
@@ -496,7 +496,7 @@ async fn wrapped_batch_receive_preserves_previously_buffered_packets() {
 fn ciphertext_crossing_byte_budget_is_encoded_only_once() {
     let (io, probe, server_addr) = fixture();
     let cfg = ServerConfig::new(server_addr, STANDARD.encode([7_u8; 32]), CipherKind::AEAD2022_BLAKE3_AES_256_GCM).unwrap();
-    let socket = ProxySocket::from_socket(UdpSocketType::Client, SsContext::new_shared(ServerType::Local), &cfg, io);
+    let socket = ProxySocket::from_socket(UdpSocketType::Client, SsContext::new_shared(), &cfg, io);
     let mut outbound = OutboundDatagramShadowsocks::new(socket, server_addr);
     let mut batch = PacketBatch::default();
     for _ in 0..16 {
@@ -537,7 +537,7 @@ fn scratch_send_covers_sync_success_would_block_partial_errors_and_budget() {
     let new_state = || {
         let socket = ProxySocket::from_socket(
             UdpSocketType::Client,
-            SsContext::new_shared(ServerType::Local),
+            SsContext::new_shared(),
             &cfg,
             (),
         );
@@ -567,7 +567,6 @@ fn scratch_send_covers_sync_success_would_block_partial_errors_and_budget() {
         codec,
         &mut control,
         None,
-        MAX_BATCH_PACKETS,
         &batch,
         &mut queue,
         |slices: &[DatagramSlice<'_>]| {
@@ -583,7 +582,7 @@ fn scratch_send_covers_sync_success_would_block_partial_errors_and_budget() {
     assert!(result.error.is_none());
     assert!(!queue.has_pending());
     assert_eq!(control.packet_id, 2);
-    let server_ctx = SsContext::new(ServerType::Server);
+    let server_ctx = SsContext::default();
     for (idx, mut wire) in wire_packets.into_iter().enumerate() {
         let (len, addr, ctrl) =
             decrypt_client_payload(&server_ctx, cfg.method(), cfg.key(), &mut wire, None).unwrap();
@@ -603,7 +602,6 @@ fn scratch_send_covers_sync_success_would_block_partial_errors_and_budget() {
         codec,
         &mut control,
         None,
-        MAX_BATCH_PACKETS,
         &batch,
         &mut queue,
         |_| Err(io::Error::from(io::ErrorKind::WouldBlock)),
@@ -631,7 +629,6 @@ fn scratch_send_covers_sync_success_would_block_partial_errors_and_budget() {
         codec,
         &mut control,
         None,
-        MAX_BATCH_PACKETS,
         &batch,
         &mut queue,
         |slices| {
@@ -661,7 +658,6 @@ fn scratch_send_covers_sync_success_would_block_partial_errors_and_budget() {
         codec,
         &mut control,
         Some(16),
-        MAX_BATCH_PACKETS,
         &batch,
         &mut queue,
         |_| {
@@ -691,7 +687,6 @@ fn scratch_send_covers_sync_success_would_block_partial_errors_and_budget() {
         codec,
         &mut control,
         Some(150),
-        MAX_BATCH_PACKETS,
         &batch,
         &mut queue,
         |slices| {
@@ -724,7 +719,6 @@ fn scratch_send_covers_sync_success_would_block_partial_errors_and_budget() {
         codec,
         &mut control,
         None,
-        MAX_BATCH_PACKETS,
         &batch,
         &mut queue,
         |slices| Ok(BatchResult::sent(slices.len())),
@@ -762,7 +756,7 @@ async fn direct_udp_batch_domain_destination_roundtrip_aead_and_2022() {
             let mut outbound = OutboundDatagramShadowsocks::new(
                 ProxySocket::from_socket(
                     UdpSocketType::Client,
-                    SsContext::new_shared(ServerType::Local),
+                    SsContext::new_shared(),
                     &cfg,
                     ShadowsocksUdpSocket::new(client_sock, None),
                 ),
@@ -770,7 +764,7 @@ async fn direct_udp_batch_domain_destination_roundtrip_aead_and_2022() {
             );
             let server = ProxySocket::from_socket(
                 UdpSocketType::Server,
-                SsContext::new_shared(ServerType::Server),
+                SsContext::new_shared(),
                 &cfg,
                 ShadowsocksUdpSocket::new(server_sock, None),
             );
@@ -881,7 +875,6 @@ fn scratch_would_block_spills_without_reencoding_outer_batch() {
                 codec,
                 ss_control,
                 None,
-                MAX_BATCH_PACKETS,
                 packet_batch,
                 queue,
                 |slices| {
@@ -929,7 +922,7 @@ fn scratch_would_block_spills_without_reencoding_outer_batch() {
     let mut outbound = OutboundDatagramShadowsocks::new(
         ProxySocket::from_socket(
             UdpSocketType::Client,
-            SsContext::new_shared(ServerType::Local),
+            SsContext::new_shared(),
             &cfg,
             transport,
         ),
@@ -986,7 +979,7 @@ fn scratch_would_block_spills_without_reencoding_outer_batch() {
     let mut outbound = OutboundDatagramShadowsocks::new(
         ProxySocket::from_socket(
             UdpSocketType::Client,
-            SsContext::new_shared(ServerType::Local),
+            SsContext::new_shared(),
             &cfg,
             transport,
         ),
@@ -1042,12 +1035,12 @@ fn single_recv_yields_after_empty_budget_and_recovers_valid_response() {
     let cfg = ServerConfig::new(server_addr, STANDARD.encode([7_u8; 32]), method).unwrap();
     let socket = ProxySocket::from_socket(
         UdpSocketType::Client,
-        SsContext::new_shared(ServerType::Local),
+        SsContext::new_shared(),
         &cfg,
         io,
     );
     let mut outbound = OutboundDatagramShadowsocks::new(socket, server_addr);
-    let ctx = SsContext::new(ServerType::Server);
+    let ctx = SsContext::default();
     let target: Address = "1.1.1.1:53".parse::<SocketAddr>().unwrap().into();
     let mut control = UdpSocketControlData::default();
     control.server_session_id = 1;

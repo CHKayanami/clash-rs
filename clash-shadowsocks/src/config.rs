@@ -38,20 +38,10 @@ const AEAD2022_PASSWORD_BASE64_ENGINE: base64::engine::GeneralPurpose = base64::
         .with_decode_padding_mode(base64::engine::DecodePaddingMode::Indifferent),
 );
 
-/// Shadowsocks server type
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub enum ServerType {
-    /// Running as a local service
-    Local,
-
-    /// Running as a shadowsocks server
-    Server,
-}
-
 /// Server's user
 #[derive(Clone)]
 pub struct ServerUser {
-    name: String,
+    name: Arc<str>,
     key: Bytes,
     identity_hash: [u8; 16],
     #[cfg(feature = "aead-cipher-2022")]
@@ -74,10 +64,10 @@ impl ServerUser {
     /// Create a user
     pub fn new<N, K>(name: N, key: K) -> Self
     where
-        N: Into<String>,
+        N: AsRef<str>,
         K: Into<Bytes>,
     {
-        let name = name.into();
+        let name = Arc::from(name.as_ref());
         let key = key.into();
 
         let hash = blake3::hash(&key);
@@ -99,7 +89,7 @@ impl ServerUser {
     /// Create a user from encoded key
     pub fn with_encoded_key<N>(name: N, key: &str) -> Result<Self, ServerUserError>
     where
-        N: Into<String>,
+        N: AsRef<str>,
     {
         let key = USER_KEY_BASE64_ENGINE.decode(key)?;
         Ok(Self::new(name, key))
@@ -107,7 +97,11 @@ impl ServerUser {
 
     /// Name of the user
     pub fn name(&self) -> &str {
-        self.name.as_str()
+        &self.name
+    }
+
+    pub fn shared_name(&self) -> Arc<str> {
+        Arc::clone(&self.name)
     }
 
     /// Encryption key of user
@@ -159,15 +153,9 @@ impl ServerUserManager {
         Self { users: HashMap::new() }
     }
 
-    /// Add a new user
-    pub fn add_user(&mut self, user: ServerUser) {
-        self.users.insert(user.identity_hash_bytes(), Arc::new(user));
-    }
-
-    /// Get user by hash key
-    #[cfg(feature = "aead-cipher-2022")]
-    pub(crate) fn get_user_by_hash(&self, user_hash: &[u8]) -> Option<&ServerUser> {
-        self.get_user_arc_by_hash(user_hash).map(AsRef::as_ref)
+    /// Insert a user, returning false if this identity replaced an existing user.
+    pub fn add_user(&mut self, user: ServerUser) -> bool {
+        self.users.insert(user.identity_hash_bytes(), Arc::new(user)).is_none()
     }
 
     /// Get borrowed shared user reference by hash key without cloning the `Arc`.
@@ -400,8 +388,8 @@ impl ServerConfig {
     }
 
     /// Set user manager, enable Server's multi-user support with EIH
-    pub fn set_user_manager(&mut self, user_manager: ServerUserManager) {
-        self.user_manager = Some(Arc::new(user_manager));
+    pub fn set_user_manager(&mut self, user_manager: impl Into<Arc<ServerUserManager>>) {
+        self.user_manager = Some(user_manager.into());
     }
 
     /// Clone user manager (Server)

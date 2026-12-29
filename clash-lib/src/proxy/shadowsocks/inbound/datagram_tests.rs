@@ -8,7 +8,7 @@ use super::super::session::{CLIENT_CONTROL_TTL, ClientControl, ClientSessionKey,
 use bytes::BytesMut;
 use futures::{SinkExt, StreamExt, future::poll_fn};
 use shadowsocks::{
-    config::{ServerConfig, ServerType},
+    config::ServerConfig,
     context::Context as SsContext,
     crypto::CipherKind,
     relay::{
@@ -20,9 +20,8 @@ use shadowsocks::{
             proxy_socket::UdpSocketType,
         },
     },
-    security::replay::PacketWindow,
 };
-use tokio::{net::UdpSocket, time::{sleep, timeout}};
+use tokio::{net::UdpSocket, time::{advance, sleep, timeout}};
 
 fn accept_test_packet<'a>(
     inbound: &'a mut InboundShadowsocksDatagram,
@@ -38,6 +37,11 @@ fn accept_test_packet<'a>(
     inbound.sessions.accept_packet(src, borrowed, Instant::now())
 }
 
+fn response_packet_id(inbound: &InboundShadowsocksDatagram, key: ClientSessionKey) -> u64 {
+    let client = &inbound.sessions.client_controls[&key];
+    client.aead.as_ref().unwrap().ctrl.packet_id
+}
+
 async fn fixture(
     allow_lan: bool,
     bind: &str,
@@ -49,14 +53,14 @@ async fn fixture(
         CipherKind::AEAD2022_BLAKE3_AES_128_GCM,
     ).map_err(new_io_error)?;
     let socket = ProxySocket::from_socket(
-        UdpSocketType::Server, SsContext::new_shared(ServerType::Server),
+        UdpSocketType::Server, SsContext::new_shared(),
         &config, socket.into(),
     );
     Ok((InboundShadowsocksDatagram::new(socket, allow_lan)?, address))
 }
 
 fn packet(session: u64, id: u64) -> BytesMut {
-    let context = SsContext::new(ServerType::Local);
+    let context = SsContext::default();
     let mut control = UdpSocketControlData::default();
     control.client_session_id = session;
     control.packet_id = id;
@@ -113,25 +117,23 @@ async fn local_only_udp_gate_drops_disallowed_sources_before_session_creation()
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn idle_expiration_is_bounded_and_removes_all_session_indexes()
 -> io::Result<()> {
     let (mut inbound, _) = fixture(true, "127.0.0.1:0").await?;
     for id in 0..130_u64 {
-        let key = ClientSessionKey::Aead2022 { client_session_id: id, user_hash: None };
         let address = SocketAddr::new("127.0.0.1".parse().unwrap(), 1000 + id as u16);
-        let mut ctrl = UdpSocketControlData::default();
-        ctrl.server_session_id = id;
-        inbound.sessions.expirations.insert(key, Duration::ZERO);
-        inbound.sessions.client_controls.insert(key, ClientControl {
-            inbound_user: None, ctrl, logical_addr: address, client_addr: address,
-            last_seen: Instant::now() - CLIENT_CONTROL_TTL,
-            window: PacketWindow::new(),
-        });
-        inbound.sessions.address_sessions.insert(address, key);
-        inbound.sessions.server_session_ids.insert(id);
+        let ctrl = DecodedControl {
+            client_session_id: id,
+            server_session_id: 0,
+            packet_id: 0,
+            user: None,
+        };
+        inbound.sessions.accept_packet(
+            address, Some(ctrl), Instant::now(),
+        ).unwrap();
     }
-    sleep(Duration::from_millis(10)).await;
+    advance(CLIENT_CONTROL_TTL + Duration::from_secs(1)).await;
     let mut cx = Context::from_waker(futures::task::noop_waker_ref());
     assert!(inbound.poll_next_unpin(&mut cx).is_pending());
     // Tokio's cooperative budget may yield before our own 128-entry budget.
@@ -180,7 +182,6 @@ fn logical_ports_handle_exhaustion_and_reuse() {
 #[tokio::test(start_paused = true)]
 async fn successful_response_renews_idle_timer() -> io::Result<()> {
     use futures::task::noop_waker_ref;
-    use tokio::time::advance;
 
     let (mut inbound, _) = fixture(true, "127.0.0.1:0").await?;
     let peer = UdpSocket::bind("127.0.0.1:0").await?;
@@ -216,7 +217,7 @@ async fn replies_reuse_storage_and_keep_independent_packet_ids() -> anyhow::Resu
 
     let (mut inbound, address) = fixture(true, "127.0.0.1:0").await?;
     let peer = UdpSocket::bind("127.0.0.1:0").await?;
-    let context = SsContext::new(ServerType::Local);
+    let context = SsContext::default();
     let mut storage = None;
     for (id, data) in [b"longer reply".as_slice(), b"x"].into_iter().enumerate() {
         peer.send_to(&packet(101, 77 + id as u64), address).await?;
@@ -251,7 +252,7 @@ async fn batch_receive_and_send_handles_domains_expired_prefix_and_migration() -
     let (mut inbound, address) = fixture(true, "127.0.0.1:0").await?;
     let peer = UdpSocket::bind("127.0.0.1:0").await?;
     let migrated_peer = UdpSocket::bind("127.0.0.1:0").await?;
-    let context = SsContext::new(ServerType::Local);
+    let context = SsContext::default();
 
     let make_domain_req = |session: u64, id: u64, payload: &[u8]| {
         let mut control = UdpSocketControlData::default();
@@ -358,7 +359,7 @@ async fn batch_send_spill_retains_packet_ids_across_drain() -> anyhow::Result<()
 
     let (mut inbound, address) = fixture(true, "127.0.0.1:0").await?;
     let peer = UdpSocket::bind("127.0.0.1:0").await?;
-    let context = SsContext::new(ServerType::Local);
+    let context = SsContext::default();
 
     peer.send_to(&packet(701, 0), address).await?;
     let mut incoming = Vec::new();
@@ -371,7 +372,8 @@ async fn batch_send_spill_retains_packet_ids_across_drain() -> anyhow::Result<()
     // without allocating another packet_id.
     let mut scratch = BytesMut::new();
     let client = inbound.sessions.client_controls.get_mut(&session).unwrap();
-    let server_session_id = client.ctrl.server_session_id;
+    let generation = client.generation;
+    let client = client.aead.as_mut().unwrap();
     let (_, codec) = inbound.socket.split_mut();
     codec.encode_next_packet_into_at(
         AddressRef::SocketAddress("1.1.1.1:53".parse()?),
@@ -381,7 +383,7 @@ async fn batch_send_spill_retains_packet_ids_across_drain() -> anyhow::Result<()
         current_unix_timestamp(),
     )?;
     assert_eq!(client.ctrl.packet_id, 1);
-    let pending = PendingResponse { session, server_session_id };
+    let pending = PendingResponse { session, generation };
     inbound
         .pending_queue
         .packets
@@ -397,7 +399,7 @@ async fn batch_send_spill_retains_packet_ids_across_drain() -> anyhow::Result<()
     let result = poll_fn(|cx| inbound.poll_send_batch(cx, &mut batch)).await;
     assert_eq!(result.sent, 1);
     assert!(result.error.is_none());
-    assert_eq!(inbound.sessions.client_controls[&session].ctrl.packet_id, 1);
+    assert_eq!(response_packet_id(&inbound, session), 1);
     assert!(inbound.pending_queue.packets.is_empty());
 
     let mut wire = [0u8; 1024];
@@ -416,7 +418,7 @@ async fn expired_spilled_prefix_reports_dropped_immediately_without_desync() -> 
 
     let (mut inbound, address) = fixture(true, "127.0.0.1:0").await?;
     let peer = UdpSocket::bind("127.0.0.1:0").await?;
-    let context = SsContext::new(ServerType::Local);
+    let context = SsContext::default();
 
     peer.send_to(&packet(801, 0), address).await?;
     let mut incoming = Vec::new();
@@ -428,7 +430,8 @@ async fn expired_spilled_prefix_reports_dropped_immediately_without_desync() -> 
     let mut buf_b = BytesMut::new();
     let mut buf_c = BytesMut::new();
     let client = inbound.sessions.client_controls.get_mut(&session).unwrap();
-    let server_session_id = client.ctrl.server_session_id;
+    let generation = client.generation;
+    let client = client.aead.as_mut().unwrap();
     let (_, codec) = inbound.socket.split_mut();
     let now_secs = codec.current_timestamp();
     codec.encode_next_packet_into_at(
@@ -452,16 +455,16 @@ async fn expired_spilled_prefix_reports_dropped_immediately_without_desync() -> 
         data: Bytes::from_static(b"expired-a"),
         meta: PendingResponse {
             session: ClientSessionKey::Legacy("127.0.0.1:9999".parse()?),
-            server_session_id: 1,
+            generation: 1,
         },
     });
     inbound.pending_queue.packets.push_back(PendingPacket {
         data: buf_b.freeze(),
-        meta: PendingResponse { session, server_session_id },
+        meta: PendingResponse { session, generation },
     });
     inbound.pending_queue.deferred = Some(PendingPacket {
         data: buf_c.freeze(),
-        meta: PendingResponse { session, server_session_id },
+        meta: PendingResponse { session, generation },
     });
 
     let mut outer = PacketBatch::default();
@@ -490,7 +493,7 @@ async fn expired_spilled_prefix_reports_dropped_immediately_without_desync() -> 
             outer.complete();
         }
     }
-    assert_eq!(inbound.sessions.client_controls[&session].ctrl.packet_id, 2);
+    assert_eq!(response_packet_id(&inbound, session), 2);
 
     let mut wire = [0u8; 1024];
     for (expected, expected_id) in [(b"live-b".as_slice(), 0), (b"live-c".as_slice(), 1)] {
@@ -514,7 +517,7 @@ async fn residual_preparation_error_is_returned_after_queue_empties() -> anyhow:
     let logical = incoming[0].src_addr.clone();
     let SocksAddr::Ip(logical_addr) = logical else { unreachable!() };
     let session = inbound.sessions.address_sessions[&logical_addr];
-    let packet_id_before = inbound.sessions.client_controls[&session].ctrl.packet_id;
+    let packet_id_before = response_packet_id(&inbound, session);
 
     // Simulate queue drained after a send failure while a trailing encode error remains.
     inbound.pending_queue.preparation_error = Some(io::Error::other("deferred encode error"));
@@ -531,7 +534,7 @@ async fn residual_preparation_error_is_returned_after_queue_empties() -> anyhow:
     assert_eq!(result.sent, 0);
     let err = result.error.expect("residual preparation error must be reported");
     assert_eq!(err.to_string(), "deferred encode error");
-    assert_eq!(inbound.sessions.client_controls[&session].ctrl.packet_id, packet_id_before);
+    assert_eq!(response_packet_id(&inbound, session), packet_id_before);
     assert!(!inbound.pending_queue.has_pending());
     Ok(())
 }
@@ -585,4 +588,23 @@ async fn single_recv_drops_oversized_mtu_and_yields_after_empty_budget() -> io::
         .expect("stream must not terminate on oversized MTU packets");
     assert_eq!(got.data.as_ref(), b"request");
     Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn legacy_reuse_rejects_stale_responses_without_replay_state() {
+    let mut sessions = SessionTable::default();
+    let src = "127.0.0.1:12345".parse().unwrap();
+    let client = sessions.accept_packet(src, None, Instant::now()).unwrap();
+    assert!(client.aead.is_none());
+    let pending = PendingResponse {
+        session: ClientSessionKey::Legacy(src),
+        generation: client.generation,
+    };
+    assert_eq!(sessions.live_addr(&pending), Some(src));
+    advance(CLIENT_CONTROL_TTL + Duration::from_secs(1)).await;
+    sessions.poll_expirations(&mut Context::from_waker(futures::task::noop_waker_ref()));
+    assert!(sessions.client_controls.is_empty());
+    sessions.accept_packet(src, None, Instant::now()).unwrap();
+    assert!(sessions.server_session_ids.is_empty());
+    assert_eq!(sessions.live_addr(&pending), None);
 }

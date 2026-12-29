@@ -657,7 +657,7 @@ where
 mod tests {
     use super::*;
     use base64::{Engine, engine::general_purpose::STANDARD};
-    use crate::{config::{ServerType, ServerUser}, context::Context as SsContext, net::UdpSocket};
+    use crate::{config::ServerUser, context::Context as SsContext, net::UdpSocket};
 
     #[tokio::test]
     async fn aead2022_socket_send_assigns_ids_and_round_trips_with_prepared_aes() {
@@ -683,11 +683,11 @@ mod tests {
                 let client_config = ServerConfig::new(server_addr, client_password, method).unwrap();
                 let client_io = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
                 let server = ProxySocket::from_socket(
-                    UdpSocketType::Server, SsContext::new_shared(ServerType::Server),
+                    UdpSocketType::Server, SsContext::new_shared(),
                     &server_config, UdpSocket::from(server_io),
                 );
                 let client = ProxySocket::from_socket(
-                    UdpSocketType::Client, SsContext::new_shared(ServerType::Local),
+                    UdpSocketType::Client, SsContext::new_shared(),
                     &client_config, UdpSocket::from(client_io),
                 );
 
@@ -734,19 +734,19 @@ mod tests {
         .unwrap();
         let client_a = ProxySocket::from_socket(
             UdpSocketType::Client,
-            SsContext::new_shared(ServerType::Local),
+            SsContext::new_shared(),
             &aes_cfg,
             (),
         );
         let client_b = ProxySocket::from_socket(
             UdpSocketType::Client,
-            SsContext::new_shared(ServerType::Local),
+            SsContext::new_shared(),
             &aes_cfg,
             (),
         );
         let server = ProxySocket::from_socket(
             UdpSocketType::Server,
-            SsContext::new_shared(ServerType::Server),
+            SsContext::new_shared(),
             &aes_cfg,
             (),
         );
@@ -764,13 +764,13 @@ mod tests {
         .unwrap();
         let chacha_a = ProxySocket::from_socket(
             UdpSocketType::Client,
-            SsContext::new_shared(ServerType::Local),
+            SsContext::new_shared(),
             &chacha_cfg,
             (),
         );
         let chacha_b = ProxySocket::from_socket(
             UdpSocketType::Server,
-            SsContext::new_shared(ServerType::Server),
+            SsContext::new_shared(),
             &chacha_cfg,
             (),
         );
