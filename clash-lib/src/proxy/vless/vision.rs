@@ -208,7 +208,7 @@ impl VisionFilter {
         if self.record_filter_count == 0 {
             return;
         }
-        self.record_filter_count = self.record_filter_count.saturating_sub(1);
+        self.record_filter_count -= 1;
 
         let mut offset = 0;
         while offset + 5 <= data.len() {

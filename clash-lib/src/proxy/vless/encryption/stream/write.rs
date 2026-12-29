@@ -7,7 +7,7 @@ use std::{
 };
 use futures::ready;
 use tokio::io::AsyncWrite;
-use super::{EncryptionStream, PendingWrite};
+use super::EncryptionStream;
 use super::super::{FRAME_HEADER_LEN, MAX_FRAME_PLAINTEXT, MAX_NONCE, TAG_LEN};
 use super::super::crypto::{StreamAead, encode_length};
 
@@ -18,7 +18,6 @@ impl EncryptionStream {
         header[3..].copy_from_slice(&encode_length(plaintext_len + TAG_LEN));
         let send = self.send.as_mut().expect("send AEAD initialized");
         let rekey = send.nonce == MAX_NONCE;
-        self.write_wire.clear();
         if let Some(prewrite) = self.prewrite.take() {
             self.write_wire = prewrite;
         }
@@ -39,35 +38,30 @@ impl EncryptionStream {
         Ok(plaintext_len)
     }
 
-    pub(super) fn poll_pending_write(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
-        let pending = self.pending_write.as_mut().expect("pending write exists");
-        while pending.offset < self.write_wire.len() {
-            match Pin::new(&mut self.inner).poll_write(cx, &self.write_wire[pending.offset..]) {
-                Poll::Ready(Ok(0)) => {
-                    self.pending_write = None;
-                    return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
-                }
-                Poll::Ready(Ok(written)) => pending.offset += written,
-                Poll::Ready(Err(error)) => {
-                    self.pending_write = None;
-                    return Poll::Ready(Err(error));
-                }
-                Poll::Pending => return Poll::Pending,
+    pub(super) fn poll_drain_pending(
+        &mut self, cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        while self.write_offset < self.write_wire.len() {
+            let remaining = &self.write_wire[self.write_offset..];
+            let n = ready!(Pin::new(&mut self.inner).poll_write(cx, remaining))?;
+            if n == 0 {
+                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
             }
+            self.write_offset += n;
         }
-        let done = self
-            .pending_write
-            .take()
-            .expect("completed pending write exists");
         self.write_wire.clear();
-        Poll::Ready(Ok(done.plaintext_len))
+        self.write_offset = 0;
+        Poll::Ready(Ok(()))
     }
 
-    fn poll_drain_pending(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.pending_write.is_some() {
-            ready!(self.poll_pending_write(cx))?;
+    // The wire buffer owns this input even if the transport stalls.
+    pub(super) fn accept_buffered(
+        &mut self, cx: &mut Context<'_>, consumed: usize,
+    ) -> Poll<io::Result<usize>> {
+        if let Poll::Ready(Err(error)) = self.poll_drain_pending(cx) {
+            return Poll::Ready(Err(error));
         }
-        Poll::Ready(Ok(()))
+        Poll::Ready(Ok(consumed))
     }
 
     pub(super) fn poll_write_inner(
@@ -78,17 +72,12 @@ impl EncryptionStream {
         if self.direct_write || self.vision.as_ref().is_some_and(|opts| opts.write_direct()) {
             return self.poll_direct_write(cx, input);
         }
-        if self.pending_write.is_none() {
-            if input.is_empty() {
-                return Poll::Ready(Ok(0));
-            }
-            let plaintext_len = self.frame(input)?;
-            self.pending_write = Some(PendingWrite {
-                offset: 0,
-                plaintext_len,
-            });
+        ready!(self.poll_drain_pending(cx))?;
+        if input.is_empty() {
+            return Poll::Ready(Ok(0));
         }
-        self.poll_pending_write(cx)
+        let consumed = self.frame(input)?;
+        self.accept_buffered(cx, consumed)
     }
 
     pub(super) fn poll_write_vectored_inner(

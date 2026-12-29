@@ -1,6 +1,6 @@
 pub(crate) use stream::VlessStream;
 pub(crate) use vision::VisionStream;
-use self::encryption::{EncryptionClient, EncryptionOptions};
+use self::encryption::EncryptionClient;
 use self::stream::{VLESS_COMMAND_MUX, VLESS_COMMAND_TCP};
 use super::{
     AnyOutboundDatagram, AnyStream, DialWithConnector,
@@ -35,25 +35,18 @@ pub struct HandlerOptions {
     pub server: String,
     pub port: u16,
     pub uuid: Uuid,
-    pub(crate) encryption: Option<Arc<EncryptionOptions>>,
+    pub(crate) encryption: Option<Arc<EncryptionClient>>,
     pub udp: bool,
     pub transport: Option<TransportLayer>,
     pub tls: Option<TransportLayer>,
-    pub flow: Option<String>,
-    pub smux: Option<MuxOption>,
+    pub vision: bool,
 }
 
 pub struct Handler {
-    dial: Arc<DialConfig>,
+    dial: Arc<HandlerOptions>,
     connector: Option<Arc<RemoteConnector>>,
     mux: MuxManager,
     xudp_pool: Arc<xudp::XudpPool>,
-}
-
-struct DialConfig {
-    opts: HandlerOptions,
-    vision: bool,
-    encryption: Option<Arc<EncryptionClient>>,
 }
 
 #[cfg(test)]
@@ -74,8 +67,8 @@ mod config_tests {
         for network in [None, Some("tcp"), Some("raw")] {
             config.network = network.map(str::to_owned);
             let handler = Handler::try_from(&config).unwrap();
-            assert_eq!(handler.dial.opts.flow.as_deref(), Some("xtls-rprx-vision"));
-            assert!(handler.dial.opts.udp);
+            assert!(handler.dial.vision);
+            assert!(handler.dial.udp);
         }
         for flow in ["xtls-rprx-vision", "xtls-rprx-vision-udp443"] {
             config.flow = Some(flow.into());
@@ -91,7 +84,7 @@ mod config_tests {
 impl std::fmt::Debug for Handler {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Vless")
-            .field("name", &self.dial.opts.name)
+            .field("name", &self.dial.name)
             .finish()
     }
 }
@@ -102,7 +95,7 @@ impl DialWithConnector for Handler {
     }
 
     fn support_dialer(&self) -> Option<&str> {
-        self.dial.opts.common_opts.connector.as_deref()
+        self.dial.common_opts.connector.as_deref()
     }
 }
 
@@ -110,18 +103,13 @@ impl Handler {
     pub fn new(
         opts: HandlerOptions,
         connector: Option<Arc<RemoteConnector>>,
+        smux: Option<&MuxOption>,
     ) -> Self {
-        let mux = MuxManager::new(opts.smux.as_ref());
-        let xudp_pool = xudp::XudpPool::new(4, 256);
-
-        let encryption = opts.encryption.clone().map(EncryptionClient::new);
-        let vision = opts.flow.as_deref() == Some("xtls-rprx-vision");
-
         Self {
-            dial: Arc::new(DialConfig { opts, vision, encryption }),
+            dial: Arc::new(opts),
             connector,
-            mux,
-            xudp_pool,
+            mux: MuxManager::new(smux),
+            xudp_pool: xudp::XudpPool::with_defaults(),
         }
     }
 
@@ -130,7 +118,7 @@ impl Handler {
     }
 }
 
-impl DialConfig {
+impl HandlerOptions {
     async fn dial_proxy_stream(
         &self,
         connector: &RemoteConnector,
@@ -140,15 +128,15 @@ impl DialConfig {
         command: u8,
     ) -> io::Result<AnyStream> {
         let dialer = TransportDialer {
-            server: &self.opts.server,
-            port: self.opts.port,
-            common: &self.opts.common_opts,
+            server: &self.server,
+            port: self.port,
+            common: &self.common_opts,
             session: sess,
-            tls: self.opts.tls.as_ref(),
+            tls: self.tls.as_ref(),
             resolver,
             connector,
         };
-        let (s, mut vision_opts) = match &self.opts.transport {
+        let (s, mut vision_opts) = match &self.transport {
             Some(TransportLayer::XHttp(client)) => (client.dial(&dialer).await?, None),
             None if command == VLESS_COMMAND_TCP
                 && self.encryption.is_none() && self.vision =>
@@ -169,7 +157,7 @@ impl DialConfig {
             s
         };
 
-        let uuid = self.opts.uuid;
+        let uuid = self.uuid;
         let vless_stream = VlessStream::new(s, uuid, destination, command, self.vision);
 
         if self.vision {
@@ -217,11 +205,11 @@ impl MuxOutbound for Handler {
 
 impl OutboundHandler for Handler {
     fn name(&self) -> &str {
-        &self.dial.opts.name
+        &self.dial.name
     }
 
     fn server_name(&self) -> Option<&str> {
-        Some(&self.dial.opts.server)
+        Some(&self.dial.server)
     }
 
     fn proto(&self) -> OutboundType {
@@ -229,7 +217,7 @@ impl OutboundHandler for Handler {
     }
 
     fn support_udp(&self) -> bool {
-        self.dial.opts.udp || self.mux.supports_udp()
+        self.dial.udp || self.mux.supports_udp()
     }
 
     async fn connect_stream(
@@ -251,7 +239,7 @@ impl OutboundHandler for Handler {
     fn set_keep_idle(&self, keep: bool) {
         self.mux.set_keep_idle(keep);
         self.xudp_pool.set_keep_idle(keep);
-        if let Some(transport) = &self.dial.opts.transport {
+        if let Some(transport) = &self.dial.transport {
             transport.set_keep_idle(keep);
         }
     }
@@ -259,7 +247,7 @@ impl OutboundHandler for Handler {
     fn close_idle_connections(&self) {
         self.mux.close_idle_connections();
         self.xudp_pool.close_idle_connections();
-        if let Some(transport) = &self.dial.opts.transport {
+        if let Some(transport) = &self.dial.transport {
             transport.close_idle_connections();
         }
     }
@@ -267,7 +255,7 @@ impl OutboundHandler for Handler {
     fn prune_stale_idle_connections(&self) {
         self.mux.prune_stale_idle_connections();
         self.xudp_pool.prune_stale_idle_connections();
-        if let Some(transport) = &self.dial.opts.transport {
+        if let Some(transport) = &self.dial.transport {
             transport.prune_stale_idle_connections();
         }
     }
@@ -276,10 +264,10 @@ impl OutboundHandler for Handler {
 impl PlainProxyAPIResponse for Handler {
     async fn as_map(&self) -> HashMap<String, Box<dyn ErasedSerialize + Send>> {
         let mut m = HashMap::new();
-        m.insert("server".to_owned(), Box::new(self.dial.opts.server.clone()) as _);
-        m.insert("port".to_owned(), Box::new(self.dial.opts.port) as _);
-        m.insert("uuid".to_owned(), Box::new(self.dial.opts.uuid) as _);
-        if self.dial.opts.tls.is_some() {
+        m.insert("server".to_owned(), Box::new(self.dial.server.clone()) as _);
+        m.insert("port".to_owned(), Box::new(self.dial.port) as _);
+        m.insert("uuid".to_owned(), Box::new(self.dial.uuid) as _);
+        if self.dial.tls.is_some() {
             m.insert("tls".to_owned(), Box::new(true) as _);
         }
         m

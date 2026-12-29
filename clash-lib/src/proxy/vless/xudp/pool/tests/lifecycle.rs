@@ -334,7 +334,7 @@ async fn test_xudp_idle_eviction_reselect_concurrent_dial_and_bounded_drain() {
 
 #[tokio::test(start_paused = true)]
 async fn test_xudp_120s_idle_policy_actively_reclaims_when_selected() {
-    let pool = XudpPool::new(2, 16);
+    let mut pool = XudpPool::new(2, 16);
     pool.set_idle_policy_for_test(
         Duration::from_secs(IDLE_CARRIER_TIMEOUT_MS / 1000),
         Duration::from_secs(10),
@@ -441,7 +441,7 @@ async fn test_xudp_keep_idle_false_respects_carrier_and_stream_limits() {
 #[tokio::test]
 async fn test_xudp_publish_new_carrier_gracefully_closes_expired_stalled_carrier() {
     let target: SocksAddr = "1.1.1.1:53".parse().unwrap();
-    let pool = XudpPool::new(2, 1);
+    let mut pool = XudpPool::new(2, 1);
     // Short idle timeout with long cleanup interval so expiration is handled
     // specifically when publishing the newly dialed carrier.
     pool.set_idle_policy_for_test(

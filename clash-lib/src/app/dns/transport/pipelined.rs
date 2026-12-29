@@ -162,7 +162,10 @@ impl<W: AsyncWrite + Send + Unpin + 'static> PipelinedSession<W> {
                     session: self,
                     complete: false,
                 };
-                let result = writer.write_all(&wire).await;
+                let result = async {
+                    writer.write_all(&wire).await?;
+                    writer.flush().await
+                }.await;
                 write_guard.complete = result.is_ok();
                 result
             };
@@ -319,7 +322,7 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::time::Duration;
 
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, BufWriter};
 
     use super::PipelinedSession;
 
@@ -344,10 +347,13 @@ mod tests {
 
     #[tokio::test]
     async fn test_pipelined_multiplexing_concurrent() {
-        let (client_stream, mut server_stream) = tokio::io::duplex(64 * 1024);
+        let (client_stream, mut server_stream) = tokio::io::duplex(1);
         let (reader, writer) = tokio::io::split(client_stream);
         let active_tasks = Arc::new(AtomicUsize::new(0));
-        let session = Arc::new(PipelinedSession::new(reader, writer, active_tasks));
+        // Each query must leave the buffer before its caller waits for a reply.
+        let session = Arc::new(PipelinedSession::new(
+            reader, BufWriter::new(writer), active_tasks,
+        ));
 
         // Server mock loop: reads frames and responds with reversed or randomized order
         let server_task = tokio::spawn(async move {

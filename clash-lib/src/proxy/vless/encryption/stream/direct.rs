@@ -9,11 +9,12 @@ use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
+use futures::ready;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use super::super::{FRAME_HEADER_LEN, MAX_FRAME_PLAINTEXT};
 use super::super::crypto::AesCtr;
-use super::{EncryptionStream, PendingWrite, ReadPhase};
+use super::{EncryptionStream, ReadPhase};
 
 /// One direction of Xray `XorConn`: XOR each TLS-shaped header and skip its
 /// body by the plaintext header's length.
@@ -115,16 +116,7 @@ impl EncryptionStream {
         cx: &mut Context<'_>,
         input: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if self.pending_write.is_some() {
-            let poll = self.poll_pending_write(cx);
-            if matches!(poll, Poll::Ready(Ok(_)))
-                && !self.direct_write
-                && self.prewrite.is_none()
-            {
-                self.release_write_codec();
-            }
-            return poll;
-        }
+        ready!(self.poll_drain_pending(cx))?;
         if !self.direct_write {
             if self.prewrite.is_some() {
                 return Poll::Ready(Err(io::Error::new(
@@ -153,16 +145,10 @@ impl EncryptionStream {
                 other => other,
             };
         }
-        // Header XOR advances the keystream, so retries must resend these
-        // exact bytes instead of re-encoding the caller's buffer.
-        self.write_wire.clear();
+        // Keep the encoded bytes across partial writes so XOR advances once.
         self.write_wire.extend_from_slice(input);
         self.send_header_xor.apply(xor, &mut self.write_wire, true);
-        self.pending_write = Some(PendingWrite {
-            offset: 0,
-            plaintext_len: input.len(),
-        });
-        self.poll_pending_write(cx)
+        self.accept_buffered(cx, input.len())
     }
 
 }

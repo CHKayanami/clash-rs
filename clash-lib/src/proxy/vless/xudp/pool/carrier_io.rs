@@ -6,11 +6,15 @@ use parking_lot::RwLock;
 use tokio::{
     io::AsyncWrite,
     sync::{mpsc, oneshot},
-    time::{Duration, Sleep, sleep},
+    time::{Sleep, sleep},
 };
 use tokio_util::io::poll_read_buf;
 use tracing::trace;
 
+#[cfg(test)]
+use std::{sync::{Arc, atomic::{AtomicU64, Ordering}}, time::Duration};
+#[cfg(not(test))]
+use super::XUDP_DRAIN_TIMEOUT;
 use super::{SessionTable, RECV_BUFFER_INITIAL_CAPACITY};
 use super::super::frame::{SessionStatus, XudpFrame, decode_xudp_frame_from_buf};
 use crate::{
@@ -47,17 +51,19 @@ pub(super) async fn run(
     mut stream: AnyStream, carrier_id: u64,
     sessions: &RwLock<SessionTable>,
     rx: mpsc::Receiver<OutgoingFrame>, drain_signal: oneshot::Receiver<()>,
-    drain_timeout: impl Fn() -> Duration,
+    #[cfg(test)] drain_timeout_ms: Arc<AtomicU64>,
 ) -> io::Result<()> {
     let mut reader = BytesMut::with_capacity(RECV_BUFFER_INITIAL_CAPACITY);
     let mut writer = CarrierWriter {
+        #[cfg(test)]
+        drain_timeout_ms,
         rx, drain_signal: Some(drain_signal), drain_timer: None, shutting_down: false,
         buffer: BytesMut::new(), written: 0,
     };
 
     poll_fn(|cx| {
         // A blocked write leaves the stream available for reads in the same poll.
-        if let Poll::Ready(result) = writer.poll(cx, &mut stream, &drain_timeout) {
+        if let Poll::Ready(result) = writer.poll(cx, &mut stream) {
             return Poll::Ready(result);
         }
         poll_read(cx, &mut stream, &mut reader, carrier_id, sessions)
@@ -65,6 +71,8 @@ pub(super) async fn run(
 }
 
 struct CarrierWriter {
+    #[cfg(test)]
+    drain_timeout_ms: Arc<AtomicU64>,
     rx: mpsc::Receiver<OutgoingFrame>,
     drain_signal: Option<oneshot::Receiver<()>>,
     drain_timer: Option<Pin<Box<Sleep>>>,
@@ -74,16 +82,23 @@ struct CarrierWriter {
 }
 
 impl CarrierWriter {
+    fn start_drain(&mut self) {
+        #[cfg(test)]
+        let timeout = Duration::from_millis(self.drain_timeout_ms.load(Ordering::Relaxed));
+        #[cfg(not(test))]
+        let timeout = XUDP_DRAIN_TIMEOUT;
+        self.drain_signal = None;
+        self.drain_timer = Some(Box::pin(sleep(timeout)));
+    }
+
     fn poll(
         &mut self, cx: &mut Context<'_>, stream: &mut AnyStream,
-        drain_timeout: &impl Fn() -> Duration,
     ) -> Poll<io::Result<()>> {
         for _ in 0..MAX_BATCH_PACKETS {
             if let Some(signal) = &mut self.drain_signal
                 && Pin::new(signal).poll(cx).is_ready()
             {
-                self.drain_signal = None;
-                self.drain_timer = Some(Box::pin(sleep(drain_timeout())));
+                self.start_drain();
             }
             if let Some(timer) = &mut self.drain_timer
                 && timer.as_mut().poll(cx).is_ready()
@@ -108,8 +123,7 @@ impl CarrierWriter {
                     self.shutting_down = true;
                     // A disconnected queue also gets a bounded shutdown.
                     if self.drain_timer.is_none() {
-                        self.drain_signal = None;
-                        self.drain_timer = Some(Box::pin(sleep(drain_timeout())));
+                        self.start_drain();
                         continue;
                     }
                 }

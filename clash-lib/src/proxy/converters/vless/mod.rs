@@ -10,7 +10,10 @@ use crate::{
             TransportLayer, WsClient,
         },
         utils::RemoteConnector,
-        vless::{Handler, HandlerOptions, encryption::EncryptionOptions},
+        vless::{
+            Handler, HandlerOptions,
+            encryption::{EncryptionClient, EncryptionOptions},
+        },
     },
 };
 use tracing::warn;
@@ -30,10 +33,9 @@ pub fn build_handler(
     s: &OutboundVless,
     connector: Option<Arc<RemoteConnector>>,
 ) -> Result<Handler, crate::Error> {
-    let flow = s.flow.as_deref().map(|flow| match flow {
-        "xtls-rprx-vision-udp443" => "xtls-rprx-vision",
-        flow => flow,
-    });
+    let vision = matches!(
+        s.flow.as_deref(), Some("xtls-rprx-vision" | "xtls-rprx-vision-udp443")
+    );
     s.smux.as_ref().map(|m| m.validate()).transpose()?;
     let encryption = s
         .encryption
@@ -59,19 +61,18 @@ pub fn build_handler(
         );
     }
 
-    if let Some(flow) = flow
-        && flow == "xtls-rprx-vision"
+    if vision
         && encryption.is_none()
         && !s.tls.unwrap_or_default()
         && s.reality_opts.is_none()
     {
         return Err(Error::InvalidConfig(format!(
-            "flow '{}' requires TLS or Reality to be enabled for {}",
-            flow, s.common_opts.name
+            "flow 'xtls-rprx-vision' requires TLS or Reality to be enabled for {}",
+            s.common_opts.name
         )));
     }
 
-    if flow == Some("xtls-rprx-vision") && encryption.is_none()
+    if vision && encryption.is_none()
         && !matches!(s.network.as_deref(), None | Some("tcp" | "raw")) {
         return Err(Error::InvalidConfig(
             "Vision over non-RAW transports requires VLESS Encryption".into(),
@@ -91,7 +92,7 @@ pub fn build_handler(
             server: s.common_opts.server.to_owned(),
             port: s.common_opts.port,
             uuid: s.uuid,
-            encryption,
+            encryption: encryption.map(EncryptionClient::new),
             udp: s.udp.unwrap_or(true),
             transport: s
                 .network
@@ -153,10 +154,10 @@ pub fn build_handler(
                 .transpose()?
                 .flatten(),
             tls,
-            flow: flow.map(str::to_owned),
-            smux: s.smux.clone(),
+            vision,
         },
         connector,
+        s.smux.as_ref(),
     ))
 }
 

@@ -12,10 +12,7 @@ use std::{
     future::Future,
     io,
     mem,
-    sync::{
-        Arc, OnceLock,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, atomic::Ordering},
 };
 use tokio::time::{Duration, Instant, timeout};
 use tokio_util::sync::CancellationToken;
@@ -24,63 +21,29 @@ use tracing::debug;
 pub(super) const COOLDOWN: Duration = Duration::from_secs(3);
 const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
 
+#[derive(Default)]
 pub(super) struct Expansion {
-    // Initialized lazily on first failure inside an active runtime so
-    // `XudpPool::new` stays runtime-independent and fast paths avoid reading
-    // the clock when no cooldown is active.
-    clock_origin: OnceLock<Instant>,
-    // Milliseconds since `clock_origin` until which optional expansion is
-    // suppressed. `0` means no cooldown is active.
-    cooldown_until_ms: AtomicU64,
+    cooldown_until: Mutex<Option<Instant>>,
     stop: Mutex<CancellationToken>,
 }
 
-impl Default for Expansion {
-    fn default() -> Self {
-        Self {
-            clock_origin: OnceLock::new(),
-            cooldown_until_ms: AtomicU64::new(0),
-            stop: Mutex::new(CancellationToken::new()),
-        }
-    }
-}
-
 impl Expansion {
-    fn now_ms(&self) -> u64 {
-        let origin = self.clock_origin.get_or_init(Instant::now);
-        origin.elapsed().as_millis().min(u64::MAX as u128) as u64
-    }
-
-    #[inline]
     pub(super) fn cooling_down(&self) -> bool {
-        let until = self.cooldown_until_ms.load(Ordering::Acquire);
-        if until == 0 {
-            return false;
-        }
-        let now = self.now_ms();
-        if now < until {
+        let mut deadline = self.cooldown_until.lock();
+        let Some(until) = *deadline else { return false };
+        if Instant::now() < until {
             return true;
         }
-        // Clear only the expired deadline we observed. A concurrent failure
-        // may already have installed a new one.
-        match self.cooldown_until_ms.compare_exchange(
-            until, 0, Ordering::AcqRel, Ordering::Acquire,
-        ) {
-            Ok(_) => false,
-            Err(current) => current > now,
-        }
+        *deadline = None;
+        false
     }
 
     pub(super) fn failed(&self) {
-        let until = self
-            .now_ms()
-            .saturating_add(COOLDOWN.as_millis() as u64)
-            .max(1);
-        self.cooldown_until_ms.store(until, Ordering::Release);
+        *self.cooldown_until.lock() = Some(Instant::now() + COOLDOWN);
     }
 
     pub(super) fn reset(&self) {
-        self.cooldown_until_ms.store(0, Ordering::Release);
+        *self.cooldown_until.lock() = None;
     }
 
     fn token(&self) -> CancellationToken {
@@ -97,14 +60,15 @@ impl Expansion {
 
 #[cfg(test)]
 #[tokio::test(start_paused = true)]
-async fn expired_cooldown_restores_clock_free_fast_path() {
+async fn cooldown_expires_at_deadline() {
     use tokio::time::advance;
 
     let expansion = Expansion::default();
     expansion.failed();
+    assert!(expansion.cooling_down());
     advance(COOLDOWN).await;
     assert!(!expansion.cooling_down());
-    assert_eq!(expansion.cooldown_until_ms.load(Ordering::Acquire), 0);
+    assert!(expansion.cooldown_until.lock().is_none());
 }
 
 impl XudpPool {

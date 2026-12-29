@@ -27,7 +27,7 @@ pub(crate) const VLESS_COMMAND_MUX: u8 = 3;
 
 enum ResponseState {
     Header([u8; 2]),
-    Addon(Box<[u8]>),
+    SkipAddon(u8),
     Done,
 }
 
@@ -41,7 +41,6 @@ pub struct VlessStream {
     response_state: ResponseState,
     response_read: usize,
     write_buf: BytesMut,
-    first_write_len: Option<usize>,
     client_hello_remaining: usize,
 }
 
@@ -91,15 +90,12 @@ impl VlessStream {
             response_state: ResponseState::Header([0; 2]),
             response_read: 0,
             write_buf: BytesMut::new(),
-            first_write_len: None,
             client_hello_remaining: 0,
         }
     }
 
     fn can_write_vectored(&self) -> bool {
-        self.handshake_sent
-            && self.first_write_len.is_none()
-            && self.inner.is_write_vectored()
+        self.handshake_sent && self.inner.is_write_vectored()
     }
 
     fn build_handshake_header(&self, payload_len: usize) -> BytesMut {
@@ -228,16 +224,15 @@ impl AsyncRead for VlessStream {
                 debug!("VLESS handshake completed successfully");
                 ResponseState::Done
             } else {
-                ResponseState::Addon(vec![0; usize::from(addon_len)].into_boxed_slice())
+                ResponseState::SkipAddon(addon_len)
             };
         }
-        if let ResponseState::Addon(addon) = &mut this.response_state {
-            ready!(poll_response_bytes(&mut this.inner, cx, addon, &mut this.response_read))?;
-            debug!(
-                "VLESS additional info received: {} bytes: {:02x?}",
-                addon.len(),
-                &addon[..addon.len().min(32)],
-            );
+        if let ResponseState::SkipAddon(len) = this.response_state {
+            let mut scratch = [0; u8::MAX as usize];
+            ready!(poll_response_bytes(
+                &mut this.inner, cx, &mut scratch[..usize::from(len)],
+                &mut this.response_read,
+            ))?;
             this.response_state = ResponseState::Done;
             debug!("VLESS handshake completed successfully");
         }
@@ -254,39 +249,23 @@ impl AsyncWrite for VlessStream {
     ) -> Poll<Result<usize, io::Error>> {
         let this = self.get_mut();
 
-        // If a first write was previously buffered into write_buf (which returned Pending),
-        // we must finish flushing the handshake (possibly completed by poll_flush)
-        // and return the length of that first write, rather than writing buf again to inner!
-        if let Some(first_len) = this.first_write_len {
-            futures::ready!(this.poll_send_pending_handshake(cx))?;
-            this.first_write_len = None;
-            return Poll::Ready(Ok(first_len));
-        }
-
-        // An explicit handshake or flush may have started sending a request
-        // without consuming any bytes from this write.
+        // Drain previously accepted bytes before touching the next input.
         if !this.write_buf.is_empty() && this.client_hello_remaining == 0 {
-            futures::ready!(this.poll_send_pending_handshake(cx))?;
+            ready!(this.poll_send_pending_handshake(cx))?;
+            if buf.is_empty() {
+                return Poll::Ready(Ok(0));
+            }
         }
-
-        // Send handshake with first write
         if !this.handshake_sent {
-            if !this.prepare_first_write(buf) {
-                return Poll::Ready(Ok(buf.len()));
+            if this.prepare_first_write(buf) {
+                // An empty write explicitly drives the header to completion.
+                match this.poll_send_pending_handshake(cx) {
+                    Poll::Ready(result) => result?,
+                    Poll::Pending if buf.is_empty() => return Poll::Pending,
+                    Poll::Pending => {}
+                }
             }
-
-            if let Some(dest) = &this.destination {
-                debug!("VLESS handshake starting for destination: {}", dest);
-            }
-            this.first_write_len = Some(buf.len());
-
-            futures::ready!(this.poll_send_pending_handshake(cx))?;
-            let len = this.first_write_len.take().unwrap_or(0);
-            debug!(
-                "VLESS handshake sent with {} bytes of data",
-                len
-            );
-            return Poll::Ready(Ok(len));
+            return Poll::Ready(Ok(buf.len()));
         }
 
         Pin::new(&mut this.inner).poll_write(cx, buf)
@@ -343,37 +322,9 @@ mod tests {
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
-    use tokio::io::{AsyncRead, AsyncWrite, BufStream, DuplexStream, ReadBuf};
+    use tokio::io::{AsyncRead, AsyncWrite, BufStream, ReadBuf};
 
     const TEST_UUID: Uuid = Uuid::from_u128(0x5415d8e0_df92_3655_afa4_b79de66413f5);
-
-    struct BufferedTransport(BufStream<DuplexStream>);
-
-    impl ProxyStream for BufferedTransport {}
-
-    impl AsyncRead for BufferedTransport {
-        fn poll_read(
-            mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>,
-        ) -> Poll<io::Result<()>> {
-            Pin::new(&mut self.0).poll_read(cx, buf)
-        }
-    }
-
-    impl AsyncWrite for BufferedTransport {
-        fn poll_write(
-            mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8],
-        ) -> Poll<io::Result<usize>> {
-            Pin::new(&mut self.0).poll_write(cx, buf)
-        }
-
-        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Pin::new(&mut self.0).poll_flush(cx)
-        }
-
-        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Pin::new(&mut self.0).poll_shutdown(cx)
-        }
-    }
 
     fn dummy_stream() -> AnyStream {
         let (client, _server) = tokio::io::duplex(1024);
@@ -519,7 +470,7 @@ mod tests {
     async fn test_handshake_flow_success() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let (client_raw, mut server_raw) = tokio::io::duplex(1024);
+        let (client_raw, mut server_raw) = tokio::io::duplex(1);
         let mut client = VlessStream::new(
             AnyStream::new(client_raw),
             TEST_UUID,
@@ -535,17 +486,15 @@ mod tests {
             client.flush().await.unwrap();
 
             // Try reading after writing
-            let mut read_buf = vec![0u8; 10];
-            let n = client.read(&mut read_buf).await.unwrap();
-            assert_eq!(&read_buf[..n], b"response12");
+            let mut read_buf = [0; 10];
+            client.read_exact(&mut read_buf).await.unwrap();
+            assert_eq!(&read_buf, b"response12");
         });
 
-        // 2. Server reads handshake request
-        let mut req_buf = vec![0u8; 1024];
-        let n = server_raw.read(&mut req_buf).await.unwrap();
-        // VLESS header is at least 1 + 16 + 1 + 1 + 2 + 1 + 4 = 26 bytes. Plus "hello world" (11 bytes) = 37 bytes.
-        assert!(n >= 37);
-        assert_eq!(&req_buf[n - 11..n], b"hello world");
+        // 2. Read the IPv4 request header and first payload under backpressure.
+        let mut request = [0; 26 + 11];
+        server_raw.read_exact(&mut request).await.unwrap();
+        assert_eq!(&request[26..], test_data);
 
         // 3. Server writes response in chunks
         // Response version (0x00), additional info len (0x04)
@@ -573,7 +522,7 @@ mod tests {
 
         let (client_raw, mut server_raw) = tokio::io::duplex(1024);
         let mut client = VlessStream::new(
-            AnyStream::dynamic(BufferedTransport(BufStream::new(client_raw))),
+            AnyStream::dynamic(BufStream::new(client_raw)),
             TEST_UUID,
             &tcp_dest(),
             VLESS_COMMAND_TCP,
@@ -608,8 +557,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_read_does_not_drive_pending_first_write() {
+    async fn cancelled_write_does_not_consume_replacement() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+        let (client, mut server) = tokio::io::duplex(1);
+        let mut stream = VlessStream::new(
+            AnyStream::new(client), TEST_UUID, &tcp_dest(), VLESS_COMMAND_TCP, false,
+        );
+        let mut expected = stream.build_handshake_header(0).to_vec();
+        let waker = futures::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert!(matches!(
+            Pin::new(&mut stream).poll_write(&mut cx, b"first"),
+            Poll::Ready(Ok(5))
+        ));
+        expected.extend_from_slice(b"first");
+        assert!(Pin::new(&mut stream).poll_write(&mut cx, b"cancelled").is_pending());
+        expected.push(b'x');
+        let mut received = Vec::new();
+        let write = async {
+            assert_eq!(stream.write(b"x").await.unwrap(), 1);
+            stream.shutdown().await.unwrap();
+        };
+        let ((), result) = tokio::join!(write, server.read_to_end(&mut received));
+        result.unwrap();
+        assert_eq!(received, expected);
+    }
+
+    #[tokio::test]
+    async fn test_read_does_not_drive_pending_first_write() {
         let written_bytes = Arc::new(std::sync::Mutex::new(Vec::new()));
         let write_count = Arc::new(AtomicUsize::new(0));
 
@@ -630,11 +606,11 @@ mod tests {
 
         let first_payload = b"FIRST_PAYLOAD_TEST_DATA";
 
-        // 1. Initial write: only 10 bytes written, returns Pending
+        // The transport stalls after ten bytes, but the payload is buffered.
         let waker = futures::task::noop_waker();
         let mut cx = Context::from_waker(&waker);
         let res1 = Pin::new(&mut client).poll_write(&mut cx, first_payload);
-        assert!(res1.is_pending());
+        assert!(matches!(res1, Poll::Ready(Ok(n)) if n == first_payload.len()));
 
         // A separately polled read must not replace the writer's I/O waker.
         let mut dummy_read_buf = [0u8; 16];
@@ -642,13 +618,7 @@ mod tests {
         let _ = Pin::new(&mut client).poll_read(&mut cx, &mut read_buf);
         assert_eq!(write_count.load(Ordering::SeqCst), 2);
 
-        // A flush finishes the first write, but its retry still has to report
-        // the original payload length without sending it again.
         assert!(matches!(Pin::new(&mut client).poll_flush(&mut cx), Poll::Ready(Ok(()))));
-        let res2 = Pin::new(&mut client).poll_write(&mut cx, first_payload);
-        assert!(res2.is_ready());
-        let written_len = res2.map(|r| r.unwrap());
-        assert_eq!(written_len, Poll::Ready(first_payload.len()));
 
         // Verify: first_payload must appear EXACTLY ONCE in written_bytes!
         let total_written = written_bytes.lock().unwrap().clone();
@@ -768,7 +738,7 @@ mod tests {
 
         let mock = ChunkedStream {
             written: written_bytes.clone(),
-            write_count,
+            write_count: write_count.clone(),
             response: vec![0x00, 0x00],
             resp_offset: 0,
         };
@@ -791,6 +761,9 @@ mod tests {
         // 2. Second poll_write with &[]: must NOT regenerate header or overwrite write_buf!
         let res2 = Pin::new(&mut client).poll_write(&mut cx, &[]);
         assert!(matches!(res2, Poll::Ready(Ok(0))));
+
+        // Partial write, Pending, then the remainder. No empty transport write.
+        assert_eq!(write_count.load(Ordering::SeqCst), 3);
 
         // Verify total written bytes is exactly 1 handshake header (26 bytes), without duplication or truncation
         let total = written_bytes.lock().unwrap().clone();
@@ -931,7 +904,6 @@ mod tests {
         };
         assert_eq!(n, 2);
         assert!(client.handshake_sent);
-        assert!(client.first_write_len.is_none());
         assert_eq!(single_calls.load(Ordering::SeqCst), 1);
         assert_eq!(vectored_calls.load(Ordering::SeqCst), 0);
 
@@ -946,9 +918,8 @@ mod tests {
         assert_eq!(vectored_calls.load(Ordering::SeqCst), 1);
         assert!(written.lock().unwrap().ends_with(b"hiabcd"));
 
-        // While first_write_len is unresolved (even after poll_flush sends handshake),
-        // is_write_vectored must remain false and poll_write_vectored must settle first_write_len.
-        let (pending_spy, _, pending_vectored, _) = VectoredSpyStream::new(10, true);
+        // Flushing the buffered first write enables vectored passthrough.
+        let (pending_spy, _, pending_vectored, bytes) = VectoredSpyStream::new(10, true);
         let mut pending_client = VlessStream::new(
             AnyStream::dynamic(pending_spy),
             TEST_UUID,
@@ -956,18 +927,18 @@ mod tests {
             VLESS_COMMAND_TCP,
             false,
         );
-        assert!(Pin::new(&mut pending_client).poll_write(&mut cx, b"first").is_pending());
-        assert!(matches!(Pin::new(&mut pending_client).poll_flush(&mut cx), Poll::Ready(Ok(()))));
-        assert!(pending_client.handshake_sent);
-        assert_eq!(pending_client.first_write_len, Some(5));
+        assert!(matches!(
+            Pin::new(&mut pending_client).poll_write(&mut cx, b"first"),
+            Poll::Ready(Ok(5))
+        ));
         assert!(!pending_client.is_write_vectored());
-        let n = match Pin::new(&mut pending_client).poll_write_vectored(&mut cx, &[IoSlice::new(b"first")]) {
-            Poll::Ready(Ok(n)) => n,
-            other => panic!("unexpected poll result: {other:?}"),
-        };
-        assert_eq!(n, 5);
-        assert!(pending_client.first_write_len.is_none());
-        assert_eq!(pending_vectored.load(Ordering::SeqCst), 0);
+        assert!(matches!(Pin::new(&mut pending_client).poll_flush(&mut cx), Poll::Ready(Ok(()))));
         assert!(pending_client.is_write_vectored());
+        assert!(matches!(
+            Pin::new(&mut pending_client).poll_write_vectored(&mut cx, &slices),
+            Poll::Ready(Ok(4))
+        ));
+        assert_eq!(pending_vectored.load(Ordering::SeqCst), 1);
+        assert!(bytes.lock().unwrap().ends_with(b"firstabcd"));
     }
 }

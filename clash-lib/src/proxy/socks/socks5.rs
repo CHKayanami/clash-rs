@@ -64,6 +64,7 @@ pub(crate) async fn client_handshake(
         buf.put_u8(auth_methods::NO_AUTH);
     }
     s.write_all(&buf).await?;
+    s.flush().await?;
 
     s.read_exact(&mut buf[..2]).await?;
     if buf[0] != SOCKS5_VERSION {
@@ -86,6 +87,7 @@ pub(crate) async fn client_handshake(
         buf.put_u8(password.len() as u8);
         buf.put_slice(password.as_bytes());
         s.write_all(&buf).await?;
+        s.flush().await?;
 
         s.read_exact(&mut buf[..2]).await?;
 
@@ -111,6 +113,7 @@ pub(crate) async fn client_handshake(
         addr.write_buf(&mut buf);
     }
     s.write_all(&buf).await?;
+    s.flush().await?;
 
     buf.resize(3, 0);
     s.read_exact(&mut buf).await?;
@@ -134,4 +137,41 @@ pub(crate) async fn client_handshake(
     }
 
     SocksAddr::read_from(s).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::{
+        io::{BufStream, duplex},
+        time::{Duration, timeout},
+    };
+
+    #[tokio::test]
+    async fn handshake_flushes_each_request_before_reading() {
+        let (client, mut server) = duplex(1);
+        let mut stream = AnyStream::dynamic(BufStream::new(client));
+        let target: SocksAddr = "127.0.0.1:80".parse().unwrap();
+        let peer = async {
+            let mut buf = [0; 10];
+            server.read_exact(&mut buf[..3]).await.unwrap();
+            assert_eq!(&buf[..3], &[5, 1, 2]);
+            server.write_all(&[5, 2]).await.unwrap();
+            server.read_exact(&mut buf[..5]).await.unwrap();
+            assert_eq!(&buf[..5], &[1, 1, b'u', 1, b'p']);
+            server.write_all(&[1, 0]).await.unwrap();
+            server.read_exact(&mut buf).await.unwrap();
+            assert_eq!(buf, [5, 1, 0, 1, 127, 0, 0, 1, 0, 80]);
+            buf[1] = 0;
+            server.write_all(&buf).await.unwrap();
+        };
+        let handshake = client_handshake(
+            &mut stream, &target, socks_command::CONNECT,
+            Some("u".into()), Some("p".into()),
+        );
+        let (reply, ()) = timeout(Duration::from_secs(2), async {
+            tokio::join!(handshake, peer)
+        }).await.unwrap();
+        assert_eq!(reply.unwrap(), target);
+    }
 }

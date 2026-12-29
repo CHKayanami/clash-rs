@@ -90,11 +90,12 @@ pub struct XudpCarrier {
     writer_tx: mpsc::Sender<OutgoingFrame>,
     leases: Arc<LeaseState>,
     clock_origin: Instant,
-    idle_since_ms: Arc<AtomicU64>,
+    idle_since_ms: AtomicU64,
     max_streams: usize,
     keep_idle: Arc<AtomicBool>,
     pool: Weak<XudpPoolInner>,
     drain_tx: Mutex<Option<oneshot::Sender<()>>>,
+    #[cfg(test)]
     drain_timeout_ms: Arc<AtomicU64>,
     idle_timeout_ms: u64,
     runtime: Handle,
@@ -130,9 +131,9 @@ impl XudpCarrier {
         let sessions = Arc::new(RwLock::new(SessionTable { children: HashMap::new(), next_id: 1 }));
         let leases = Arc::new(LeaseState::default());
         let clock_origin = Instant::now();
-        let idle_since_ms = Arc::new(AtomicU64::new(0));
         let (drain_tx, drain_rx) = oneshot::channel();
 
+        #[cfg(test)]
         let drain_timeout_ms =
             Arc::new(AtomicU64::new(XUDP_DRAIN_TIMEOUT.as_millis() as u64));
 
@@ -143,11 +144,12 @@ impl XudpCarrier {
             writer_tx,
             leases: leases.clone(),
             clock_origin,
-            idle_since_ms: idle_since_ms.clone(),
+            idle_since_ms: AtomicU64::new(0),
             max_streams,
             keep_idle,
             pool: pool.clone(),
             drain_tx: Mutex::new(Some(drain_tx)),
+            #[cfg(test)]
             drain_timeout_ms: drain_timeout_ms.clone(),
             idle_timeout_ms,
             runtime: Handle::current(),
@@ -156,9 +158,11 @@ impl XudpCarrier {
         });
 
         tokio::spawn(async move {
-            let result = carrier_io::run(stream, carrier_id, &sessions, writer_rx, drain_rx, || {
-                Duration::from_millis(drain_timeout_ms.load(Ordering::Relaxed))
-            }).await;
+            let result = carrier_io::run(
+                stream, carrier_id, &sessions, writer_rx, drain_rx,
+                #[cfg(test)]
+                drain_timeout_ms,
+            ).await;
             leases.mark_closing();
             sessions.write().children.clear();
             if let Err(error) = result {
@@ -173,7 +177,10 @@ impl XudpCarrier {
     }
 
     fn drain_timeout(&self) -> Duration {
-        Duration::from_millis(self.drain_timeout_ms.load(Ordering::Relaxed))
+        #[cfg(test)]
+        return Duration::from_millis(self.drain_timeout_ms.load(Ordering::Relaxed));
+        #[cfg(not(test))]
+        XUDP_DRAIN_TIMEOUT
     }
 
     #[cfg(test)]
@@ -314,6 +321,19 @@ impl XudpCarrier {
             ended: false,
             pending_frame: None,
         })
+    }
+
+    fn try_open_child(
+        self: &Arc<Self>, destination: &SocksAddr,
+    ) -> io::Result<Option<XudpChildDatagram>> {
+        match self.open_child(destination.clone()) {
+            Ok(child) => Ok(Some(child)),
+            // Another opener or a close may win the race after the scan.
+            Err(e) if matches!(
+                e.kind(), io::ErrorKind::NotConnected | io::ErrorKind::WouldBlock
+            ) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     fn remove_child(&self, session_id: u16) {
@@ -511,8 +531,8 @@ struct XudpPoolInner {
     expansion: Expansion,
     keep_idle: Arc<AtomicBool>,
     cleanup_running: AtomicBool,
-    idle_timeout_ms: AtomicU64,
-    cleanup_interval_ms: AtomicU64,
+    idle_timeout_ms: u64,
+    cleanup_interval: Duration,
 }
 
 impl XudpPoolInner {
@@ -642,27 +662,23 @@ impl Drop for XudpPool {
 }
 
 impl XudpPool {
-    pub fn new(max_carriers: usize, max_streams_per_carrier: usize) -> Arc<Self> {
+    pub(crate) fn with_defaults() -> Arc<Self> {
+        Self::new(DEFAULT_MAX_CARRIERS, DEFAULT_MAX_STREAMS_PER_CARRIER)
+    }
+
+    fn new(max_carriers: usize, max_streams_per_carrier: usize) -> Arc<Self> {
         Arc::new(Self {
             inner: Arc::new(XudpPoolInner {
                 carriers: Mutex::new(Vec::new()),
-                max_carriers: if max_carriers == 0 {
-                    DEFAULT_MAX_CARRIERS
-                } else {
-                    max_carriers
-                },
-                max_streams_per_carrier: if max_streams_per_carrier == 0 {
-                    DEFAULT_MAX_STREAMS_PER_CARRIER
-                } else {
-                    max_streams_per_carrier
-                },
+                max_carriers,
+                max_streams_per_carrier,
                 next_carrier_id: AtomicU64::new(1),
                 dials: Arc::default(),
                 expansion: Expansion::default(),
                 keep_idle: Arc::new(AtomicBool::new(true)),
                 cleanup_running: AtomicBool::new(false),
-                idle_timeout_ms: AtomicU64::new(IDLE_CARRIER_TIMEOUT_MS),
-                cleanup_interval_ms: AtomicU64::new(IDLE_CLEANUP_INTERVAL_MS),
+                idle_timeout_ms: IDLE_CARRIER_TIMEOUT_MS,
+                cleanup_interval: Duration::from_millis(IDLE_CLEANUP_INTERVAL_MS),
             }),
         })
     }
@@ -694,13 +710,13 @@ impl XudpPool {
     }
 
     #[cfg(test)]
-    fn set_idle_policy_for_test(&self, idle_timeout: Duration, check_interval: Duration) {
-        self.inner
-            .idle_timeout_ms
-            .store(idle_timeout.as_millis().max(1) as u64, Ordering::Relaxed);
-        self.inner
-            .cleanup_interval_ms
-            .store(check_interval.as_millis().max(1) as u64, Ordering::Relaxed);
+    fn set_idle_policy_for_test(
+        self: &mut Arc<Self>, idle_timeout: Duration, check_interval: Duration,
+    ) {
+        let pool = Arc::get_mut(self).unwrap();
+        let inner = Arc::get_mut(&mut pool.inner).unwrap();
+        inner.idle_timeout_ms = idle_timeout.as_millis() as u64;
+        inner.cleanup_interval = check_interval;
     }
 
     #[cfg(test)]
@@ -725,9 +741,7 @@ impl XudpPool {
         }
 
         let inner_weak = Arc::downgrade(&self.inner);
-        let check_interval = Duration::from_millis(
-            self.inner.cleanup_interval_ms.load(Ordering::Relaxed),
-        );
+        let check_interval = self.inner.cleanup_interval;
         tokio::spawn(async move {
             let mut ticker = interval(check_interval);
             ticker.tick().await;
@@ -768,8 +782,8 @@ impl XudpPool {
                 let scan = self.scan_carriers();
                 XudpPoolInner::close_carriers(scan.to_close);
                 if !scan.prefer_dial
-                    || self.inner.expansion.cooling_down()
                     || self.inner.dials.in_flight() > 0
+                    || self.inner.expansion.cooling_down()
                 {
                     scan.candidate
                 } else {
@@ -814,17 +828,8 @@ impl XudpPool {
             let Some(carrier) = scan.candidate else {
                 return Ok(None);
             };
-            match carrier.open_child(destination.clone()) {
-                Ok(child) => return Ok(Some(child)),
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::NotConnected | io::ErrorKind::WouldBlock
-                    ) =>
-                {
-                    continue;
-                }
-                Err(e) => return Err(e),
+            if let Some(child) = carrier.try_open_child(destination)? {
+                return Ok(Some(child));
             }
         }
     }
@@ -836,7 +841,7 @@ impl XudpPool {
             self.inner.max_streams_per_carrier,
             self.inner.keep_idle.clone(),
             Arc::downgrade(&self.inner),
-            self.inner.idle_timeout_ms.load(Ordering::Relaxed),
+            self.inner.idle_timeout_ms,
             route,
         )
     }
@@ -871,13 +876,10 @@ impl XudpPool {
             let (outcome, optional_dial) = self.acquire_carrier().await?;
             let permit = match outcome {
                 AcquireOutcome::Ready(carrier) => {
-                    match carrier.open_child(destination.clone()) {
-                        Ok(child) => return Ok(child),
-                        Err(e) if matches!(e.kind(),
-                            io::ErrorKind::NotConnected | io::ErrorKind::WouldBlock
-                        ) => continue,
-                        Err(e) => return Err(e),
+                    if let Some(child) = carrier.try_open_child(destination)? {
+                        return Ok(child);
                     }
+                    continue;
                 }
                 AcquireOutcome::Dial(permit) => permit,
             };

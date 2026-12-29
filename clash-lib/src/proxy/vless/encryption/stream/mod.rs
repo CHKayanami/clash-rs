@@ -26,11 +26,6 @@ mod write;
 #[cfg(test)]
 mod tests;
 
-struct PendingWrite {
-    offset: usize,
-    plaintext_len: usize,
-}
-
 #[derive(Debug)]
 enum ReadPhase {
     ServerRandom,
@@ -95,7 +90,7 @@ pub struct EncryptionStream {
     recv_xor: Option<AesCtr>,
     xor_headers: bool,
     prewrite: Option<Vec<u8>>,
-    pending_write: Option<PendingWrite>,
+    write_offset: usize,
     read_phase: ReadPhase,
     // Decrypt in place. Drain authenticated plaintext before reading the
     // next header, keeping the initialized length for subsequent frames.
@@ -163,7 +158,7 @@ impl EncryptionStream {
             send_xor,
             recv_xor,
             prewrite,
-            pending_write: None,
+            write_offset: 0,
             read_phase,
             read_buf: vec![0; read_length],
             read_target: read_length,
@@ -198,7 +193,7 @@ impl EncryptionStream {
                 kind: error.kind(), message: error.to_string(),
             });
             self.invalidate_ticket();
-            self.pending_write = None;
+            self.write_offset = 0;
             self.write_wire.clear();
             self.read_buf.clear();
             self.read_target = 0;
@@ -266,7 +261,7 @@ impl EncryptionStream {
 
     pub(super) fn try_release_direct_write_codec(&mut self) {
         if !self.direct_write
-            && self.pending_write.is_none()
+            && self.write_wire.is_empty()
             && self.prewrite.is_none()
             && self.vision.as_ref().is_some_and(|opts| opts.write_direct())
         {
@@ -277,7 +272,7 @@ impl EncryptionStream {
     pub(super) fn can_write_vectored(&self) -> bool {
         self.direct_write
             && self.send_xor.is_none()
-            && self.pending_write.is_none()
+            && self.write_wire.is_empty()
             && self.inner.is_write_vectored()
     }
 
@@ -346,7 +341,7 @@ impl AsyncWrite for EncryptionStream {
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         let result = this.check_failure()
-            .and_then(|()| this.poll_handshake_deadline(cx, this.pending_write.is_some()));
+            .and_then(|()| this.poll_handshake_deadline(cx, !this.write_wire.is_empty()));
         let result = match result {
             Ok(()) => this.poll_flush_inner(cx),
             Err(error) => Poll::Ready(Err(error)),

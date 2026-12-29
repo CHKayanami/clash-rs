@@ -128,6 +128,7 @@ impl Handler {
         let mut header = [0; MAX_HEADER_LEN];
         let len = encode_request(&mut header, &self.auth, destination, udp)?;
         stream.write_all(&header[..len]).await?;
+        stream.flush().await?;
         Ok(stream)
     }
 }

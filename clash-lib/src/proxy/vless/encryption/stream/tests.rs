@@ -170,6 +170,38 @@ async fn frame_codec_round_trips_large_payload() {
 }
 
 #[tokio::test]
+async fn cancelled_write_keeps_only_accepted_frames() {
+    let (client, mut server) = duplex(1);
+    let mut stream = ready_stream(client, None);
+    let waker = noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    assert!(matches!(
+        Pin::new(&mut stream).poll_write(&mut cx, b"first"),
+        Poll::Ready(Ok(5))
+    ));
+    assert!(Pin::new(&mut stream).poll_write(&mut cx, b"cancelled").is_pending());
+
+    let mut wire = Vec::new();
+    let write = async {
+        assert_eq!(stream.write(b"x").await.unwrap(), 1);
+        stream.shutdown().await.unwrap();
+    };
+    let ((), result) = tokio::join!(write, server.read_to_end(&mut wire));
+    result.unwrap();
+
+    let mut recv = StreamAead::new(b"client", &[23; 96], true).unwrap();
+    let mut rest = wire.as_mut_slice();
+    for expected in [b"first".as_slice(), b"x"] {
+        let (header, body) = rest.split_at_mut(FRAME_HEADER_LEN);
+        let (frame, tail) = body.split_at_mut(expected.len() + TAG_LEN);
+        let n = recv.open(frame, header).unwrap();
+        assert_eq!(&frame[..n], expected);
+        rest = tail;
+    }
+    assert!(rest.is_empty());
+}
+
+#[tokio::test]
 async fn direct_drains_authenticated_plaintext_and_keeps_encrypted_writes() {
     let key = vec![13_u8; 96];
     let (client_io, mut server_io) = tokio::io::duplex(4096);
@@ -349,7 +381,7 @@ async fn random_direct_write_xors_headers_exactly_once_across_partial_writes() {
     }
 
     // A 3-byte pipe makes the outer writer accept short writes and return
-    // Pending, so every caller retry goes through the pending-wire resend.
+    // Pending, so subsequent writes must drain the previous wire bytes.
     let (client_io, mut server_io) = tokio::io::duplex(3);
     let mut stream = ready_stream(client_io, Some(AesCtr::new(&key, &iv)));
     let write = async {
@@ -429,7 +461,7 @@ async fn handshake_establishes_keys_and_reuses_ticket() {
     )).unwrap();
     let client = EncryptionClient::new(options.clone());
     let use_aes = aes_gcm_hardware_available();
-    let (client_io, mut server_io) = tokio::io::duplex(8192);
+    let (client_io, mut server_io) = tokio::io::duplex(1);
     let server = async {
         let mut iv = [0; IV_LEN];
         server_io.read_exact(&mut iv).await.unwrap();
@@ -486,10 +518,12 @@ async fn handshake_establishes_keys_and_reuses_ticket() {
         stream.read_exact(&mut payload).await.unwrap();
         assert_eq!(&payload, b"hello");
         stream.write_all(&payload).await.unwrap();
+        stream.flush().await.unwrap();
     };
     let client_handshake = async {
         let mut stream = client.handshake(AnyStream::new(client_io)).await.unwrap();
         stream.write_all(b"hello").await.unwrap();
+        stream.flush().await.unwrap();
         let mut echoed = [0; 5];
         stream.read_exact(&mut echoed).await.unwrap();
         assert_eq!(&echoed, b"hello");
@@ -506,6 +540,7 @@ async fn handshake_establishes_keys_and_reuses_ticket() {
     let mut stream = client.handshake(AnyStream::new(client_io)).await.unwrap();
     assert!(stream.prewrite.is_some());
     stream.write_all(b"resumed").await.unwrap();
+    stream.flush().await.unwrap();
     let mut prologue = [0; IV_LEN + X25519_KEY_LEN + 18 + TICKET_LEN + TAG_LEN];
     server_io.read_exact(&mut prologue).await.unwrap();
     let iv = &prologue[..IV_LEN];
@@ -1012,7 +1047,7 @@ async fn vectored_write_forwarded_only_in_native_direct_without_pending() {
     let waker = futures::task::noop_waker();
     let mut cx = Context::from_waker(&waker);
 
-    // Native mode: not vectored while framed or while pending_write exists.
+    // Native mode: not vectored while framed or while buffered output exists.
     let written = Arc::new(parking_lot::Mutex::new(Vec::new()));
     let vectored_calls = Arc::new(AtomicUsize::new(0));
     let mut stream = EncryptionStream::new(
@@ -1033,28 +1068,31 @@ async fn vectored_write_forwarded_only_in_native_direct_without_pending() {
     stream.set_vision(flags.clone());
 
     assert!(!stream.is_write_vectored());
-    assert!(Pin::new(&mut stream).poll_write_vectored(&mut cx, &[IoSlice::new(b"framed")]).is_pending());
-    assert_eq!(vectored_calls.load(Ordering::SeqCst), 0);
-
-    // Even after write_direct flag is set, pending_write blocks vectored advertising.
-    flags.enable_write_direct();
-    assert!(!stream.is_write_vectored());
     assert!(matches!(
         Pin::new(&mut stream).poll_write_vectored(&mut cx, &[IoSlice::new(b"framed")]),
         Poll::Ready(Ok(6))
     ));
     assert_eq!(vectored_calls.load(Ordering::SeqCst), 0);
-    assert!(stream.direct_write);
-    assert!(stream.pending_write.is_none());
 
-    // Now Native Direct with no pending_write: vectored writes are forwarded.
+    // Even after write_direct flag is set, buffered output blocks vectored advertising.
+    flags.enable_write_direct();
+    assert!(!stream.is_write_vectored());
+    assert!(matches!(
+        Pin::new(&mut stream).poll_write_vectored(&mut cx, &[IoSlice::new(b"x")]),
+        Poll::Ready(Ok(1))
+    ));
+    assert_eq!(vectored_calls.load(Ordering::SeqCst), 0);
+    assert!(stream.direct_write);
+    assert!(stream.write_wire.is_empty());
+
+    // Now Native Direct with no buffered output: vectored writes are forwarded.
     assert!(stream.is_write_vectored());
     assert!(matches!(
         Pin::new(&mut stream).poll_write_vectored(&mut cx, &[IoSlice::new(b"ab"), IoSlice::new(b"cd")]),
         Poll::Ready(Ok(4))
     ));
     assert_eq!(vectored_calls.load(Ordering::SeqCst), 1);
-    assert!(written.lock().ends_with(b"abcd"));
+    assert!(written.lock().ends_with(b"xabcd"));
 
     // Random Direct mode: never advertises vectored writes.
     let rwritten = Arc::new(parking_lot::Mutex::new(Vec::new()));
@@ -1228,7 +1266,7 @@ async fn direct_flush_releases_write_codec_without_further_writes() {
     let waker = noop_waker();
     let mut cx = Context::from_waker(&waker);
 
-    // Scenario A: Native mode with pending_write and pending poll_flush.
+    // Scenario A: Native mode with buffered output and pending poll_flush.
     let written = Arc::new(Mutex::new(Vec::new()));
     let mut spy_stream = EncryptionStream::new(
         AnyStream::dynamic(FlushSpy {
@@ -1247,12 +1285,15 @@ async fn direct_flush_releases_write_codec_without_further_writes() {
     let flags_a = VisionOptions::default();
     spy_stream.set_vision(flags_a.clone());
 
-    assert!(Pin::new(&mut spy_stream).poll_write(&mut cx, b"framed").is_pending());
-    assert!(spy_stream.pending_write.is_some());
+    assert!(matches!(
+        Pin::new(&mut spy_stream).poll_write(&mut cx, b"framed"),
+        Poll::Ready(Ok(6))
+    ));
+    assert!(!spy_stream.write_wire.is_empty());
     flags_a.enable_write_direct();
 
     assert!(Pin::new(&mut spy_stream).poll_flush(&mut cx).is_pending());
-    assert!(spy_stream.pending_write.is_none());
+    assert!(spy_stream.write_wire.is_empty());
     assert!(!spy_stream.direct_write);
     assert!(spy_stream.send.is_some());
     assert!(spy_stream.write_wire.capacity() > 0);
