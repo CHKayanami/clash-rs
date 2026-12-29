@@ -1,9 +1,9 @@
-use std::{io, sync::Arc};
+use std::io;
 
 use super::{
     config::EcmpMode,
-    pool::{AcquireAttempt, EcmpPortLease, EcmpTarget, PortFeedback},
-    scope::{ResolvedIps, ScopeView},
+    pool::{EcmpTarget, PortFeedback},
+    scope::ResolvedIps,
     stats::{BusinessOutcome, FallbackReason},
 };
 
@@ -69,24 +69,6 @@ pub(crate) fn maybe_refresh_scope_for_resolved_ips(
     }
 }
 
-pub(crate) enum PreferredLeaseOutcome {
-    Leased(EcmpPortLease),
-    Fallback(BusinessOutcome),
-}
-
-/// Acquire a preferred port lease after `precheck_preferred_dial` has passed.
-pub(crate) fn acquire_preferred_lease<S: ScopeView + ?Sized>(
-    target: &Arc<EcmpTarget>,
-    scope: &S,
-) -> PreferredLeaseOutcome {
-    match target.try_acquire_preferred_port(scope) {
-        AcquireAttempt::Leased(lease) => PreferredLeaseOutcome::Leased(lease),
-        AcquireAttempt::NoPort(reason) => {
-            PreferredLeaseOutcome::Fallback(BusinessOutcome::Fallback(reason))
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -117,7 +99,7 @@ mod tests {
         target.ensure_scope(PoolScope {
             dst_addr: SocketAddr::new(v4, 443),
             local_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            iface_name: None,
+            iface: None,
             so_mark: None,
         });
 
@@ -166,7 +148,7 @@ mod tests {
         target.ensure_scope(PoolScope {
             dst_addr: SocketAddr::new(v6, 443),
             local_ip: IpAddr::V6(Ipv6Addr::LOCALHOST),
-            iface_name: None,
+            iface: None,
             so_mark: None,
         });
         maybe_refresh_scope_for_resolved_ips(

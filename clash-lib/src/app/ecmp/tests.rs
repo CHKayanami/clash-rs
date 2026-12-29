@@ -22,7 +22,6 @@ use crate::{
             EcmpConnector, EcmpManager, EcmpOption, GlobalEcmpConfig,
             clock::now_mono,
             config::EcmpIpVersion,
-            pool::AcquireAttempt,
             probe::ProbeOutcome,
             quality::{MAINTENANCE_INTERVAL_SECS, ProbeKind},
             scope::{
@@ -284,7 +283,7 @@ async fn ecmp_tfo_request_verifies_preferred_but_preserves_fast_open_on_fallback
 
     // Exhaust the remaining preferred ports while the first stream is live.
     let mut leases = Vec::new();
-    while let AcquireAttempt::Leased(lease) = target.try_acquire_preferred_port(&scope) {
+    while let Ok(lease) = target.try_acquire_preferred_port(&scope) {
         leases.push(lease);
     }
     let _fallback = connector
@@ -440,8 +439,8 @@ async fn ecmp_real_preferred_timeout_eliminates_port_and_falls_back_to_ordinary(
     // 1. Verify cancelled lease (dropped unresolved) does not pollute stats or
     //    eliminate the port.
     let cancelled = match target.try_acquire_preferred_port(&scope) {
-        AcquireAttempt::Leased(l) => l,
-        AcquireAttempt::NoPort(r) => panic!("expected lease, got {r:?}"),
+        Ok(l) => l,
+        Err(r) => panic!("expected lease, got {r:?}"),
     };
     let top_port = cancelled.port();
     drop(cancelled);
@@ -479,8 +478,8 @@ async fn ecmp_real_preferred_timeout_eliminates_port_and_falls_back_to_ordinary(
 
     // Confirm the eliminated port is never handed out again.
     let next = match target.try_acquire_preferred_port(&scope) {
-        AcquireAttempt::Leased(l) => l,
-        AcquireAttempt::NoPort(r) => panic!("expected another ready port, got {r:?}"),
+        Ok(l) => l,
+        Err(r) => panic!("expected another ready port, got {r:?}"),
     };
     assert_ne!(next.port(), top_port);
 
@@ -686,7 +685,7 @@ fn maintenance_probes_strictly_respect_exclude_ports_everywhere() {
     let scope = PoolScope {
         dst_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443),
         local_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-        iface_name: None,
+        iface: None,
         so_mark: None,
     };
     target.ensure_scope(scope.clone());
@@ -756,7 +755,7 @@ fn scope_normalization_covers_non_loopback_default_iface_and_explicit_override()
         None,
     )
     .unwrap();
-    assert_eq!(scope_lo.iface_name, None);
+    assert_eq!(scope_lo.iface_name(), None);
 
     // Non-loopback destination: None (HTTP/SOCKS session) must normalize to the
     // same effective interface name as the default outbound interface used by
@@ -1247,7 +1246,7 @@ async fn mismatched_scope_ordinary_fallback_does_not_contaminate_ordinary_stats(
     let probed_scope = PoolScope {
         dst_addr: SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), server_addr.port()),
         local_ip: IpAddr::V6(Ipv6Addr::LOCALHOST),
-        iface_name: None,
+        iface: None,
         so_mark: None,
     };
     target.ensure_scope(probed_scope);

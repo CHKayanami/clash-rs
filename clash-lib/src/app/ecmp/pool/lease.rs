@@ -1,16 +1,8 @@
 use std::{net::SocketAddr, sync::Arc};
 
 use super::EcmpTarget;
-use super::super::stats::{BusinessOutcome, FallbackReason};
+use super::super::stats::BusinessOutcome;
 use crate::proxy::utils::HandshakeMetrics;
-
-/// Result of attempting to acquire an immediately usable preferred port for an
-/// endpoint dial. Does not commit terminal business counters so Happy Eyeballs
-/// racing only records a single terminal outcome for the winning branch.
-pub enum AcquireAttempt {
-    Leased(EcmpPortLease),
-    NoPort(FallbackReason),
-}
 
 /// Unified port-level feedback reported by `EcmpConnector` on a leased port.
 #[derive(Debug, Clone, Copy)]

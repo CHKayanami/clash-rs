@@ -616,7 +616,6 @@ proxies:
             app::ecmp::{
                 EcmpManager, GlobalEcmpConfig,
                 manager::RetestOutcome,
-                pool::AcquireAttempt,
                 probe::ProbeOutcome,
                 scope::PoolScope,
             },
@@ -720,7 +719,7 @@ proxies:
         let scope = PoolScope {
             dst_addr: "127.0.0.1:1080".parse().unwrap(),
             local_ip: "127.0.0.1".parse().unwrap(),
-            iface_name: None,
+            iface: None,
             so_mark: None,
         };
         target_a.ensure_scope(scope.clone());
@@ -740,8 +739,8 @@ proxies:
             );
         }
         let lease_a = match target_a.try_acquire_preferred_port(&scope) {
-            AcquireAttempt::Leased(l) => l,
-            AcquireAttempt::NoPort(r) => panic!("expected lease on node-a, got {r:?}"),
+            Ok(l) => l,
+            Err(r) => panic!("expected lease on node-a, got {r:?}"),
         };
 
         // 3. Publish v2 replacing `node-a` with `node-b` while `lease_a` is STILL alive.

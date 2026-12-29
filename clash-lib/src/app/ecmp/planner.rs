@@ -21,8 +21,7 @@ fn waiting_retest_ready_at(
 ) -> Option<i64> {
     if inner.ports.in_use.contains(&port)
         || inner.ports.reserved.contains(&port)
-        || !cfg.port_range.contains(port)
-        || cfg.exclusions.is_excluded(port)
+        || !cfg.allows_port(port)
     {
         return None;
     }
@@ -144,8 +143,8 @@ pub(crate) fn next_schedule_at(
     if inner.batch.inflight > 0 {
         return None;
     }
-    if now < inner.schedule.retry_after {
-        return Some(inner.schedule.retry_after);
+    if let Some(until) = inner.schedule.paused_until.filter(|&at| at > now) {
+        return Some(until);
     }
     if inner.schedule.retest_requested {
         return Some(now);
@@ -166,13 +165,10 @@ pub(crate) fn schedule_if_needed(
         return;
     }
 
-    if now < inner.schedule.retry_after {
-        inner.schedule.pause_reason = Some("probe_failures".to_string());
+    if inner.schedule.is_paused(now) {
         return;
     }
-    if inner.schedule.pause_reason.as_deref() == Some("probe_failures") {
-        inner.schedule.pause_reason = None;
-    }
+    inner.schedule.paused_until = None;
 
     if inner.schedule.retest_requested {
         apply_manual_retest(inner, now);
@@ -348,9 +344,7 @@ fn handle_exhausted_fresh(
     let mut earliest_cooling: Option<i64> = None;
     let mut measured_within_ttl = 0usize;
     for (&port, &rec) in &inner.ports.measured {
-        if !cfg.port_range.contains(port) || cfg.exclusions.is_excluded(port) {
-            continue;
-        }
+        debug_assert!(cfg.allows_port(port));
         let hold = rec.hold_until(inner.ports.epoch);
         if hold > now {
             earliest_cooling = Some(match earliest_cooling {

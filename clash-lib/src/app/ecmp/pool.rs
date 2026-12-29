@@ -21,7 +21,7 @@ pub(crate) use batch::{ScheduledProbe, TargetInner};
 use batch::COLD_START_BATCH_GAP_SECS;
 #[cfg(test)]
 use inventory::ReadyPortEntry;
-pub use lease::{AcquireAttempt, EcmpPortLease, PortFeedback};
+pub use lease::{EcmpPortLease, PortFeedback};
 
 use super::{
     clock::now_mono,
@@ -31,7 +31,7 @@ use super::{
     probe::ProbeOutcome,
     quality::{MAINTENANCE_INTERVAL_SECS, Observation, PORT_TTL_SECS, ProbeKind},
     quic::QuicProbe,
-    scope::{LocalIpCache, PoolScope, ScopeView},
+    scope::{LocalIpCache, PoolScope},
     stats::{BusinessCounters, BusinessOutcome, FallbackReason, SampleBucket},
 };
 
@@ -216,14 +216,10 @@ impl EcmpTarget {
             inner.schedule.refill_wake_pending = false;
             inner.abort_open_batch(&self.config, now);
             inner.schedule.retest_requested = false;
-            inner.schedule.retry_after = 0;
-            inner.schedule.pause_reason = None;
             self.scope_refresh_requested
                 .store(SCOPE_REFRESH_NONE, AtomicOrdering::Release);
-        } else {
-            inner.schedule.retry_after = 0;
-            inner.schedule.pause_reason = None;
         }
+        inner.schedule.paused_until = None;
         self.mark_schedule_dirty();
         true
     }
@@ -277,6 +273,8 @@ impl EcmpTarget {
     pub fn ensure_scope(&self, new_scope: PoolScope) -> bool {
         let mut inner = self.inner.lock();
         if inner.scope.as_ref() == Some(&new_scope) {
+            // Use fresh interface metadata for future probes without losing stock.
+            inner.scope = Some(new_scope);
             return false;
         }
         let family = if new_scope.dst_addr.is_ipv6() {
@@ -315,8 +313,7 @@ impl EcmpTarget {
         self.scope_refresh_requested
             .fetch_or(SCOPE_REFRESH_MANUAL, AtomicOrdering::AcqRel);
         inner.schedule.retest_requested = true;
-        inner.schedule.retry_after = 0;
-        inner.schedule.pause_reason = None;
+        inner.schedule.paused_until = None;
         self.mark_schedule_dirty();
         true
     }
@@ -326,7 +323,7 @@ impl EcmpTarget {
         let inner = self.inner.lock();
         inner.schedule.cold
             && inner.scope.is_some()
-            && inner.schedule.pause_reason.is_none()
+            && !inner.schedule.is_paused(now_mono())
     }
 
     #[cfg(test)]
@@ -334,7 +331,6 @@ impl EcmpTarget {
         self.inner.lock().batch.open
     }
 
-    #[cfg(test)]
     pub(crate) fn is_retest_requested(&self) -> bool {
         self.inner.lock().schedule.retest_requested
     }
@@ -402,38 +398,37 @@ impl EcmpTarget {
     /// O(1)/O(k) hot-path acquisition of an immediately usable preferred port.
     /// Does not commit terminal fallback counters so Happy Eyeballs racing
     /// avoids double counting.
-    pub fn try_acquire_preferred_port<S: ScopeView + ?Sized>(
+    pub fn try_acquire_preferred_port(
         self: &Arc<Self>,
-        scope: &S,
-    ) -> AcquireAttempt {
+        scope: &PoolScope,
+    ) -> Result<EcmpPortLease, FallbackReason> {
         if !self.is_enabled() || self.config.mode != EcmpMode::Live {
-            return AcquireAttempt::NoPort(FallbackReason::Inactive);
+            return Err(FallbackReason::Inactive);
         }
         let now = now_mono();
         let mut inner = self.inner.lock();
 
-        if !self.is_enabled() || inner.schedule.pause_reason.is_some() {
-            return AcquireAttempt::NoPort(FallbackReason::Inactive);
+        if !self.is_enabled() || inner.schedule.is_paused(now) {
+            return Err(FallbackReason::Inactive);
         }
 
-        let scope_matches = inner.scope.as_ref().is_some_and(|cur| scope.matches(cur));
-        if !scope_matches {
+        if inner.scope.as_ref() != Some(scope) {
             // Only trigger an on-demand scope refresh when no scope exists yet
             // or the mismatch is within the active address family. Ignore
             // cross-family Happy Eyeballs / dual-stack fallback branches.
             let should_refresh = inner.scope.as_ref().is_none_or(|cur| {
-                cur.dst_addr.is_ipv6() == scope.dst_addr().is_ipv6()
+                cur.dst_addr.is_ipv6() == scope.dst_addr.is_ipv6()
             });
             drop(inner);
             if should_refresh {
                 self.request_scope_refresh();
             }
-            return AcquireAttempt::NoPort(FallbackReason::Inactive);
+            return Err(FallbackReason::Inactive);
         }
 
         // Validate only entries visited before the first successful reservation.
         inner.ports.promote_cooled(now);
-        let dst_addr = scope.dst_addr();
+        let dst_addr = scope.dst_addr;
         let is_v6 = dst_addr.is_ipv6();
         let scope_gen = inner.scope_gen;
 
@@ -477,7 +472,7 @@ impl EcmpTarget {
         }
 
         if let Some(port) = picked {
-            return AcquireAttempt::Leased(EcmpPortLease {
+            return Ok(EcmpPortLease {
                 target: Arc::clone(self),
                 scope_gen,
                 dst_addr,
@@ -488,9 +483,9 @@ impl EcmpTarget {
         }
 
         if cold {
-            AcquireAttempt::NoPort(FallbackReason::Inactive)
+            Err(FallbackReason::Inactive)
         } else {
-            AcquireAttempt::NoPort(FallbackReason::Empty)
+            Err(FallbackReason::Empty)
         }
     }
 
@@ -502,14 +497,14 @@ impl EcmpTarget {
         self.counters.record(outcome);
     }
 
-    pub(super) fn record_tfo_fallback<S: ScopeView + ?Sized>(
+    pub(super) fn record_tfo_fallback(
         &self,
         scope_gen: u64,
-        scope: &S,
+        scope: &PoolScope,
     ) {
         let mut inner = self.inner.lock();
         if inner.scope_gen == scope_gen
-            && inner.scope.as_ref().is_some_and(|cur| scope.matches(cur))
+            && inner.scope.as_ref() == Some(scope)
         {
             inner.stats.last_tfo_fallback = Some(now_mono());
         }
@@ -519,17 +514,17 @@ impl EcmpTarget {
     /// results if a scope/network change occurred while the dial was in flight
     /// or if the dialed endpoint/egress context does not match the active
     /// probed scope (e.g. IPv6 Happy Eyeballs fallback against an IPv4 pool).
-    pub fn record_ordinary_handshake<S: ScopeView + ?Sized>(
+    pub fn record_ordinary_handshake(
         &self,
         scope_gen: u64,
-        scope: &S,
+        scope: &PoolScope,
         rtt_ms: f64,
         retransmitted: bool,
         success: bool,
     ) {
         let mut inner = self.inner.lock();
         if inner.scope_gen != scope_gen
-            || !inner.scope.as_ref().is_some_and(|cur| scope.matches(cur))
+            || inner.scope.as_ref() != Some(scope)
         {
             return;
         }
@@ -697,10 +692,8 @@ impl EcmpTarget {
             let is_v6 = scope.dst_addr.is_ipv6();
             while let Some(job) = inner.batch.queue.pop_front() {
                 let is_cooling = inner.ports.is_cooling(job.port, now);
-                if job.scope_gen != inner.scope_gen
-                    || self.config.exclusions.is_excluded(job.port)
-                    || is_cooling
-                {
+                debug_assert!(self.config.allows_port(job.port));
+                if job.scope_gen != inner.scope_gen || is_cooling {
                     inner.ports.release_reservation(job.port);
                     if job.kind == ProbeKind::Recheck && is_cooling {
                         inner.ports.restore_ready_if_qualified(job.port, now);
@@ -763,6 +756,7 @@ impl EcmpTarget {
         job: ScheduledProbe,
         outcome: ProbeOutcome,
     ) {
+        debug_assert!(self.config.allows_port(job.port));
         self.guard.release(scope.dst_addr.is_ipv6(), job.port);
 
         let mut inner = self.inner.lock();
@@ -783,9 +777,7 @@ impl EcmpTarget {
         // probes are in flight. Preserve cooldowns and restore interrupted
         // candidacy so ports are neither reused prematurely nor stranded.
         if !inner.batch.open {
-            if job.kind == ProbeKind::Recheck
-                && self.config.port_range.contains(job.port)
-            {
+            if job.kind == ProbeKind::Recheck {
                 inner.ports.restore_recheck_port(job.port, now);
             } else if job.kind == ProbeKind::Explore && inner.schedule.cold {
                 inner.schedule.initial_explored =
@@ -826,11 +818,7 @@ impl EcmpTarget {
                 // separate target liveness from per-port path quality.
                 inner.schedule.consecutive_failures = 0;
                 if !metrics.retransmitted && metrics.rtt_ms > 0.0 {
-                    let previous = if self.config.port_range.contains(job.port) {
-                        inner.ports.record_probe_measurement(job.port, now)
-                    } else {
-                        None
-                    };
+                    let previous = inner.ports.record_probe_measurement(job.port, now);
                     let obs = Observation {
                         port: job.port,
                         ms: metrics.rtt_ms,
@@ -845,21 +833,17 @@ impl EcmpTarget {
                             inner.batch.retest_round.push((obs, previous));
                         }
                     }
-                } else if self.config.port_range.contains(job.port) {
+                } else {
                     // Retransmitted or invalid-RTT handshake disqualifies only this port.
                     inner.ports.disqualify_port(job.port, now);
                 }
             }
             ProbeOutcome::Timeout | ProbeOutcome::Failed => {
                 inner.schedule.consecutive_failures += 1;
-                if self.config.port_range.contains(job.port) {
-                    inner.ports.disqualify_port(job.port, now);
-                }
+                inner.ports.disqualify_port(job.port, now);
                 if inner.schedule.consecutive_failures >= MAX_CONSECUTIVE_FAILURES {
-                    inner.schedule.retry_after = now + MAINTENANCE_INTERVAL_SECS;
-                    inner.schedule.pause_reason = Some("probe_failures".to_string());
-                    let drained: Vec<_> = inner.batch.queue.drain(..).collect();
-                    for queued in drained {
+                    inner.schedule.paused_until = Some(now + MAINTENANCE_INTERVAL_SECS);
+                    while let Some(queued) = inner.batch.queue.pop_front() {
                         inner.ports.release_reservation(queued.port);
                     }
                     inner.batch.open = false;

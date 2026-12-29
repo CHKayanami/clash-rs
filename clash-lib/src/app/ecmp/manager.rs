@@ -226,34 +226,32 @@ impl EcmpManager {
     }
 
     fn replace_source_nodes(&self, source: TargetSource, nodes: &[OutboundNode]) {
-        let mut entries = Vec::new();
-        let mut live_targets = Vec::new();
-        for node in nodes {
-            if let Some(target) = node.ecmp_target() {
-                let provider = node.provider_name().to_owned();
-                entries.push(RegisteredEntry {
+        let entries: Vec<_> = nodes
+            .iter()
+            .filter_map(|node| {
+                let target = node.ecmp_target()?;
+                Some(RegisteredEntry {
                     id: node.api_id(),
-                    provider: provider.clone(),
+                    provider: node.provider_name().to_owned(),
                     target: Arc::downgrade(target),
-                });
-                live_targets.push((provider, Arc::clone(target)));
-            }
-        }
+                })
+            })
+            .collect();
 
-        let (should_wake, to_disable) = {
+        // Serialize publication and API toggles in registry -> target lock order.
+        let should_wake = {
             let mut reg = self.registry.lock();
-            let to_disable: Vec<Arc<EcmpTarget>> = if reg.disabled_keys.is_empty() {
-                Vec::new()
-            } else {
-                live_targets
-                    .into_iter()
-                    .filter(|(provider, target)| {
-                        reg.disabled_keys
-                            .contains(&(provider.clone(), target.name.clone()))
-                    })
-                    .map(|(_, target)| target)
-                    .collect()
-            };
+            if !reg.disabled_keys.is_empty() {
+                for entry in &entries {
+                    if let Some(target) = entry.target.upgrade()
+                        && reg.disabled_keys.contains(&(
+                            entry.provider.clone(), target.name.clone(),
+                        ))
+                    {
+                        target.set_enabled(false);
+                    }
+                }
+            }
             let had_prev = reg.sources.contains_key(&source);
             let has_new = !entries.is_empty();
             if has_new {
@@ -266,12 +264,8 @@ impl EcmpManager {
             if had_prev || has_new {
                 self.bump_registry_version();
             }
-            (had_prev || has_new, to_disable)
+            had_prev || has_new
         };
-
-        for target in to_disable {
-            target.set_enabled(false);
-        }
 
         if should_wake {
             self.wake.notify_one();
@@ -384,7 +378,7 @@ impl EcmpManager {
     /// published target matching `id` (the node's `OutboundNode::api_id()`).
     /// Returns the target's display name when found.
     pub fn set_target_enabled(&self, id: &str, enabled: bool) -> Option<String> {
-        let target = {
+        let (target, changed) = {
             let mut reg = self.registry.lock();
             let (provider, target) = reg
                 .sources
@@ -403,9 +397,10 @@ impl EcmpManager {
             } else {
                 reg.disabled_keys.insert(key);
             }
-            target
+            let changed = target.set_enabled(enabled);
+            (target, changed)
         };
-        if target.set_enabled(enabled) {
+        if changed {
             self.wake.notify_one();
         }
         Some(target.name.clone())
@@ -721,6 +716,36 @@ mod tests {
         let sub_a_refreshed2 = make_node("Sub-A", 1080);
         mgr.replace_provider_targets(1, &sub_a_refreshed2);
         assert!(sub_a_refreshed2[0].ecmp_target().unwrap().is_enabled());
+    }
+
+    #[test]
+    fn registry_and_target_agree_during_concurrent_toggles() {
+        use std::{sync::Barrier, thread};
+
+        let mgr = EcmpManager::new(GlobalEcmpConfig::default());
+        let target = mgr.register_target(
+            "node".into(), "127.0.0.1".into(), 443, &EcmpOption::default(),
+        ).unwrap();
+        let id = mgr.status_snapshot().targets.remove(0).id;
+        let key = (String::new(), target.name.clone());
+        let start = Barrier::new(3);
+        thread::scope(|threads| {
+            for initial in [true, false] {
+                let (mgr, id, start) = (&mgr, &id, &start);
+                threads.spawn(move || {
+                    start.wait();
+                    for i in 0..256 {
+                        mgr.set_target_enabled(id, initial ^ (i % 2 == 0)).unwrap();
+                    }
+                });
+            }
+            start.wait();
+            for _ in 0..512 {
+                let reg = mgr.registry.lock();
+                assert_eq!(target.is_enabled(), !reg.disabled_keys.contains(&key));
+            }
+        });
+        assert_eq!(target.is_enabled(), !mgr.registry.lock().disabled_keys.contains(&key));
     }
 
     #[test]

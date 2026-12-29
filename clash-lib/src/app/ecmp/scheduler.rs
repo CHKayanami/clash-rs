@@ -21,7 +21,7 @@ use super::{
     quic::probe_quic_port,
     scope::{PoolScope, resolve_probe_scope},
 };
-use crate::app::{dns::ThreadSafeDNSResolver, net::OutboundInterface};
+use crate::app::dns::ThreadSafeDNSResolver;
 
 pub(crate) const MAX_CONCURRENT_SCOPE_REFRESHES: usize = 4;
 const SCOPE_RETRY_BASE_SECS: u64 = 2;
@@ -55,20 +55,20 @@ struct TokenBucket {
 
 impl TokenBucket {
     fn new(rate_per_sec: usize, capacity: f64, now: Instant) -> Self {
-        let rate = rate_per_sec.max(1) as f64;
-        let cap = capacity.max(1.0);
+        debug_assert!(rate_per_sec > 0 && capacity >= 1.0);
         Self {
-            rate_per_sec: rate,
-            capacity: cap,
-            tokens: cap,
+            rate_per_sec: rate_per_sec as f64,
+            capacity,
+            tokens: capacity,
             last_refill: now,
         }
     }
 
     fn set_rate(&mut self, rate_per_sec: usize, capacity: f64, now: Instant) {
         self.refill(now);
-        self.rate_per_sec = rate_per_sec.max(1) as f64;
-        self.capacity = capacity.max(1.0);
+        debug_assert!(rate_per_sec > 0 && capacity >= 1.0);
+        self.rate_per_sec = rate_per_sec as f64;
+        self.capacity = capacity;
         if self.tokens > self.capacity {
             self.tokens = self.capacity;
         }
@@ -122,7 +122,14 @@ struct ScopeCompletion {
     target_key: usize,
     target: Arc<EcmpTarget>,
     net_gen: u64,
-    result: Option<(PoolScope, Option<Arc<OutboundInterface>>)>,
+    result: Option<PoolScope>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScopeRefresh {
+    Idle,
+    Running(u64),
+    ForRetest(u64),
 }
 
 struct TargetScheduleState {
@@ -131,9 +138,7 @@ struct TargetScheduleState {
     last_attempt_at: Option<Instant>,
     retry_after: Option<Instant>,
     consecutive_errors: u32,
-    refreshing_gen: Option<u64>,
-    defer_probes_for_retest_refresh: bool,
-    dial_iface: Option<Arc<OutboundInterface>>,
+    refresh: ScopeRefresh,
     bucket: TokenBucket,
     last_selected: bool,
 }
@@ -151,9 +156,7 @@ impl TargetScheduleState {
             last_attempt_at: None,
             retry_after: None,
             consecutive_errors: 0,
-            refreshing_gen: None,
-            defer_probes_for_retest_refresh: false,
-            dial_iface: None,
+            refresh: ScopeRefresh::Idle,
             bucket: TokenBucket::new(rate, cap, now),
             last_selected: selected,
         }
@@ -161,7 +164,8 @@ impl TargetScheduleState {
 
     #[inline]
     fn is_refreshing(&self, current_net_gen: u64) -> bool {
-        self.refreshing_gen == Some(current_net_gen)
+        matches!(self.refresh, ScopeRefresh::Running(gen_id)
+            | ScopeRefresh::ForRetest(gen_id) if gen_id == current_net_gen)
     }
 
     fn reset_for_network_change(&mut self, now: Instant) {
@@ -169,10 +173,8 @@ impl TargetScheduleState {
         self.last_success_at = None;
         self.last_attempt_at = None;
         self.retry_after = None;
-        self.refreshing_gen = None;
-        self.defer_probes_for_retest_refresh = false;
+        self.refresh = ScopeRefresh::Idle;
         self.consecutive_errors = 0;
-        self.dial_iface = None;
     }
 
     fn sync_rate(&mut self, selected: bool, budgets: EffectiveEcmpBudgets, now: Instant) {
@@ -193,8 +195,7 @@ struct ScheduledTarget {
     target: Arc<EcmpTarget>,
     state: TargetScheduleState,
     status: TargetScheduleStatus,
-    status_initialized: bool,
-    status_checked_at: Instant,
+    status_checked_at: Option<Instant>,
 }
 
 impl ScheduledTarget {
@@ -206,8 +207,7 @@ impl ScheduledTarget {
             target,
             state: TargetScheduleState::new(now, selected, budgets),
             status: TargetScheduleStatus::default(),
-            status_initialized: false,
-            status_checked_at: now,
+            status_checked_at: None,
         }
     }
 
@@ -221,9 +221,7 @@ impl ScheduledTarget {
         let dirty = self.target.take_schedule_dirty();
         if !self.target.is_enabled() {
             self.status = TargetScheduleStatus::DISABLED;
-            self.status_initialized = false;
-            self.status_checked_at = now_inst;
-            self.state.defer_probes_for_retest_refresh = false;
+            self.status_checked_at = None;
             return self.status;
         }
         let fallback = if self.status.has_busy_ready {
@@ -236,14 +234,14 @@ impl ScheduledTarget {
         // consistent without re-locking every queued node on each tick.
         let schedule_due = !self.status.has_queued_probes
             && self.status.next_schedule_at.is_some_and(|due| now_m >= due);
-        let needs_lock = !self.status_initialized
-            || dirty
+        let needs_lock = dirty
             || schedule_due
-            || now_inst.saturating_duration_since(self.status_checked_at) >= fallback;
+            || self.status_checked_at.is_none_or(|last| {
+                now_inst.saturating_duration_since(last) >= fallback
+            });
         if needs_lock {
             self.status = self.target.schedule_status(now_m);
-            self.status_initialized = true;
-            self.status_checked_at = now_inst;
+            self.status_checked_at = Some(now_inst);
         }
         self.status
     }
@@ -254,56 +252,62 @@ impl ScheduledTarget {
         })
     }
 
-    /// Defer probes for a manual retest only while waiting for one scope
-    /// refresh on a stale scope. Normal periodic and business on-demand
-    /// refreshes never defer probes, and clearing a fresh manual request keeps
-    /// any coexisting business on-demand refresh bit intact.
-    fn sync_manual_retest_refresh_gate(
-        &mut self,
-        now_inst: Instant,
-        scheduler_net_gen: u64,
-    ) {
+    // Pending requests live on the target. Only an in-flight refresh needs
+    // scheduler state, since starting it consumes the request flags.
+    fn defer_for_retest(&mut self, now: Instant, net_gen: u64) -> bool {
+        // A disable/enable pair can be coalesced while all slots are full.
+        // Only consult the locked request state for an actual retest refresh.
+        if let ScopeRefresh::ForRetest(id) = self.state.refresh
+            && !self.target.is_retest_requested()
+        {
+            self.state.refresh = ScopeRefresh::Running(id);
+        }
         if !self.target.is_enabled() {
-            self.state.defer_probes_for_retest_refresh = false;
-            return;
+            return false;
         }
         if self.target.has_manual_scope_refresh() {
-            if self.is_scope_stale_for_manual_retest(now_inst) {
-                self.state.defer_probes_for_retest_refresh = true;
-                if self.state.is_refreshing(scheduler_net_gen) {
-                    // Wait for the already-inflight refresh rather than
-                    // triggering a duplicate refresh right after it finishes.
-                    self.target.clear_manual_scope_refresh();
+            if self.is_scope_stale_for_manual_retest(now) {
+                if !self.state.is_refreshing(net_gen) {
+                    return true;
                 }
-            } else {
-                // Scope was refreshed very recently; clear only the manual bit
-                // so an independent on-demand refresh is never lost.
-                self.target.clear_manual_scope_refresh();
-                self.state.defer_probes_for_retest_refresh = false;
+                self.state.refresh = ScopeRefresh::ForRetest(net_gen);
             }
-        } else if self.state.defer_probes_for_retest_refresh
-            && !self.state.is_refreshing(scheduler_net_gen)
-        {
-            self.state.defer_probes_for_retest_refresh = false;
+            self.target.clear_manual_scope_refresh();
         }
+        self.state.refresh == ScopeRefresh::ForRetest(net_gen)
     }
 
-    /// Consume all pending scope refresh flags atomically as a refresh task
-    /// starts, preserving the manual-retest probe gate if a manual request
-    /// raced with refresh selection.
-    fn begin_scope_refresh(&mut self, now_inst: Instant, scheduler_net_gen: u64) {
-        let consumed = self.target.take_all_scope_refresh_requests();
-        if consumed & SCOPE_REFRESH_MANUAL != 0
-            && self.is_scope_stale_for_manual_retest(now_inst)
-        {
-            self.state.defer_probes_for_retest_refresh = true;
+    fn dequeue_probe(
+        &mut self,
+        now: Instant,
+        net_gen: u64,
+        target_conc: usize,
+    ) -> Option<(PoolScope, ScheduledProbe)> {
+        self.target.take_schedule_dirty();
+        let pop = self.target.pop_next_probe_with_status(
+            now_mono(),
+            target_conc,
+            self.is_scope_stale_for_manual_retest(now),
+        );
+        self.status = pop.status;
+        self.status_checked_at = Some(now);
+        if pop.deferred_for_manual_refresh {
+            // A retest raced the precheck. Attach it to any running refresh
+            // before a saturated scheduler can skip the next wakeup scan.
+            self.defer_for_retest(now, net_gen);
         }
-        self.state.refreshing_gen = Some(scheduler_net_gen);
+        pop.job
     }
 
-    #[inline]
-    fn defers_probes_for_retest_refresh(&self) -> bool {
-        self.state.defer_probes_for_retest_refresh
+    fn begin_scope_refresh(&mut self, now: Instant, net_gen: u64) {
+        let flags = self.target.take_all_scope_refresh_requests();
+        self.state.refresh = if flags & SCOPE_REFRESH_MANUAL != 0
+            && self.is_scope_stale_for_manual_retest(now)
+        {
+            ScopeRefresh::ForRetest(net_gen)
+        } else {
+            ScopeRefresh::Running(net_gen)
+        };
     }
 
     fn next_refresh_at(&self) -> Instant {
@@ -520,7 +524,8 @@ pub(crate) async fn run_scheduler(
         };
 
         let mut sync_priorities = false;
-        let mut probe_completed = false;
+        let mut first_probe = None;
+        let mut first_scope = None;
         tokio::select! {
             _ = cancel.cancelled() => {
                 info!("ECMP background scheduler stopped");
@@ -541,30 +546,17 @@ pub(crate) async fn run_scheduler(
                 for entry in &mut targets {
                     entry.state.reset_for_network_change(now);
                     entry.status = TargetScheduleStatus::default();
-                    entry.status_initialized = false;
+                    entry.status_checked_at = None;
                 }
             }
-            Some(done) = probe_rx.recv() => {
-                probe_completed = true;
-                manager.global_inflight.fetch_sub(1, Ordering::Relaxed);
-                done.target.finish_probe(&done.scope, done.job, done.outcome);
-            }
-            Some(done) = scope_rx.recv() => {
-                if done.net_gen == scheduler_net_gen {
-                    inflight_refreshes = inflight_refreshes.saturating_sub(1);
-                    apply_scope_completion(
-                        &mut targets,
-                        done,
-                        scheduler_net_gen,
-                        Instant::now(),
-                    );
-                }
-            }
+            Some(done) = probe_rx.recv() => first_probe = Some(done),
+            Some(done) = scope_rx.recv() => first_scope = Some(done),
             _ = manager.wake.notified() => sync_priorities = true,
             _ = timer => {}
         }
 
-        while let Ok(done) = probe_rx.try_recv() {
+        let probe_completed = first_probe.is_some();
+        while let Some(done) = first_probe.take().or_else(|| probe_rx.try_recv().ok()) {
             manager.global_inflight.fetch_sub(1, Ordering::Relaxed);
             done.target.finish_probe(&done.scope, done.job, done.outcome);
         }
@@ -578,16 +570,14 @@ pub(crate) async fn run_scheduler(
                 continue;
             }
         }
-        while let Ok(done) = scope_rx.try_recv() {
-            if done.net_gen == scheduler_net_gen {
-                inflight_refreshes = inflight_refreshes.saturating_sub(1);
-                apply_scope_completion(
-                    &mut targets,
-                    done,
-                    scheduler_net_gen,
-                    Instant::now(),
-                );
-            }
+        while let Some(done) = first_scope.take().or_else(|| scope_rx.try_recv().ok()) {
+            apply_scope_completion(
+                &mut targets,
+                done,
+                scheduler_net_gen,
+                &mut inflight_refreshes,
+                Instant::now(),
+            );
         }
 
         let now_inst = Instant::now();
@@ -672,8 +662,7 @@ pub(crate) async fn run_scheduler(
             normal_group.clear();
 
             for (idx, entry) in targets.iter_mut().enumerate() {
-                entry.sync_manual_retest_refresh_gate(now_inst, scheduler_net_gen);
-                if entry.defers_probes_for_retest_refresh() {
+                if entry.defer_for_retest(now_inst, scheduler_net_gen) {
                     continue;
                 }
                 let st = entry.refresh_status_if_needed(now_inst, now_m_launch);
@@ -713,70 +702,25 @@ pub(crate) async fn run_scheduler(
                 let prefer_selected = !selected_group.is_empty()
                     && (normal_group.is_empty()
                         || selected_streak < SELECTED_WEIGHT_STREAK);
-
-                let launched = if prefer_selected {
-                    if try_launch_from_group(
-                        &manager,
-                        &mut targets,
-                        &selected_group,
-                        &mut selected_cursor,
-                        &probe_tx,
-                        now_loop,
-                        scheduler_net_gen,
-                        budgets.selected_concurrency,
-                    ) {
-                        selected_streak += 1;
-                        true
-                    } else {
-                        // Selected targets had no ready token/work; let background
-                        // nodes consume surplus global capacity without forfeiting
-                        // selected priority on the next token refill.
+                let launched = launch_by_priority(
+                    prefer_selected, &mut selected_streak, |selected| {
+                        let (group, cursor, limit) = if selected {
+                            (&selected_group, &mut selected_cursor,
+                                budgets.selected_concurrency)
+                        } else {
+                            (&normal_group, &mut normal_cursor,
+                                budgets.per_target_concurrency)
+                        };
                         try_launch_from_group(
-                            &manager,
-                            &mut targets,
-                            &normal_group,
-                            &mut normal_cursor,
-                            &probe_tx,
-                            now_loop,
-                            scheduler_net_gen,
-                            budgets.per_target_concurrency,
+                            &manager, &mut targets, group, cursor, &probe_tx,
+                            now_loop, scheduler_net_gen, limit,
                         )
-                    }
-                } else {
-                    selected_streak = 0;
-                    if try_launch_from_group(
-                        &manager,
-                        &mut targets,
-                        &normal_group,
-                        &mut normal_cursor,
-                        &probe_tx,
-                        now_loop,
-                        scheduler_net_gen,
-                        budgets.per_target_concurrency,
-                    ) {
-                        true
-                    } else if try_launch_from_group(
-                        &manager,
-                        &mut targets,
-                        &selected_group,
-                        &mut selected_cursor,
-                        &probe_tx,
-                        now_loop,
-                        scheduler_net_gen,
-                        budgets.selected_concurrency,
-                    ) {
-                        selected_streak += 1;
-                        true
-                    } else {
-                        false
-                    }
-                };
-
-                if launched {
-                    let _ = global_bucket.consume(now_loop);
-                } else {
+                    },
+                );
+                if !launched {
                     break;
                 }
+                let _ = global_bucket.consume(now_loop);
             }
         }
 
@@ -825,14 +769,14 @@ fn compute_next_wakeup(
     }
 
     for entry in targets.iter_mut() {
+        let deferred = entry.defer_for_retest(now_end, scheduler_net_gen);
         if !entry.target.is_enabled() {
             continue;
         }
-        entry.sync_manual_retest_refresh_gate(now_end, scheduler_net_gen);
         if has_refresh_slot && !entry.state.is_refreshing(scheduler_net_gen) {
             earliest = earliest.min(entry.next_refresh_at());
         }
-        if !check_probes || entry.defers_probes_for_retest_refresh() {
+        if !check_probes || deferred {
             continue;
         }
         let status = entry.refresh_status_if_needed(now_end, now_m);
@@ -840,8 +784,8 @@ fn compute_next_wakeup(
             continue;
         }
         if status.has_busy_ready {
-            earliest =
-                earliest.min(entry.status_checked_at + BUSY_STATUS_RECHECK_INTERVAL);
+            let checked = entry.status_checked_at.unwrap_or(now_end);
+            earliest = earliest.min(checked + BUSY_STATUS_RECHECK_INTERVAL);
         }
         let target_conc = if entry.target.is_selected() {
             budgets.selected_concurrency
@@ -872,11 +816,14 @@ fn apply_scope_completion(
     targets: &mut [ScheduledTarget],
     done: ScopeCompletion,
     current_net_gen: u64,
+    inflight: &mut usize,
     now: Instant,
 ) {
     if done.net_gen != current_net_gen {
         return;
     }
+    debug_assert!(*inflight > 0);
+    *inflight = inflight.saturating_sub(1);
     let entry = if targets
         .get(done.target_idx)
         .is_some_and(|e| e.key == done.target_key)
@@ -887,22 +834,20 @@ fn apply_scope_completion(
     } else {
         return;
     };
-    entry.state.refreshing_gen = None;
-    entry.state.defer_probes_for_retest_refresh = false;
+    entry.state.refresh = ScopeRefresh::Idle;
     entry.state.last_attempt_at = Some(now);
     match done.result {
-        Some((scope, dial_iface)) => {
+        Some(scope) => {
             entry.state.consecutive_errors = 0;
             entry.state.last_success_at = Some(now);
             entry.state.retry_after = None;
-            entry.state.dial_iface = dial_iface;
             if done.target.ensure_scope(scope.clone()) {
-                entry.status_initialized = false;
+                entry.status_checked_at = None;
                 debug!(
                     proxy = %done.target.name,
                     dst = %scope.dst_addr,
                     local_ip = %scope.local_ip,
-                    iface = ?scope.iface_name,
+                    iface = ?scope.iface_name(),
                     "ECMP scope initialized/updated"
                 );
             }
@@ -920,6 +865,25 @@ fn apply_scope_completion(
             );
         }
     }
+}
+
+// A background launch using spare capacity keeps the current streak.
+// Only a scheduled yield to the background resets it.
+fn launch_by_priority(
+    prefer_selected: bool,
+    streak: &mut usize,
+    mut launch: impl FnMut(bool) -> bool,
+) -> bool {
+    if !prefer_selected {
+        *streak = 0;
+    }
+    for selected in [prefer_selected, !prefer_selected] {
+        if launch(selected) {
+            *streak += usize::from(selected);
+            return true;
+        }
+    }
+    false
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -942,33 +906,17 @@ fn try_launch_from_group(
         *cursor = (*cursor + 1) % count;
 
         let entry = &mut targets[target_idx];
-        entry.sync_manual_retest_refresh_gate(now_loop, scheduler_net_gen);
-        if entry.defers_probes_for_retest_refresh() {
+        if entry.defer_for_retest(now_loop, scheduler_net_gen) {
             continue;
         }
         if !entry.state.bucket.has_token(now_loop) {
             continue;
         }
 
-        let now_m = now_mono();
-        let defer_stale_manual = entry.is_scope_stale_for_manual_retest(now_loop);
-        entry.target.take_schedule_dirty();
-        let pop = entry.target.pop_next_probe_with_status(
-            now_m,
-            target_conc,
-            defer_stale_manual,
-        );
-        entry.status = pop.status;
-        entry.status_initialized = true;
-        entry.status_checked_at = now_loop;
-        if pop.deferred_for_manual_refresh {
-            entry.sync_manual_retest_refresh_gate(now_loop, scheduler_net_gen);
-            continue;
-        }
-
-        if let Some((scope, job)) = pop.job {
+        if let Some((scope, job)) =
+            entry.dequeue_probe(now_loop, scheduler_net_gen, target_conc)
+        {
             let _ = entry.state.bucket.consume(now_loop);
-            let dial_iface = entry.state.dial_iface.clone();
             manager.global_inflight.fetch_add(1, Ordering::Relaxed);
             manager.record_probe_launch(now_loop);
 
@@ -992,7 +940,6 @@ fn try_launch_from_group(
                             &target_clone,
                             &scope,
                             job.port,
-                            dial_iface.as_deref(),
                             disable_autoflowlabel,
                         )
                         .await
@@ -1001,7 +948,7 @@ fn try_launch_from_group(
                             scope.dst_addr,
                             Some(scope.local_ip),
                             job.port,
-                            dial_iface.as_ref(),
+                            scope.iface.as_ref(),
                             disable_autoflowlabel,
                             #[cfg(target_os = "linux")]
                             mark,
@@ -1082,32 +1029,24 @@ mod tests {
         for ms in (0..6000u64).step_by(5) {
             let now = t0 + Duration::from_millis(ms);
             while global.has_token(now) {
-                let launched = if streak < SELECTED_WEIGHT_STREAK && selected.consume(now) {
-                    selected_launches += 1;
-                    streak += 1;
-                    true
-                } else {
-                    let mut bg_ok = false;
-                    for _ in 0..bg.len() {
-                        let idx = bg_cursor % bg.len();
-                        bg_cursor += 1;
-                        if bg[idx].consume(now) {
-                            bg_launches += 1;
-                            if streak >= SELECTED_WEIGHT_STREAK {
-                                streak = 0;
-                            }
-                            bg_ok = true;
-                            break;
+                let launched = launch_by_priority(
+                    streak < SELECTED_WEIGHT_STREAK, &mut streak, |priority| {
+                        if priority {
+                            let ok = selected.consume(now);
+                            selected_launches += usize::from(ok);
+                            return ok;
                         }
-                    }
-                    if !bg_ok && selected.consume(now) {
-                        selected_launches += 1;
-                        streak = 1;
-                        true
-                    } else {
-                        bg_ok
-                    }
-                };
+                        for _ in 0..bg.len() {
+                            let idx = bg_cursor % bg.len();
+                            bg_cursor += 1;
+                            if bg[idx].consume(now) {
+                                bg_launches += 1;
+                                return true;
+                            }
+                        }
+                        false
+                    },
+                );
                 if launched {
                     let _ = global.consume(now);
                 } else {
@@ -1155,7 +1094,7 @@ mod tests {
                 .unwrap();
             let mut entry = make_scheduled(t, past, budgets);
             if i < MAX_CONCURRENT_SCOPE_REFRESHES {
-                entry.state.refreshing_gen = Some(1);
+                entry.state.refresh = ScopeRefresh::Running(1);
             }
             targets.push(entry);
         }
@@ -1219,7 +1158,7 @@ mod tests {
         let scope = PoolScope {
             dst_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443),
             local_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            iface_name: None,
+            iface: None,
             so_mark: None,
         };
 
@@ -1252,7 +1191,7 @@ mod tests {
         let mut sel_entry = make_scheduled(Arc::clone(&selected), now, budgets);
         sel_entry.state.last_success_at = Some(now);
         sel_entry.status = st;
-        sel_entry.status_initialized = true;
+        sel_entry.status_checked_at = Some(now);
         sel_entry.target.take_schedule_dirty();
 
         let mut global_bucket =
@@ -1343,7 +1282,7 @@ mod tests {
         let mut tail_entry = make_scheduled(Arc::clone(&small), now, budgets);
         tail_entry.state.last_success_at = Some(now);
         tail_entry.status = tail_st;
-        tail_entry.status_initialized = true;
+        tail_entry.status_checked_at = Some(now);
         tail_entry.target.take_schedule_dirty();
         let wake_tail = compute_next_wakeup(
             slice::from_mut(&mut tail_entry),
@@ -1434,10 +1373,11 @@ mod tests {
         let stale_scope = PoolScope {
             dst_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443),
             local_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
-            iface_name: None,
+            iface: None,
             so_mark: None,
         };
 
+        let mut inflight = 0;
         apply_scope_completion(
             &mut targets,
             ScopeCompletion {
@@ -1445,11 +1385,13 @@ mod tests {
                 target_key: key,
                 target: Arc::clone(&target),
                 net_gen: 1,
-                result: Some((stale_scope, None)),
+                result: Some(stale_scope),
             },
             2,
+            &mut inflight,
             Instant::now(),
         );
+        assert_eq!(inflight, 0);
         assert!(
             target.current_scope().is_none(),
             "stale network generation completion must not populate target scope"
@@ -1482,7 +1424,7 @@ mod tests {
                 target.ensure_scope(PoolScope {
                     dst_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443),
                     local_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-                    iface_name: None,
+                    iface: None,
                     so_mark: None,
                 });
             }
@@ -1511,6 +1453,7 @@ mod tests {
                         result: None,
                     },
                     1,
+                    &mut 1,
                     start + Duration::from_secs(3),
                 );
             }
@@ -1557,7 +1500,7 @@ mod tests {
             let mut still_inflight = Vec::new();
             for (done_at, idx) in inflight.drain(..) {
                 if done_at <= now {
-                    targets[idx].state.refreshing_gen = None;
+                    targets[idx].state.refresh = ScopeRefresh::Idle;
                     targets[idx].state.last_success_at = Some(now);
                     targets[idx].status.has_scope = true;
                     refresh_counts[idx] += 1;
@@ -1573,7 +1516,7 @@ mod tests {
                 else {
                     break;
                 };
-                targets[idx].state.refreshing_gen = Some(1);
+                targets[idx].state.refresh = ScopeRefresh::Running(1);
                 inflight.push((now + Duration::from_millis(2500), idx));
             }
             now += Duration::from_millis(2500);
@@ -1591,7 +1534,7 @@ mod tests {
             let mut still_inflight = Vec::new();
             for (done_at, idx) in inflight.drain(..) {
                 if done_at <= now {
-                    targets[idx].state.refreshing_gen = None;
+                    targets[idx].state.refresh = ScopeRefresh::Idle;
                     targets[idx].state.last_success_at = Some(now);
                     refresh_counts[idx] += 1;
                 } else {
@@ -1606,7 +1549,7 @@ mod tests {
                 else {
                     break;
                 };
-                targets[idx].state.refreshing_gen = Some(1);
+                targets[idx].state.refresh = ScopeRefresh::Running(1);
                 inflight.push((now + Duration::from_millis(2500), idx));
             }
             now += Duration::from_millis(2500);
@@ -1762,14 +1705,14 @@ mod tests {
         target.ensure_scope(PoolScope {
             dst_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443),
             local_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            iface_name: None,
+            iface: None,
             so_mark: None,
         });
 
         let mut entry = make_scheduled(Arc::clone(&target), t0, budgets);
         let first = entry.refresh_status_if_needed(t0, now_m);
         assert!(first.has_scope);
-        assert!(entry.status_initialized);
+        assert!(entry.status_checked_at.is_some());
 
         // Pretend the target is steady with next schedule far in the future.
         entry.status.next_schedule_at = Some(now_m + 600);
@@ -1780,13 +1723,13 @@ mod tests {
         let t1 = t0 + Duration::from_secs(2);
         let cached = entry.refresh_status_if_needed(t1, now_m + 2);
         assert_eq!(cached.next_schedule_at, Some(now_m + 600));
-        assert_eq!(entry.status_checked_at, t0);
+        assert_eq!(entry.status_checked_at, Some(t0));
 
         // Marking dirty forces an immediate status refresh.
         target.mark_schedule_dirty();
         let t2 = t0 + Duration::from_secs(3);
         let _ = entry.refresh_status_if_needed(t2, now_m + 3);
-        assert_eq!(entry.status_checked_at, t2);
+        assert_eq!(entry.status_checked_at, Some(t2));
     }
 
     #[test]
@@ -1813,7 +1756,7 @@ mod tests {
         let expected_backoffs = [2u64, 4, 8, 16, 32, 60, 60];
         let mut now = t0;
         for &secs in &expected_backoffs {
-            targets[0].state.refreshing_gen = Some(1);
+            targets[0].state.refresh = ScopeRefresh::Running(1);
             apply_scope_completion(
                 &mut targets,
                 ScopeCompletion {
@@ -1824,6 +1767,7 @@ mod tests {
                     result: None,
                 },
                 1,
+                &mut 1,
                 now,
             );
             // Repeated business on-demand requests must never bypass backoff.
@@ -1869,7 +1813,7 @@ mod tests {
         target.ensure_scope(PoolScope {
             dst_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443),
             local_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            iface_name: None,
+            iface: None,
             so_mark: None,
         });
 
@@ -1881,7 +1825,7 @@ mod tests {
         let disabled = entry.refresh_status_if_needed(t0 + Duration::from_secs(1), now_m + 1);
         assert_eq!(disabled, TargetScheduleStatus::DISABLED);
         assert!(
-            !entry.status_initialized,
+            entry.status_checked_at.is_none(),
             "disabled target must remain uninitialized so re-enable always reloads"
         );
 
@@ -1891,7 +1835,7 @@ mod tests {
         let reenabled =
             entry.refresh_status_if_needed(t0 + Duration::from_secs(2), now_m + 2);
         assert!(reenabled.has_scope);
-        assert!(entry.status_initialized);
+        assert!(entry.status_checked_at.is_some());
     }
 
     #[test]
@@ -1916,7 +1860,7 @@ mod tests {
         let scope1 = PoolScope {
             dst_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443),
             local_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            iface_name: None,
+            iface: None,
             so_mark: None,
         };
         target.ensure_scope(scope1.clone());
@@ -1931,8 +1875,7 @@ mod tests {
         let (job_scope, job) =
             pop.job.expect("cold target should open batch and pop probe");
         entry.status = pop.status;
-        entry.status_initialized = true;
-        entry.status_checked_at = t0;
+        entry.status_checked_at = Some(t0);
         assert!(entry.status.has_queued_probes);
         assert_eq!(entry.status.inflight, 1);
 
@@ -1940,26 +1883,26 @@ mod tests {
         let t1 = t0 + Duration::from_secs(2);
         let cached = entry.refresh_status_if_needed(t1, now_m + 2);
         assert!(cached.has_queued_probes);
-        assert_eq!(entry.status_checked_at, t0);
+        assert_eq!(entry.status_checked_at, Some(t0));
 
         // Completing the inflight probe marks dirty so inflight count refreshes.
         target.finish_probe_at(now_m + 2, &job_scope, job, ProbeOutcome::Failed);
         let t2 = t0 + Duration::from_secs(3);
         let after_finish = entry.refresh_status_if_needed(t2, now_m + 3);
-        assert_eq!(entry.status_checked_at, t2);
+        assert_eq!(entry.status_checked_at, Some(t2));
         assert_eq!(after_finish.inflight, 0);
 
         // Changing scope resets the queue and marks dirty so cached queue state clears.
         let scope2 = PoolScope {
             dst_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)), 443),
             local_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            iface_name: None,
+            iface: None,
             so_mark: None,
         };
         assert!(target.ensure_scope(scope2));
         let t3 = t0 + Duration::from_secs(4);
         let after_scope = entry.refresh_status_if_needed(t3, now_m + 4);
-        assert_eq!(entry.status_checked_at, t3);
+        assert_eq!(entry.status_checked_at, Some(t3));
         assert!(!after_scope.has_queued_probes);
     }
 
@@ -1985,7 +1928,7 @@ mod tests {
         target.ensure_scope(PoolScope {
             dst_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443),
             local_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            iface_name: None,
+            iface: None,
             so_mark: None,
         });
 
@@ -1993,25 +1936,22 @@ mod tests {
         let key = targets[0].key;
         targets[0].state.last_success_at = Some(t0);
         targets[0].status = target.schedule_status(now_m);
-        targets[0].status_initialized = true;
+        targets[0].status_checked_at = Some(t0);
 
         // Fresh scope (< 5s): manual retest proceeds immediately without deferring.
         let t_fresh = t0 + Duration::from_secs(2);
         assert!(target.request_retest());
-        targets[0].sync_manual_retest_refresh_gate(t_fresh, 1);
-        assert!(!targets[0].defers_probes_for_retest_refresh());
+        assert!(!targets[0].defer_for_retest(t_fresh, 1));
 
         // Normal on-demand refresh never defers probes.
         let t_stale = t0 + Duration::from_secs(30);
         target.request_scope_refresh();
-        targets[0].sync_manual_retest_refresh_gate(t_stale, 1);
-        assert!(!targets[0].defers_probes_for_retest_refresh());
+        assert!(!targets[0].defer_for_retest(t_stale, 1));
         target.take_all_scope_refresh_requests();
 
         // Stale scope (>= 5s): manual retest defers probes until refresh completes.
         assert!(target.request_retest());
-        targets[0].sync_manual_retest_refresh_gate(t_stale, 1);
-        assert!(targets[0].defers_probes_for_retest_refresh());
+        assert!(targets[0].defer_for_retest(t_stale, 1));
         assert!(targets[0].next_refresh_at() <= t_stale);
 
         // While refresh is inflight, compute_next_wakeup must not busy-spin on probes.
@@ -2043,9 +1983,10 @@ mod tests {
                 result: None,
             },
             1,
+            &mut 1,
             t_stale + Duration::from_secs(1),
         );
-        assert!(!targets[0].defers_probes_for_retest_refresh());
+        assert!(!targets[0].defer_for_retest(t_stale, 1));
         assert!(target.is_retest_requested());
         let pop = target.pop_next_probe_with_status(
             now_m + 31, budgets.per_target_concurrency, true,
@@ -2090,12 +2031,12 @@ mod tests {
             make_scheduled(Arc::clone(&t_a), t0, budgets),
             make_scheduled(Arc::clone(&t_b), t0, budgets),
         ];
-        targets[1].state.refreshing_gen = Some(1);
+        targets[1].state.refresh = ScopeRefresh::Running(1);
         let key_b = targets[1].key;
         let scope_b = PoolScope {
             dst_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)), 443),
             local_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            iface_name: None,
+            iface: None,
             so_mark: None,
         };
 
@@ -2107,12 +2048,13 @@ mod tests {
                 target_key: key_b,
                 target: Arc::clone(&t_b),
                 net_gen: 1,
-                result: Some((scope_b.clone(), None)),
+                result: Some(scope_b.clone()),
             },
             1,
+            &mut 1,
             t0 + Duration::from_secs(1),
         );
-        assert!(targets[1].state.refreshing_gen.is_none());
+        assert!(targets[1].state.refresh == ScopeRefresh::Idle);
         assert_eq!(t_b.current_scope(), Some(scope_b));
         assert!(t_a.current_scope().is_none());
     }
@@ -2139,7 +2081,7 @@ mod tests {
         target.ensure_scope(PoolScope {
             dst_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443),
             local_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            iface_name: None,
+            iface: None,
             so_mark: None,
         });
 
@@ -2147,8 +2089,7 @@ mod tests {
         entry.state.last_success_at = Some(t0);
 
         // 1. Gate sync runs before the API thread calls request_retest().
-        entry.sync_manual_retest_refresh_gate(t_stale, 1);
-        assert!(!entry.defers_probes_for_retest_refresh());
+        assert!(!entry.defer_for_retest(t_stale, 1));
 
         // 2. API thread triggers manual retest while scope is stale.
         assert!(target.request_retest());
@@ -2156,80 +2097,103 @@ mod tests {
         // 3. Scheduler picks the due refresh and atomically consumes flags.
         entry.begin_scope_refresh(t_stale, 1);
         assert!(
-            entry.defers_probes_for_retest_refresh(),
+            entry.defer_for_retest(t_stale, 1),
             "consuming Manual during refresh launch must arm probe deferral"
         );
         assert!(entry.state.is_refreshing(1));
         assert!(!target.has_manual_scope_refresh());
     }
 
-    #[test]
-    fn manual_retest_arriving_after_gate_sync_defers_probe_launch() {
-        let cfg = GlobalEcmpConfig::default();
-        let budgets = cfg.effective_budgets();
-        let mgr = EcmpManager::new(cfg);
-        let t0 = Instant::now();
-        let t_stale = t0 + Duration::from_secs(100);
-        let now_m = now_mono();
-
-        let target = mgr
-            .register_target(
-                "race-launch-node".to_string(),
-                "edge.example.test".to_string(),
-                443,
-                &EcmpOption {
-                    enabled: true,
-                    ..Default::default()
-                },
-            )
-            .unwrap();
+    fn stale_target(now: Instant, budgets: EffectiveEcmpBudgets) -> ScheduledTarget {
+        let mgr = EcmpManager::new(GlobalEcmpConfig::default());
+        let target = mgr.register_target(
+            "race-launch-node".into(), "edge.example.test".into(), 443,
+            &EcmpOption { enabled: true, ..Default::default() },
+        ).unwrap();
         target.ensure_scope(PoolScope {
             dst_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443),
             local_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            iface_name: None,
+            iface: None,
             so_mark: None,
         });
+        let mut entry = make_scheduled(target, now, budgets);
+        entry.state.last_success_at = Some(now);
+        entry
+    }
 
-        let mut targets = vec![make_scheduled(Arc::clone(&target), t0, budgets)];
-        targets[0].state.last_success_at = Some(t0);
-        targets[0].status = target.schedule_status(now_m);
-        targets[0].status_initialized = true;
+    #[test]
+    fn manual_retest_arriving_after_gate_sync_defers_probe_launch() {
+        let budgets = GlobalEcmpConfig::default().effective_budgets();
+        let t0 = Instant::now();
+        let now = t0 + SCOPE_ONDEMAND_MIN_INTERVAL;
+        let mut entry = stale_target(t0, budgets);
+        assert!(!entry.defer_for_retest(now, 1));
+        assert!(entry.target.request_retest());
+        assert!(entry.dequeue_probe(now, 1, 1).is_none());
+        assert!(entry.target.is_retest_requested());
+        assert!(entry.target.has_manual_scope_refresh());
+        assert!(entry.defer_for_retest(now, 1));
+    }
 
-        // 1. Gate sync passes before manual retest arrives.
-        targets[0].sync_manual_retest_refresh_gate(t_stale, 1);
-        assert!(!targets[0].defers_probes_for_retest_refresh());
+    #[test]
+    fn retest_racing_dequeue_joins_running_refresh_even_when_saturated() {
+        let budgets = GlobalEcmpConfig::default().effective_budgets();
+        let t0 = Instant::now();
+        let now = t0 + SCOPE_ONDEMAND_MIN_INTERVAL;
+        let mut entry = stale_target(t0, budgets);
+        entry.begin_scope_refresh(now, 1);
+        assert!(!entry.defer_for_retest(now, 1));
 
-        // 2. Manual retest arrives after refresh launch / candidate selection,
-        //    right before probe dequeue under the inner mutex.
-        assert!(target.request_retest());
-        let pop = target.pop_next_probe_with_status(
-            now_m + 100,
-            budgets.per_target_concurrency,
-            true,
+        // Inject the request between the launch precheck and locked dequeue.
+        assert!(entry.target.request_retest());
+        assert!(entry.dequeue_probe(now, 1, 1).is_none());
+        assert!(entry.state.refresh == ScopeRefresh::ForRetest(1));
+        assert!(!entry.target.has_manual_scope_refresh());
+        assert!(entry.target.is_retest_requested());
+
+        let mut inflight = MAX_CONCURRENT_SCOPE_REFRESHES;
+        let mut bucket = TokenBucket::new(budgets.global_rate, GLOBAL_BUCKET_CAPACITY, now);
+        compute_next_wakeup(
+            slice::from_mut(&mut entry), 1, inflight, budgets,
+            budgets.global_concurrency, false, &mut bucket, now, now_mono(),
         );
-        assert!(pop.job.is_none());
-        assert!(pop.deferred_for_manual_refresh);
-        assert!(
-            target.is_retest_requested(),
-            "deferred dequeue must leave retest_requested intact for after refresh"
-        );
+        let done = ScopeCompletion {
+            target_idx: 0,
+            target_key: entry.key,
+            target: Arc::clone(&entry.target),
+            net_gen: 1,
+            result: None,
+        };
+        apply_scope_completion(slice::from_mut(&mut entry), done, 1, &mut inflight, now);
+        assert_eq!(inflight, MAX_CONCURRENT_SCOPE_REFRESHES - 1);
+        assert!(!entry.defer_for_retest(now, 1));
+        let (scope, job) = entry.dequeue_probe(now, 1, 1)
+            .expect("failed refresh must allow immediate retest on the old scope");
+        entry.target.finish_probe(&scope, job, ProbeOutcome::Failed);
+    }
 
-        // 3. try_launch_from_group also defers and arms the gate without launching.
-        let (probe_tx, _probe_rx) = mpsc::channel(8);
-        let mut cursor = 0;
-        let launched = try_launch_from_group(
-            &mgr,
-            &mut targets,
-            &[0],
-            &mut cursor,
-            &probe_tx,
-            t_stale,
-            1,
-            budgets.per_target_concurrency,
-        );
-        assert!(!launched);
-        assert!(targets[0].defers_probes_for_retest_refresh());
-        assert!(target.has_manual_scope_refresh());
+    #[test]
+    fn disable_cancels_retest_gate_even_if_wakeup_skips_disabled_target() {
+        let budgets = GlobalEcmpConfig::default().effective_budgets();
+        let t0 = Instant::now();
+        let now = t0 + SCOPE_ONDEMAND_MIN_INTERVAL;
+        for inflight in [1, MAX_CONCURRENT_SCOPE_REFRESHES] {
+            let mut entry = stale_target(t0, budgets);
+            assert!(entry.target.request_retest());
+            entry.begin_scope_refresh(now, 1);
+            assert!(entry.defer_for_retest(now, 1));
+            entry.target.set_enabled(false);
+            let mut bucket = TokenBucket::new(
+                budgets.global_rate, GLOBAL_BUCKET_CAPACITY, now,
+            );
+            compute_next_wakeup(
+                slice::from_mut(&mut entry), 1, inflight, budgets,
+                budgets.global_concurrency, false, &mut bucket, now, now_mono(),
+            );
+            entry.target.set_enabled(true);
+            assert!(!entry.defer_for_retest(now, 1));
+            assert!(entry.state.refresh == ScopeRefresh::Running(1));
+        }
     }
 
     #[test]
@@ -2260,10 +2224,9 @@ mod tests {
         // T=3s: user clicks manual retest while scope is still within 5s fresh window.
         assert!(target.request_retest());
         let t3 = t0 + Duration::from_secs(3);
-        entry.sync_manual_retest_refresh_gate(t3, 1);
+        assert!(!entry.defer_for_retest(t3, 1));
 
         // Manual bit is cleared without blocking probes, while OnDemand survives.
-        assert!(!entry.defers_probes_for_retest_refresh());
         assert!(!target.has_manual_scope_refresh());
         assert_eq!(
             target.scope_refresh_flags(),

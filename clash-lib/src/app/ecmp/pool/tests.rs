@@ -79,7 +79,7 @@ fn bimodal_cold_start_qualifies_fast_band_and_leases_after_cooldown() {
     let scope = PoolScope {
         dst_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443),
         local_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-        iface_name: None,
+        iface: None,
         so_mark: None,
     };
     target.ensure_scope(scope.clone());
@@ -115,8 +115,8 @@ fn bimodal_cold_start_qualifies_fast_band_and_leases_after_cooldown() {
     assert_eq!(snap.state, "active");
 
     let mut lease = match target.try_acquire_preferred_port(&scope) {
-        AcquireAttempt::Leased(l) => l,
-        AcquireAttempt::NoPort(r) => panic!("expected preferred port lease, got {r:?}"),
+        Ok(l) => l,
+        Err(r) => panic!("expected preferred port lease, got {r:?}"),
     };
     assert!(fast_ports.contains(&lease.port()));
     lease.feedback(PortFeedback::Connected(Some(HandshakeMetrics {
@@ -148,7 +148,7 @@ fn cold_exploration_stops_at_transport_limit_with_partial_last_batch() {
         let scope = PoolScope {
             dst_addr: "127.0.0.1:443".parse().unwrap(),
             local_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            iface_name: None,
+            iface: None,
             so_mark: None,
         };
         target.ensure_scope(scope.clone());
@@ -179,7 +179,7 @@ fn small_port_range_with_real_cooldown_converges_and_retest_respects_cooldown() 
     let scope = PoolScope {
         dst_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443),
         local_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-        iface_name: None,
+        iface: None,
         so_mark: None,
     };
     target.ensure_scope(scope.clone());
@@ -292,7 +292,7 @@ fn exploration_port_records_cooldown_and_stale_ordinary_is_ignored() {
     let scope = PoolScope {
         dst_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443),
         local_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-        iface_name: None,
+        iface: None,
         so_mark: None,
     };
     target.ensure_scope(scope.clone());
@@ -323,7 +323,7 @@ fn exploration_port_records_cooldown_and_stale_ordinary_is_ignored() {
     let scope2 = PoolScope {
         dst_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)), 443),
         local_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-        iface_name: None,
+        iface: None,
         so_mark: None,
     };
     assert!(target.ensure_scope(scope2.clone()));
@@ -367,7 +367,7 @@ fn scope_change_resets_quality_stats_and_old_lease_releases_guard_cleanly() {
     let scope1 = PoolScope {
         dst_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 443),
         local_ip: IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
-        iface_name: None,
+        iface: None,
         so_mark: None,
     };
     target.ensure_scope(scope1.clone());
@@ -391,8 +391,8 @@ fn scope_change_resets_quality_stats_and_old_lease_releases_guard_cleanly() {
     }
 
     let lease = match target.try_acquire_preferred_port(&scope1) {
-        AcquireAttempt::Leased(l) => l,
-        AcquireAttempt::NoPort(r) => panic!("expected lease, got {r:?}"),
+        Ok(l) => l,
+        Err(r) => panic!("expected lease, got {r:?}"),
     };
     let leased_port = lease.port();
     assert!(guard.is_busy(false, leased_port));
@@ -400,7 +400,7 @@ fn scope_change_resets_quality_stats_and_old_lease_releases_guard_cleanly() {
     let scope2 = PoolScope {
         dst_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)), 443),
         local_ip: IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
-        iface_name: None,
+        iface: None,
         so_mark: None,
     };
     assert!(target.ensure_scope(scope2));
@@ -427,7 +427,7 @@ fn maintenance_with_full_stock_runs_exploration_and_advances_deadline_without_sp
     let scope = PoolScope {
         dst_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443),
         local_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-        iface_name: None,
+        iface: None,
         so_mark: None,
     };
     target.ensure_scope(scope.clone());
@@ -548,7 +548,7 @@ fn low_stock_earliest_at_is_respected_and_exploration_maintenance_preserves_good
     let scope = PoolScope {
         dst_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443),
         local_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-        iface_name: None,
+        iface: None,
         so_mark: None,
     };
     let t0 = now_mono();
@@ -718,7 +718,7 @@ fn frequent_replenishment_does_not_starve_periodic_maintenance() {
     let scope = PoolScope {
         dst_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443),
         local_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-        iface_name: None,
+        iface: None,
         so_mark: None,
     };
     target.ensure_scope(scope.clone());
@@ -858,7 +858,7 @@ fn maintenance_refreshes_before_candidates_and_respects_stock_gap() {
         target.ensure_scope(PoolScope {
             dst_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443),
             local_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            iface_name: None,
+            iface: None,
             so_mark: None,
         });
         let now = now_mono() + PORT_REFRESH_SECS;
@@ -925,7 +925,7 @@ fn recheck_guard_contention_restores_qualified_port_to_ready_pool() {
     let scope = PoolScope {
         dst_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443),
         local_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-        iface_name: None,
+        iface: None,
         so_mark: None,
     };
     target.ensure_scope(scope.clone());
@@ -1026,7 +1026,7 @@ fn maintenance_exploration_stays_in_range_and_skips_qualified_ports() {
     let scope = PoolScope {
         dst_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443),
         local_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-        iface_name: None,
+        iface: None,
         so_mark: None,
     };
     target.ensure_scope(scope.clone());
@@ -1082,7 +1082,7 @@ fn retransmitted_probes_disqualify_port_without_pausing_target() {
     let scope = PoolScope {
         dst_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443),
         local_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-        iface_name: None,
+        iface: None,
         so_mark: None,
     };
     target.ensure_scope(scope.clone());
@@ -1138,7 +1138,7 @@ fn retransmitted_probes_disqualify_port_without_pausing_target() {
     {
         let inner = target.inner.lock();
         assert!(
-            inner.schedule.pause_reason.is_none(),
+            inner.schedule.paused_until.is_none(),
             "retransmitted handshakes prove target is reachable and must not pause target"
         );
         assert_eq!(inner.schedule.consecutive_failures, 0);
@@ -1156,8 +1156,8 @@ fn retransmitted_probes_disqualify_port_without_pausing_target() {
     {
         let inner = target.inner.lock();
         assert_eq!(
-            inner.schedule.pause_reason.as_deref(),
-            Some("probe_failures")
+            inner.schedule.paused_until,
+            Some(t0 + 20 + MAINTENANCE_INTERVAL_SECS)
         );
         assert!(inner.ports.ready_ports.is_empty());
     }
@@ -1168,7 +1168,7 @@ fn quality_target() -> (Arc<EcmpTarget>, PoolScope) {
     let scope = PoolScope {
         dst_addr: "127.0.0.1:443".parse().unwrap(),
         local_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-        iface_name: None,
+        iface: None,
         so_mark: None,
     };
     target.ensure_scope(scope.clone());
@@ -1177,7 +1177,7 @@ fn quality_target() -> (Arc<EcmpTarget>, PoolScope) {
 }
 
 fn business_sample(target: &Arc<EcmpTarget>, scope: &PoolScope, rtt_ms: f64) {
-    let AcquireAttempt::Leased(mut lease) = target.try_acquire_preferred_port(scope)
+    let Ok(mut lease) = target.try_acquire_preferred_port(scope)
     else {
         panic!("expected a qualified port");
     };
@@ -1365,7 +1365,7 @@ fn complete_batch_preserves_probe_measured_at_and_skips_expired_samples() {
     let scope = PoolScope {
         dst_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443),
         local_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-        iface_name: None,
+        iface: None,
         so_mark: None,
     };
     target.ensure_scope(scope.clone());
@@ -1427,7 +1427,7 @@ fn expired_batch_samples_do_not_contaminate_baseline_learning() {
     let scope = PoolScope {
         dst_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443),
         local_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-        iface_name: None,
+        iface: None,
         so_mark: None,
     };
     target.ensure_scope(scope.clone());
@@ -1482,7 +1482,7 @@ fn failure_pause_recovery_allows_small_port_range_to_reprobe_immediately() {
     let scope = PoolScope {
         dst_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443),
         local_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-        iface_name: None,
+        iface: None,
         so_mark: None,
     };
     target.ensure_scope(scope.clone());
@@ -1549,8 +1549,8 @@ fn failure_pause_recovery_allows_small_port_range_to_reprobe_immediately() {
     {
         let inner = target.inner.lock();
         assert_eq!(
-            inner.schedule.pause_reason.as_deref(),
-            Some("probe_failures")
+            inner.schedule.paused_until,
+            Some(fail_at + MAINTENANCE_INTERVAL_SECS)
         );
         // Active cooldowns must still be preserved right after failure reset.
         assert!(
@@ -1577,12 +1577,34 @@ fn failure_pause_recovery_allows_small_port_range_to_reprobe_immediately() {
 }
 
 #[test]
+fn pause_expires_before_the_next_planner_pass() {
+    let (target, scope) = quality_target();
+    let now = now_mono();
+    target.seed_ready_port(61000, 20.0);
+    target.inner.lock().schedule.paused_until = Some(now + 60);
+    let paused = target.snapshot();
+    assert_eq!(paused.state, "paused");
+    assert_eq!(paused.pause_reason.as_deref(), Some("probe_failures"));
+    assert!(matches!(
+        target.try_acquire_preferred_port(&scope),
+        Err(FallbackReason::Inactive)
+    ));
+
+    target.inner.lock().schedule.paused_until = Some(now);
+    let resumed = target.snapshot();
+    assert_eq!(resumed.state, "active");
+    assert!(resumed.pause_reason.is_none());
+    assert_eq!(target.proxy_summary().state, "active");
+    assert!(target.try_acquire_preferred_port(&scope).is_ok());
+}
+
+#[test]
 fn manual_retest_starts_a_new_failure_streak() {
     let target = test_target(125, Some("61000-61063"));
     let scope = PoolScope {
         dst_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443),
         local_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-        iface_name: None,
+        iface: None,
         so_mark: None,
     };
     target.ensure_scope(scope.clone());
@@ -1596,7 +1618,7 @@ fn manual_retest_starts_a_new_failure_streak() {
     target.finish_probe_at(now, &scope, job, ProbeOutcome::Timeout);
     let inner = target.inner.lock();
     assert_eq!(inner.schedule.consecutive_failures, 1);
-    assert!(inner.schedule.pause_reason.is_none());
+    assert!(inner.schedule.paused_until.is_none());
 }
 
 #[test]
@@ -1605,7 +1627,7 @@ fn expired_waiting_retest_is_dropped_and_dequeue_enforces_cooldown() {
     let scope = PoolScope {
         dst_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443),
         local_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-        iface_name: None,
+        iface: None,
         so_mark: None,
     };
     target.ensure_scope(scope.clone());
@@ -1710,7 +1732,7 @@ fn reserved_recheck_ports_report_probing_status_in_snapshot() {
     let scope = PoolScope {
         dst_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443),
         local_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-        iface_name: None,
+        iface: None,
         so_mark: None,
     };
     target.ensure_scope(scope.clone());
@@ -1781,7 +1803,7 @@ fn percentile_low_stock_waits_for_valid_candidates_before_exploring() {
     let scope = PoolScope {
         dst_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443),
         local_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-        iface_name: None,
+        iface: None,
         so_mark: None,
     };
     target.ensure_scope(scope.clone());
@@ -1900,7 +1922,7 @@ fn bimodal_admission_keeps_fastest_ports_up_to_stock_shortfall() {
     let scope = PoolScope {
         dst_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443),
         local_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-        iface_name: None,
+        iface: None,
         so_mark: None,
     };
     target.ensure_scope(scope.clone());
@@ -2007,7 +2029,7 @@ fn maintenance_counts_qualified_leases_and_preserves_ready_ports() {
         let scope = PoolScope {
             dst_addr: "127.0.0.1:443".parse().unwrap(),
             local_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            iface_name: None,
+            iface: None,
             so_mark: None,
         };
         target.ensure_scope(scope.clone());
@@ -2016,7 +2038,7 @@ fn maintenance_counts_qualified_leases_and_preserves_ready_ports() {
         }
         let mut leases = Vec::new();
         for _ in 0..leased {
-            let AcquireAttempt::Leased(lease) = target.try_acquire_preferred_port(&scope)
+            let Ok(lease) = target.try_acquire_preferred_port(&scope)
             else { panic!("expected lease") };
             leases.push(lease);
         }
@@ -2049,7 +2071,7 @@ fn business_lease_release_restores_immediately_while_bind_conflict_cools() {
     let scope = PoolScope {
         dst_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443),
         local_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-        iface_name: None,
+        iface: None,
         so_mark: None,
     };
     target.ensure_scope(scope.clone());
@@ -2061,8 +2083,8 @@ fn business_lease_release_restores_immediately_while_bind_conflict_cools() {
     target.seed_ready_port(61010, 20.0);
 
     let acquire = || match target.try_acquire_preferred_port(&scope) {
-        AcquireAttempt::Leased(lease) => lease,
-        AcquireAttempt::NoPort(reason) => panic!("expected lease, got {reason:?}"),
+        Ok(lease) => lease,
+        Err(reason) => panic!("expected lease, got {reason:?}"),
     };
 
     // 1. Normal connected release restores immediately despite cooldown_secs=125.
@@ -2100,7 +2122,7 @@ fn business_lease_release_restores_immediately_while_bind_conflict_cools() {
     assert_eq!((snap.available, snap.cooling, snap.in_use), (0, 1, 0));
     assert!(matches!(
         target.try_acquire_preferred_port(&scope),
-        AcquireAttempt::NoPort(FallbackReason::Empty)
+        Err(FallbackReason::Empty)
     ));
     {
         let inner = target.inner.lock();
@@ -2134,7 +2156,7 @@ fn quic_waits_for_candidates_and_explores_when_blocked() {
     let scope = PoolScope {
         dst_addr: "127.0.0.1:443".parse().unwrap(),
         local_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-        iface_name: None,
+        iface: None,
         so_mark: None,
     };
     quic.ensure_scope(scope.clone());
@@ -2200,7 +2222,7 @@ fn steady_busy_candidate_cannot_retrigger_exploration() {
         let scope = PoolScope {
             dst_addr: "127.0.0.1:443".parse().unwrap(),
             local_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            iface_name: None,
+            iface: None,
             so_mark: None,
         };
         target.ensure_scope(scope.clone());
@@ -2256,7 +2278,7 @@ fn disabling_mid_explore_batch_restores_ports_after_cooldown_in_small_range() {
     let scope = PoolScope {
         dst_addr: "127.0.0.1:443".parse().unwrap(),
         local_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-        iface_name: None,
+        iface: None,
         so_mark: None,
     };
     target.ensure_scope(scope.clone());
@@ -2384,7 +2406,7 @@ fn disabling_mid_recheck_batch_preserves_qualified_and_waiting_retest_candidates
     let scope = PoolScope {
         dst_addr: "127.0.0.1:443".parse().unwrap(),
         local_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-        iface_name: None,
+        iface: None,
         so_mark: None,
     };
     target.ensure_scope(scope.clone());
@@ -2527,7 +2549,7 @@ fn tcp_reserve_expands_under_load_then_stops_and_respects_cap() {
     let scope = PoolScope {
         dst_addr: "127.0.0.1:443".parse().unwrap(),
         local_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-        iface_name: None,
+        iface: None,
         so_mark: None,
     };
     target.ensure_scope(scope.clone());
@@ -2542,7 +2564,7 @@ fn tcp_reserve_expands_under_load_then_stops_and_respects_cap() {
     }
     let mut leases = Vec::new();
     for expected in [12, 16] {
-        while let AcquireAttempt::Leased(lease) = target.try_acquire_preferred_port(&scope) {
+        while let Ok(lease) = target.try_acquire_preferred_port(&scope) {
             leases.push(lease);
         }
         let mut jobs = Vec::new();
@@ -2562,7 +2584,7 @@ fn tcp_reserve_expands_under_load_then_stops_and_respects_cap() {
         assert_eq!(target.snapshot().available, 4);
         assert!(target.pop_next_probe_at(now, 64).is_none());
     }
-    while let AcquireAttempt::Leased(lease) = target.try_acquire_preferred_port(&scope) {
+    while let Ok(lease) = target.try_acquire_preferred_port(&scope) {
         leases.push(lease);
     }
     assert_eq!(leases.len(), 16);
@@ -2577,7 +2599,7 @@ fn maintenance_reuses_eligible_measurements_and_expires_excess_stock() {
     let scope = PoolScope {
         dst_addr: "127.0.0.1:443".parse().unwrap(),
         local_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-        iface_name: None,
+        iface: None,
         so_mark: None,
     };
     target.ensure_scope(scope.clone());
@@ -2645,7 +2667,7 @@ fn tcp_refresh_defers_to_refill_and_respects_shared_occupancy() {
         target.ensure_scope(PoolScope {
             dst_addr: "127.0.0.1:443".parse().unwrap(),
             local_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            iface_name: None,
+            iface: None,
             so_mark: None,
         });
         let now = now_mono() + PORT_REFRESH_SECS + 2;
@@ -2694,7 +2716,7 @@ fn tcp_refresh_preserves_ready_inventory_with_long_lived_leases() {
         let scope = PoolScope {
             dst_addr: "127.0.0.1:443".parse().unwrap(),
             local_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            iface_name: None,
+            iface: None,
             so_mark: None,
         };
         target.ensure_scope(scope.clone());
@@ -2703,7 +2725,7 @@ fn tcp_refresh_preserves_ready_inventory_with_long_lived_leases() {
         }
         let mut leases = Vec::new();
         for _ in 0..leased {
-            let AcquireAttempt::Leased(lease) = target.try_acquire_preferred_port(&scope)
+            let Ok(lease) = target.try_acquire_preferred_port(&scope)
             else { panic!("expected lease") };
             leases.push(lease);
         }
@@ -2758,7 +2780,7 @@ fn percentile_refill_wakes_once_and_counts_pending_cooling_supply() {
     let scope = PoolScope {
         dst_addr: "127.0.0.1:443".parse().unwrap(),
         local_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-        iface_name: None,
+        iface: None,
         so_mark: None,
     };
     target.ensure_scope(scope.clone());
@@ -2779,7 +2801,7 @@ fn percentile_refill_wakes_once_and_counts_pending_cooling_supply() {
     }
     let mut leases = Vec::new();
     for left in (0..16).rev() {
-        let AcquireAttempt::Leased(lease) = target.try_acquire_preferred_port(&scope)
+        let Ok(lease) = target.try_acquire_preferred_port(&scope)
         else { panic!("expected lease") };
         leases.push(lease);
         assert_eq!(manager.wake.notified().now_or_never().is_some(), left == 3);
@@ -2823,7 +2845,7 @@ fn refill_wakes_again_after_cooling_supply_is_consumed() {
     }
     let mut leases = Vec::new();
     let mut acquire = || {
-        let AcquireAttempt::Leased(lease) = target.try_acquire_preferred_port(&scope)
+        let Ok(lease) = target.try_acquire_preferred_port(&scope)
         else { panic!("expected lease") };
         leases.push(lease);
     };
@@ -2881,7 +2903,7 @@ fn refill_wakes_after_a_lease_fails_at_the_inventory_cap() {
     }
     let mut leases = Vec::new();
     for _ in 0..16 {
-        let AcquireAttempt::Leased(lease) = target.try_acquire_preferred_port(&scope)
+        let Ok(lease) = target.try_acquire_preferred_port(&scope)
         else { panic!("expected lease") };
         leases.push(lease);
     }
@@ -2893,7 +2915,7 @@ fn refill_wakes_after_a_lease_fails_at_the_inventory_cap() {
     leases[0].feedback(PortFeedback::Timeout);
     assert!(matches!(
         target.try_acquire_preferred_port(&scope),
-        AcquireAttempt::NoPort(FallbackReason::Empty)
+        Err(FallbackReason::Empty)
     ));
     assert!(target.wake.notified().now_or_never().is_some());
     assert_eq!(target.schedule_status(now).next_schedule_at, Some(now));
@@ -2911,11 +2933,11 @@ fn low_watermark_wakes_once_when_availability_skips_the_threshold() {
             }
         }
         let attempt = target.try_acquire_preferred_port(&scope);
-        assert_eq!(matches!(attempt, AcquireAttempt::Leased(_)), count > 0);
+        assert_eq!(attempt.is_ok(), count > 0);
         assert!(target.wake.notified().now_or_never().is_some());
         assert!(matches!(
             target.try_acquire_preferred_port(&scope),
-            AcquireAttempt::NoPort(FallbackReason::Empty)
+            Err(FallbackReason::Empty)
         ));
         assert!(target.wake.notified().now_or_never().is_none());
         for port in 61001..61000 + count {
@@ -2930,7 +2952,7 @@ fn low_watermark_wake_excludes_shared_busy_ports() {
     let scope = PoolScope {
         dst_addr: "127.0.0.1:443".parse().unwrap(),
         local_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-        iface_name: None,
+        iface: None,
         so_mark: None,
     };
     target.ensure_scope(scope.clone());
@@ -2939,10 +2961,10 @@ fn low_watermark_wake_excludes_shared_busy_ports() {
         target.seed_ready_port(port, 10.0);
     }
     assert!(target.guard.try_acquire(false, 61002));
-    let AcquireAttempt::Leased(_first) = target.try_acquire_preferred_port(&scope)
+    let Ok(_first) = target.try_acquire_preferred_port(&scope)
     else { panic!("expected lease") };
     assert!(target.wake.notified().now_or_never().is_some());
-    let AcquireAttempt::Leased(_second) = target.try_acquire_preferred_port(&scope)
+    let Ok(_second) = target.try_acquire_preferred_port(&scope)
     else { panic!("expected lease") };
     assert!(target.wake.notified().now_or_never().is_none());
     target.guard.release(false, 61002);
@@ -2954,7 +2976,7 @@ fn estimated_gain_requires_fresh_baseline_and_four_ports_then_yields_to_business
     let scope = PoolScope {
         dst_addr: "127.0.0.1:443".parse().unwrap(),
         local_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-        iface_name: None,
+        iface: None,
         so_mark: None,
     };
     target.ensure_scope(scope.clone());
@@ -2962,7 +2984,7 @@ fn estimated_gain_requires_fresh_baseline_and_four_ports_then_yields_to_business
     for (i, ms) in [10.0, 20.0, 30.0, 40.0].into_iter().enumerate() {
         target.seed_ready_port(61000 + i as u16, ms);
     }
-    let AcquireAttempt::Leased(_lease) = target.try_acquire_preferred_port(&scope)
+    let Ok(_lease) = target.try_acquire_preferred_port(&scope)
     else { panic!("expected lease") };
     {
         let mut inner = target.inner.lock();
@@ -3002,7 +3024,7 @@ fn observe_estimate_uses_all_ports_and_stays_out_of_global_gains() {
     target.ensure_scope(PoolScope {
         dst_addr: "127.0.0.1:443".parse().unwrap(),
         local_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-        iface_name: None,
+        iface: None,
         so_mark: None,
     });
     for p in 61000..61040 {
@@ -3033,7 +3055,7 @@ fn atomic_scope_family_counters_and_best_port_order() {
     let v4_scope = PoolScope {
         dst_addr: "198.51.100.1:443".parse().unwrap(),
         local_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
-        iface_name: None,
+        iface: None,
         so_mark: None,
     };
     assert!(target.ensure_scope(v4_scope.clone()));
@@ -3047,13 +3069,13 @@ fn atomic_scope_family_counters_and_best_port_order() {
     target.seed_ready_port(61012, 25.0);
 
     let lease1 = match target.try_acquire_preferred_port(&v4_scope) {
-        AcquireAttempt::Leased(l) => l,
-        AcquireAttempt::NoPort(reason) => panic!("expected lease, got {reason:?}"),
+        Ok(l) => l,
+        Err(reason) => panic!("expected lease, got {reason:?}"),
     };
     assert_eq!(lease1.port(), 61011);
     let lease2 = match target.try_acquire_preferred_port(&v4_scope) {
-        AcquireAttempt::Leased(l) => l,
-        AcquireAttempt::NoPort(reason) => panic!("expected lease, got {reason:?}"),
+        Ok(l) => l,
+        Err(reason) => panic!("expected lease, got {reason:?}"),
     };
     assert_eq!(lease2.port(), 61012);
     drop(lease1);
@@ -3068,7 +3090,7 @@ fn atomic_scope_family_counters_and_best_port_order() {
     let v6_scope = PoolScope {
         dst_addr: "[2001:db8::1]:443".parse().unwrap(),
         local_ip: IpAddr::V6(Ipv6Addr::LOCALHOST),
-        iface_name: None,
+        iface: None,
         so_mark: None,
     };
     assert!(target.ensure_scope(v6_scope));
@@ -3097,7 +3119,7 @@ fn extending_port_cooldown_repromotes_after_extended_deadline_without_losing_por
     let scope = PoolScope {
         dst_addr: "198.51.100.1:443".parse().unwrap(),
         local_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
-        iface_name: None,
+        iface: None,
         so_mark: None,
     };
     target.ensure_scope(scope);
@@ -3140,7 +3162,7 @@ fn pop_next_probe_with_status_returns_consistent_status() {
     let scope = PoolScope {
         dst_addr: "198.51.100.1:443".parse().unwrap(),
         local_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
-        iface_name: None,
+        iface: None,
         so_mark: None,
     };
     target.ensure_scope(scope.clone());
@@ -3163,26 +3185,26 @@ fn business_scope_mismatch_triggers_same_family_refresh_only() {
     let v4_a = PoolScope {
         dst_addr: "198.51.100.1:443".parse().unwrap(),
         local_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
-        iface_name: None,
+        iface: None,
         so_mark: None,
     };
     let v4_b = PoolScope {
         dst_addr: "198.51.100.2:443".parse().unwrap(),
         local_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
-        iface_name: None,
+        iface: None,
         so_mark: None,
     };
     let v6 = PoolScope {
         dst_addr: "[2001:db8::1]:443".parse().unwrap(),
         local_ip: IpAddr::V6(Ipv6Addr::LOCALHOST),
-        iface_name: None,
+        iface: None,
         so_mark: None,
     };
 
     // No scope yet: business attempt requests on-demand refresh.
     assert!(matches!(
         target.try_acquire_preferred_port(&v4_a),
-        AcquireAttempt::NoPort(FallbackReason::Inactive)
+        Err(FallbackReason::Inactive)
     ));
     assert_eq!(
         target.take_all_scope_refresh_requests(),
@@ -3195,14 +3217,14 @@ fn business_scope_mismatch_triggers_same_family_refresh_only() {
     // Cross-family mismatch (e.g. Happy Eyeballs v6 branch) must NOT request refresh.
     assert!(matches!(
         target.try_acquire_preferred_port(&v6),
-        AcquireAttempt::NoPort(FallbackReason::Inactive)
+        Err(FallbackReason::Inactive)
     ));
     assert!(!target.has_scope_refresh_requested());
 
     // Same-family mismatch (e.g. rotated DNS IP or egress IP) requests refresh once.
     assert!(matches!(
         target.try_acquire_preferred_port(&v4_b),
-        AcquireAttempt::NoPort(FallbackReason::Inactive)
+        Err(FallbackReason::Inactive)
     ));
     assert_eq!(
         target.take_all_scope_refresh_requests(),
@@ -3217,7 +3239,7 @@ fn snapshot_stock_tracks_qualified_inventory_across_states() {
     let scope = PoolScope {
         dst_addr: "198.51.100.1:443".parse().unwrap(),
         local_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
-        iface_name: None,
+        iface: None,
         so_mark: None,
     };
     target.ensure_scope(scope.clone());
@@ -3235,12 +3257,12 @@ fn snapshot_stock_tracks_qualified_inventory_across_states() {
 
     // Lease two qualified ports, then disqualify one of them while still leased.
     let lease_good = match target.try_acquire_preferred_port(&scope) {
-        AcquireAttempt::Leased(l) => l,
-        AcquireAttempt::NoPort(reason) => panic!("expected lease, got {reason:?}"),
+        Ok(l) => l,
+        Err(reason) => panic!("expected lease, got {reason:?}"),
     };
     let lease_bad = match target.try_acquire_preferred_port(&scope) {
-        AcquireAttempt::Leased(l) => l,
-        AcquireAttempt::NoPort(reason) => panic!("expected lease, got {reason:?}"),
+        Ok(l) => l,
+        Err(reason) => panic!("expected lease, got {reason:?}"),
     };
     {
         let mut inner = target.inner.lock();

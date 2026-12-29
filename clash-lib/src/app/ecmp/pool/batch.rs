@@ -57,11 +57,10 @@ pub(crate) struct ProbeSchedule {
     pub initial_explored: usize,
     pub next_batch_at: i64,
     pub next_maintenance_at: i64,
-    pub retry_after: i64,
+    pub paused_until: Option<i64>,
     /// Wall-clock Unix timestamp (seconds) recorded when the last batch completed.
     pub last_measured_at: i64,
     pub consecutive_failures: u32,
-    pub pause_reason: Option<String>,
     pub retest_requested: bool,
 }
 
@@ -74,16 +73,19 @@ impl Default for ProbeSchedule {
             initial_explored: 0,
             next_batch_at: 0,
             next_maintenance_at: 0,
-            retry_after: 0,
+            paused_until: None,
             last_measured_at: 0,
             consecutive_failures: 0,
-            pause_reason: None,
             retest_requested: false,
         }
     }
 }
 
 impl ProbeSchedule {
+    pub(crate) fn is_paused(&self, now: i64) -> bool {
+        self.paused_until.is_some_and(|until| now < until)
+    }
+
     pub(crate) fn reset_for_scope(&mut self) {
         self.cold = true;
         self.refilling = false;
@@ -91,9 +93,8 @@ impl ProbeSchedule {
         self.initial_explored = 0;
         self.next_batch_at = 0;
         self.next_maintenance_at = 0;
-        self.retry_after = 0;
+        self.paused_until = None;
         self.consecutive_failures = 0;
-        self.pause_reason = None;
     }
 }
 
@@ -153,8 +154,7 @@ impl TargetInner {
     /// Abort an in-progress probe batch cleanly without stranding unevaluated
     /// ports for `PORT_TTL_SECS` or erasing active `hold_rel` cooldowns.
     pub(crate) fn abort_open_batch(&mut self, cfg: &ResolvedEcmpConfig, now: i64) {
-        let drained: Vec<_> = self.batch.queue.drain(..).collect();
-        for queued in drained {
+        for queued in self.batch.queue.drain(..) {
             self.ports.release_reservation(queued.port);
             if queued.kind == ProbeKind::Recheck {
                 self.ports.restore_recheck_port(queued.port, now);
@@ -171,11 +171,8 @@ impl TargetInner {
             }
         }
         for (obs, _) in self.batch.retest_round.drain(..) {
-            if cfg.port_range.contains(obs.port)
-                && !cfg.exclusions.is_excluded(obs.port)
-            {
-                self.ports.restore_recheck_port(obs.port, now);
-            }
+            debug_assert!(cfg.allows_port(obs.port));
+            self.ports.restore_recheck_port(obs.port, now);
         }
         self.batch.open = false;
         self.batch.goal = 0;
@@ -315,7 +312,7 @@ impl TargetInner {
     ) -> &'static str {
         if !enabled {
             "disabled"
-        } else if self.schedule.pause_reason.is_some() {
+        } else if self.schedule.is_paused(now) {
             "paused"
         } else if cfg.mode == EcmpMode::Observe {
             "observe"

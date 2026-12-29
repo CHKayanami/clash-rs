@@ -515,6 +515,12 @@ pub struct ResolvedEcmpConfig {
     pub cooldown_secs: u64,
 }
 
+impl ResolvedEcmpConfig {
+    pub(super) fn allows_port(&self, port: u16) -> bool {
+        self.port_range.contains(port) && !self.exclusions.is_excluded(port)
+    }
+}
+
 impl EcmpOption {
     pub fn resolve(
         &self,

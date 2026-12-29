@@ -105,7 +105,7 @@ async fn quic_probe_and_hysteria_dial_bind_real_udp_source_ports() {
 
     let reserved = UdpSocket::bind("127.0.0.1:0").unwrap();
     let port = reserved.local_addr().unwrap().port();
-    let probe = || probe_quic_port(target, &scope, port, None, true);
+    let probe = || probe_quic_port(target, &scope, port, true);
     assert!(matches!(probe().await, ProbeOutcome::BindConflict));
     drop(reserved);
     let (outcome, peer) = timeout(Duration::from_secs(5), async {
@@ -373,7 +373,7 @@ async fn cancelled_probe_holds_port_until_driver_releases_socket() {
     ).unwrap();
     let port = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     assert!(target.guard.try_acquire(false, port));
-    let probe = quic::probe_quic_port(target, &scope, port, None, true);
+    let probe = quic::probe_quic_port(target, &scope, port, true);
     assert!(timeout(Duration::from_millis(60), probe).await.is_err());
     target.guard.release(false, port);
     assert!(!target.guard.try_acquire(false, port));

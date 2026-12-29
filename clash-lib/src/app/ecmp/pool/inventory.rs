@@ -346,9 +346,8 @@ impl PortInventory {
         limit: f64,
         now: i64,
     ) -> bool {
-        if !cfg.port_range.contains(obs.port)
-            || cfg.exclusions.is_excluded(obs.port)
-            || !previous.renew(obs.ms, limit, self.to_rel(obs.measured_at))
+        debug_assert!(cfg.allows_port(obs.port));
+        if !previous.renew(obs.ms, limit, self.to_rel(obs.measured_at))
             || !previous.is_good(self.epoch, now)
         {
             return false;
@@ -371,9 +370,7 @@ impl PortInventory {
         measured_at: i64,
         now: i64,
     ) {
-        if !cfg.port_range.contains(port) || cfg.exclusions.is_excluded(port) {
-            return;
-        }
+        debug_assert!(cfg.allows_port(port));
         if measured_at <= now - PORT_TTL_SECS {
             return;
         }
@@ -525,8 +522,7 @@ impl PortInventory {
         now: i64,
         port: u16,
     ) -> bool {
-        if !cfg.port_range.contains(port)
-            || cfg.exclusions.is_excluded(port)
+        if !cfg.allows_port(port)
             || self.in_use.contains(&port)
             || self.reserved.contains(&port)
         {

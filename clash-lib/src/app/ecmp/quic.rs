@@ -15,14 +15,13 @@ use tokio::time::{Instant, timeout, timeout_at};
 use super::{
     connector::{MIN_FALLBACK_BUDGET, PREFERRED_CONNECT_TIMEOUT},
     dial::{
-        PreferredLeaseOutcome, acquire_preferred_lease,
         classify_path_error_feedback, is_remote_refused,
         maybe_refresh_scope_for_resolved_ips, precheck_preferred_dial,
     },
     pool::{EcmpPortLease, EcmpTarget, PortFeedback},
     probe::{PROBE_CONNECT_TIMEOUT, ProbeOutcome, classify_probe_error},
     scope::{
-        BusinessScope, PoolScope, resolve_business_scope_ref, resolve_target_ips,
+        PoolScope, resolve_business_scope, resolve_target_ips,
     },
     stats::{BusinessOutcome, FallbackReason},
 };
@@ -89,14 +88,15 @@ pub(super) async fn probe_quic_port(
     target: &EcmpTarget,
     scope: &PoolScope,
     port: u16,
-    iface: Option<&OutboundInterface>,
     disable_autoflowlabel: bool,
 ) -> ProbeOutcome {
     let Some(handler) = target.quic.get().and_then(Weak::upgrade) else {
         return ProbeOutcome::Failed;
     };
     let socket = match bind_quic_socket(
-        SocketAddr::new(scope.local_ip, port), iface, disable_autoflowlabel,
+        SocketAddr::new(scope.local_ip, port),
+        scope.iface.as_deref(),
+        disable_autoflowlabel,
         #[cfg(target_os = "linux")]
         scope.so_mark,
     ) {
@@ -148,7 +148,7 @@ fn remaining(deadline: Instant) -> Duration {
 struct Route<'a> {
     dst: SocketAddr,
     iface: Option<&'a Arc<OutboundInterface>>,
-    scope: Option<BusinessScope>,
+    scope: Option<PoolScope>,
     #[cfg(target_os = "linux")]
     mark: Option<u32>,
 }
@@ -157,7 +157,7 @@ impl<'a> Route<'a> {
     fn new(target: &EcmpTarget, sess: &'a Session, dst: SocketAddr) -> Self {
         let iface = sess.iface.as_ref()
             .filter(|_| !dst.ip().is_loopback() && !cfg!(target_os = "android"));
-        let scope = resolve_business_scope_ref(
+        let scope = resolve_business_scope(
             target.local_ip_cache(), dst, iface,
             #[cfg(target_os = "linux")]
             sess.so_mark,
@@ -200,9 +200,9 @@ async fn preferred<H: QuicDial>(
     let Some(scope) = route.scope.as_ref().filter(|_| wait >= MIN_FALLBACK_BUDGET) else {
         return Ok(Ordinary(Fallback(FallbackReason::Inactive)));
     };
-    let mut lease = match acquire_preferred_lease(target, scope) {
-        PreferredLeaseOutcome::Fallback(outcome) => return Ok(Ordinary(outcome)),
-        PreferredLeaseOutcome::Leased(lease) => lease,
+    let mut lease = match target.try_acquire_preferred_port(scope) {
+        Err(reason) => return Ok(Ordinary(Fallback(reason))),
+        Ok(lease) => lease,
     };
     let socket = match route.bind(target, SocketAddr::new(scope.local_ip, lease.port())) {
         Ok(socket) => socket,
@@ -330,7 +330,6 @@ pub(crate) fn test_connector(dst: SocketAddr, start: u16) -> (Arc<RemoteConnecto
     use std::net::UdpSocket;
     use super::{
         EcmpConnector, EcmpManager, EcmpOption, GlobalEcmpConfig,
-        scope::resolve_business_scope,
     };
 
     let manager = EcmpManager::new(GlobalEcmpConfig::default());

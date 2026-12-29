@@ -82,11 +82,8 @@ impl EcmpTarget {
         }
         let state = inner.compute_state(&self.config, enabled, now);
         let scope = inner.scope.clone();
-        let pause_reason = if enabled {
-            inner.schedule.pause_reason.clone()
-        } else {
-            None
-        };
+        let pause_reason = (enabled && inner.schedule.is_paused(now))
+            .then(|| "probe_failures".to_owned());
         let in_use = inner.ports.in_use.len();
         let stock = inner.ports.qualified_count(now);
         let candidates = inner.ports.waiting_retest.len();
@@ -118,7 +115,7 @@ impl EcmpTarget {
             transport: self.config.plan.transport.as_str(),
             resolved_addr: scope.as_ref().map(|s| s.dst_addr.to_string()),
             local_ip: scope.as_ref().map(|s| s.local_ip.to_string()),
-            iface: scope.as_ref().and_then(|s| s.iface_name.clone()),
+            iface: scope.as_ref().and_then(|s| s.iface_name().map(str::to_owned)),
             mode: self.config.mode.as_str(),
             strategy: self.config.strategy.as_str(),
             ip_version: self.config.ip_version.as_str(),
