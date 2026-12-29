@@ -11,7 +11,7 @@ use tokio::{sync::Mutex, time::{Instant, error::Elapsed, timeout_at}};
 
 use super::{
     lease::{LeaseState, Release},
-    quic_stream::{QuicStreamLease, QuicUploadGrace},
+    quic_stream::{QUIC_HALF_CLOSED_DRAIN_GRACE, QuicUploadGrace},
 };
 
 /// One reusable QUIC connection per handler. Only cache misses take the lock.
@@ -99,6 +99,14 @@ impl<C: CachedConnection> ConnectionLease<C> {
     pub fn conn(&self) -> &Arc<C> {
         &self.0
     }
+
+    pub fn record_upload_ack_grace(&self) {
+        self.record_upload_ack_at(Instant::now());
+    }
+
+    pub fn record_upload_ack_at(&self, ack: Instant) {
+        self.0.entry().upload_grace.extend_until(ack + QUIC_HALF_CLOSED_DRAIN_GRACE);
+    }
 }
 
 impl<C: CachedConnection> Drop for ConnectionLease<C> {
@@ -111,12 +119,6 @@ impl<C: CachedConnection> Drop for ConnectionLease<C> {
             self.0.evict_from_cache();
             self.0.close_with_grace();
         }
-    }
-}
-
-impl<C: CachedConnection> QuicStreamLease for ConnectionLease<C> {
-    fn record_upload_ack_grace(&self, grace: Duration) {
-        self.0.entry().upload_grace.extend(grace);
     }
 }
 
@@ -173,27 +175,35 @@ impl<C: CachedConnection> ConnectionCache<C> {
             // The first lease must exist before publishing to idle reclamation.
             let lease = conn.try_acquire_lease()
                 .expect("fresh QUIC connection must accept an initial lease");
-            self.publish(&conn);
+            self.publish_fresh(&conn);
             Ok(lease)
         }).await?
     }
 
+    #[cfg(test)]
     pub fn publish(&self, conn: &Arc<C>) {
+        if let Some(old) = self.slot.load_full()
+            && !Arc::ptr_eq(&old, conn)
+        {
+            self.invalidate(&old);
+        }
+        self.publish_fresh(conn);
+        if !self.keep_idle.load(Ordering::SeqCst) {
+            conn.close_if_idle();
+        }
+    }
+
+    fn publish_fresh(&self, conn: &Arc<C>) {
         if !conn.is_alive() {
             conn.retire();
             return;
         }
-        if let Some(old) = self.slot.swap(Some(conn.clone()))
-            && !Arc::ptr_eq(&old, conn)
-        {
-            old.retire();
-        }
-        // A close notification or idle policy change can race publication.
+        // The reconnect lock serializes writers. A close callback can still
+        // run between the first liveness check and publication.
+        self.slot.store(Some(conn.clone()));
         if !conn.is_alive() {
             conn.evict_from_cache();
             conn.retire();
-        } else if !self.keep_idle.load(Ordering::SeqCst) {
-            conn.close_if_idle();
         }
     }
 
@@ -282,6 +292,22 @@ mod tests {
         fn close_with_grace(self: &Arc<Self>) {
             assert_eq!(self.closes.fetch_add(1, Ordering::SeqCst), 0);
         }
+    }
+
+    #[test]
+    fn test_publication_retires_replaced_and_deselected_idle_entries() {
+        let cache = ConnectionCache::new();
+        let old = TestConnection::new(&cache);
+        let replacement = TestConnection::new(&cache);
+        cache.publish(&old);
+        cache.publish(&replacement);
+        assert!(!old.is_alive());
+        cache.set_keep_idle(false);
+        assert!(!replacement.is_alive());
+        let idle = TestConnection::new(&cache);
+        cache.publish(&idle);
+        assert!(!idle.is_alive());
+        assert!(cache.cached().is_none());
     }
 
     #[test]

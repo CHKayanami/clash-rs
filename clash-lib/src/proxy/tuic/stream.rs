@@ -7,10 +7,10 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::proxy::{ProxyStream, utils::quic_stream::QuicBidiStream};
 
-use super::types::TuicStreamLease;
+use super::types::{TuicConnection, TuicStreamLease};
 
 pub struct TuicStream {
-    inner: QuicBidiStream<TuicStreamLease>,
+    inner: QuicBidiStream<TuicConnection>,
 }
 
 impl TuicStream {
@@ -41,13 +41,7 @@ impl AsyncWrite for TuicStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let Some(poll) = self.inner.poll_write_raw(cx, buf) else {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "tuic stream closed",
-            )));
-        };
-        poll.map_err(Into::into)
+        self.inner.poll_write_raw(cx, buf).map_err(Into::into)
     }
 
     fn poll_flush(

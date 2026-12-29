@@ -11,7 +11,10 @@ mod quic_tests;
 use quinn_proto::congestion::{BbrConfig, ControllerFactory};
 
 use self::{
-    codec::{HysUdpPacket, MAX_TCP_REQ_FRAME_LEN, RawHysUdpPacket, encode_tcp_request},
+    codec::{
+        EncodedAddr, Hy2TcpResp, HysUdpPacket, MAX_TCP_REQ_FRAME_LEN, RawHysUdpPacket,
+        encode_tcp_request, read_hy2_resp,
+    },
     congestion::BrutalConfig,
     h3::{
         H3_STREAM_QPACK_DECODER, H3_STREAM_QPACK_ENCODER, auth_request_frame, client_preface,
@@ -41,7 +44,7 @@ use bytes::Bytes;
 use codec::{Fragments, UdpDestination};
 use erased_serde::Serialize as ErasedSerialize;
 use parking_lot::Mutex as SyncMutex;
-use quinn::{AsyncUdpSocket, ClientConfig, Connection, Endpoint, Runtime};
+use quinn::{AsyncUdpSocket, ClientConfig, Connection, Endpoint, RecvStream, Runtime, SendStream};
 use quinn_proto::{MtuDiscoveryConfig, TransportConfig};
 use std::{
     collections::HashMap,
@@ -488,11 +491,14 @@ impl Handler {
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-    ) -> io::Result<(Arc<HysteriaConnection>, HystStreamLease)> {
+    ) -> io::Result<(HystStreamLease, bool)> {
+        // This also counts a connection published while waiting for the dial lock.
+        let mut reused = true;
         let lease = self.cache.get_or_connect(Duration::from_secs(10), |deadline| {
+            reused = false;
             self.dial_authed(sess, resolver, deadline)
         }).await?;
-        Ok((lease.conn().clone(), lease))
+        Ok((lease, reused))
     }
 
     async fn dial_authed(
@@ -567,34 +573,35 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<AnyStream> {
+        let target = EncodedAddr::from_socksaddr(&sess.destination)?;
+        // A stale path can accept the entire CONNECT locally. Retry once on
+        // connection loss, before exposing the stream or sending user payload.
         let mut retry = true;
         loop {
-            let (authed_conn, lease) =
-                self.new_authed_connection(sess, resolver.clone()).await?;
-            match authed_conn.connect_tcp(sess, lease).await {
-                Ok(hy_stream) => {
-                    sess.push_chain(self.name());
-                    return Ok(AnyStream::new(hy_stream));
-                }
-                Err(e) => {
-                    // 如果错误是业务层的 ConnectionRefused（即服务端正常回应拒绝，如目标域名不存在、端口拒绝），
-                    // 证明底层 QUIC 连接完全健康，绝不能驱逐连接，更不能盲目重试！
-                    if e.kind() == ErrorKind::ConnectionRefused {
-                        return Err(e);
+            let (lease, reused) = self.new_authed_connection(sess, resolver.clone()).await?;
+            let result = lease.conn().request_tcp(&target).await;
+            let (tx, rx, resp) = match result {
+                Ok(response) => response,
+                Err(err) if !lease.conn().is_alive() => {
+                    self.evict_connection(lease.conn());
+                    if !retry || !reused {
+                        return Err(err);
                     }
-                    self.evict_connection(&authed_conn);
-                    if retry {
-                        tracing::warn!(
-                            "hysteria2 connect_tcp to {} on cached connection failed ({}), retrying with fresh connection...",
-                            self.opts.addr,
-                            e
-                        );
-                        retry = false;
-                        continue;
-                    }
-                    return Err(e);
+                    tracing::debug!("hysteria2 cached CONNECT failed, retrying: {err}");
+                    retry = false;
+                    continue;
                 }
+                Err(err) => return Err(err),
+            };
+            if resp.status != 0 {
+                return Err(IoError::new(
+                    ErrorKind::ConnectionRefused,
+                    format!("hysteria2 server refused request ({:#x}): {:?}",
+                        resp.status, resp.msg),
+                ));
             }
+            sess.push_chain(self.name());
+            return Ok(AnyStream::new(HystStream::new(tx, rx, lease)));
         }
     }
 
@@ -604,12 +611,11 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<AnyOutboundDatagram> {
-        let (authed_conn, lease) =
-            self.new_authed_connection(sess, resolver.clone()).await?;
+        let (lease, _) = self.new_authed_connection(sess, resolver).await?;
         let next_session_id = self
             .next_session_id
             .fetch_add(1, Ordering::Relaxed);
-        let hy_datagram = authed_conn.connect_udp(sess, next_session_id, lease);
+        let hy_datagram = lease.conn().clone().connect_udp(sess, next_session_id, lease);
         sess.push_chain(self.name());
         Ok(AnyOutboundDatagram::new(hy_datagram))
     }
@@ -669,7 +675,7 @@ pub struct HysteriaConnection {
     /// a connection error.
     #[allow(dead_code)]
     _preface: Option<Arc<H3Resources>>,
-    pub(crate) udp_sessions: Arc<SyncMutex<UdpSessionTable<u32, HysUdpPacket>>>,
+    pub(crate) udp_sessions: SyncMutex<UdpSessionTable<u32, HysUdpPacket>>,
     entry: CacheEntry<HysteriaConnection>,
     runtime: Handle,
 
@@ -715,7 +721,7 @@ impl HysteriaConnection {
         let s = Arc::new(Self {
             conn,
             _preface: preface,
-            udp_sessions: Arc::new(SyncMutex::new(UdpSessionTable::default())),
+            udp_sessions: SyncMutex::new(UdpSessionTable::default()),
             entry,
             runtime: Handle::current(),
             udp_mtu: udp_mtu.map(|x| x as usize),
@@ -747,7 +753,8 @@ impl HysteriaConnection {
                 }
             }
         };
-        self.udp_sessions.lock().close();
+        let senders = self.udp_sessions.lock().close();
+        drop(senders);
         if !self.is_alive() {
             self.evict_from_cache();
         }
@@ -761,78 +768,31 @@ impl HysteriaConnection {
     ) -> bool {
         let mut sessions = self.udp_sessions.lock();
         if self.conn.close_reason().is_some() {
-            sessions.close();
+            let senders = sessions.close();
+            drop(sessions);
+            drop(senders);
             return false;
         }
         sessions.insert(session_id, tx)
     }
 
-    async fn connect_tcp(
-        self: &Arc<Self>,
-        sess: &Session,
-        lease: HystStreamLease,
-    ) -> io::Result<HystStream> {
-        tracing::debug!(
-            "hysteria2 opening stream to destination: {}",
-            sess.destination
-        );
-        let (mut tx, mut rx) = self.conn.open_bi().await.map_err(|e| {
-            tracing::error!(
-                "hysteria2 failed to open bi-stream for {}: {}",
-                sess.destination,
-                e
-            );
-            e
-        })?;
-
-        let mut req_buf = [0u8; MAX_TCP_REQ_FRAME_LEN];
-        let req_len = encode_tcp_request(&sess.destination, &mut req_buf).map_err(|e| {
-            tracing::error!(
-                "hysteria2 failed to encode destination request for {}: {}",
-                sess.destination,
-                e
-            );
-            e
-        })?;
-        tx.write_all(&req_buf[..req_len]).await.map_err(|e| {
-            tracing::error!(
-                "hysteria2 failed to send destination request for {}: {}",
-                sess.destination,
-                e
-            );
-            e
-        })?;
-
-        let resp = codec::read_hy2_resp(&mut rx).await.map_err(|e| {
-            tracing::error!(
-                "hysteria2 response decode error for {}: {}",
-                sess.destination,
-                e
-            );
-            IoError::other(format!("hysteria2 response decode error: {}", e))
-        })?;
-
-        if resp.status != 0x00 {
-            tracing::warn!(
-                "hysteria2 server refused connection to {}, status: {:#x}, msg: {:?}",
-                sess.destination,
-                resp.status,
-                resp.msg
-            );
-            return Err(IoError::new(
-                ErrorKind::ConnectionRefused,
-                format!("server response error, msg: {:?}", resp.msg),
-            ));
-        } else {
-            tracing::debug!(
-                "hysteria2 tcp connection established to {}: status={:#x}, msg={:?}",
-                sess.destination,
-                resp.status,
-                resp.msg
-            );
+    async fn request_tcp(
+        &self,
+        target: &EncodedAddr,
+    ) -> io::Result<(SendStream, RecvStream, Hy2TcpResp)> {
+        let (mut tx, mut rx) = self.conn.open_bi().await?;
+        {
+            let mut request = [0u8; MAX_TCP_REQ_FRAME_LEN];
+            let len = encode_tcp_request(target, &mut request);
+            tx.write_all(&request[..len]).await.map_err(|err| {
+                let err = IoError::from(err);
+                IoError::new(err.kind(), format!("hysteria2 writing CONNECT: {err}"))
+            })?;
         }
-
-        Ok(HystStream::new(tx, rx, lease))
+        let resp = read_hy2_resp(&mut rx).await.map_err(|err| {
+            IoError::new(err.kind(), format!("hysteria2 reading CONNECT response: {err}"))
+        })?;
+        Ok((tx, rx, resp))
     }
 
     fn connect_udp(
@@ -943,7 +903,7 @@ impl HysteriaConnection {
 }
 
 pub struct HystStream {
-    inner: QuicBidiStream<HystStreamLease>,
+    inner: QuicBidiStream<HysteriaConnection>,
 }
 
 impl HystStream {
@@ -993,13 +953,7 @@ impl AsyncWrite for HystStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let Some(poll) = self.get_mut().inner.poll_write_raw(cx, buf) else {
-            return Poll::Ready(Err(IoError::new(
-                ErrorKind::BrokenPipe,
-                "hysteria2 stream closed",
-            )));
-        };
-        poll.map_err(|e| {
+        self.get_mut().inner.poll_write_raw(cx, buf).map_err(|e| {
             if is_normal_write_closure(&e) {
                 tracing::debug!("hysteria2 write closed: {}", e);
             } else {
@@ -1032,6 +986,24 @@ mod unit_tests {
     use rcgen::{CertifiedKey, generate_simple_self_signed};
     use rustls::RootCertStore;
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn invalid_destination_fails_before_dial() {
+        use crate::proxy::utils::test_utils::noop::NoopResolver;
+
+        crate::setup_default_crypto_provider();
+        let options: OutboundHysteria2 = yaml_serde::from_str(
+            "name: invalid-target\nserver: localhost\nport: 443\npassword: test-only",
+        ).unwrap();
+        let handler = Handler::try_from(options).unwrap();
+        let session = Session {
+            destination: SocksAddr::Domain("x".repeat(256).into(), 443),
+            ..Session::default()
+        };
+        let result = handler.connect_stream(&session, Arc::new(NoopResolver)).await;
+        assert!(matches!(result, Err(e) if e.kind() == ErrorKind::InvalidInput));
+        assert!(handler.cache.cached().is_none());
+    }
 
     async fn test_preface(conn: &Connection) -> Arc<H3Resources> {
         Arc::new(H3Resources {
@@ -1073,7 +1045,7 @@ mod unit_tests {
         let make_connection = |preface| Arc::new(HysteriaConnection {
             conn: connection.clone(),
             _preface: preface,
-            udp_sessions: Arc::new(parking_lot::Mutex::new(UdpSessionTable::default())),
+            udp_sessions: SyncMutex::new(UdpSessionTable::default()),
             entry: CacheEntry::detached(),
             runtime: Handle::current(),
             udp_mtu: None,
@@ -1172,7 +1144,7 @@ mod unit_tests {
         let managed = Arc::new(HysteriaConnection {
             conn: connection.clone(),
             _preface: Some(preface),
-            udp_sessions: Arc::new(parking_lot::Mutex::new(UdpSessionTable::default())),
+            udp_sessions: SyncMutex::new(UdpSessionTable::default()),
             entry: handler.cache.entry(),
             runtime: Handle::current(),
             udp_mtu: None,
@@ -1340,7 +1312,7 @@ mod unit_tests {
         let managed = Arc::new(HysteriaConnection {
             conn: connection.clone(),
             _preface: None,
-            udp_sessions: Arc::new(parking_lot::Mutex::new(UdpSessionTable::default())),
+            udp_sessions: SyncMutex::new(UdpSessionTable::default()),
             entry: handler.cache.entry(),
             runtime: Handle::current(),
             udp_mtu: None,
@@ -1439,7 +1411,7 @@ mod unit_tests {
         let managed = Arc::new(HysteriaConnection {
             conn: connection.clone(),
             _preface: None,
-            udp_sessions: Arc::new(parking_lot::Mutex::new(UdpSessionTable::default())),
+            udp_sessions: SyncMutex::new(UdpSessionTable::default()),
             entry: handler.cache.entry(),
             runtime: Handle::current(),
             udp_mtu: None,
@@ -1523,7 +1495,7 @@ mod unit_tests {
         let managed = Arc::new(HysteriaConnection {
             conn: connection.clone(),
             _preface: None,
-            udp_sessions: Arc::new(SyncMutex::new(UdpSessionTable::default())),
+            udp_sessions: SyncMutex::new(UdpSessionTable::default()),
             entry: handler.cache.entry(),
             runtime: Handle::current(),
             udp_mtu: None,
@@ -1626,7 +1598,7 @@ mod unit_tests {
         let managed = Arc::new(HysteriaConnection {
             conn: connection.clone(),
             _preface: Some(preface),
-            udp_sessions: Arc::new(SyncMutex::new(UdpSessionTable::default())),
+            udp_sessions: SyncMutex::new(UdpSessionTable::default()),
             entry: handler.cache.entry(),
             runtime: Handle::current(),
             udp_mtu: None,

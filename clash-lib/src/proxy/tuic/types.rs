@@ -3,17 +3,20 @@ use crate::proxy::utils::quic_cache::{CacheEntry, CachedConnection, ConnectionLe
 use crate::{
     app::dns::ThreadSafeDNSResolver,
     proxy::utils::quic_stream::{
-        QUIC_HALF_CLOSED_DRAIN_GRACE, QUIC_STREAM_DRAIN_TIMEOUT,
+        QUIC_STREAM_DRAIN_TIMEOUT,
         UdpSessionTable, close_after_grace,
     },
 };
 use anyhow::{Result, anyhow};
 use parking_lot::RwLock;
+#[cfg(test)]
+use std::sync::atomic::AtomicU64;
 use std::{
+    io,
     net::{IpAddr, SocketAddr},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
@@ -84,10 +87,6 @@ impl TuicEndpoint {
     }
 }
 
-pub(super) const TUIC_STREAM_DRAIN_TIMEOUT: Duration = QUIC_STREAM_DRAIN_TIMEOUT;
-pub(super) const TUIC_HALF_CLOSED_DRAIN_GRACE: Duration =
-    QUIC_HALF_CLOSED_DRAIN_GRACE;
-
 pub(super) type TuicStreamLease = ConnectionLease<TuicConnection>;
 
 pub struct TuicConnection {
@@ -95,12 +94,13 @@ pub struct TuicConnection {
     pub uuid: Uuid,
     pub password: Arc<[u8]>,
     pub udp_relay_mode: UdpRelayMode,
-    pub(crate) udp_sessions: Arc<RwLock<UdpSessionTable<u16, ParsedPacket>>>,
+    pub(crate) udp_sessions: RwLock<UdpSessionTable<u16, ParsedPacket>>,
     pub gc_interval: Duration,
     pub gc_lifetime: Duration,
     entry: CacheEntry<TuicConnection>,
     init_exited: AtomicBool,
     runtime: Handle,
+    #[cfg(test)]
     drain_timeout_ms: AtomicU64,
     endpoint: Option<Arc<TuicEndpoint>>,
 }
@@ -133,7 +133,14 @@ impl TuicConnection {
     }
 
     pub(super) fn drain_timeout(&self) -> Duration {
-        Duration::from_millis(self.drain_timeout_ms.load(Ordering::Relaxed))
+        #[cfg(test)]
+        {
+            Duration::from_millis(self.drain_timeout_ms.load(Ordering::Relaxed))
+        }
+        #[cfg(not(test))]
+        {
+            QUIC_STREAM_DRAIN_TIMEOUT
+        }
     }
 
     #[cfg(test)]
@@ -164,14 +171,15 @@ impl TuicConnection {
             uuid,
             password,
             udp_relay_mode,
-            udp_sessions: Arc::new(RwLock::new(UdpSessionTable::default())),
+            udp_sessions: RwLock::new(UdpSessionTable::default()),
             gc_interval,
             gc_lifetime,
             entry,
             init_exited: AtomicBool::new(false),
             runtime: Handle::current(),
+            #[cfg(test)]
             drain_timeout_ms: AtomicU64::new(
-                TUIC_STREAM_DRAIN_TIMEOUT.as_millis() as u64,
+                QUIC_STREAM_DRAIN_TIMEOUT.as_millis() as u64,
             ),
             endpoint,
         };
@@ -183,15 +191,17 @@ impl TuicConnection {
 
     pub(super) fn register_udp_session(
         &self,
-        assoc_id: u16,
+        start: u16,
         tx: Sender<ParsedPacket>,
-    ) -> bool {
+    ) -> Result<u16> {
         let mut sessions = self.udp_sessions.write();
         if self.conn.close_reason().is_some() {
-            sessions.close();
-            return false;
+            let senders = sessions.close();
+            drop(sessions);
+            drop(senders);
+            return Err(io::Error::from(io::ErrorKind::NotConnected).into());
         }
-        sessions.insert(assoc_id, tx)
+        Ok(sessions.insert_available(start, tx)?)
     }
 
     async fn init(
@@ -267,7 +277,8 @@ impl TuicConnection {
             }
         };
 
-        self.udp_sessions.write().close();
+        let senders = self.udp_sessions.write().close();
+        drop(senders);
         self.init_exited.store(true, Ordering::SeqCst);
         self.evict_from_cache();
         let _ = aux_task.await;
@@ -299,14 +310,14 @@ impl TuicConnection {
             uuid: Uuid::nil(),
             password: Arc::from([]),
             udp_relay_mode,
-            udp_sessions: Arc::new(RwLock::new(UdpSessionTable::default())),
+            udp_sessions: RwLock::new(UdpSessionTable::default()),
             gc_interval,
             gc_lifetime,
             entry: CacheEntry::detached(),
             init_exited: AtomicBool::new(false),
             runtime: Handle::current(),
             drain_timeout_ms: AtomicU64::new(
-                TUIC_STREAM_DRAIN_TIMEOUT.as_millis() as u64,
+                QUIC_STREAM_DRAIN_TIMEOUT.as_millis() as u64,
             ),
             endpoint: None,
         })

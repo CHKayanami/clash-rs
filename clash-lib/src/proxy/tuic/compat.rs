@@ -24,7 +24,6 @@ use crate::{
 use super::{
     TuicDatagramOutbound,
     proto::{Address, ParsedPacket, fragment::FragmentReassembler},
-    types::TUIC_HALF_CLOSED_DRAIN_GRACE,
 };
 
 impl Sink<UdpPacket> for TuicDatagramOutbound {
@@ -220,28 +219,9 @@ impl TuicDatagramOutbound {
         if self.closed || self.send_tx.is_some() { return; }
         self.closed = true;
         self.receiver.close();
-        self.conn.remove_udp_session(self.assoc_id);
-        let lease = self._lease.take();
-        if self.conn.conn.close_reason().is_some() { return; }
-        // Dissociation opens a QUIC stream and must complete asynchronously.
-        // Only teardown needs a task; native packet sends stay on the relay.
-        let conn = self.conn.clone();
-        let assoc_id = self.assoc_id;
-        self.runtime.spawn(async move {
-            let _lease = lease;
-            let _ = tokio::time::timeout(conn.drain_timeout(), async {
-                if let Ok(send) = conn.send_dissociate(assoc_id).await {
-                    let _ = send.stopped().await;
-                    if conn.conn.close_reason().is_none() {
-                        tokio::select! {
-                            _ = tokio::time::sleep(TUIC_HALF_CLOSED_DRAIN_GRACE) => {}
-                            _ = conn.conn.closed() => {}
-                        }
-                    }
-                }
-            })
-            .await;
-        });
+        if let Some(association) = self.native.take() {
+            association.close_native(&self.runtime);
+        }
     }
 }
 
@@ -254,7 +234,6 @@ impl Drop for TuicDatagramOutbound {
         } else {
             self.close_native();
         }
-        self._lease.take();
     }
 }
 

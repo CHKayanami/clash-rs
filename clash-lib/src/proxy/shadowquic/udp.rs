@@ -1,14 +1,11 @@
 use std::{
     collections::{HashMap, hash_map::Entry},
     io,
-    sync::{
-        Arc, Once,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Once},
     time::Duration,
 };
 #[cfg(test)]
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::{BufMut, Bytes, BytesMut};
 use futures::{StreamExt, stream::FuturesUnordered};
@@ -18,7 +15,7 @@ use tokio::{
     runtime::Handle,
     sync::mpsc::{self, Receiver, Sender},
     task::JoinSet,
-    time::{Instant, interval, timeout, timeout_at},
+    time::{Instant, interval, sleep, timeout},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -27,10 +24,7 @@ use crate::{
     common::errors::new_io_error,
     proxy::{
         datagram::UdpPacket,
-        utils::quic_stream::{
-            QUIC_HALF_CLOSED_DRAIN_GRACE, QUIC_STREAM_DRAIN_TIMEOUT,
-            QuicStreamLease, close_after_grace,
-        },
+        utils::quic_stream::{QUIC_STREAM_DRAIN_TIMEOUT, close_after_grace},
     },
     session::SocksAddr,
 };
@@ -41,38 +35,33 @@ use super::{
     registry::{Packet, REGISTER_TIMEOUT, Registry, Route},
 };
 
-pub(super) type ShadowQuicLease = ConnectionLease<ConnectionState>;
+pub(super) type ShadowQuicLease = ConnectionLease<ClientConnection>;
 
-#[derive(Clone)]
-pub(super) struct ClientConnection(Arc<ConnectionState>);
-
-pub(super) struct ConnectionState {
+pub(super) struct ClientConnection {
     conn: Connection,
     registry: Arc<Registry>,
     cancel: CancellationToken,
     receiver_started: Once,
-    entry: CacheEntry<ConnectionState>,
-    closed_notified: AtomicBool,
+    entry: CacheEntry<ClientConnection>,
     runtime: Handle,
     endpoint: Option<Arc<ClientEndpoint>>,
     #[cfg(test)]
     udp_drain_timeout_ms: AtomicU64,
 }
 
-impl Drop for ConnectionState {
+impl Drop for ClientConnection {
     fn drop(&mut self) {
         self.cancel.cancel();
     }
 }
 
-impl CachedConnection for ConnectionState {
+impl CachedConnection for ClientConnection {
     fn entry(&self) -> &CacheEntry<Self> {
         &self.entry
     }
 
     fn is_alive(&self) -> bool {
         self.conn.close_reason().is_none()
-            && !self.closed_notified.load(Ordering::SeqCst)
     }
 
     fn close_with_grace(self: &Arc<Self>) {
@@ -87,7 +76,7 @@ impl CachedConnection for ConnectionState {
     }
 }
 
-impl ConnectionState {
+impl ClientConnection {
     #[cfg(test)]
     pub(super) fn endpoint_for_test(&self) -> Option<Arc<ClientEndpoint>> {
         self.endpoint.clone()
@@ -103,11 +92,9 @@ impl ConnectionState {
             QUIC_STREAM_DRAIN_TIMEOUT
         }
     }
-}
 
-impl ClientConnection {
     #[cfg(test)]
-    pub fn new(conn: Connection) -> Self {
+    pub fn new(conn: Connection) -> Arc<Self> {
         Self::new_managed(
             conn,
             None,
@@ -115,28 +102,19 @@ impl ClientConnection {
         )
     }
 
-    pub(super) fn from_state(state: Arc<ConnectionState>) -> Self {
-        Self(state)
-    }
-
-    pub(super) fn into_state(self) -> Arc<ConnectionState> {
-        self.0
-    }
-
     pub(super) fn new_managed(
         conn: Connection,
         endpoint: Option<Arc<ClientEndpoint>>,
-        entry: CacheEntry<ConnectionState>,
-    ) -> Self {
+        entry: CacheEntry<ClientConnection>,
+    ) -> Arc<Self> {
         let registry = Arc::new(Registry::default());
         let cancel = CancellationToken::new();
-        let state = Arc::new(ConnectionState {
+        let state = Arc::new(ClientConnection {
             conn: conn.clone(),
             registry,
             cancel: cancel.clone(),
             receiver_started: Once::new(),
             entry,
-            closed_notified: AtomicBool::new(false),
             runtime: Handle::current(),
             endpoint,
             #[cfg(test)]
@@ -150,7 +128,6 @@ impl ClientConnection {
                 biased;
                 _ = conn.closed() => {
                     if let Some(state) = weak.upgrade() {
-                        state.closed_notified.store(true, Ordering::SeqCst);
                         state.cancel.cancel();
                         state.evict_from_cache();
                     }
@@ -159,37 +136,26 @@ impl ClientConnection {
                     if let Some(state) = weak.upgrade()
                         && state.conn.close_reason().is_some()
                     {
-                        state.closed_notified.store(true, Ordering::SeqCst);
                         state.evict_from_cache();
                     }
                 }
             }
         });
-        Self(state)
+        state
     }
 
     pub fn connection(&self) -> &Connection {
-        &self.0.conn
-    }
-
-    #[cfg(test)]
-    pub(super) fn is_alive(&self) -> bool {
-        self.0.is_alive()
-    }
-
-    #[cfg(test)]
-    pub(super) fn try_acquire_lease(&self) -> Option<ShadowQuicLease> {
-        self.0.try_acquire_lease()
+        &self.conn
     }
 
     #[cfg(test)]
     pub(super) fn active_streams_for_test(&self) -> usize {
-        self.0.entry.leases().count()
+        self.entry.leases().count()
     }
 
     #[cfg(test)]
     pub(super) fn set_udp_drain_timeout_for_test(&self, drain_timeout: Duration) {
-        self.0.udp_drain_timeout_ms.store(
+        self.udp_drain_timeout_ms.store(
             drain_timeout.as_millis().max(1) as u64,
             Ordering::Relaxed,
         );
@@ -197,9 +163,9 @@ impl ClientConnection {
 
     #[cfg(test)]
     pub async fn associate(
-        &self, addr: SocksAddr, over_stream: bool,
+        self: &Arc<Self>, addr: SocksAddr, over_stream: bool,
     ) -> io::Result<(Sender<UdpPacket>, Receiver<Packet>)> {
-        let lease = self.try_acquire_lease();
+        let lease = self.try_acquire_lease().unwrap();
         self.associate_with_lease(addr, over_stream, lease, CancellationToken::new()).await
     }
 
@@ -207,44 +173,31 @@ impl ClientConnection {
         &self,
         addr: SocksAddr,
         over_stream: bool,
-        lease: Option<ShadowQuicLease>,
+        lease: ShadowQuicLease,
         upload_closed: CancellationToken,
     ) -> io::Result<(Sender<UdpPacket>, Receiver<Packet>)> {
-        self.0.receiver_started.call_once(|| {
+        self.receiver_started.call_once(|| {
             tokio::spawn(receive_packets(
-                self.0.conn.clone(), self.0.registry.clone(), self.0.cancel.clone(),
+                self.conn.clone(), self.registry.clone(), self.cancel.clone(),
             ));
         });
-        let (mut send, recv) = self.0.conn.open_bi().await.map_err(new_io_error)?;
+        let (mut send, recv) = self.conn.open_bi().await.map_err(new_io_error)?;
         let command = if over_stream { ASSOCIATE_STREAM } else { ASSOCIATE_DATAGRAM };
         write_request(&mut send, command, &addr).await?;
         let (outgoing, input) = mpsc::channel(32);
         let (output, incoming) = mpsc::channel(32);
-        let state = self.0.clone();
         let session = Association {
-            id: state.registry.session(),
-            registry: state.registry.clone(),
+            id: self.registry.session(),
+            registry: self.registry.clone(),
             send_ids: Vec::new(),
-            cancel: state.cancel.child_token(),
+            cancel: self.cancel.child_token(),
+            lease,
         };
         tokio::spawn(async move {
-            let _lease = lease;
-            let cancel = session.cancel.clone();
-            let result = run_association(
-                &state.conn,
-                send,
-                recv,
-                input,
-                &output,
-                over_stream,
-                session,
-                &state.cancel,
-                &upload_closed,
-                _lease.as_ref(),
-                state.udp_drain_timeout(),
-            )
-            .await;
-            cancel.cancel();
+            let result = session.run(
+                (send, recv), input, output, UdpSenderState::new(over_stream),
+                upload_closed,
+            ).await;
             if let Err(err) = result {
                 tracing::debug!("shadowquic UDP association closed: {err}");
             }
@@ -258,6 +211,7 @@ struct Association {
     registry: Arc<Registry>,
     send_ids: Vec<u16>,
     cancel: CancellationToken,
+    lease: ShadowQuicLease,
 }
 
 impl Drop for Association {
@@ -270,7 +224,6 @@ impl Drop for Association {
 enum UdpSenderState {
     Stream {
         destinations: HashMap<SocksAddr, SendStream>,
-        sent_any: bool,
     },
     Datagram {
         destinations: HashMap<SocksAddr, u16>,
@@ -283,19 +236,12 @@ impl UdpSenderState {
         if over_stream {
             Self::Stream {
                 destinations: HashMap::new(),
-                sent_any: false,
             }
         } else {
             Self::Datagram {
                 destinations: HashMap::new(),
                 sent_any: false,
             }
-        }
-    }
-
-    fn sent_any(&self) -> bool {
-        match self {
-            Self::Stream { sent_any, .. } | Self::Datagram { sent_any, .. } => *sent_any,
         }
     }
 
@@ -307,10 +253,7 @@ impl UdpSenderState {
         packet: UdpPacket,
     ) -> io::Result<()> {
         match self {
-            Self::Stream {
-                destinations,
-                sent_any,
-            } => {
+            Self::Stream { destinations } => {
                 let len = payload_len(packet.data.len())?;
                 let stream = match destinations.entry(packet.dst_addr) {
                     Entry::Occupied(entry) => entry.into_mut(),
@@ -324,7 +267,6 @@ impl UdpSenderState {
                 };
                 stream.write_u16(len).await?;
                 stream.write_all(&packet.data).await?;
-                *sent_any = true;
                 Ok(())
             }
             Self::Datagram {
@@ -350,121 +292,87 @@ impl UdpSenderState {
         }
     }
 
-    async fn finish_streams(self, mut control: SendStream) {
-        if let Self::Stream { destinations, .. } = self {
-            let mut pending = FuturesUnordered::new();
-            for mut stream in destinations.into_values() {
-                let _ = stream.finish();
-                pending.push(async move {
-                    let _ = stream.stopped().await;
-                });
+    async fn finish_streams(self, mut control: SendStream, lease: &ShadowQuicLease) {
+        let datagrams_sent = match self {
+            Self::Stream { destinations } => {
+                let mut pending = FuturesUnordered::new();
+                for mut stream in destinations.into_values() {
+                    if stream.finish().is_ok() {
+                        pending.push(stream.stopped());
+                    }
+                }
+                while let Some(result) = pending.next().await {
+                    if matches!(result, Ok(None)) {
+                        lease.record_upload_ack_grace();
+                    }
+                }
+                false
             }
-            while pending.next().await.is_some() {}
+            Self::Datagram { sent_any, .. } => sent_any,
+        };
+        // Datagrams have no per-packet FIN. Only that mode uses the address
+        // registration stream as a best-effort drain barrier.
+        if control.finish().is_ok()
+            && matches!(control.stopped().await, Ok(None))
+            && datagrams_sent
+        {
+            lease.record_upload_ack_grace();
         }
-        let _ = control.finish();
-        let _ = control.stopped().await;
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_association(
-    conn: &Connection,
-    send: SendStream,
-    mut recv: RecvStream,
-    mut input: Receiver<UdpPacket>,
-    output: &Sender<Packet>,
-    over_stream: bool,
-    session: Association,
-    conn_cancel: &CancellationToken,
-    upload_closed: &CancellationToken,
-    lease: Option<&ShadowQuicLease>,
-    drain_timeout: Duration,
-) -> io::Result<()> {
-    let registry = session.registry.clone();
-    let cancel = session.cancel.clone();
-    let session_id = session.id;
-    let close_input = CancellationToken::new();
-
-    let send_fut = async {
-        let mut send = send;
-        let mut session = session;
-        let mut sender = UdpSenderState::new(over_stream);
-        let mut input_closed = false;
-        loop {
-            let packet = if input_closed {
-                input.recv().await
-            } else if close_input.is_cancelled() {
-                // Close `input` so `sender.closed()` wakes while keeping
-                // already-queued tail packets available to drain.
-                input.close();
-                input_closed = true;
-                input.recv().await
-            } else {
-                tokio::select! {
+impl Association {
+    async fn run(
+        mut self,
+        (mut send, mut recv): (SendStream, RecvStream),
+        mut input: Receiver<UdpPacket>,
+        output: Sender<Packet>,
+        mut sender: UdpSenderState,
+        upload_closed: CancellationToken,
+    ) -> io::Result<()> {
+        let state = self.lease.conn().clone();
+        let drain_timeout = state.udp_drain_timeout();
+        let registry = self.registry.clone();
+        let cancel = self.cancel.clone();
+        let receive = receive_control(&mut recv, &registry, self.id, &output, &cancel);
+        let upload = async {
+            let closed = output.closed();
+            tokio::pin!(closed);
+            loop {
+                let packet = tokio::select! {
                     biased;
-                    _ = close_input.cancelled() => {
+                    _ = &mut closed, if !input.is_closed() => {
                         input.close();
-                        input_closed = true;
-                        input.recv().await
+                        continue;
                     }
                     packet = input.recv() => packet,
-                }
-            };
-            match packet {
-                Some(packet) => {
-                    sender
-                        .send_packet(conn, &mut send, &mut session, packet)
-                        .await?;
-                }
-                None => break,
+                };
+                let Some(packet) = packet else { break };
+                sender.send_packet(&state.conn, &mut send, &mut self, packet).await?;
             }
-        }
-        let sent_any = sender.sent_any();
-        let _ = timeout(drain_timeout, sender.finish_streams(send)).await;
-        if sent_any && let Some(lease) = lease {
-            lease.record_upload_ack_grace(QUIC_HALF_CLOSED_DRAIN_GRACE);
-        }
-        Ok::<(), io::Error>(())
-    };
-    tokio::pin!(send_fut);
-
-    let receive_fut = receive_control(&mut recv, &registry, session_id, output, &cancel);
-    tokio::pin!(receive_fut);
-
-    tokio::select! {
-        _ = conn_cancel.cancelled() => Ok(()),
-        result = &mut receive_fut => result,
-        result = &mut send_fut => result,
-        _ = upload_closed.cancelled() => {
-            let deadline = Instant::now() + drain_timeout;
+            let _ = timeout(drain_timeout, sender.finish_streams(send, &self.lease)).await;
+            Ok(())
+        };
+        // Either half closing starts the same deadline, including time spent
+        // blocked on stream credit. Keep processing control frames on half-close.
+        tokio::pin!(upload, receive);
+        let mut downlink = true;
+        let mut draining = false;
+        let deadline = sleep(drain_timeout);
+        tokio::pin!(deadline);
+        loop {
             tokio::select! {
-                _ = conn_cancel.cancelled() => Ok(()),
-                result = &mut receive_fut => result,
-                _ = output.closed() => {
-                    close_input.cancel();
-                    tokio::select! {
-                        _ = conn_cancel.cancelled() => Ok(()),
-                        res = timeout_at(deadline, &mut send_fut) => match res {
-                            Ok(inner) => inner,
-                            Err(_) => Ok(()),
-                        },
-                    }
-                }
-                res = timeout_at(deadline, &mut send_fut) => match res {
-                    Ok(inner) => inner,
-                    Err(_) => Ok(()),
-                },
+                biased;
+                _ = state.cancel.cancelled() => return Ok(()),
+                _ = &mut deadline, if draining => return Ok(()),
+                _ = output.closed(), if downlink => downlink = false,
+                _ = upload_closed.cancelled(), if !draining => {}
+                result = &mut receive, if downlink => return result,
+                result = &mut upload => return result,
             }
-        }
-        _ = output.closed() => {
-            close_input.cancel();
-            let deadline = Instant::now() + drain_timeout;
-            tokio::select! {
-                _ = conn_cancel.cancelled() => Ok(()),
-                res = timeout_at(deadline, &mut send_fut) => match res {
-                    Ok(inner) => inner,
-                    Err(_) => Ok(()),
-                },
+            if !draining {
+                draining = true;
+                deadline.as_mut().reset(Instant::now() + drain_timeout);
             }
         }
     }

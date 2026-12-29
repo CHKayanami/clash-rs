@@ -216,10 +216,9 @@ fn write_tcp_req_fields<B: BufMut>(
 }
 
 pub fn encode_tcp_request(
-    item: &SocksAddr,
+    encoded_addr: &EncodedAddr,
     out: &mut [u8; MAX_TCP_REQ_FRAME_LEN],
-) -> io::Result<usize> {
-    let encoded_addr = EncodedAddr::from_socksaddr(item)?;
+) -> usize {
     let addr_var = VarInt::from_u32(encoded_addr.len() as u32);
 
     let pad_len = random_range(TCP_REQ_PADDING_MIN..=TCP_REQ_PADDING_MAX) as usize;
@@ -228,13 +227,13 @@ pub fn encode_tcp_request(
     let mut cursor: &mut [u8] = &mut out[..];
     let start_rem = cursor.remaining_mut();
     write_tcp_req_fields(
-        &encoded_addr,
+        encoded_addr,
         addr_var,
         pad_len,
         padding_var,
         &mut cursor,
     );
-    Ok(start_rem - cursor.remaining_mut())
+    start_rem - cursor.remaining_mut()
 }
 
 /// Compute the number of bytes needed to encode this value
@@ -872,7 +871,8 @@ fn tcp_request_stack_encoding_matches_wire_format() {
 
     let mut stack_buf = [0u8; MAX_TCP_REQ_FRAME_LEN];
     for addr in &cases {
-        let len = encode_tcp_request(addr, &mut stack_buf).unwrap();
+        let encoded = EncodedAddr::from_socksaddr(addr).unwrap();
+        let len = encode_tcp_request(&encoded, &mut stack_buf);
         let mut cursor = &stack_buf[..len];
 
         let req_id = VarInt::decode(&mut cursor).unwrap();
@@ -890,6 +890,6 @@ fn tcp_request_stack_encoding_matches_wire_format() {
     }
 
     let oversized = SocksAddr::Domain("x".repeat(300).into(), 443);
-    let err = encode_tcp_request(&oversized, &mut stack_buf).unwrap_err();
+    let err = EncodedAddr::from_socksaddr(&oversized).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::InvalidInput);
 }

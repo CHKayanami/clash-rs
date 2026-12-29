@@ -110,7 +110,7 @@ impl TuicConnection {
             anyhow!(err)
         })?;
         send.write_chunk(wire_pkt).await.map_err(|err| anyhow!(err))?;
-        let _ = send.finish();
+        send.finish()?;
         Ok(send)
     }
 
@@ -193,15 +193,11 @@ impl TuicConnection {
         }
     }
 
-    pub fn remove_udp_session(&self, assoc_id: u16) {
-        self.udp_sessions.write().remove(&assoc_id);
-    }
-
     pub async fn send_dissociate(&self, assoc_id: u16) -> Result<quinn::SendStream> {
         let buf = encode_dissociate(assoc_id);
         let mut send = self.conn.open_uni().await?;
         send.write_all(&buf).await?;
-        let _ = send.finish();
+        send.finish()?;
         Ok(send)
     }
 

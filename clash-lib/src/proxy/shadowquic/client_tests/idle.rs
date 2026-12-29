@@ -300,7 +300,6 @@ async fn closed_connection_before_publish_is_not_cached_and_eviction_is_instance
 
         // Handler is still selected (keep_idle = true), yet publishing a dead
         // connection must not leave either connection or endpoint in cache.
-        let conn1 = conn1.into_state();
         handler.cache.publish(&conn1);
         assert!(handler.cached_conn_for_test().is_none());
         assert!(handler.cached_endpoint_for_test().is_none());
@@ -327,7 +326,6 @@ async fn closed_connection_before_publish_is_not_cached_and_eviction_is_instance
             None,
             handler.cache.entry(),
         );
-        let unrelated = unrelated.into_state();
         unrelated.evict_from_cache();
         assert_eq!(
             handler.cached_conn_for_test().unwrap().connection().stable_id(),
@@ -373,7 +371,7 @@ async fn switch_away_keeps_active_tcp_and_udp_and_reclaims_after_last_exit() {
             .associate_with_lease(
                 "0.0.0.0:0".parse::<SocketAddr>().unwrap().into(),
                 true,
-                conn.try_acquire_lease(),
+                conn.try_acquire_lease().unwrap(),
                 CancellationToken::new(),
             )
             .await

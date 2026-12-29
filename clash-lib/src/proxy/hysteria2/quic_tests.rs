@@ -36,6 +36,141 @@ async fn pair() -> (Endpoint, Endpoint, Connection, Connection) {
     (client, server, conn.unwrap(), peer)
 }
 
+#[tokio::test]
+async fn tcp_response_failure_keeps_healthy_connection() {
+    use std::io::ErrorKind;
+    use super::Handler;
+    use crate::{
+        config::internal::proxy::OutboundHysteria2,
+        proxy::{OutboundHandler, utils::test_utils::noop::NoopResolver},
+        session::Session,
+    };
+
+    let (_client, _server, raw, peer) = pair().await;
+    let options: OutboundHysteria2 = yaml_serde::from_str(
+        "name: response-test\nserver: localhost\nport: 443\npassword: test-only",
+    ).unwrap();
+    let handler = Handler::try_from(options).unwrap();
+    let conn = HysteriaConnection::new_managed(
+        Arc::new(raw), None, None, handler.cache.entry(),
+    );
+    handler.cache.publish(&conn);
+    let session = Session::default();
+    timeout(Duration::from_secs(3), async {
+        for response in [&[][..], &[1, 0, 0][..], &[0, 0, 0][..]] {
+            let (result, _) = tokio::join!(
+                handler.connect_stream(&session, Arc::new(NoopResolver)),
+                async {
+                    let (mut send, _recv) = peer.accept_bi().await.unwrap();
+                    send.write_all(response).await.unwrap();
+                    send.finish().unwrap();
+                },
+            );
+            match response.first() {
+                None => assert!(result.is_err()),
+                Some(1) => assert!(matches!(result, Err(e)
+                    if e.kind() == ErrorKind::ConnectionRefused)),
+                _ => assert!(result.is_ok()),
+            }
+            assert!(Arc::ptr_eq(&handler.cache.cached().unwrap(), &conn));
+        }
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn cached_connect_retries_after_request_and_evicts_dead_replacement() {
+    use super::Handler;
+    use crate::{
+        config::internal::proxy::OutboundHysteria2,
+        proxy::{OutboundHandler, utils::test_utils::noop::NoopResolver},
+        session::Session,
+    };
+
+    let (_client, _server, raw, peer) = pair().await;
+    let (_client2, _server2, raw2, peer2) = pair().await;
+    let options: OutboundHysteria2 = yaml_serde::from_str(
+        "name: retry-test\nserver: localhost\nport: 443\npassword: test-only",
+    ).unwrap();
+    let handler = Handler::try_from(options).unwrap();
+    // No receive loop here. Only the CONNECT failure can evict a dead entry.
+    let managed = |raw| Arc::new(HysteriaConnection {
+        conn: Arc::new(raw),
+        _preface: None,
+        udp_sessions: Mutex::new(UdpSessionTable::default()),
+        entry: handler.cache.entry(),
+        runtime: Handle::current(),
+        udp_mtu: None,
+    });
+    let first = managed(raw);
+    let second = managed(raw2);
+    handler.cache.publish(&first);
+    let session = Session::default();
+    timeout(Duration::from_secs(3), async {
+        let (result, _) = tokio::join!(
+            handler.connect_stream(&session, Arc::new(NoopResolver)),
+            async {
+                let _request = peer.accept_bi().await.unwrap();
+                handler.cache.publish(&second);
+                peer.close(1u32.into(), b"lost after CONNECT");
+                let _retry = peer2.accept_bi().await.unwrap();
+                peer2.close(1u32.into(), b"retry lost");
+            },
+        );
+        let err = result.err().unwrap();
+        assert!(err.to_string().contains("reading CONNECT response"));
+        assert!(handler.cache.cached().is_none());
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn half_close_observes_ack_before_reader_drop_and_does_not_renew_it() {
+    use super::HystStream;
+    use tokio::{io::AsyncWriteExt, task::yield_now, time::sleep};
+
+    let (_client, _server, raw, peer) = pair().await;
+    let conn = HysteriaConnection::new_with_task_loop(Arc::new(raw), None);
+    timeout(Duration::from_secs(4), async {
+        let (send, recv) = conn.conn.open_bi().await.unwrap();
+        let mut stream = HystStream::new(send, recv, conn.try_acquire_lease().unwrap());
+        stream.write_all(b"upload").await.unwrap();
+        stream.shutdown().await.unwrap();
+        let (_tx, mut rx) = peer.accept_bi().await.unwrap();
+        assert_eq!(rx.read_to_end(32).await.unwrap(), b"upload");
+        while conn.entry.leases().count() != 1 {
+            yield_now().await;
+        }
+        let remaining = conn.entry.upload_grace.remaining().unwrap();
+        sleep(remaining).await;
+        drop(stream);
+        assert_eq!(conn.entry.leases().count(), 0);
+        assert!(conn.entry.upload_grace.remaining().is_none());
+    }).await.unwrap();
+    peer.close(0u32.into(), b"done");
+}
+
+#[tokio::test]
+async fn stopped_write_does_not_start_an_ack_waiter() {
+    use super::HystStream;
+    use tokio::io::AsyncWriteExt;
+
+    let (_client, _server, raw, peer) = pair().await;
+    let conn = HysteriaConnection::new_with_task_loop(Arc::new(raw), None);
+    timeout(Duration::from_secs(3), async {
+        let (send, recv) = conn.conn.open_bi().await.unwrap();
+        let stopped = send.stopped();
+        let mut stream = HystStream::new(send, recv, conn.try_acquire_lease().unwrap());
+        stream.write_all(b"upload").await.unwrap();
+        let (_tx, mut rx) = peer.accept_bi().await.unwrap();
+        rx.stop(1u32.into()).unwrap();
+        assert!(stopped.await.unwrap().is_some());
+        assert!(stream.write_all(b"rejected").await.is_err());
+        drop(stream);
+        assert_eq!(conn.entry.leases().count(), 0);
+        assert!(conn.entry.upload_grace.remaining().is_none());
+    }).await.unwrap();
+    peer.close(0u32.into(), b"done");
+}
+
 fn batch() -> PacketBatch {
     let mut batch = PacketBatch::default();
     for i in 0..MAX_BATCH_PACKETS {
@@ -105,7 +240,7 @@ async fn hysteria_native_batch_validation_preserves_prefix_and_suffix() {
     let conn = Arc::new(HysteriaConnection {
         conn: Arc::new(raw),
         _preface: None,
-        udp_sessions: Arc::new(Mutex::new(UdpSessionTable::default())),
+        udp_sessions: Mutex::new(UdpSessionTable::default()),
         entry: CacheEntry::detached(),
         runtime: Handle::current(),
         udp_mtu: Some(40),
@@ -148,7 +283,7 @@ async fn hysteria_native_send_failure_removes_session() {
     let conn = Arc::new(HysteriaConnection {
         conn: Arc::new(raw),
         _preface: None,
-        udp_sessions: Arc::new(Mutex::new(UdpSessionTable::default())),
+        udp_sessions: Mutex::new(UdpSessionTable::default()),
         entry: CacheEntry::detached(),
         runtime: Handle::current(),
         udp_mtu: None,
@@ -218,7 +353,7 @@ async fn hysteria_defragger_evicts_oldest_partial_packet_after_queue_drain() {
     let conn = Arc::new(HysteriaConnection {
         conn: Arc::new(raw),
         _preface: None,
-        udp_sessions: Arc::new(Mutex::new(UdpSessionTable::default())),
+        udp_sessions: Mutex::new(UdpSessionTable::default()),
         entry: CacheEntry::detached(),
         runtime: Handle::current(),
         udp_mtu: Some(1200),
@@ -269,7 +404,7 @@ async fn hysteria_recv_packet_detaches_payload_from_shared_slab() {
     let conn = Arc::new(HysteriaConnection {
         conn: Arc::new(raw),
         _preface: None,
-        udp_sessions: Arc::new(Mutex::new(UdpSessionTable::default())),
+        udp_sessions: Mutex::new(UdpSessionTable::default()),
         entry: CacheEntry::detached(),
         runtime: Handle::current(),
         udp_mtu: None,
@@ -357,7 +492,7 @@ async fn hysteria_recv_packet_drops_before_addr_parse_and_returns_permit_on_bad_
     let conn = Arc::new(HysteriaConnection {
         conn: Arc::new(raw),
         _preface: None,
-        udp_sessions: Arc::new(Mutex::new(UdpSessionTable::default())),
+        udp_sessions: Mutex::new(UdpSessionTable::default()),
         entry: CacheEntry::detached(),
         runtime: Handle::current(),
         udp_mtu: None,
@@ -655,6 +790,40 @@ mod tuic {
         .await
         .expect("all queued UDP packets and dissociate must drain before idle close");
         assert!(conn.conn.close_reason().is_some());
+    }
+
+    #[tokio::test]
+    async fn blocked_dissociate_preserves_only_recent_packet_ack() {
+        use tokio::{task::yield_now, time::sleep};
+
+        for recent in [true, false] {
+            let (_client, _server, raw, peer) = pair().await;
+            let conn = connection(raw, UdpRelayMode::Quic);
+            conn.set_drain_timeout_for_test(Duration::from_millis(200));
+            let mut udp = TuicDatagramOutbound::new(
+                14, conn.clone(), SocksAddr::any_ipv4(),
+            );
+            timeout(Duration::from_secs(4), async {
+                udp.send(UdpPacket {
+                    data: Bytes::from_static(b"confirmed"),
+                    dst_addr: "127.0.0.1:5353".parse().unwrap(),
+                    ..UdpPacket::default()
+                }).await.unwrap();
+                let _unread = peer.accept_uni().await.unwrap();
+                let mut held = Vec::new();
+                while let Some(stream) = conn.conn.open_uni().now_or_never() {
+                    held.push(stream.unwrap());
+                }
+                if !recent {
+                    sleep(Duration::from_millis(1250)).await;
+                }
+                drop(udp);
+                while conn.entry().leases().count() != 0 {
+                    yield_now().await;
+                }
+                assert_eq!(conn.entry().upload_grace.remaining().is_some(), recent);
+            }).await.unwrap();
+        }
     }
 
     #[tokio::test]

@@ -44,6 +44,9 @@ async fn udp_datagrams_share_connection_and_preserve_reply_addresses() {
 
 #[tokio::test]
 async fn udp_stream_reuses_context_and_supports_empty_packets() {
+    use crate::proxy::utils::quic_cache::CachedConnection;
+    use tokio::task::yield_now;
+
     timeout(DEADLINE, async {
         let server = server(true);
         let (_endpoint, client, peer) = connect(&server).await;
@@ -66,6 +69,8 @@ async fn udp_stream_reuses_context_and_supports_empty_packets() {
         stream.read_exact(&mut data).await.unwrap();
         assert_eq!(&data, b"one");
         assert_eq!(stream.read_u16().await.unwrap(), 0);
+        // Stop the only payload stream before the reply and control FIN.
+        stream.stop(1u32.into()).unwrap();
         let mut reply = peer.open_uni().await.unwrap();
         reply.write_u16(42).await.unwrap();
         reply.write_u16(3).await.unwrap();
@@ -76,6 +81,10 @@ async fn udp_stream_reuses_context_and_supports_empty_packets() {
         drop(receiver);
         sender.closed().await;
         assert!(recv.read_u8().await.is_err());
+        while client.active_streams_for_test() != 0 {
+            yield_now().await;
+        }
+        assert!(client.entry().upload_grace.remaining().is_none());
     }).await.unwrap();
 }
 

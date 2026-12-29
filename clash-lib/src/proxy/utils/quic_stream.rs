@@ -2,13 +2,16 @@ use std::{
     collections::HashMap,
     future::Future,
     hash::Hash,
+    mem,
     io,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
     time::Duration,
 };
+use futures::FutureExt;
 use parking_lot::Mutex;
+use super::quic_cache::{CachedConnection, ConnectionLease};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     runtime::Handle,
@@ -40,12 +43,8 @@ pub(crate) trait QuicSendStreamOps: AsyncWrite + Unpin + Send + 'static {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<Result<usize, Self::WriteErr>>;
-    fn finish_stream(&mut self);
-    fn wait_stopped(self) -> impl Future<Output = ()> + Send;
-}
-
-pub(crate) trait QuicRecvStreamOps: AsyncRead + Unpin + Send + 'static {
-    fn stop_stream(&mut self);
+    fn finish_stream(&mut self) -> bool;
+    fn acknowledged(&self) -> impl Future<Output = bool> + Send + 'static;
 }
 
 impl<T: QuicConnectionOps> QuicConnectionOps for Arc<T> {
@@ -87,18 +86,12 @@ impl QuicSendStreamOps for quinn::SendStream {
         quinn::SendStream::poll_write(self, cx, buf)
     }
 
-    fn finish_stream(&mut self) {
-        let _ = self.finish();
+    fn finish_stream(&mut self) -> bool {
+        self.finish().is_ok()
     }
 
-    async fn wait_stopped(self) {
-        let _ = self.stopped().await;
-    }
-}
-
-impl QuicRecvStreamOps for quinn::RecvStream {
-    fn stop_stream(&mut self) {
-        let _ = self.stop(0u32.into());
+    fn acknowledged(&self) -> impl Future<Output = bool> + Send + 'static {
+        self.stopped().map(|result| matches!(result, Ok(None)))
     }
 }
 
@@ -129,19 +122,12 @@ impl QuicSendStreamOps for quinn_jls::SendStream {
         quinn_jls::SendStream::poll_write(self, cx, buf)
     }
 
-    fn finish_stream(&mut self) {
-        let _ = self.finish();
+    fn finish_stream(&mut self) -> bool {
+        self.finish().is_ok()
     }
 
-    async fn wait_stopped(self) {
-        let _ = self.stopped().await;
-    }
-}
-
-#[cfg(feature = "shadowquic")]
-impl QuicRecvStreamOps for quinn_jls::RecvStream {
-    fn stop_stream(&mut self) {
-        let _ = self.stop(0u32.into());
+    fn acknowledged(&self) -> impl Future<Output = bool> + Send + 'static {
+        self.stopped().map(|result| matches!(result, Ok(None)))
     }
 }
 
@@ -155,8 +141,7 @@ pub(crate) struct QuicUploadGrace {
 }
 
 impl QuicUploadGrace {
-    pub(crate) fn extend(&self, grace: Duration) {
-        let candidate = Instant::now() + grace;
+    pub(crate) fn extend_until(&self, candidate: Instant) {
         let mut guard = self.deadline.lock();
         if guard.is_none_or(|prev| candidate > prev) {
             *guard = Some(candidate);
@@ -206,7 +191,7 @@ pub(crate) fn close_after_grace<C: QuicConnectionOps>(
 /// is already closed), subsequent registrations fail and drop their sender
 /// immediately so receivers wake with `None` instead of waiting forever.
 pub(crate) struct UdpSessionTable<K, V> {
-    sessions: HashMap<K, Sender<V>>,
+    sessions: HashMap<K, Option<Sender<V>>>,
     closed: bool,
 }
 
@@ -224,26 +209,29 @@ impl<K: Eq + Hash, V> UdpSessionTable<K, V> {
         if self.closed {
             return false;
         }
-        self.sessions.insert(id, tx);
+        self.sessions.insert(id, Some(tx));
         true
     }
 
     pub(crate) fn get(&self, id: &K) -> Option<&Sender<V>> {
-        self.sessions.get(id)
+        self.sessions.get(id)?.as_ref()
     }
 
     pub(crate) fn remove(&mut self, id: &K) -> Option<Sender<V>> {
-        self.sessions.remove(id)
+        self.sessions.remove(id).flatten()
     }
 
-    pub(crate) fn close(&mut self) {
+    /// Drop the returned senders after unlocking. Receivers can wake inline.
+    #[must_use]
+    pub(crate) fn close(&mut self) -> HashMap<K, Option<Sender<V>>> {
         self.closed = true;
-        self.sessions.clear();
+        mem::take(&mut self.sessions)
     }
 
     #[cfg(test)]
+    /// Only live routes count here. is_empty also checks reserved draining IDs.
     pub(crate) fn contains_key(&self, id: &K) -> bool {
-        self.sessions.contains_key(id)
+        self.get(id).is_some()
     }
 
     #[cfg(test)]
@@ -257,41 +245,50 @@ impl<K: Eq + Hash, V> UdpSessionTable<K, V> {
     }
 }
 
-/// Connection lease tracked by [`QuicBidiStream`].
-pub(crate) trait QuicStreamLease: Send + Sync + 'static {
-    /// Records an upload-FIN ACK grace period on the underlying connection.
-    fn record_upload_ack_grace(&self, grace: Duration);
+#[cfg(feature = "tuic")]
+impl<V> UdpSessionTable<u16, V> {
+    pub(crate) fn insert_available(
+        &mut self, start: u16, tx: Sender<V>,
+    ) -> io::Result<u16> {
+        if self.closed {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        if self.sessions.len() > u16::MAX as usize {
+            return Err(io::Error::other("TUIC UDP association IDs exhausted"));
+        }
+        let mut id = start;
+        while self.sessions.contains_key(&id) {
+            id = id.wrapping_add(1);
+        }
+        self.sessions.insert(id, Some(tx));
+        Ok(id)
+    }
+
+    // Stop routing immediately, but reserve the ID until dissociation ends.
+    pub(crate) fn detach(&mut self, id: u16) -> Option<Sender<V>> {
+        self.sessions.get_mut(&id)?.take()
+    }
 }
 
-/// Shared QUIC bidirectional stream wrapper with bounded graceful upload drain
-/// on `Drop`. Used by Hysteria2, TUIC, and ShadowQUIC TCP streams so all
-/// protocols share the exact same runtime-handle capture, `STOP_SENDING`
-/// handling, and upload grace logic.
+/// Both Quinn implementations stop unread receive streams on drop.
 pub(crate) struct QuicBidiStream<
-    L: QuicStreamLease,
+    C: CachedConnection,
     S: QuicSendStreamOps = quinn::SendStream,
-    R: QuicRecvStreamOps = quinn::RecvStream,
+    R = quinn::RecvStream,
 > {
-    send: Option<S>,
-    recv: Option<R>,
-    recv_eof: bool,
-    has_written: bool,
+    send: S,
+    recv: R,
+    needs_fin: bool,
     runtime: Handle,
-    lease: Option<L>,
+    lease: Option<ConnectionLease<C>>,
 }
 
-impl<L, S, R> QuicBidiStream<L, S, R>
-where
-    L: QuicStreamLease,
-    S: QuicSendStreamOps,
-    R: QuicRecvStreamOps,
+impl<C: CachedConnection, S: QuicSendStreamOps, R: AsyncRead + Unpin>
+    QuicBidiStream<C, S, R>
 {
-    pub(crate) fn new(send: S, recv: R, lease: L) -> Self {
+    pub(crate) fn new(send: S, recv: R, lease: ConnectionLease<C>) -> Self {
         Self {
-            send: Some(send),
-            recv: Some(recv),
-            recv_eof: false,
-            has_written: false,
+            send, recv, needs_fin: false,
             runtime: Handle::current(),
             lease: Some(lease),
         }
@@ -302,53 +299,19 @@ where
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        let Some(recv) = self.recv.as_mut() else {
-            return Poll::Ready(Ok(()));
-        };
-        let before = buf.filled().len();
-        let remaining = buf.remaining();
-        let poll = Pin::new(recv).poll_read(cx, buf);
-        if let Poll::Ready(Ok(())) = &poll
-            && remaining > 0
-            && buf.filled().len() == before
-        {
-            self.recv_eof = true;
-        }
-        poll
+        Pin::new(&mut self.recv).poll_read(cx, buf)
     }
 
     pub(crate) fn poll_write_raw(
         &mut self,
         cx: &mut Context<'_>,
         buf: &[u8],
-    ) -> Option<Poll<Result<usize, S::WriteErr>>> {
-        let send = self.send.as_mut()?;
-        let poll = Pin::new(send).poll_write_stream(cx, buf);
-        if let Poll::Ready(Ok(n)) = &poll
-            && *n > 0
-        {
-            self.has_written = true;
-        }
-        Some(poll)
-    }
-
-    #[cfg(feature = "shadowquic")]
-    pub(crate) fn poll_write_io(
-        &mut self,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        let Some(send) = self.send.as_mut() else {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "quic stream closed",
-            )));
-        };
-        let poll = AsyncWrite::poll_write(Pin::new(send), cx, buf);
-        if let Poll::Ready(Ok(n)) = &poll
-            && *n > 0
-        {
-            self.has_written = true;
+    ) -> Poll<Result<usize, S::WriteErr>> {
+        let poll = Pin::new(&mut self.send).poll_write_stream(cx, buf);
+        match &poll {
+            Poll::Ready(Ok(n)) if *n > 0 => self.needs_fin = true,
+            Poll::Ready(Err(_)) => self.needs_fin = false,
+            _ => {}
         }
         poll
     }
@@ -357,53 +320,80 @@ where
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<()>> {
-        let Some(send) = self.send.as_mut() else {
-            return Poll::Ready(Ok(()));
-        };
-        AsyncWrite::poll_flush(Pin::new(send), cx)
+        Pin::new(&mut self.send).poll_flush(cx)
     }
 
     pub(crate) fn poll_shutdown_io(
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<()>> {
-        let Some(send) = self.send.as_mut() else {
-            return Poll::Ready(Ok(()));
-        };
-        AsyncWrite::poll_shutdown(Pin::new(send), cx)
+        let poll = Pin::new(&mut self.send).poll_shutdown(cx);
+        if let Poll::Ready(result) = &poll
+            && mem::take(&mut self.needs_fin)
+            && result.is_ok()
+        {
+            // A half-closed stream still owns its read lease. Start observing
+            // the FIN now, so dropping the reader later cannot renew grace.
+            let lease = self.lease.as_ref().unwrap().conn().try_acquire_lease()
+                .expect("an active stream can retain its connection for drain");
+            self.wait_for_ack(lease);
+        }
+        poll
     }
 }
 
-impl<L, S, R> Drop for QuicBidiStream<L, S, R>
-where
-    L: QuicStreamLease,
-    S: QuicSendStreamOps,
-    R: QuicRecvStreamOps,
-{
-    fn drop(&mut self) {
-        // Once the local stream handle is dropped, no consumer can read further
-        // downlink bytes. Explicitly issue STOP_SENDING when the peer has not
-        // yet finished so the remote proxy cancels upstream downloads instead
-        // of wasting bandwidth.
-        if let Some(mut recv) = self.recv.take()
-            && !self.recv_eof
-        {
-            recv.stop_stream();
-        }
-        if let Some(mut send) = self.send.take() {
-            send.finish_stream();
-            if self.has_written
-                && let Some(lease) = self.lease.take()
+impl<C: CachedConnection, S: QuicSendStreamOps, R> QuicBidiStream<C, S, R> {
+    fn wait_for_ack(&self, lease: ConnectionLease<C>) {
+        let ack = self.send.acknowledged();
+        self.runtime.spawn(async move {
+            if let Ok(true) = timeout(QUIC_STREAM_DRAIN_TIMEOUT, ack).await
+                && lease.conn().is_alive()
             {
-                self.runtime.spawn(async move {
-                    let _ = timeout(QUIC_STREAM_DRAIN_TIMEOUT, async {
-                        send.wait_stopped().await;
-                        lease.record_upload_ack_grace(QUIC_HALF_CLOSED_DRAIN_GRACE);
-                    })
-                    .await;
-                    drop(lease);
-                });
+                lease.record_upload_ack_grace();
             }
+        });
+    }
+}
+
+impl<C: CachedConnection, S: QuicSendStreamOps, R> Drop for QuicBidiStream<C, S, R> {
+    fn drop(&mut self) {
+        if self.needs_fin && self.send.finish_stream() {
+            let lease = self.lease.take().expect("stream owns its lease until drop");
+            self.wait_for_ack(lease);
         }
+    }
+}
+
+#[cfg(all(test, feature = "tuic"))]
+mod tests {
+    use super::*;
+    use tokio::sync::mpsc;
+
+    #[test]
+    fn association_wrap_skips_active_and_draining_ids() {
+        let mut sessions = UdpSessionTable::default();
+        let (tx, mut rx) = mpsc::channel(1);
+        let (other, _rx) = mpsc::channel(1);
+        assert_eq!(sessions.insert_available(u16::MAX, tx).unwrap(), u16::MAX);
+        assert_eq!(sessions.insert_available(0, other.clone()).unwrap(), 0);
+        drop(sessions.detach(0));
+        assert!(sessions.get(&0).is_none());
+        assert_eq!(sessions.insert_available(u16::MAX, other.clone()).unwrap(), 1);
+        sessions.get(&u16::MAX).unwrap().try_send(42).unwrap();
+        assert_eq!(rx.try_recv().unwrap(), 42);
+        sessions.remove(&0);
+        assert_eq!(sessions.insert_available(u16::MAX, other).unwrap(), 0);
+    }
+
+    #[test]
+    fn exhausted_associations_fail_without_replacing_a_sender() {
+        let mut sessions = UdpSessionTable::default();
+        let (tx, _rx) = mpsc::channel::<()>(1);
+        for id in 0..=u16::MAX {
+            assert_eq!(sessions.insert_available(id, tx.clone()).unwrap(), id);
+        }
+        assert!(sessions.insert_available(0, tx.clone()).is_err());
+        sessions.remove(&42);
+        assert_eq!(sessions.insert_available(0, tx).unwrap(), 42);
     }
 }

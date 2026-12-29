@@ -1,6 +1,7 @@
 use std::sync::atomic::AtomicBool;
 use super::*;
-use tokio::time::timeout;
+use futures::StreamExt;
+use tokio::time::{sleep, timeout};
 use crate::common::tls::{client_config_builder, server_config_builder};
 use crate::app::dns::transport::quic_test_support;
 use crate::proxy::utils::test_utils::noop::NoopResolver;
@@ -198,7 +199,6 @@ async fn keep_idle_switch_after_upload_ack_respects_grace_window() {
 
 #[tokio::test]
 async fn connection_close_clears_udp_sessions_and_wakes_receiver() {
-    use futures::StreamExt;
     use crate::session::SocksAddr;
     use super::TuicDatagramOutbound;
 
@@ -214,11 +214,8 @@ async fn connection_close_clears_udp_sessions_and_wakes_receiver() {
     let lease = conn_res.unwrap();
     let conn = lease.conn().clone();
     let mut udp = TuicDatagramOutbound::new_with_lease(
-        42,
-        conn.clone(),
-        SocksAddr::any_ipv4(),
-        Some(lease),
-    );
+        42, SocksAddr::any_ipv4(), lease,
+    ).unwrap();
     assert!(conn.udp_sessions.read().contains_key(&42));
 
     // Closing the peer ends `TuicConnection::init`, which must clear
@@ -234,8 +231,7 @@ async fn connection_close_clears_udp_sessions_and_wakes_receiver() {
 }
 
 #[tokio::test]
-async fn register_udp_after_connection_close_wakes_with_none() {
-    use futures::StreamExt;
+async fn register_udp_after_connection_close_fails_immediately() {
     use crate::session::SocksAddr;
     use super::TuicDatagramOutbound;
 
@@ -261,16 +257,9 @@ async fn register_udp_after_connection_close_wakes_with_none() {
     .await
     .expect("TuicConnection::init must close udp_sessions after peer close");
 
-    let mut udp = TuicDatagramOutbound::new_with_lease(
-        43,
-        conn.clone(),
-        SocksAddr::any_ipv4(),
-        Some(lease),
-    );
-    let next = tokio::time::timeout(Duration::from_secs(2), udp.next())
-        .await
-        .expect("TUIC UDP registered after close must return None immediately");
-    assert!(next.is_none());
+    assert!(TuicDatagramOutbound::new_with_lease(
+        43, SocksAddr::any_ipv4(), lease,
+    ).is_err());
     assert!(conn.udp_sessions.read().is_empty());
 
     server.close(0_u32.into(), b"done");
@@ -694,6 +683,22 @@ async fn native_dispatch_wakes_receiver_after_releasing_session_table() {
     assert_eq!(packet.data.as_ref(), b"reply");
     assert_eq!(packet.src_addr, target);
 
+    // Simulate cancellation before the association task can detach its sender.
+    wake.woke.store(false, Ordering::Relaxed);
+    assert!(Pin::new(&mut udp).poll_next(&mut cx).is_pending());
+    drop(udp.native.take().unwrap());
+    assert!(wake.woke.load(Ordering::Relaxed));
+    drop(udp);
+
+    let mut udp = TuicDatagramOutbound::new(
+        43, conn.clone(), ClashSocksAddr::any_ipv4(),
+    );
+    wake.woke.store(false, Ordering::Relaxed);
+    assert!(Pin::new(&mut udp).poll_next(&mut cx).is_pending());
+    conn.conn.close(0u32.into(), b"closed before registration");
+    let (tx, _rx) = mpsc::channel(1);
+    assert!(conn.register_udp_session(44, tx).is_err());
+    assert!(wake.woke.load(Ordering::Relaxed));
     drop(udp);
     remote.close(0_u32.into(), b"done");
     server.close(0_u32.into(), b"done");
@@ -1089,7 +1094,8 @@ async fn batch_recv_and_segments_respect_budgets_overflow_gc_and_eof() {
     conn.handle_datagram(
         encode_single_packet(88, 203, &target, b"tail-1").unwrap(),
     );
-    conn.udp_sessions.write().close();
+    let senders = conn.udp_sessions.write().close();
+    drop(senders);
     assert_eq!(
         poll_fn(|cx| udp.poll_recv_segments(cx, &mut segs)).await,
         Some(())
@@ -1128,11 +1134,8 @@ async fn split_init_loops_isolate_unexpected_streams_and_reclaim_on_close() {
     let weak_conn = Arc::downgrade(&conn);
 
     let mut udp = TuicDatagramOutbound::new_with_lease(
-        99,
-        conn.clone(),
-        ClashSocksAddr::any_ipv4(),
-        conn.try_acquire_lease(),
-    );
+        99, ClashSocksAddr::any_ipv4(), conn.try_acquire_lease().unwrap(),
+    ).unwrap();
 
     // Peer opens unexpected uni + bi streams while in Native mode.
     let mut bad_uni = remote.open_uni().await.unwrap();

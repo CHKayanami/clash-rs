@@ -8,10 +8,10 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::proxy::{ProxyStream, utils::quic_stream::QuicBidiStream};
 
-use super::udp::ShadowQuicLease;
+use super::udp::{ClientConnection, ShadowQuicLease};
 
 pub struct ShadowQuicStream {
-    inner: QuicBidiStream<ShadowQuicLease, SendStream, RecvStream>,
+    inner: QuicBidiStream<ClientConnection, SendStream, RecvStream>,
 }
 
 impl ShadowQuicStream {
@@ -42,7 +42,7 @@ impl AsyncWrite for ShadowQuicStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        self.inner.poll_write_io(cx, buf)
+        self.inner.poll_write_raw(cx, buf).map_err(Into::into)
     }
 
     fn poll_flush(

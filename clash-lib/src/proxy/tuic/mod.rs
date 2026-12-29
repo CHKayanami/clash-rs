@@ -1,5 +1,6 @@
 #[cfg(test)]
 use crate::proxy::utils::quic_cache::CachedConnection;
+mod association;
 mod compat;
 mod handle_stream;
 mod handle_task;
@@ -12,7 +13,7 @@ use crate::{
     proxy::utils::{DialEndpointGuard, new_udp_socket, quic_cache::ConnectionCache},
 };
 use anyhow::Result;
-use futures::{StreamExt, stream::FuturesUnordered};
+use association::Association;
 
 use quinn::{
     Connection, IdleTimeout, ClientConfig as QuinnConfig, Endpoint as QuinnEndpoint, EndpointConfig,
@@ -50,18 +51,15 @@ use crate::{
 use crate::session::SocksAddr as ClashSocksAddr;
 use tokio::{
     runtime::Handle,
-    sync::{
-        OnceCell,
-        mpsc::{self, error::TryRecvError},
-    },
-    time::{Instant, Sleep, sleep, sleep_until, timeout_at},
+    sync::{OnceCell, mpsc},
+    time::{Instant, Sleep},
 };
 use tokio_util::sync::{CancellationToken, PollSender};
 
 use self::{
     proto::{ParsedPacket, fragment::FragmentReassembler},
     types::{
-        CongestionControl, TUIC_HALF_CLOSED_DRAIN_GRACE, TuicConnection,
+        CongestionControl, TuicConnection,
         TuicStreamLease, UdpRelayMode,
     },
 };
@@ -429,14 +427,10 @@ impl Handler {
         resolver: ThreadSafeDNSResolver,
     ) -> Result<AnyOutboundDatagram> {
         let lease = self.get_conn(&resolver, sess).await?;
-        let conn = lease.conn().clone();
-        let assos_id = self.next_assoc_id.fetch_add(1, Ordering::SeqCst);
+        let start = self.next_assoc_id.fetch_add(1, Ordering::Relaxed);
         let quic_udp = TuicDatagramOutbound::new_with_lease(
-            assos_id,
-            conn,
-            sess.source.into(),
-            Some(lease),
-        );
+            start, sess.source.into(), lease,
+        )?;
         sess.push_chain(self.name());
         Ok(AnyOutboundDatagram::new(quic_udp))
     }
@@ -471,7 +465,7 @@ pub struct TuicDatagramOutbound {
     #[cfg(test)]
     gc_timer_allocs: usize,
     receiver: DatagramReceiver<ParsedPacket>,
-    _lease: Option<TuicStreamLease>,
+    native: Option<Association>,
 }
 
 impl TuicDatagramOutbound {
@@ -481,152 +475,32 @@ impl TuicDatagramOutbound {
         conn: Arc<TuicConnection>,
         local_addr: ClashSocksAddr,
     ) -> Self {
-        let lease = conn.try_acquire_lease();
-        Self::new_with_lease(assoc_id, conn, local_addr, lease)
+        let lease = conn.try_acquire_lease().unwrap();
+        Self::new_with_lease(assoc_id, local_addr, lease).unwrap()
     }
 
     fn new_with_lease(
-        assoc_id: u16,
-        conn: Arc<TuicConnection>,
+        start: u16,
         local_addr: ClashSocksAddr,
-        lease: Option<TuicStreamLease>,
-    ) -> Self {
-        let (recv_tx, recv_rx) =
-            mpsc::channel::<ParsedPacket>(UDP_SESSION_QUEUE_CAP);
-        let registered = conn.register_udp_session(assoc_id, recv_tx);
-        let (send_tx, cancel, outbound_lease) = if !registered {
-            (None, None, None)
-        } else if conn.udp_relay_mode == UdpRelayMode::Quic {
-            let (send_tx, send_rx) = mpsc::channel::<UdpPacket>(32);
-            let cancel = CancellationToken::new();
-            let task_cancel = cancel.clone();
-            let conn = conn.clone();
-            // Move the stream lease into the background sender task so the QUIC
-            // connection stays alive until every queued UDP packet, all
-            // in-flight uni-streams, and the trailing dissociate frame complete
-            // (bounded by a single shared `drain_timeout()` started as soon as
-            // the outbound closes or drops).
-            tokio::spawn(async move {
-                async fn wait_stopped(send: quinn::SendStream) {
-                    let _ = send.stopped().await;
-                }
-
-                let _lease = lease;
-                let mut send_rx = send_rx;
-                let mut pkt_id = PacketId::default();
-                let mut in_flight = FuturesUnordered::new();
-                let mut drain_deadline: Option<Instant> = None;
-
-                'send_loop: loop {
-                    let next_send = if let Some(deadline) = drain_deadline {
-                        if Instant::now() >= deadline {
-                            break;
-                        }
-                        match send_rx.try_recv() {
-                            Ok(pkt) => Some(pkt),
-                            Err(
-                                TryRecvError::Empty
-                                | TryRecvError::Disconnected,
-                            ) => None,
-                        }
-                    } else {
-                        tokio::select! {
-                            biased;
-                            Some(()) = in_flight.next(), if !in_flight.is_empty() => continue,
-                            pkt = send_rx.recv() => pkt,
-                            _ = task_cancel.cancelled() => {
-                                conn.remove_udp_session(assoc_id);
-                                drain_deadline = Some(
-                                    Instant::now() + conn.drain_timeout(),
-                                );
-                                continue;
-                            }
-                        }
-                    };
-
-                    let Some(next_send) = next_send else {
-                        break;
-                    };
-
-                    let send_fut = conn.send_stream_packet(
-                        next_send.data,
-                        &next_send.dst_addr,
-                        assoc_id,
-                        pkt_id.take(),
-                    );
-                    tokio::pin!(send_fut);
-
-                    let send = loop {
-                        if let Some(deadline) = drain_deadline {
-                            tokio::select! {
-                                res = &mut send_fut => match res {
-                                    Ok(send) => break send,
-                                    Err(_) => break 'send_loop,
-                                },
-                                Some(()) = in_flight.next(), if !in_flight.is_empty() => {}
-                                _ = sleep_until(deadline) => break 'send_loop,
-                            }
-                        } else {
-                            tokio::select! {
-                                res = &mut send_fut => match res {
-                                    Ok(send) => break send,
-                                    Err(_) => break 'send_loop,
-                                },
-                                Some(()) = in_flight.next(), if !in_flight.is_empty() => {}
-                                _ = task_cancel.cancelled() => {
-                                    conn.remove_udp_session(assoc_id);
-                                    drain_deadline = Some(
-                                        Instant::now() + conn.drain_timeout(),
-                                    );
-                                }
-                            }
-                        }
-                    };
-
-                    in_flight.push(wait_stopped(send));
-                }
-
-                // TuicDatagramOutbound dropped or outgoing_udp occurs error.
-                // Remove the session immediately even if `open_uni()` blocks,
-                // and always wait for in-flight ACKs + grace window so a
-                // concurrent `set_keep_idle(false)` cannot truncate writes.
-                tracing::info!(
-                    "[udp] [dissociate] closing UDP session [{assoc_id:#06x}]"
-                );
-                conn.remove_udp_session(assoc_id);
-                let deadline = drain_deadline.unwrap_or_else(|| {
-                    Instant::now() + conn.drain_timeout()
-                });
-                let _ = timeout_at(deadline, async {
-                    if conn.conn.close_reason().is_none()
-                        && let Ok(send) = conn.send_dissociate(assoc_id).await
-                    {
-                        in_flight.push(wait_stopped(send));
-                    }
-                    while in_flight.next().await.is_some() {}
-                    if conn.conn.close_reason().is_none() {
-                        tokio::select! {
-                            _ = sleep(TUIC_HALF_CLOSED_DRAIN_GRACE) => {}
-                            _ = conn.conn.closed() => {}
-                        }
-                    }
-                })
-                .await;
-                anyhow::Ok(())
-            });
-
-            (
-                Some(PollSender::new(send_tx)),
-                Some(cancel),
-                None,
-            )
-        } else {
-            (None, None, lease)
+        lease: TuicStreamLease,
+    ) -> Result<Self> {
+        let conn = lease.conn().clone();
+        let (recv_tx, recv_rx) = mpsc::channel(UDP_SESSION_QUEUE_CAP);
+        let assoc_id = conn.register_udp_session(start, recv_tx)?;
+        let association = Association { id: assoc_id, lease };
+        let (send_tx, cancel, native) = match conn.udp_relay_mode {
+            UdpRelayMode::Quic => {
+                let (tx, rx) = mpsc::channel(32);
+                let cancel = CancellationToken::new();
+                tokio::spawn(association.run(rx, cancel.clone()));
+                (Some(PollSender::new(tx)), Some(cancel), None)
+            }
+            UdpRelayMode::Native => (None, None, Some(association)),
         };
 
         let gc_interval = conn.gc_interval;
         let fragments = FragmentReassembler::new(conn.gc_lifetime);
-        Self {
+        Ok(Self {
             native_pkt_id: PacketId::default(),
             send_tx,
             cancel,
@@ -634,15 +508,15 @@ impl TuicDatagramOutbound {
             runtime: Handle::current(),
             assoc_id,
             local_addr,
-            closed: !registered,
+            closed: false,
             fragments,
             gc_interval,
             gc_timer: None,
             #[cfg(test)]
             gc_timer_allocs: 0,
             receiver: DatagramReceiver::new(recv_rx),
-            _lease: outbound_lease,
-        }
+            native,
+        })
     }
 }
 

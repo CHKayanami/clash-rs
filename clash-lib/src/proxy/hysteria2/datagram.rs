@@ -97,7 +97,8 @@ impl HysteriaDatagramOutbound {
     fn close_session(&mut self) {
         if !self.closed {
             self.closed = true;
-            self.conn.udp_sessions.lock().remove(&self.session_id);
+            let sender = self.conn.udp_sessions.lock().remove(&self.session_id);
+            drop(sender);
             self.receiver.close();
             self._lease.take();
         }

@@ -31,7 +31,7 @@ pub use config::HandlerOptions;
 pub(crate) use compat::UdpSessionWrapper;
 use endpoint::{ClientEndpoint, client_config};
 use stream::ShadowQuicStream;
-use udp::{ClientConnection, ConnectionState, ShadowQuicLease};
+use udp::{ClientConnection, ShadowQuicLease};
 
 use crate::{
     app::ecmp::quic::{self, QuicDial, QuicSocket},
@@ -51,7 +51,7 @@ pub struct Handler {
     name: String,
     opts: HandlerOptions,
     client_config: OnceCell<quinn_jls::ClientConfig>,
-    cache: ConnectionCache<ConnectionState>,
+    cache: ConnectionCache<ClientConnection>,
     #[cfg(test)]
     last_dial_local_addr: Mutex<Option<SocketAddr>>,
 }
@@ -97,11 +97,11 @@ impl Handler {
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-    ) -> io::Result<(ClientConnection, ShadowQuicLease)> {
+    ) -> io::Result<(Arc<ClientConnection>, ShadowQuicLease)> {
         let lease = self.cache.get_or_connect(Duration::from_secs(10), |deadline| {
             self.dial(sess, resolver, deadline)
         }).await?;
-        Ok((ClientConnection::from_state(lease.conn().clone()), lease))
+        Ok((lease.conn().clone(), lease))
     }
 
     async fn dial(
@@ -109,7 +109,7 @@ impl Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
         deadline: Instant,
-    ) -> io::Result<Arc<ConnectionState>> {
+    ) -> io::Result<Arc<ClientConnection>> {
         // Resolve again after disconnects, retaining TLS/JLS tickets in
         // `client_config` across endpoint rebuilds.
         if let Some(target) = self.active_ecmp_target() {
@@ -122,7 +122,7 @@ impl Handler {
             ep._lease = lease;
             return Ok(ClientConnection::new_managed(
                 conn, Some(Arc::new(ep)), self.cache.entry(),
-            ).into_state());
+            ));
         }
         let addr = self.resolve_server(resolver).await?;
         let config = self
@@ -143,7 +143,7 @@ impl Handler {
         let endpoint = ep_guard.disarm();
         Ok(ClientConnection::new_managed(
             quic_conn, Some(endpoint), self.cache.entry(),
-        ).into_state())
+        ))
     }
 
     #[cfg(test)]
@@ -157,8 +157,8 @@ impl Handler {
     }
 
     #[cfg(test)]
-    fn cached_conn_for_test(&self) -> Option<ClientConnection> {
-        self.cache.cached().map(ClientConnection::from_state)
+    fn cached_conn_for_test(&self) -> Option<Arc<ClientConnection>> {
+        self.cache.cached()
     }
 
     #[cfg(test)]
@@ -250,7 +250,7 @@ impl OutboundHandler for Handler {
         let socket = conn.associate_with_lease(
             addr.parse::<SocketAddr>().unwrap().into(),
             self.opts.over_stream,
-            Some(lease),
+            lease,
             close_upload.clone(),
         ).await?;
         let chain = UdpSessionWrapper::new(
