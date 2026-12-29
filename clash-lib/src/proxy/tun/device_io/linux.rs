@@ -41,7 +41,7 @@ impl SendBatch {
     }
 
     /// Stop at the first frame that would block. The caller still owns all
-    /// packet storage and credits when the whole batch completes synchronously.
+    /// packet storage when the whole batch completes synchronously.
     pub(super) fn try_send<P: Frame>(&mut self, device: &AsyncDevice, packets: &[P], mtu: usize) -> io::Result<bool> {
         let udp_gso = device.udp_gso();
         self.try_send_frames(packets, mtu, device.tcp_gso() || udp_gso, udp_gso, |vectors| {

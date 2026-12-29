@@ -21,7 +21,9 @@ impl PacketIo for MockIo {
             None => Poll::Pending,
         }
     }
-    fn poll_send(&mut self, cx: &mut Context<'_>, packets: &mut Vec<OutboundFrame>, _: &mut Vec<OwnedSemaphorePermit>) -> Poll<io::Result<()>> {
+    fn write_pending(&self) -> bool { !self.pending.is_empty() }
+
+    fn poll_send(&mut self, cx: &mut Context<'_>, packets: &mut Vec<OutboundFrame>) -> Poll<io::Result<()>> {
         if self.pending.is_empty() { self.pending.append(packets); }
         self.wake.register(cx.waker());
         if self.blocked.load(Ordering::Acquire) { return Poll::Pending; }

@@ -126,8 +126,7 @@ async fn kernel_udp_roundtrip(offload: bool, partial_checksum: bool) {
             assert_eq!(packet.udp_checksum_partial(), partial_checksum);
             outbound.push(packet.into());
         }
-        let mut credits = Vec::new();
-        poll_fn(|cx| device_io.poll_send(cx, &mut outbound, &mut credits)).await.unwrap();
+        poll_fn(|cx| device_io.poll_send(cx, &mut outbound)).await.unwrap();
         timeout(Duration::from_secs(5), async {
             let mut buffer = [0; 128];
             for i in 0..16 {

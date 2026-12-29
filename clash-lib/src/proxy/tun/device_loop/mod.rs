@@ -4,7 +4,7 @@ use std::{collections::VecDeque, future::Future, io, pin::pin, task::{Context, P
 use bytes::{Bytes, BytesMut};
 use futures::future::poll_fn;
 use smoltcp::wire::IpProtocol;
-use tokio::{sync::OwnedSemaphorePermit, task::{consume_budget, yield_now}, time::Instant};
+use tokio::{task::{consume_budget, yield_now}, time::Instant};
 use tracing::warn;
 use clash_netstack::{Packet, PacketHeaders, TcpDriver, UdpDevice, UdpFrame, UdpPacket,
     UdpPayloadSegments};
@@ -21,10 +21,11 @@ pub(super) trait PacketIo {
     /// Synchronous only; returns the number of leading replies sent.
     fn try_send_udp(&mut self, _replies: &[BorrowedUdpReply<'_>]) -> io::Result<usize> { Ok(0) }
     fn poll_receive(&mut self, cx: &mut Context<'_>, packets: &mut VecDeque<Packet>) -> Poll<io::Result<usize>>;
-    /// Pending retains ownership of the operation, including byte credits.
-    /// Ready either completes the device write or transfers ownership to the
-    /// independent writer; credits remain held through the actual write.
-    fn poll_send(&mut self, cx: &mut Context<'_>, packets: &mut Vec<OutboundFrame>, credits: &mut Vec<OwnedSemaphorePermit>) -> Poll<io::Result<()>>;
+    /// Initially false. Must be true after poll_send returns Pending and
+    /// false after Ready (including errors). Ready ends ownership of the
+    /// batch so the caller can release its budget and resume inline writes.
+    fn write_pending(&self) -> bool;
+    fn poll_send(&mut self, cx: &mut Context<'_>, packets: &mut Vec<OutboundFrame>) -> Poll<io::Result<()>>;
 }
 
 pub(super) struct Protocols {
@@ -42,11 +43,8 @@ pub(super) struct DeviceLoop<I, F> {
     input: VecDeque<Packet>,
     udp_input: Option<UdpPayloadSegments>,
     udp_uploads: Vec<UdpPacket>,
-    external: Vec<packet_queue::Packet>,
     output: Vec<OutboundFrame>,
     udp_output: VecDeque<UdpFrame>,
-    credits: Vec<OwnedSemaphorePermit>,
-    writing: bool,
     source: usize,
     udp_burst: usize,
     udp_bytes: usize,
@@ -55,13 +53,11 @@ pub(super) struct DeviceLoop<I, F> {
 impl<I: PacketIo, F: Fn(&[u8]) -> bool> DeviceLoop<I, F> {
     pub fn new(io: I, protocols: Protocols, packets: UdpIngress, direct: UdpEngine,
         replies: Option<packet_queue::Receiver>, intercept: F) -> Self {
-        let external = Vec::with_capacity(if replies.is_some() { DEVICE_BATCH } else { 0 });
         Self { io, direct, protocols, packets, replies, intercept,
             input: VecDeque::with_capacity(DEVICE_BATCH), udp_input: None,
             udp_uploads: Vec::with_capacity(DEVICE_BATCH),
-            external,
             output: Vec::with_capacity(DEVICE_BATCH), udp_output: VecDeque::new(),
-            credits: Vec::with_capacity(DEVICE_BATCH), writing: false, source: 0, udp_burst: 0, udp_bytes: 0 }
+            source: 0, udp_burst: 0, udp_bytes: 0 }
     }
 
     pub async fn run(mut self) -> Result<(), Error> {
@@ -91,8 +87,7 @@ impl<I: PacketIo, F: Fn(&[u8]) -> bool> DeviceLoop<I, F> {
     }
 
     fn has_relay_output(&self) -> bool {
-        !self.external.is_empty()
-            || self.replies.as_ref().is_some_and(packet_queue::Receiver::has_pending)
+        self.replies.as_ref().is_some_and(packet_queue::Receiver::has_pending)
     }
 
     fn has_direct_output(&self) -> bool {
@@ -113,7 +108,8 @@ impl<I: PacketIo, F: Fn(&[u8]) -> bool> DeviceLoop<I, F> {
     fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
         let now = Instant::now();
         let mut progress = false;
-        if self.writing && self.finish_write(cx)? { progress = true; }
+        if self.io.write_pending() && self.finish_write(cx)? { progress = true; }
+        let inline = !self.io.write_pending();
         if self.input.is_empty() && self.udp_input.is_none() {
             let receive = self.io.poll_receive(cx, &mut self.input);
             match receive {
@@ -123,7 +119,7 @@ impl<I: PacketIo, F: Fn(&[u8]) -> bool> DeviceLoop<I, F> {
                 Poll::Pending => {},
             }
         }
-        progress |= self.collect_input(now).inspect_err(|_| self.udp_uploads.clear())?;
+        progress |= self.collect_input(now)?;
         if !self.udp_uploads.is_empty() {
             self.protocols.udp.send_payloads(self.udp_uploads.drain(..));
         }
@@ -134,8 +130,8 @@ impl<I: PacketIo, F: Fn(&[u8]) -> bool> DeviceLoop<I, F> {
             && !self.protocols.tcp.as_ref().is_some_and(|tcp| tcp.has_pending_work(now));
         let queued_direct = self.has_direct_output();
         // Let a queued suffix drain before receiving more on the owned path.
-        self.direct.set_output_blocked(self.writing || (uncontended_udp && queued_direct));
-        progress |= if uncontended_udp && !queued_direct && !self.writing && self.output.is_empty() {
+        self.direct.set_output_blocked(!inline || (uncontended_udp && queued_direct));
+        progress |= if uncontended_udp && !queued_direct && inline {
             let io = &mut self.io;
             let mut wrote = false;
             let progress = self.direct.poll_with_output(cx, now, &mut |replies| {
@@ -152,7 +148,6 @@ impl<I: PacketIo, F: Fn(&[u8]) -> bool> DeviceLoop<I, F> {
         } else {
             self.direct.poll(cx, now)
         };
-        let inline = !self.writing && self.output.is_empty();
         let other_source = if inline && self.protocols.tcp.is_some() {
             self.last_other_output_source()
         } else {
@@ -190,10 +185,9 @@ impl<I: PacketIo, F: Fn(&[u8]) -> bool> DeviceLoop<I, F> {
                 Poll::Pending => {},
             }
         }
-        if !self.writing {
+        if inline {
             self.fill_output(cx);
             if !self.output.is_empty() {
-                self.writing = true;
                 if self.finish_write(cx)? { progress = true; }
             }
         }
@@ -248,13 +242,14 @@ impl<I: PacketIo, F: Fn(&[u8]) -> bool> DeviceLoop<I, F> {
     }
 
     fn finish_write(&mut self, cx: &mut Context<'_>) -> Result<bool, Error> {
-        let result = self.io.poll_send(cx, &mut self.output, &mut self.credits);
+        let result = self.io.poll_send(cx, &mut self.output);
         match result {
             Poll::Pending => Ok(false),
             Poll::Ready(result) => {
                 self.output.clear();
-                self.credits.clear();
-                self.writing = false;
+                if let Some(replies) = &mut self.replies {
+                    replies.finish_write();
+                }
                 if let Err(error) = result {
                     if !recoverable_write_error(&error) {
                         return Err(error.into());
@@ -267,12 +262,8 @@ impl<I: PacketIo, F: Fn(&[u8]) -> bool> DeviceLoop<I, F> {
     }
 
     fn fill_output(&mut self, cx: &mut Context<'_>) {
-        if self.external.is_empty()
-            && let Some(replies) = &mut self.replies
-            && replies.poll_recv_many(cx, &mut self.external, DEVICE_BATCH).is_ready() {
-            // Reverse metadata once so pop() preserves FIFO without shifting or
-            // allocating. Unsent entries keep their original byte credits.
-            self.external.reverse();
+        if let Some(replies) = &mut self.replies {
+            replies.prefetch(cx);
         }
         // Rotate TCP, ICMP relay replies, DIRECT UDP and proxied UDP.
         // No producer can monopolize a perpetually writable device.
@@ -286,10 +277,8 @@ impl<I: PacketIo, F: Fn(&[u8]) -> bool> DeviceLoop<I, F> {
                 if empty_mask & bit != 0 { continue; }
                 let packet = match source {
                     0 => self.protocols.tcp.as_mut().and_then(TcpDriver::take_output).map(OutboundFrame::from),
-                    1 => self.external.pop().map(|packet| {
-                        self.credits.push(packet.budget);
-                        OutboundFrame::from(packet.bytes)
-                    }),
+                    1 => self.replies.as_mut().and_then(packet_queue::Receiver::take_reply)
+                        .map(OutboundFrame::from),
                     2 => {
                         while self.udp_output.is_empty() && udp_groups < DEVICE_BATCH {
                             let Some(group) = self.direct.take_reply() else { break; };

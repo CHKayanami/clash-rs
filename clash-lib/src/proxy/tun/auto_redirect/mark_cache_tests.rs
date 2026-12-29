@@ -51,7 +51,7 @@ async fn auto_redirect_full_marks_and_conntrack_cache() {
         route_address_set: vec!["networks".into()],
         routes: vec!["203.0.113.0/24".parse().unwrap()], ..Default::default() };
     let mut route_guard = routes::Routes::install(&cfg, "tun0").unwrap();
-    let guard = AutoRedirect::start(&cfg, "tun0", None).unwrap().unwrap();
+    let guard = AutoRedirect::start(&cfg, "tun0", None).unwrap();
     nft(&format!(
         "add table inet mark_probe\n\
          add chain inet mark_probe before {{ type route hook output priority -151; policy accept; }}\n\
@@ -136,7 +136,7 @@ async fn auto_redirect_icmp_is_classified_per_packet() {
         routes: vec!["203.0.113.0/24".parse().unwrap(), "2001:db8:1::/64".parse().unwrap()],
         ..Default::default() };
     let mut route_guard = routes::Routes::install(&cfg, "tun0").unwrap();
-    let guard = AutoRedirect::start(&cfg, "tun0", None).unwrap().unwrap();
+    let guard = AutoRedirect::start(&cfg, "tun0", None).unwrap();
     // Force an existing selected ct mark: ICMP must neither consult this cached
     // decision nor overwrite it when a refreshed set bypasses the next packet.
     nft(&format!(

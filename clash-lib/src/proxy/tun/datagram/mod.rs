@@ -5,7 +5,7 @@ use crate::app::dispatcher::udp::association::direct::DirectPath;
 pub(crate) use adapter::{TunDatagram, submit_udp_replies};
 use std::{sync::Arc, time::Duration};
 use ipnet::IpNet;
-use tracing::{debug, warn};
+use tracing::debug;
 use clash_netstack::UdpSocket;
 use crate::{
     app::{dispatcher::Dispatcher, dns::ThreadSafeDNSResolver,
@@ -38,5 +38,4 @@ pub(crate) async fn handle_inbound_datagram(
     );
     debug!("tun UDP ready");
     dispatcher.dispatch_tun_datagram(sess, datagram, direct).await;
-    warn!("TUN UDP dispatcher stopped");
 }

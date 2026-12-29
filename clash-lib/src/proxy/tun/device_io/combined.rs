@@ -6,7 +6,6 @@ use tokio_util::sync::ReusableBoxFuture;
 use tun_rs::AsyncDevice;
 use super::{Reader, Writer, frame::OutboundFrame};
 use tokio::task::unconstrained;
-use tokio::sync::OwnedSemaphorePermit;
 use super::super::device_loop::PacketIo;
 use crate::app::dispatcher::udp::association::direct::BorrowedUdpReply;
 
@@ -25,7 +24,7 @@ pub(crate) struct DeviceIo {
     sending: Option<ReusableBoxFuture<'static, SendCompletion>>,
 }
 
-type SendCompletion = (Writer, Vec<OutboundFrame>, Vec<OwnedSemaphorePermit>, io::Result<()>);
+type SendCompletion = (Writer, Vec<OutboundFrame>, io::Result<()>);
 
 impl DeviceIo {
     pub(in crate::proxy::tun) fn new(device: Arc<AsyncDevice>, reader: Reader, writer: Writer) -> Self {
@@ -105,8 +104,9 @@ impl PacketIo for DeviceIo {
         }
     }
 
-    fn poll_send(&mut self, cx: &mut Context<'_>, packets: &mut Vec<OutboundFrame>,
-        credits: &mut Vec<OwnedSemaphorePermit>) -> Poll<io::Result<()>> {
+    fn write_pending(&self) -> bool { self.writer.is_none() }
+
+    fn poll_send(&mut self, cx: &mut Context<'_>, packets: &mut Vec<OutboundFrame>) -> Poll<io::Result<()>> {
         #[cfg(target_os = "linux")]
         let mut cursor = super::linux::SendBatch::default();
         #[cfg(target_os = "linux")]
@@ -129,7 +129,6 @@ impl PacketIo for DeviceIo {
         if let Some(owner) = self.writer.take() {
             let device = self.device.clone();
             let batch = mem::take(packets);
-            let budget = mem::take(credits);
             let send = async move {
                 #[cfg(target_os = "linux")]
                 let (batch, result) = {
@@ -145,7 +144,7 @@ impl PacketIo for DeviceIo {
                     let result = unconstrained(owner.send(&device, &batch[first_pending..])).await;
                     (owner, result)
                 };
-                (owner, batch, budget, result)
+                (owner, batch, result)
             };
             match &mut self.sending {
                 Some(pending) => pending.set(send),
@@ -153,14 +152,12 @@ impl PacketIo for DeviceIo {
             }
         }
         // Keep the future across Pending: restarting a partially written
-        // batch would replay its successful prefix. Credits stay owned
-        // by this operation until the actual write completes or cancels.
+        // batch would replay its successful prefix.
         match Pin::new(self.sending.as_mut().expect("device write owner")).poll(cx) {
             Poll::Pending => Poll::Pending,
-            Poll::Ready((owner, batch, budget, result)) => {
+            Poll::Ready((owner, batch, result)) => {
                 self.writer = Some(owner);
                 *packets = batch;
-                *credits = budget;
                 Poll::Ready(result)
             },
         }

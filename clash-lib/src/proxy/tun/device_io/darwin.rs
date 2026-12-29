@@ -14,7 +14,7 @@ use tokio::io::unix::AsyncFd;
 use tun_rs::AsyncDevice;
 use tracing::debug;
 
-use super::{congestion::{self, Backoff}, DEVICE_BATCH, frame::Frame, receive_pool::{Buffer as PoolBuffer, Pool}, valid_packet};
+use super::{congestion::{self, Backoff}, DEVICE_BATCH, frame::Frame, receive_pool::{Buffer as PoolBuffer, Pool}, receive_slot_size, valid_packet};
 
 const RECVMSG_X: i32 = 480;
 const SENDMSG_X: i32 = 481;
@@ -76,13 +76,10 @@ pub(super) struct Reader {
 
 impl Reader {
     pub(super) fn new(device: &AsyncDevice, frame_size: usize) -> io::Result<Self> {
-        if frame_size == 0 || frame_size > 65535 {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid TUN frame capacity"));
-        }
         // One frame plus a truncation guard per slot. Small packets copy into
         // shared pooled slabs; large packets take exclusive slot ownership and
         // return to slot_pool once released.
-        let slot_size = frame_size + 1;
+        let slot_size = receive_slot_size(frame_size)?;
         let max_slots = (SLOT_POOL_BUDGET / slot_size).clamp(4, DEVICE_BATCH * 2);
         let slot_pool = Pool::with_limit(slot_size, max_slots);
         let small_slab_capacity = SMALL_SLAB_CAPACITY.min(slot_size * DEVICE_BATCH);

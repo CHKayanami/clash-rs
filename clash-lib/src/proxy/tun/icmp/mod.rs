@@ -15,7 +15,6 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const SEND_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub(super) struct Client { sender: mpsc::Sender<Request>, mtu: usize }
-struct Session { generation: u64, sender: mpsc::Sender<Request> }
 pub(super) struct Relay {
     receiver: mpsc::Receiver<Request>,
     replies: ReplySender,
@@ -58,17 +57,16 @@ impl Client {
 
 impl Relay {
     pub async fn run(mut self) -> io::Result<()> {
-        let mut sessions: HashMap<Flow, Session> = HashMap::new();
+        let mut sessions: HashMap<Flow, mpsc::Sender<Request>> = HashMap::new();
         let mut tasks = JoinSet::new();
-        let mut generation = 0u64;
         loop {
             tokio::select! {
                 request = self.receiver.recv() => {
                     let Some(request) = request else { break; };
-                    sessions.retain(|_, session| !session.sender.is_closed());
+                    sessions.retain(|_, sender| !sender.is_closed());
                     let flow = request.flow;
-                    if let Some(session) = sessions.get(&flow) {
-                        let _ = session.sender.try_send(request);
+                    if let Some(sender) = sessions.get(&flow) {
+                        let _ = sender.try_send(request);
                         continue;
                     }
                     if sessions.len() >= MAX_SESSIONS {
@@ -84,27 +82,20 @@ impl Relay {
                     };
                     let (sender, receiver) = mpsc::channel(SESSION_PACKETS);
                     let _ = sender.try_send(request);
-                    generation = generation.wrapping_add(1);
-                    let id = generation;
-                    sessions.insert(flow, Session { generation: id, sender });
+                    sessions.insert(flow, sender);
                     let replies = self.replies.clone();
                     let mtu = self.mtu;
                     tasks.spawn(async move {
                         if let Err(error) = session(socket, flow, receiver, replies, mtu).await {
                             debug!("direct ICMP session ended: {error}");
                         }
-                        (flow, id)
                     });
                 }
-                completed = tasks.join_next(), if !tasks.is_empty() => {
-                    match completed {
-                        Some(Ok((flow, id))) => {
-                            if sessions.get(&flow).is_some_and(|session| session.generation == id) {
-                                sessions.remove(&flow);
-                            }
-                        }
-                        Some(Err(error)) => warn!("direct ICMP task failed: {error}"),
-                        None => {},
+                Some(result) = tasks.join_next(), if !tasks.is_empty() => {
+                    // A replacement for the same flow may already be active.
+                    sessions.retain(|_, sender| !sender.is_closed());
+                    if let Err(error) = result {
+                        warn!("direct ICMP task failed: {error}");
                     }
                 }
             }

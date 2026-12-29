@@ -47,7 +47,9 @@ impl PacketIo for LimitedDirectIo {
         Poll::Ready(Ok(count))
     }
 
-    fn poll_send(&mut self, _: &mut Context<'_>, packets: &mut Vec<OutboundFrame>, _: &mut Vec<OwnedSemaphorePermit>) -> Poll<io::Result<()>> {
+    fn write_pending(&self) -> bool { !self.pending.is_empty() }
+
+    fn poll_send(&mut self, _: &mut Context<'_>, packets: &mut Vec<OutboundFrame>) -> Poll<io::Result<()>> {
         if self.pending.is_empty() { self.pending.extend(packets.drain(..)); }
         while !self.pending.is_empty() {
             if self.budget.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)).is_err() {

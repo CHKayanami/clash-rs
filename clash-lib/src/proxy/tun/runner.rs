@@ -1,18 +1,21 @@
-use std::{sync::Arc, thread};
+use std::{io::ErrorKind, sync::Arc};
 #[cfg(not(target_os = "android"))]
 use std::time::Duration;
 
-use tokio::{
-    runtime::{Builder as RuntimeBuilder, Handle, Runtime},
-    sync::{Mutex, oneshot},
-    task::{JoinHandle, spawn_blocking},
-};
+use tokio::{sync::Mutex, task::JoinHandle};
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use tokio::time::sleep;
+#[cfg(not(any(target_os = "macos", target_os = "android")))]
+use tokio::time::interval;
+#[cfg(target_os = "linux")]
+use tokio::{net::TcpListener as RedirectListener, task::spawn_blocking};
+#[cfg(not(any(target_os = "macos", target_os = "android")))]
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use tracing::debug;
 use tun_rs::{AsyncDevice, SyncDevice};
-use clash_netstack::{TcpDriver, UdpDevice};
+use clash_netstack::{TcpDriver, TcpListener, UdpDevice, UdpSocket};
 
 use crate::{
     Error,
@@ -30,7 +33,9 @@ use crate::config::internal::tun::{TunDevice, parse_device_id};
 #[cfg(any(target_os = "android", target_os = "linux"))]
 use super::icmp;
 #[cfg(target_os = "linux")]
-use super::auto_redirect::{AutoRedirect, address_sets::RouteAddressSets, tcp as redirect_tcp};
+use super::auto_redirect::{
+    AutoRedirect, address_sets::RouteAddressSets, dns::hijack_config, tcp as redirect_tcp,
+};
 #[cfg(target_os = "linux")]
 use std::collections::HashMap;
 #[cfg(target_os = "linux")]
@@ -38,7 +43,7 @@ use crate::app::remote_content_manager::providers::rule_provider::ThreadSafeRule
 use super::{
     device_io::{self, DeviceIo},
     device_loop::{DeviceLoop, Protocols},
-    pipeline::PacketPipeline,
+    pipeline::{PacketPipeline, PendingDeviceRuntime},
     packet::UdpIngress,
     stream::TcpContext,
     tcp,
@@ -60,35 +65,6 @@ const TUN_VISIBILITY_MAX_ATTEMPTS: u32 = 40;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 const TUN_VISIBILITY_POLL_INTERVAL_MS: u64 = 50;
 
-struct CancelOnDrop(CancellationToken);
-
-impl Drop for CancelOnDrop {
-    fn drop(&mut self) {
-        self.0.cancel();
-    }
-}
-
-// Startup can fail or be cancelled before the device thread takes ownership.
-struct PendingDeviceRuntime(Option<Runtime>);
-
-impl PendingDeviceRuntime {
-    fn handle(&self) -> Handle {
-        self.0.as_ref().expect("pending TUN runtime").handle().clone()
-    }
-
-    fn take(mut self) -> Runtime {
-        self.0.take().expect("pending TUN runtime")
-    }
-}
-
-impl Drop for PendingDeviceRuntime {
-    fn drop(&mut self) {
-        if let Some(runtime) = self.0.take() {
-            runtime.shutdown_background();
-        }
-    }
-}
-
 struct PreparedDevice {
     #[cfg(not(any(target_os = "macos", target_os = "android")))]
     routes: routes::Routes,
@@ -106,6 +82,31 @@ struct LinuxNetwork {
 
 #[cfg(target_os = "linux")]
 impl LinuxNetwork {
+    async fn install(
+        cfg: &TunConfig,
+        tun: &Arc<AsyncDevice>,
+        routes: routes::Routes,
+        listener: Option<&RedirectListener>,
+        sets: &RouteAddressSets,
+    ) -> Result<Self, Error> {
+        let mut network = Self { redirect: None, routes, _device: tun.clone() };
+        if !cfg.auto_redirect { return Ok(network); }
+
+        let name = tun.name()?;
+        let port = listener.map(|listener| listener.local_addr().map(|addr| addr.port()))
+            .transpose()?;
+        let cfg = cfg.clone();
+        let sets = sets.clone();
+        spawn_blocking(move || {
+            network.redirect = Some(Arc::new(AutoRedirect::start(
+                &sets.snapshot(&cfg), &name, port,
+            )?));
+            Ok(network)
+        }).await.map_err(|error| Error::Operation(format!(
+            "TUN auto-redirect initialization task failed: {error}",
+        )))?
+    }
+
     fn close(&mut self) -> std::io::Result<()> {
         if let Some(guard) = self.redirect.take()
             && let Err(error) = guard.close()
@@ -155,7 +156,7 @@ impl TunRunner {
     }
 
     #[cfg(target_os = "android")]
-    async fn new_internal(cfg: &TunConfig) -> Result<PreparedDevice, Error> {
+    async fn prepare_device(cfg: &TunConfig) -> Result<PreparedDevice, Error> {
         let (fd, mtu) = super::mobile::validate(cfg)?;
         Ok(PreparedDevice {
             device: Self::open_fd(fd)?,
@@ -165,7 +166,7 @@ impl TunRunner {
     }
 
     #[cfg(not(target_os = "android"))]
-    async fn new_internal(cfg: &TunConfig) -> Result<PreparedDevice, Error> {
+    async fn prepare_device(cfg: &TunConfig) -> Result<PreparedDevice, Error> {
         let device = parse_device_id(&cfg.device_id)?;
         let manage_network = matches!(device, TunDevice::Interface { .. });
         let device = match device {
@@ -233,8 +234,10 @@ impl TunRunner {
             "utun1989".to_owned()
         } else { tun_name };
         let tun_exist = NetworkInterface::show()
-            .map(|ifs| ifs.into_iter().any(|x| x.name == tun_name))
-            .unwrap_or_default();
+            .map_err(|error| Error::Operation(format!(
+                "failed to check for TUN interface {tun_name}: {error}",
+            )))?
+            .into_iter().any(|iface| iface.name == tun_name);
 
         if tun_exist {
             info!("tun device {} already exists, using it.", &tun_name);
@@ -303,110 +306,37 @@ impl TunRunner {
         let dev = tun_builder.build_sync()?;
 
         if !tun_exist {
-            // After build_sync(), the new TUN interface may not be
-            // immediately visible via NetworkInterface::show(). Poll up
-            // to TUN_VISIBILITY_MAX_ATTEMPTS times (≈2 s) before
-            // setting up routes, but never sleep after the final check.
-            let mut tun_visible = false;
-            let mut last_show_err: Option<String> = None;
-            let mut attempt = 0u32;
-            loop {
-                match NetworkInterface::show() {
-                    Ok(ifs) => {
-                        if ifs.into_iter().any(|x| x.name == tun_name) {
-                            tun_visible = true;
-                            break;
-                        }
-                    }
-                    Err(e) => {
-                        last_show_err = Some(e.to_string());
-                    }
-                }
-                attempt += 1;
-                if attempt >= TUN_VISIBILITY_MAX_ATTEMPTS {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(
-                    TUN_VISIBILITY_POLL_INTERVAL_MS,
-                ))
-                .await;
-            }
-
-            if !tun_visible {
-                let total_ms = TUN_VISIBILITY_MAX_ATTEMPTS as u64
-                    * TUN_VISIBILITY_POLL_INTERVAL_MS;
-                let err_msg = match last_show_err {
-                    Some(e) => format!(
-                        "tun device {} not visible after waiting {}ms \
-                             (last error: {})",
-                        tun_name, total_ms, e
-                    ),
-                    None => format!(
-                        "tun device {} not visible after waiting {}ms",
-                        tun_name, total_ms
-                    ),
-                };
-                return Err(Error::Operation(err_msg));
-            }
+            Self::wait_for_interface(&tun_name).await?;
         }
-
         Ok(dev)
     }
 
-}
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    async fn wait_for_interface(name: &str) -> Result<(), Error> {
+        use network_interface::{NetworkInterface, NetworkInterfaceConfig};
 
-#[async_trait]
-impl AsyncService for TunRunner {
-    async fn start(&self, ctx: &ServiceContext) -> Result<(), Error> {
-        if !self.cfg.enable {
-            info!("tun is disabled, skipping");
-            return Ok(());
+        let mut last_error = None;
+        for attempt in 0..TUN_VISIBILITY_MAX_ATTEMPTS {
+            if attempt > 0 {
+                sleep(Duration::from_millis(TUN_VISIBILITY_POLL_INTERVAL_MS)).await;
+            }
+            match NetworkInterface::show() {
+                Ok(ifs) if ifs.iter().any(|iface| iface.name == name) => return Ok(()),
+                Ok(_) => {}
+                Err(error) => last_error = Some(error),
+            }
         }
+        let detail = last_error.map(|e| format!(" (last error: {e})")).unwrap_or_default();
+        Err(Error::Operation(format!(
+            "TUN interface {name} not visible after {TUN_VISIBILITY_MAX_ATTEMPTS} checks{detail}",
+        )))
+    }
 
-        if let Some(stack) = self.cfg.stack.as_deref()
-            && !["smoltcp", "gvisor"].iter().any(|name| stack.eq_ignore_ascii_case(name))
-        {
-            warn!(stack, "unsupported tun.stack value; using smoltcp");
-        }
-
-        let cfg = self.cfg.clone();
-        let so_mark = self.cfg.so_mark;
-        let dispatcher = self.dispatcher.clone();
-        let resolver = self.resolver.clone();
-        let dns_hijack = self.cfg.dns_hijack.clone();
-        #[cfg(target_os = "linux")]
-        let dns_hijack = super::auto_redirect::dns::hijack_config(&cfg, dns_hijack);
-        let cancellation_token = ctx.cancellation_token().clone();
-
-        let PreparedDevice {
-            device: tun,
-            #[cfg(not(any(target_os = "macos", target_os = "android")))]
-            routes: route_guard,
-            frame_size,
-            manage_network,
-        } = TunRunner::new_internal(&cfg)
-            .await
-            .inspect_err(|e| match e {
-                Error::Io(e) => {
-                    if e.kind() == std::io::ErrorKind::PermissionDenied {
-                        error!(
-                            "tun initialization failed: permission denied. \
-                             Please make sure the program has the \
-                             necessary permissions to create and manage \
-                             TUN interfaces."
-                        );
-                    } else {
-                        error!("tun initialization I/O error: {}", e);
-                    }
-                }
-                _ => {
-                    error!("tun initialization error: {}", e);
-                }
-            })?;
-
-        #[cfg(target_os = "linux")]
-        let redirect_listener = redirect_tcp::bind(&cfg)?;
-
+    fn prepare_protocols(
+        cfg: &TunConfig,
+        frame_size: usize,
+        #[cfg(target_os = "linux")] tun: &SyncDevice,
+    ) -> Result<(Protocols, Option<TcpListener>, UdpSocket), Error> {
         let (tcp_driver, tcp_listener) = if cfg.enable_tcp {
             let (driver, listener) = TcpDriver::new(frame_size, 32)?;
             #[cfg(target_os = "linux")]
@@ -434,13 +364,148 @@ impl AsyncService for TunRunner {
             }
             socket
         };
+        let protocols = Protocols { tcp: tcp_driver, udp: udp_device };
+        Ok((protocols, tcp_listener, udp_socket))
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "android")))]
+    async fn monitor_interface(cancel: CancellationToken) {
+        let mut interval = interval(Duration::from_secs(3));
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                _ = interval.tick() => {
+                    if let Some(iface) = get_outbound_interface()
+                        && update_default_outbound_interface_if_changed(iface.clone())
+                    {
+                        info!(
+                            "auto-detected default outbound interface changed to {} (index: {})",
+                            iface.name, iface.index
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    fn spawn_icmp(
+        pipeline: &mut PacketPipeline,
+        cfg: &TunConfig,
+        frame_size: usize,
+        resolver: &ThreadSafeDNSResolver,
+    ) -> (Option<packet_queue::Receiver>, impl Fn(&[u8]) -> bool + Send + use<>) {
+        let (client, receiver) = if cfg.enable_tcp {
+            let (replies, receiver) = packet_queue::channel();
+            let (client, relay) = icmp::channel(frame_size, replies, cfg.so_mark);
+            pipeline.spawn("icmp", async move { relay.run().await.map_err(Error::Io) });
+            (Some(client), Some(receiver))
+        } else { (None, None) };
+        let resolver = resolver.clone();
+        let (gateway, gateway_v6) = (cfg.gateway, cfg.gateway_v6);
+        let intercept = move |packet: &[u8]| {
+            client.as_ref().is_some_and(|icmp| icmp.intercept(packet, |address| {
+                icmp::is_gateway(address, gateway, gateway_v6) || resolver.is_fake_ip(address)
+            }))
+        };
+        (receiver, intercept)
+    }
+
+    fn spawn_relays(
+        pipeline: &mut PacketPipeline,
+        cfg: TunConfig,
+        dispatcher: Arc<Dispatcher>,
+        resolver: ThreadSafeDNSResolver,
+        tcp_listener: Option<TcpListener>,
+        udp_socket: UdpSocket,
+        udp_direct: Arc<DirectPath>,
+        #[cfg(target_os = "linux")] redirect_listener: Option<RedirectListener>,
+    ) {
+        let so_mark = cfg.so_mark;
+        #[cfg(target_os = "linux")]
+        let dns_hijack = hijack_config(&cfg, cfg.dns_hijack.clone());
+        #[cfg(not(target_os = "linux"))]
+        let dns_hijack = cfg.dns_hijack;
+        let strict_route = cfg.strict_route;
+        let exclude_routes = Arc::new(cfg.route_exclude_address);
+        let tcp_context = Arc::new(TcpContext {
+            dispatcher: dispatcher.clone(), resolver: resolver.clone(), so_mark,
+            dns_hijack: dns_hijack.clone(), strict_route, exclude_routes: exclude_routes.clone(),
+        });
+        #[cfg(target_os = "linux")]
+        if let Some(listener) = redirect_listener {
+            let context = tcp_context.clone();
+            pipeline.spawn("auto_redirect_tcp", async move {
+                redirect_tcp::run(listener, context).await
+            });
+        }
+        if let Some(listener) = tcp_listener {
+            pipeline.spawn("tcp", tcp::run(listener, tcp_context));
+        }
+        let udp_timeout = cfg.udp_timeout;
+        pipeline.spawn("udp", async move {
+            handle_inbound_datagram(
+                udp_socket,
+                dispatcher,
+                resolver,
+                so_mark,
+                dns_hijack,
+                udp_timeout,
+                strict_route,
+                exclude_routes,
+                udp_direct,
+            )
+            .await;
+            Ok(())
+        });
+    }
+}
+
+#[async_trait]
+impl AsyncService for TunRunner {
+    async fn start(&self, ctx: &ServiceContext) -> Result<(), Error> {
+        if !self.cfg.enable {
+            info!("tun is disabled, skipping");
+            return Ok(());
+        }
+
+        if let Some(stack) = self.cfg.stack.as_deref()
+            && !["smoltcp", "gvisor"].iter().any(|name| stack.eq_ignore_ascii_case(name))
+        {
+            warn!(stack, "unsupported tun.stack value; using smoltcp");
+        }
+
+        let cfg = self.cfg.clone();
+        let dispatcher = self.dispatcher.clone();
+        let resolver = self.resolver.clone();
+        let cancellation_token = ctx.cancellation_token().clone();
+
+        let PreparedDevice {
+            device: tun,
+            #[cfg(not(any(target_os = "macos", target_os = "android")))]
+            routes: route_guard,
+            frame_size,
+            manage_network,
+        } = Self::prepare_device(&cfg).await.inspect_err(|error| {
+            if matches!(error, Error::Io(e) if e.kind() == ErrorKind::PermissionDenied) {
+                error!("TUN initialization requires permission to create and manage interfaces");
+            } else {
+                error!("TUN initialization failed: {error}");
+            }
+        })?;
+
+        #[cfg(target_os = "linux")]
+        let redirect_listener = redirect_tcp::bind(&cfg)?;
+
+        let (protocols, tcp_listener, udp_socket) = Self::prepare_protocols(
+            &cfg, frame_size, #[cfg(target_os = "linux")] &tun,
+        )?;
 
         // Register the TUN descriptor and its async I/O adapters on the
         // dedicated single-threaded runtime so the hot data path never relays
         // readiness across worker threads.
-        let device_runtime = PendingDeviceRuntime(Some(RuntimeBuilder::new_current_thread()
-            .enable_all()
-            .build()?));
+        let device_runtime = PendingDeviceRuntime::new()?;
         let device_handle = device_runtime.handle();
 
         // Externally supplied descriptors belong to their platform host; it
@@ -464,51 +529,13 @@ impl AsyncService for TunRunner {
         #[cfg(target_os = "linux")]
         let address_set_updates = address_sets.subscribe();
         #[cfg(target_os = "linux")]
-        let network = LinuxNetwork { redirect: None, routes: route_guard, _device: tun.clone() };
-        #[cfg(target_os = "linux")]
-        let network = if cfg.auto_redirect {
-            let name = tun.name()?;
-            let port = redirect_listener.as_ref()
-                .map(|listener| listener.local_addr().map(|addr| addr.port()))
-                .transpose()?;
-            let cfg = cfg.clone();
-            let sets = address_sets.clone();
-            tokio::task::spawn_blocking(move || {
-                let mut network = network;
-                network.redirect = AutoRedirect::start(&sets.snapshot(&cfg), &name, port)?
-                    .map(Arc::new);
-                Ok::<_, std::io::Error>(network)
-            }).await.map_err(|error| Error::Operation(format!(
-                "TUN auto-redirect initialization task failed: {error}",
-            )))??
-        } else { network };
+        let network = LinuxNetwork::install(
+            &cfg, &tun, route_guard, redirect_listener.as_ref(), &address_sets,
+        ).await?;
 
         #[cfg(not(any(target_os = "macos", target_os = "android")))]
-        let auto_detect_cancel = cancellation_token.clone();
-        #[cfg(not(any(target_os = "macos", target_os = "android")))]
         if cfg.auto_detect_interface {
-            ctx.spawn(async move {
-                let mut interval =
-                    tokio::time::interval(Duration::from_secs(3));
-                while !auto_detect_cancel.is_cancelled() {
-                    tokio::select! {
-                        _ = auto_detect_cancel.cancelled() => break,
-                        _ = interval.tick() => {
-                            if let Some(new_iface) = get_outbound_interface() {
-                                if update_default_outbound_interface_if_changed(
-                                    new_iface.clone(),
-                                ) {
-                                    info!(
-                                        "auto-detected default outbound interface \
-                                         changed to {} (index: {})",
-                                        new_iface.name, new_iface.index
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-            });
+            ctx.spawn(Self::monitor_interface(cancellation_token.clone()));
         }
 
         let task = ctx.spawn_critical("tun_packet_pipeline", async move {
@@ -533,127 +560,27 @@ impl AsyncService for TunRunner {
             let udp_mtu = None;
             let (udp_direct, udp_engine) = DirectPath::integrated(udp_mtu);
             #[cfg(any(target_os = "android", target_os = "linux"))]
-            let (direct_icmp, tun_rx) = if cfg.enable_tcp {
-                let (replies, tun_rx) = packet_queue::channel();
-                let (client, relay) = icmp::channel(frame_size, replies, so_mark);
-                pipeline.spawn("icmp", async move {
-                    relay.run().await?;
-                    Err(Error::Operation("TUN ICMP relay stopped unexpectedly".into()))
-                });
-                (Some(client), Some(tun_rx))
-            } else { (None, None) };
+            let (tun_rx, intercept) = Self::spawn_icmp(&mut pipeline, &cfg, frame_size, &resolver);
             #[cfg(not(any(target_os = "android", target_os = "linux")))]
-            let tun_rx = None;
-            #[cfg(any(target_os = "android", target_os = "linux"))]
-            let icmp_resolver = resolver.clone();
-            #[cfg(any(target_os = "android", target_os = "linux"))]
-            let icmp_gateway = (cfg.gateway, cfg.gateway_v6);
+            let (tun_rx, intercept) = (None, |_: &[u8]| false);
 
             info!("TUN stack initialized");
-
-            // tun -> stack -> dispatcher
             let packets = UdpIngress::new(udp_direct.clone(), Some(cfg.gateway));
-            let intercept = move |packet: &[u8]| {
-                #[cfg(any(target_os = "android", target_os = "linux"))]
-                if let Some(icmp) = &direct_icmp
-                    && icmp.intercept(packet, |address| {
-                        let local = icmp::is_gateway(address, icmp_gateway.0, icmp_gateway.1);
-                        local || icmp_resolver.is_fake_ip(address)
-                    }) { return true; }
-                #[cfg(not(any(target_os = "android", target_os = "linux")))]
-                let _ = packet;
-                false
-            };
             let device_tun = tun.clone();
-            let device_cancel = cancellation_token.child_token();
-            let thread_cancel = device_cancel.clone();
-            let (device_tx, device_rx) = oneshot::channel();
-            let device_thread = match thread::Builder::new()
-                .name("tun-device".to_owned())
-                .spawn(move || {
-                    let device_runtime = device_runtime.take();
-                    let result = device_runtime.block_on(async move {
-                        let device = DeviceLoop::new(
-                            DeviceIo::new(device_tun, device_reader, device_writer),
-                            Protocols { tcp: tcp_driver, udp: udp_device },
-                            packets,
-                            udp_engine,
-                            tun_rx,
-                            intercept,
-                        );
-                        tokio::select! {
-                            biased;
-                            _ = thread_cancel.cancelled() => Ok(()),
-                            result = device.run() => result,
-                        }
-                    });
-                    let _ = device_tx.send(result);
-                }) {
-                Ok(thread) => {
-                    let stop_cancel = device_cancel.clone();
-                    pipeline.spawn("device", async move {
-                        let _stop_guard = CancelOnDrop(stop_cancel);
-                        device_rx.await.unwrap_or_else(|_| {
-                            Err(Error::Operation(
-                                "TUN device thread panicked".to_owned(),
-                            ))
-                        })
-                    });
-                    Some(thread)
-                }
-                Err(error) => {
-                    pipeline.spawn("device", async move { Err(Error::Io(error)) });
-                    None
-                }
-            };
-
-            let strict_route = cfg.strict_route;
-            let exclude_routes = Arc::new(cfg.route_exclude_address.clone());
-            let tcp_context = Arc::new(TcpContext {
-                dispatcher: dispatcher.clone(), resolver: resolver.clone(), so_mark,
-                dns_hijack: dns_hijack.clone(), strict_route, exclude_routes: exclude_routes.clone(),
-            });
-            #[cfg(target_os = "linux")]
-            if let Some(listener) = redirect_listener {
-                let context = tcp_context.clone();
-                pipeline.spawn("auto_redirect_tcp", async move {
-                    redirect_tcp::run(listener, context).await
-                });
-            }
-            if let Some(listener) = tcp_listener {
-                pipeline.spawn("tcp", tcp::run(listener, tcp_context));
-            }
-            let udp_timeout = cfg.udp_timeout;
-            pipeline.spawn("udp", async move {
-                handle_inbound_datagram(
-                    udp_socket,
-                    dispatcher.clone(),
-                    resolver.clone(),
-                    so_mark,
-                    dns_hijack,
-                    udp_timeout,
-                    strict_route,
-                    exclude_routes,
-                    udp_direct,
-                )
-                .await;
-                Err(Error::Operation("tun stopped unexpectedly 3".to_string()))
+            pipeline.spawn_device(device_runtime, &cancellation_token, move || {
+                DeviceLoop::new(
+                    DeviceIo::new(device_tun, device_reader, device_writer),
+                    protocols, packets, udp_engine, tun_rx, intercept,
+                ).run()
             });
 
+            Self::spawn_relays(
+                &mut pipeline, cfg, dispatcher, resolver, tcp_listener, udp_socket, udp_direct,
+                #[cfg(target_os = "linux")]
+                redirect_listener,
+            );
             let run_res = pipeline.run(cancellation_token).await;
 
-            device_cancel.cancel();
-            if let Some(thread) = device_thread {
-                match spawn_blocking(move || thread.join()).await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(_)) => warn!("TUN device thread panicked during shutdown"),
-                    Err(error) => warn!("failed to join TUN device thread: {error}"),
-                }
-            }
-
-            if let Err(ref e) = run_res {
-                error!("tun runner error: {}", e);
-            }
             #[cfg(target_os = "linux")]
             let cleanup = spawn_blocking(move || {
                 let mut network = network;
@@ -726,7 +653,7 @@ mod route_rollback_tests {
                 device_id: "tun-test".into(), route_table: 2022,
                 gateway: "198.18.0.1/30".parse().unwrap(),
                 gateway_v6: Some("fd00::1/64".parse().unwrap()), ..Default::default() };
-            let error = TunRunner::new_internal(&cfg).await.err().unwrap().to_string();
+            let error = TunRunner::prepare_device(&cfg).await.err().unwrap().to_string();
             assert!(error.contains("default route") && error.contains("expected"), "{error}");
             let remaining = ip(&["-4", "route", "show", "table", "2022"]);
             assert!(!remaining.contains("default"));
@@ -749,14 +676,6 @@ mod shutdown_tests {
     };
     use super::*;
 
-    #[tokio::test]
-    async fn pending_device_runtime_can_drop_during_async_startup() {
-        let runtime = PendingDeviceRuntime(Some(
-            RuntimeBuilder::new_current_thread().enable_all().build().unwrap(),
-        ));
-        drop(runtime);
-    }
-
     fn rules() -> String {
         let output = Command::new("ip").args(["rule", "show"]).output().unwrap();
         assert!(output.status.success());
@@ -772,7 +691,7 @@ mod shutdown_tests {
             strict_route: true, device_id: "tun0".into(), route_table: 2022,
             ..Default::default() };
         let mut routes = routes::Routes::install(&cfg, "tun0").unwrap();
-        let guard = AutoRedirect::start(&cfg, "tun0", None).unwrap().unwrap();
+        let guard = AutoRedirect::start(&cfg, "tun0", None).unwrap();
         let resolver: ThreadSafeDNSResolver = Arc::new(MockClashResolver::new());
         let router = Arc::new(Router::new(Vec::new(), HashMap::new(), resolver.clone(),
             None, None, None, None, None, String::new()).await.unwrap());

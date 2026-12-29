@@ -44,12 +44,12 @@ async fn prefetched_and_writing_replies_keep_the_same_byte_budget() {
     let waker = noop_waker();
     let mut cx = Context::from_waker(&waker);
     assert!(driver.poll(&mut cx).is_pending());
-    assert_eq!(driver.external.len(), DEVICE_BATCH / 2);
-    assert_eq!(driver.credits.len(), DEVICE_BATCH / 2);
+    assert!(driver.has_relay_output());
+    assert_eq!(driver.io.pending.len(), DEVICE_BATCH);
     assert!(timeout(Duration::from_millis(5), replies.send(BytesMut::from(&b"next"[..]))).await.is_err());
     blocked.store(false, Ordering::Release);
     assert!(!matches!(driver.poll(&mut cx), Poll::Ready(Err(_))));
-    assert!(driver.external.is_empty());
+    assert!(!driver.has_relay_output());
     timeout(Duration::from_secs(1), replies.send(BytesMut::from(&vec![0; 4 * 1024 * 1024][..])))
         .await.unwrap().unwrap();
 }

@@ -172,7 +172,7 @@ async fn echo(tun: &AsyncDevice, mut packet: Vec<u8>) {
 #[ignore = "requires TUN, python3 and an isolated network namespace"]
 async fn auto_redirect_dns_uses_real_tun_and_policy_routes() {
     let (tun, cfg, mut peer, mut route_guard) = setup().await;
-    let guard = AutoRedirect::start(&cfg, "tun0", None).unwrap().unwrap();
+    let guard = AutoRedirect::start(&cfg, "tun0", None).unwrap();
     for (source, destination) in [("192.0.2.1:0", "203.0.113.53:53"),
         ("[2001:db8:1::1]:0", "[2001:db8:53::53]:53")] {
         let client = UdpSocket::bind(source).await.unwrap();
@@ -202,7 +202,7 @@ async fn auto_redirect_dns_uses_real_tun_and_policy_routes() {
 async fn auto_redirect_dns_preserves_host_services_and_exclusions() {
     let (tun, cfg, mut peer, mut route_guard) = setup().await;
     let redirect = tcp::bind(&cfg).unwrap().unwrap();
-    let guard = AutoRedirect::start(&cfg, "tun0", Some(redirect.local_addr().unwrap().port())).unwrap().unwrap();
+    let guard = AutoRedirect::start(&cfg, "tun0", Some(redirect.local_addr().unwrap().port())).unwrap();
     for address in ["192.0.2.1", "10.23.0.1", "172.17.0.1", "2001:db8:1::1"] {
         let socket = (address.parse::<IpAddr>().unwrap(), 53);
         let server = UdpSocket::bind(socket).await.unwrap();
@@ -233,7 +233,7 @@ async fn auto_redirect_dns_preserves_host_services_and_exclusions() {
             5 => scoped.route_address_set = vec!["empty".into()],
             _ => unreachable!(),
         }
-        let guard = AutoRedirect::start(&scoped, "tun0", None).unwrap().unwrap();
+        let guard = AutoRedirect::start(&scoped, "tun0", None).unwrap();
         let client = UdpSocket::bind("192.0.2.1:0").await.unwrap();
         client.send_to(b"query", "203.0.113.53:53").await.unwrap();
         assert!(timeout(Duration::from_millis(100), receive(&tun)).await.is_err(), "case {case}");
@@ -251,7 +251,7 @@ async fn auto_redirect_lan_gateway_dns_enters_tun_with_fw4_drop_policy() {
     let (tun, mut cfg, mut peer, mut route_guard) = setup().await;
     cfg.route_exclude_address = vec!["10.23.0.0/24".parse().unwrap(), "fd00:23::/64".parse().unwrap()];
     let redirect = tcp::bind(&cfg).unwrap().unwrap();
-    let guard = AutoRedirect::start(&cfg, "tun0", Some(redirect.local_addr().unwrap().port())).unwrap().unwrap();
+    let guard = AutoRedirect::start(&cfg, "tun0", Some(redirect.local_addr().unwrap().port())).unwrap();
     // Model fw4's actual chains and include order, not an independent accept
     // base chain. Forwarding remains DROP except for managed TUN traffic.
     let include = Firewall::rules("tun0", "test").unwrap();

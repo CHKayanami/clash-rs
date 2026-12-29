@@ -77,6 +77,15 @@ pub(super) fn split(device: &AsyncDevice, frame_size: usize, native_batch: bool)
     Ok((reader, writer))
 }
 
+#[cfg(target_os = "macos")]
+fn receive_slot_size(frame_size: usize) -> io::Result<usize> {
+    // Native payload lengths fit in u16. Both readers reserve a truncation byte.
+    if !(1..=usize::from(u16::MAX)).contains(&frame_size) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid TUN frame capacity"));
+    }
+    Ok(frame_size + 1)
+}
+
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 pub(super) struct Reader {
     #[cfg(target_os = "macos")]
@@ -87,17 +96,13 @@ pub(super) struct Reader {
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 impl Reader {
     fn new(device: &AsyncDevice, frame_size: usize, native_io: bool) -> io::Result<Self> {
-        #[cfg(target_os = "macos")]
-        if frame_size == 0 || frame_size > 65535 {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid TUN frame capacity"));
-        }
         #[cfg(not(target_os = "macos"))]
         let _ = (frame_size, native_io, device);
         Ok(Self {
             #[cfg(target_os = "macos")]
             darwin: native_io.then(|| DarwinReader::new(device, frame_size)).transpose()?,
             #[cfg(target_os = "macos")]
-            original: if native_io { Vec::new() } else { vec![0; frame_size + 1] },
+            original: if native_io { Vec::new() } else { vec![0; receive_slot_size(frame_size)?] },
             #[cfg(not(target_os = "macos"))]
             original: vec![0; 65535 + 80],
         })

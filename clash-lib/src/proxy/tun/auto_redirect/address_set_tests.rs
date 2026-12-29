@@ -36,7 +36,7 @@ async fn nftables_address_sets_follow_provider_updates() {
     let registry = HashMap::from([("networks".into(), provider.clone())]);
     let sets = RouteAddressSets::new(&cfg, &registry).unwrap();
     let updates = sets.subscribe();
-    let guard = Arc::new(AutoRedirect::start(&sets.snapshot(&cfg), "tun0", None).unwrap().unwrap());
+    let guard = Arc::new(AutoRedirect::start(&sets.snapshot(&cfg), "tun0", None).unwrap());
     let table = guard.table.clone();
     let task = tokio::spawn(sets.clone().run(cfg.clone(), guard.clone(), updates).in_current_span());
     let listing = || {

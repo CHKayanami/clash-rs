@@ -22,6 +22,17 @@ fn pair(frame_size: usize, native_io: bool) -> (UnixDatagram, AsyncDevice, Reade
     (sender, device, reader)
 }
 
+#[tokio::test]
+async fn both_readers_reject_invalid_frame_sizes_before_allocation() {
+    let (_peer, device, _reader) = pair(1500, false);
+    for size in [0, 65536, usize::MAX] {
+        let native = DarwinReader::new(&device, size);
+        let ordinary = Reader::new(&device, size, false);
+        assert!(matches!(native, Err(e) if e.kind() == io::ErrorKind::InvalidInput));
+        assert!(matches!(ordinary, Err(e) if e.kind() == io::ErrorKind::InvalidInput));
+    }
+}
+
 fn send(sender: &UnixDatagram, payload: &[u8]) {
     let mut frame = (libc::AF_INET as u32).to_be_bytes().to_vec();
     frame.extend_from_slice(payload);
@@ -145,18 +156,16 @@ async fn combined_receive_keeps_its_waiter_between_polls() {
 }
 
 #[tokio::test]
-async fn inline_writer_preserves_order_and_holds_credits_through_completion() {
+async fn inline_writer_preserves_order_across_batches() {
     use std::sync::Arc;
     use clash_netstack::UdpPacket;
     use futures::future::poll_fn;
-    use tokio::sync::Semaphore;
     use crate::proxy::tun::device_loop::PacketIo;
 
     for native in [false, true] {
         let (peer, device, reader) = pair(1500, native);
         let writer = Writer::new(&reader, true).unwrap();
         let mut io = DeviceIo::new(Arc::new(device), reader, writer);
-        let budget = Arc::new(Semaphore::new(1));
         let udp = UdpPacket::from((Bytes::from_static(b"odd"),
             "[2001:db8::1]:1".parse().unwrap(), "[2001:db8::2]:2".parse().unwrap()));
         let encoded = udp.encode().unwrap().into_bytes();
@@ -165,10 +174,8 @@ async fn inline_writer_preserves_order_and_holds_credits_through_completion() {
             udp.into_parts(None, false).unwrap().into(),
             Packet::new(&b"\x60second"[..]).into(),
         ];
-        let mut credits = vec![budget.clone().acquire_owned().await.unwrap()];
-        timeout(Duration::from_secs(1), poll_fn(|cx| io.poll_send(cx, &mut packets, &mut credits)))
+        timeout(Duration::from_secs(1), poll_fn(|cx| io.poll_send(cx, &mut packets)))
             .await.unwrap().unwrap();
-        assert_eq!(budget.available_permits(), 0);
         peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
         let mut frame = [0; 64];
         for expected in [&b"\x45first"[..], encoded.as_ref(), &b"\x60second"[..]] {
@@ -176,11 +183,9 @@ async fn inline_writer_preserves_order_and_holds_credits_through_completion() {
             assert_eq!(&frame[4..count], expected);
         }
         packets.clear();
-        credits.clear();
-        assert_eq!(budget.available_permits(), 1);
         // A completed operation can be replaced without replaying its batch.
         packets.push(Packet::new(&b"\x45next"[..]).into());
-        poll_fn(|cx| io.poll_send(cx, &mut packets, &mut credits)).await.unwrap();
+        poll_fn(|cx| io.poll_send(cx, &mut packets)).await.unwrap();
         let count = peer.recv(&mut frame).unwrap();
         assert_eq!(&frame[4..count], b"\x45next");
     }

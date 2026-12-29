@@ -34,7 +34,7 @@ async fn auto_redirect_bypass_preserves_foreign_packet_and_connection_marks() {
                 7 => cfg.routes = vec!["192.0.2.0/24".parse().unwrap()],
                 _ => {}
             }
-            let guard = AutoRedirect::start(&cfg, "tun0", None).unwrap().unwrap();
+            let guard = AutoRedirect::start(&cfg, "tun0", None).unwrap();
             let expected_ct = if original_ct == 0 && case >= 2 { BYPASS_MARK } else { original_ct };
             let seed = if original_ct == 0 { String::new() } else {
                 format!("add rule inet bypass_probe before udp dport 53001 ct mark set {original_ct}\n")

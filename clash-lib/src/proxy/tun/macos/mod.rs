@@ -5,7 +5,7 @@ mod monitor;
 use std::{io::{self, Write}, os::unix::net::UnixStream, sync::Arc};
 
 use tokio::{sync::oneshot, task::spawn_blocking};
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::info;
 use tun_rs::AsyncDevice;
 
@@ -19,22 +19,16 @@ use routes::{Plan, Routes, SystemRoutes};
 /// Cancelling the runner stops the worker; dropping this guard also handles
 /// packet-pipeline failure. The tracked worker owns all native state and fully
 /// cleans it up before the service context finishes draining its tasks.
-pub(super) struct PlatformGuard(CancellationToken);
-
-impl Drop for PlatformGuard {
-    fn drop(&mut self) { self.0.cancel(); }
-}
-
 pub(super) async fn start(
     cfg: TunConfig,
     device: Arc<AsyncDevice>,
     manage_network: bool,
     ctx: &ServiceContext,
     cancellation: &CancellationToken,
-) -> Result<PlatformGuard, Error> {
+) -> Result<DropGuard, Error> {
     let name = device.name()?;
     let token = cancellation.child_token();
-    let guard = PlatformGuard(token.clone());
+    let guard = token.clone().drop_guard();
     let (ready_tx, ready_rx) = oneshot::channel();
     let (wake_reader, mut wake_writer) = UnixStream::pair()?;
     let wake_token = token.clone();

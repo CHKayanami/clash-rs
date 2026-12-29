@@ -21,12 +21,15 @@ pub(super) mod address_sets;
 #[cfg(target_os = "linux")]
 pub(super) mod tcp;
 
+use std::io;
+#[cfg(target_os = "linux")]
 use std::{
-    io::{self, Write},
+    io::Write,
     process::{Command, Stdio, id},
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
+#[cfg(target_os = "linux")]
 use tracing::warn;
 use ipnet::IpNet;
 
@@ -39,23 +42,21 @@ pub(super) use crate::config::internal::tun::{
     AUTO_REDIRECT_INPUT_MARK as INPUT_MARK,
 };
 use crate::config::internal::tun::AUTO_REDIRECT_BYPASS_MARK as BYPASS_MARK;
+#[cfg(target_os = "linux")]
 static NEXT_TABLE: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(target_os = "linux")]
 pub(super) struct AutoRedirect {
     table: String,
     closed: AtomicBool,
-    #[cfg(target_os = "linux")]
     reverse_path_filter: Option<ReversePathFilter>,
-    #[cfg(target_os = "linux")]
     firewall: Option<openwrt::Firewall>,
-    #[cfg(target_os = "linux")]
     device: String,
-    #[cfg(target_os = "linux")]
     local_sources: Vec<IpNet>,
 }
 
+#[cfg(target_os = "linux")]
 impl AutoRedirect {
-    #[cfg(target_os = "linux")]
     pub fn remove_stale_tables() -> io::Result<()> {
         use std::fmt::Write as _;
 
@@ -80,34 +81,26 @@ impl AutoRedirect {
         nft(&script)
     }
 
-    pub fn start(cfg: &TunConfig, device: &str, tcp_port: Option<u16>) -> io::Result<Option<Self>> {
-        if !cfg.auto_redirect { return Ok(None); }
+    pub fn start(cfg: &TunConfig, device: &str, tcp_port: Option<u16>) -> io::Result<Self> {
+        debug_assert!(cfg.auto_redirect);
         let table = format!("clash_tun_{}_{}", id(),
             NEXT_TABLE.fetch_add(1, Ordering::Relaxed));
         let sources = if cfg.dns_hijack.is_enabled() { local_sources::prefixes(cfg, device)? } else { Vec::new() };
         let script = rules_with_sources(cfg, device, &table, tcp_port, &sources)?;
         // nft applies the complete batch atomically. A failure leaves no partial
         // table behind; never flush or replace another application's rules.
-        #[cfg(target_os = "linux")]
         let reverse_path_filter = ReversePathFilter::enable(device)?;
         nft(&script)?;
-        let guard = Self { table, closed: AtomicBool::new(false),
-            #[cfg(target_os = "linux")]
+        let mut guard = Self {
+            table,
+            closed: AtomicBool::new(false),
             reverse_path_filter,
-            #[cfg(target_os = "linux")]
             firewall: None,
-            #[cfg(target_os = "linux")]
             device: device.to_owned(),
-            #[cfg(target_os = "linux")]
             local_sources: sources,
         };
-        #[cfg(target_os = "linux")]
-        let guard = {
-            let mut guard = guard;
-            guard.firewall = openwrt::Firewall::enable(device, &guard.table)?;
-            guard
-        };
-        Ok(Some(guard))
+        guard.firewall = openwrt::Firewall::enable(device, &guard.table)?;
+        Ok(guard)
     }
 
     // Normal shutdown invokes this on spawn_blocking before dropping the guard.
@@ -119,13 +112,11 @@ impl AutoRedirect {
             if result.is_ok() { self.closed.store(true, Ordering::Release); }
             result
         };
-        #[cfg(target_os = "linux")]
         if let Some(firewall) = &self.firewall
             && let Err(error) = firewall.close()
         {
             warn!("failed to remove TUN fw4 include: {error}");
         }
-        #[cfg(target_os = "linux")]
         if let Some(rp_filter) = &self.reverse_path_filter
             && let Err(error) = rp_filter.restore()
         {
@@ -134,10 +125,8 @@ impl AutoRedirect {
         deletion
     }
 
-    #[cfg(target_os = "linux")]
     pub fn close(&self) -> io::Result<()> { self.cleanup() }
 
-    #[cfg(target_os = "linux")]
     pub fn update_sets(table: &str, cfg: &TunConfig) -> io::Result<()> {
         let mut script = String::new();
         write_sets(&mut script, cfg, table, false);
@@ -145,6 +134,7 @@ impl AutoRedirect {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for AutoRedirect {
     fn drop(&mut self) {
         if let Err(error) = self.cleanup() {
@@ -153,6 +143,7 @@ impl Drop for AutoRedirect {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn nft(script: &str) -> io::Result<()> {
     let mut child = Command::new("nft").args(["-f", "-"])
         .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped())
@@ -294,7 +285,6 @@ mod tests {
 
     #[test]
     fn rules_select_traffic_and_preserve_bypass_and_replies() {
-        assert!(AutoRedirect::start(&TunConfig::default(), "tun0", None).unwrap().is_none());
         let cfg = TunConfig { auto_redirect: true, so_mark: Some(123),
             routes: vec!["10.0.0.0/8".parse().unwrap()],
             route_exclude_address: vec!["10.1.0.0/16".parse().unwrap()],
@@ -444,7 +434,7 @@ mod linux_tests {
             include_interface: vec!["eth0".into()],
             include_uid: vec![1000, 1001], exclude_uid: vec![1002],
             ..Default::default() };
-        let guard = AutoRedirect::start(&cfg, "tun0", Some(12345)).unwrap().unwrap();
+        let guard = AutoRedirect::start(&cfg, "tun0", Some(12345)).unwrap();
         let table = guard.table.clone();
         let output = Command::new("nft").args(["list", "table", "inet", &table]).output().unwrap();
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));

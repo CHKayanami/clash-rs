@@ -86,7 +86,7 @@ async fn auto_redirect_strict_rp_filter_local_and_forwarded_replies() {
         tun.send(&reply(protocol, Ipv4Addr::new(10, 23, 0, 2), 53001)).await.unwrap();
         assert!(timeout(Duration::from_millis(150), lan.recv(&mut buffer)).await.is_err());
     }
-    let guard = AutoRedirect::start(&cfg, "tun0", None).unwrap().unwrap();
+    let guard = AutoRedirect::start(&cfg, "tun0", None).unwrap();
     // Emulate another firewall restoring a selected connection mark on replies.
     // Our ingress rule must clear its complete mark before forwarding to LAN.
     let restored = INPUT_MARK;
