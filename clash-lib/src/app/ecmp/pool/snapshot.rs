@@ -37,14 +37,6 @@ impl EcmpTarget {
         inner.stats.expire(now);
         let stats = inner.stats.clone();
         let enabled = self.is_enabled();
-        let next_probe_at = if enabled {
-            planner::next_schedule_at(&inner, &self.guard, &self.config, now)
-                .map(|ts| mono_to_unix(ts, now, now_u))
-                .unwrap_or(0)
-        } else {
-            0
-        };
-
         let mut top_ports = Vec::with_capacity(self.config.stock);
         let ports = &inner.ports;
         let mut add_port = |port, status| {
@@ -71,7 +63,15 @@ impl EcmpTarget {
             });
         };
         let available = inner.available_ports(&self.guard, &mut add_port);
-        for &port in &ports.cooling_good {
+        let next_probe_at = if enabled {
+            planner::next_schedule_at(&inner, available, &self.config, now)
+                .map(|ts| mono_to_unix(ts, now, now_u))
+                .unwrap_or(0)
+        } else {
+            0
+        };
+
+        for &(_, port) in &ports.cooling_good {
             add_port(port, "cooling");
         }
         for &port in &ports.in_use {

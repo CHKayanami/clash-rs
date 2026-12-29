@@ -229,13 +229,9 @@ impl ScheduledTarget {
         } else {
             IDLE_STATUS_RECHECK_INTERVAL
         };
-        // Trust cached queue state for targets with already-queued probes;
-        // launch-time locking and completion/scope/toggle dirty flags keep it
-        // consistent without re-locking every queued node on each tick.
-        let schedule_due = !self.status.has_queued_probes
-            && self.status.next_schedule_at.is_some_and(|due| now_m >= due);
+        // A due deadline makes this target a candidate. Dequeue rechecks
+        // inventory under the pool lock once the target gets a probe slot.
         let needs_lock = dirty
-            || schedule_due
             || self.status_checked_at.is_none_or(|last| {
                 now_inst.saturating_duration_since(last) >= fallback
             });
@@ -1684,52 +1680,92 @@ mod tests {
     }
 
     #[test]
-    fn cached_schedule_status_skips_redundant_refreshes_until_dirty_or_due() {
+    fn due_status_is_reused_until_dirty_or_periodic_recheck() {
+        let budgets = GlobalEcmpConfig::default().effective_budgets();
+        let t0 = Instant::now();
+        let now = now_mono();
+        for busy in [false, true] {
+            let mut entry = stale_target(t0, budgets);
+            if busy {
+                entry.target.seed_ready_port(61000, 12.0);
+                assert!(entry.target.guard.try_acquire(false, 61000));
+            }
+            let initial = entry.refresh_status_if_needed(t0, now);
+            assert_eq!(initial.next_schedule_at, Some(now));
+            assert!(!initial.has_queued_probes);
+            assert_eq!(initial.has_busy_ready, busy);
+            let interval = if busy {
+                BUSY_STATUS_RECHECK_INTERVAL
+            } else {
+                IDLE_STATUS_RECHECK_INTERVAL
+            };
+
+            // Other targets keep winning the global token.
+            for elapsed in 1..interval.as_secs() {
+                let tick = t0 + Duration::from_secs(elapsed);
+                let cached = entry.refresh_status_if_needed(tick, now + elapsed as i64);
+                assert_eq!(cached, initial);
+                assert_eq!(entry.status_checked_at, Some(t0));
+            }
+
+            if busy {
+                entry.target.guard.release(false, 61000);
+            }
+            let recheck = t0 + interval;
+            let at = now + interval.as_secs() as i64;
+            let refreshed = entry.refresh_status_if_needed(recheck, at);
+            assert!(!refreshed.has_busy_ready);
+            assert_eq!(entry.status_checked_at, Some(recheck));
+
+            entry.target.mark_schedule_dirty();
+            let next = recheck + Duration::from_millis(1);
+            entry.refresh_status_if_needed(next, at);
+            assert_eq!(entry.status_checked_at, Some(next));
+        }
+    }
+
+    #[test]
+    fn empty_dequeue_replaces_due_cache_and_advances_wakeup() {
         let cfg = GlobalEcmpConfig::default();
         let budgets = cfg.effective_budgets();
         let mgr = EcmpManager::new(cfg);
-        let t0 = Instant::now();
-        let now_m = now_mono();
-
-        let target = mgr
-            .register_target(
-                "stable-node".to_string(),
-                "127.0.0.1".to_string(),
-                443,
-                &EcmpOption {
-                    enabled: true,
-                    ..Default::default()
-                },
-            )
-            .unwrap();
+        let target = mgr.register_target(
+            "saturated".into(), "127.0.0.1".into(), 443,
+            &EcmpOption {
+                enabled: true,
+                port_range: Some("61000-61063".into()),
+                ..Default::default()
+            },
+        ).unwrap();
         target.ensure_scope(PoolScope {
-            dst_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443),
+            dst_addr: "127.0.0.1:443".parse().unwrap(),
             local_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
             iface: None,
             so_mark: None,
         });
+        let t0 = Instant::now();
+        let now = now_mono();
+        let mut entry = make_scheduled(target, t0, budgets);
+        entry.state.last_success_at = Some(t0);
+        let initial = entry.refresh_status_if_needed(t0, now);
+        assert_eq!(initial.next_schedule_at, Some(now));
 
-        let mut entry = make_scheduled(Arc::clone(&target), t0, budgets);
-        let first = entry.refresh_status_if_needed(t0, now_m);
-        assert!(first.has_scope);
-        assert!(entry.status_checked_at.is_some());
-
-        // Pretend the target is steady with next schedule far in the future.
-        entry.status.next_schedule_at = Some(now_m + 600);
-        entry.status.has_queued_probes = false;
-        entry.status.has_busy_ready = false;
-
-        // Without dirty flag or due deadline, status_checked_at must not move.
-        let t1 = t0 + Duration::from_secs(2);
-        let cached = entry.refresh_status_if_needed(t1, now_m + 2);
-        assert_eq!(cached.next_schedule_at, Some(now_m + 600));
-        assert_eq!(entry.status_checked_at, Some(t0));
-
-        // Marking dirty forces an immediate status refresh.
-        target.mark_schedule_dirty();
-        let t2 = t0 + Duration::from_secs(3);
-        let _ = entry.refresh_status_if_needed(t2, now_m + 3);
-        assert_eq!(entry.status_checked_at, Some(t2));
+        // Another target reserves the entire range after candidate selection.
+        for port in 61000..=61063 {
+            assert!(entry.target.guard.try_acquire(false, port));
+        }
+        let tick = t0 + Duration::from_millis(100);
+        assert!(entry.dequeue_probe(tick, 1, 1).is_none());
+        assert_eq!(entry.status_checked_at, Some(tick));
+        assert!(entry.status.next_schedule_at.is_some_and(|at| at > now));
+        let mut bucket = TokenBucket::new(
+            budgets.global_rate, GLOBAL_BUCKET_CAPACITY, tick,
+        );
+        let wake = compute_next_wakeup(
+            slice::from_mut(&mut entry), 1, 0, budgets, 0, false,
+            &mut bucket, tick, now,
+        );
+        assert!(wake.is_some_and(|at| at > tick));
     }
 
     #[test]

@@ -68,13 +68,12 @@ pub(super) fn earliest_waiting_retest_ready_at(
 fn inventory_goal(
     inner: &TargetInner,
     cfg: &ResolvedEcmpConfig,
-    guard: &LocalPortGuard,
+    ready: usize,
     stock: usize,
 ) -> (usize, bool) {
     if inner.schedule.cold || cfg.plan.transport != EcmpTransport::Tcp {
         return (cfg.stock, false);
     }
-    let ready = inner.available_ports(guard, |_, _| {});
     let reserve = cfg.stock.div_ceil(2);
     let refill = ready < cfg.stock.div_ceil(4)
         || (inner.schedule.refilling && ready < reserve);
@@ -132,7 +131,7 @@ fn next_batch(
 /// scheduling, or `None` if it has no scope or is waiting on inflight probes.
 pub(crate) fn next_schedule_at(
     inner: &TargetInner,
-    guard: &LocalPortGuard,
+    available: usize,
     cfg: &ResolvedEcmpConfig,
     now: i64,
 ) -> Option<i64> {
@@ -143,6 +142,8 @@ pub(crate) fn next_schedule_at(
     if inner.batch.inflight > 0 {
         return None;
     }
+    // Open batches skip the availability scan and must return above.
+    debug_assert!(!inner.batch.open);
     if let Some(until) = inner.schedule.paused_until.filter(|&at| at > now) {
         return Some(until);
     }
@@ -150,7 +151,7 @@ pub(crate) fn next_schedule_at(
         return Some(now);
     }
     let stock = inner.ports.qualified_count(now);
-    let (goal, refill) = inventory_goal(inner, cfg, guard, stock);
+    let (goal, refill) = inventory_goal(inner, cfg, available, stock);
     Some(next_batch(inner, cfg, now, stock, goal, refill).0.max(now))
 }
 
@@ -181,7 +182,8 @@ pub(crate) fn schedule_if_needed(
         inner.schedule.cold = false;
     }
 
-    let (goal, refill) = inventory_goal(inner, cfg, guard, stock);
+    let available = inner.available_ports(guard, |_, _| {});
+    let (goal, refill) = inventory_goal(inner, cfg, available, stock);
     inner.schedule.refilling = refill;
     let (due, mut needs_explore) = next_batch(inner, cfg, now, stock, goal, refill);
     if now < due {
@@ -208,7 +210,9 @@ pub(crate) fn schedule_if_needed(
     let retests = if first {
         Vec::new()
     } else {
-        collect_retests(inner, cfg, guard, is_v6, now, stock, goal)
+        collect_retests(
+            inner, cfg, guard.occupancy(is_v6), now, stock, goal, available,
+        )
     };
 
     let explore_limit = if first {
@@ -261,11 +265,11 @@ pub(crate) fn schedule_if_needed(
 fn collect_retests(
     inner: &mut TargetInner,
     cfg: &ResolvedEcmpConfig,
-    guard: &LocalPortGuard,
-    is_v6: bool,
+    busy: impl Fn(u16) -> bool,
     now: i64,
     stock: usize,
     goal: usize,
+    available: usize,
 ) -> Vec<u16> {
     let limit = cfg.plan.recheck;
     let mut retests = Vec::with_capacity(limit);
@@ -274,7 +278,7 @@ fn collect_retests(
     let refresh = if inner.schedule.refilling && stock < goal {
         0
     } else {
-        (inner.available_ports(guard, |_, _| {}) / 2).min(limit)
+        (available / 2).min(limit)
     };
     if refresh > 0 {
         // Confirm first strikes even outside the normal refresh suffix.
@@ -283,7 +287,7 @@ fn collect_retests(
             let rec = inner.ports.measured.get(&e.port)?;
             ((i < goal || rec.over_limit)
                 && rec.needs_refresh(inner.ports.epoch, now)
-                && !guard.is_busy(is_v6, e.port))
+                && !busy(e.port))
                 .then_some((!rec.over_limit, rec.measured_rel, e.port))
         }).collect();
         due.sort_unstable();

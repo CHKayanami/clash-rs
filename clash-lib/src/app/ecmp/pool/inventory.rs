@@ -1,6 +1,6 @@
 use std::{
     cmp::{Ordering, Reverse},
-    collections::{BinaryHeap, HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
 };
 
 use super::super::{
@@ -134,14 +134,15 @@ impl PartialOrd for ReadyPortEntry {
     }
 }
 
-/// Owned port state: sparse quality records, sorted ready ports, cooldown heap,
+/// Owned port state: sparse quality records, sorted ready ports, cooldown index,
 /// active lease/probe occupancy, and retest candidates.
 pub(crate) struct PortInventory {
     pub epoch: i64,
     pub measured: HashMap<u16, CompactPortRecord>,
     pub ready_ports: Vec<ReadyPortEntry>,
-    pub cooling_heap: BinaryHeap<Reverse<(i64, u16)>>,
-    pub cooling_good: HashSet<u16>,
+    // One (hold_rel, port) per qualified cooling port. Remove the old key
+    // before changing hold_rel, which also tracks unqualified cooldowns.
+    pub cooling_good: BTreeSet<(u32, u16)>,
     pub in_use: HashSet<u16>,
     pub reserved: HashSet<u16>,
     pub waiting_retest: Vec<u16>,
@@ -154,8 +155,7 @@ impl PortInventory {
             epoch: now_mono().saturating_sub(EPOCH_HEADROOM_SECS),
             measured: HashMap::new(),
             ready_ports: Vec::new(),
-            cooling_heap: BinaryHeap::new(),
-            cooling_good: HashSet::new(),
+            cooling_good: BTreeSet::new(),
             in_use: HashSet::new(),
             reserved: HashSet::new(),
             waiting_retest: Vec::new(),
@@ -167,7 +167,6 @@ impl PortInventory {
         self.epoch = now_mono().saturating_sub(EPOCH_HEADROOM_SECS);
         self.measured.clear();
         self.ready_ports.clear();
-        self.cooling_heap.clear();
         self.cooling_good.clear();
         self.in_use.clear();
         self.reserved.clear();
@@ -178,7 +177,6 @@ impl PortInventory {
     pub(crate) fn reset_quality_preserving_cooldowns(&mut self, now: i64) {
         self.ready_ports.clear();
         self.cooling_good.clear();
-        self.cooling_heap.clear();
         self.waiting_retest.clear();
         for rec in self.measured.values_mut() {
             rec.measured_rel = 0;
@@ -204,8 +202,13 @@ impl PortInventory {
     }
 
     // Stored worst-to-best so hot-path acquisition pops from the tail in O(1).
-    pub fn insert_ready(&mut self, entry: ReadyPortEntry) {
-        self.remove_ready(entry.port);
+    fn insert_ready(&mut self, port: u16, rec: CompactPortRecord) {
+        let entry = ReadyPortEntry {
+            port,
+            rtt_us: rec.rtt_us,
+            measured_rel: rec.measured_rel,
+        };
+        self.remove_ready(port);
         let pos = self.ready_ports.partition_point(|e| *e > entry);
         self.ready_ports.insert(pos, entry);
     }
@@ -251,8 +254,8 @@ impl PortInventory {
         rec.over_limit = false;
         rec.measured_rel = measured_rel;
         rec.rtt_us = 0;
+        Self::remove_cooling(&mut self.cooling_good, rec.hold_rel, port);
         self.remove_ready(port);
-        self.cooling_good.remove(&port);
         previous
     }
 
@@ -315,26 +318,27 @@ impl PortInventory {
         self.waiting_retest = waiting;
     }
 
+    fn remove_cooling(index: &mut BTreeSet<(u32, u16)>, hold_rel: u32, port: u16) {
+        if hold_rel != 0 {
+            index.remove(&(hold_rel, port));
+        }
+    }
+
     pub fn mark_cooldown(&mut self, port: u16, until: i64, now: i64) {
         let rel = self.to_rel(until);
         let rec = self.measured.entry(port).or_default();
-        let extended = rel > rec.hold_rel;
-        if extended {
+        if rel > rec.hold_rel {
+            Self::remove_cooling(&mut self.cooling_good, rec.hold_rel, port);
             rec.hold_rel = rel;
         }
-        let is_good = rec.is_good(self.epoch, now);
-        let effective_until = rec.hold_until(self.epoch);
-        if effective_until > now {
-            self.remove_ready(port);
-            if is_good
+        if rec.hold_until(self.epoch) > now {
+            if rec.is_good(self.epoch, now)
                 && !self.in_use.contains(&port)
                 && !self.reserved.contains(&port)
             {
-                let inserted = self.cooling_good.insert(port);
-                if inserted || extended {
-                    self.cooling_heap.push(Reverse((effective_until, port)));
-                }
+                self.cooling_good.insert((rec.hold_rel, port));
             }
+            self.remove_ready(port);
         }
     }
 
@@ -393,9 +397,9 @@ impl PortInventory {
             rec.rtt_us = 0;
             rec.over_limit = false;
             rec.measured_rel = measured_rel;
+            Self::remove_cooling(&mut self.cooling_good, rec.hold_rel, port);
         }
         self.remove_ready(port);
-        self.cooling_good.remove(&port);
         self.waiting_retest.retain(|&candidate| candidate != port);
     }
 
@@ -404,94 +408,65 @@ impl PortInventory {
     /// skipped launch due to cross-target `LocalPortGuard` contention or when
     /// a business lease is released.
     pub fn restore_ready_if_qualified(&mut self, port: u16, now: i64) {
-        if self.in_use.contains(&port) || self.reserved.contains(&port) {
-            self.remove_ready(port);
-            self.cooling_good.remove(&port);
-            return;
-        }
-        if let Some(&rec) = self.measured.get(&port)
-            && rec.is_good(self.epoch, now)
-        {
-            let hold_until = rec.hold_until(self.epoch);
-            if hold_until > now {
-                self.remove_ready(port);
-                if self.cooling_good.insert(port) {
-                    self.cooling_heap.push(Reverse((hold_until, port)));
-                }
-            } else {
-                self.cooling_good.remove(&port);
-                self.insert_ready(ReadyPortEntry {
-                    port,
-                    rtt_us: rec.rtt_us,
-                    measured_rel: rec.measured_rel,
-                });
-            }
-        }
+        self.restore_port(port, now, false);
     }
 
-    /// Restore an interrupted `Recheck` port back to its prior pool role:
-    /// still-qualified ports return to `ready_ports`/`cooling_good`, while
-    /// retest candidates return to `waiting_retest` without losing cooldowns.
+    /// An interrupted recheck can also return to the unqualified candidate list.
     pub fn restore_recheck_port(&mut self, port: u16, now: i64) {
-        if self.in_use.contains(&port) || self.reserved.contains(&port) {
-            self.remove_ready(port);
-            self.cooling_good.remove(&port);
-            return;
-        }
+        self.restore_port(port, now, true);
+    }
+
+    fn restore_port(&mut self, port: u16, now: i64, restore_candidate: bool) {
         let Some(&rec) = self.measured.get(&port) else {
             return;
         };
-        if rec.is_good(self.epoch, now) {
-            self.restore_ready_if_qualified(port, now);
-        } else if rec.is_retest_candidate(self.epoch, now) {
+        if self.in_use.contains(&port) || self.reserved.contains(&port) {
+            self.remove_ready(port);
+            Self::remove_cooling(&mut self.cooling_good, rec.hold_rel, port);
+        } else if rec.is_good(self.epoch, now) {
+            if rec.hold_until(self.epoch) > now {
+                self.remove_ready(port);
+                self.cooling_good.insert((rec.hold_rel, port));
+            } else {
+                Self::remove_cooling(&mut self.cooling_good, rec.hold_rel, port);
+                self.insert_ready(port, rec);
+            }
+        } else if restore_candidate && rec.is_retest_candidate(self.epoch, now) {
             self.enqueue_waiting_retest(port);
         }
     }
 
     pub(crate) fn promote_cooled(&mut self, now: i64) {
-        while let Some(&Reverse((until, port))) = self.cooling_heap.peek() {
-            if until > now {
+        while let Some(&(hold_rel, port)) = self.cooling_good.first() {
+            if self.epoch + i64::from(hold_rel) > now {
                 break;
             }
-            self.cooling_heap.pop();
-            let Some(&rec) = self.measured.get(&port) else {
-                self.cooling_good.remove(&port);
-                continue;
-            };
-            if rec.hold_until(self.epoch) > now {
-                // Stale heap entry from an earlier shorter cooldown; leave
-                // `cooling_good` intact for the newer heap entry to promote.
-                continue;
-            }
-            if !self.cooling_good.remove(&port) {
-                continue;
-            }
-            if rec.is_good(self.epoch, now)
+            self.cooling_good.pop_first();
+            if let Some(&rec) = self.measured.get(&port)
+                && rec.is_good(self.epoch, now)
                 && !self.in_use.contains(&port)
                 && !self.reserved.contains(&port)
             {
-                self.insert_ready(ReadyPortEntry {
-                    port,
-                    rtt_us: rec.rtt_us,
-                    measured_rel: rec.measured_rel,
-                });
+                debug_assert_eq!(rec.hold_rel, hold_rel);
+                self.insert_ready(port, rec);
             }
         }
     }
 
     pub fn drain_expired_cooling(&mut self, now: i64) {
         self.promote_cooled(now);
-        let epoch = self.epoch;
-        let measured = &self.measured;
-        self.ready_ports.retain(|e| {
-            measured
-                .get(&e.port)
-                .is_some_and(|rec| rec.is_good(epoch, now) && rec.hold_until(epoch) <= now)
-        });
-        self.cooling_good.retain(|port| {
-            measured
-                .get(port)
-                .is_some_and(|rec| rec.is_good(epoch, now) && rec.hold_until(epoch) > now)
+        // Ready entries are removed on lease, recheck, cooldown or loss of
+        // qualification. Only TTL expiry can invalidate them in place.
+        let cutoff = now - PORT_TTL_SECS - self.epoch;
+        self.ready_ports.retain(|e| i64::from(e.measured_rel) > cutoff);
+        debug_assert!(self.ready_ports.iter().all(|e| {
+            self.measured.get(&e.port).is_some_and(|rec| {
+                rec.measured_rel == e.measured_rel && rec.rtt_us == e.rtt_us
+                    && rec.rtt_us != 0
+            })
+        }));
+        self.cooling_good.retain(|&(_, port)| {
+            self.measured.get(&port).is_some_and(|rec| rec.is_good(self.epoch, now))
         });
     }
 

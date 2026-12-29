@@ -340,14 +340,11 @@ impl EcmpTarget {
         inner: &mut TargetInner,
         now: i64,
     ) -> TargetScheduleStatus {
-        let mut has_busy_ready = false;
+        // An open batch is scheduled solely by its queue and inflight count.
+        let mut available = 0;
         if !inner.batch.open {
             inner.ports.drain_expired_cooling(now);
-            let available = inner.available_ports(&self.guard, |_, st| {
-                if st == "busy" {
-                    has_busy_ready = true;
-                }
-            });
+            available = inner.available_ports(&self.guard, |_, _| {});
             if inner.schedule.refilling
                 && available >= self.config.stock.div_ceil(2)
             {
@@ -356,7 +353,7 @@ impl EcmpTarget {
         }
         let has_scope = inner.scope.is_some();
         let next_schedule_at =
-            planner::next_schedule_at(inner, &self.guard, &self.config, now);
+            planner::next_schedule_at(inner, available, &self.config, now);
         // A new deficit can advance a maintenance deadline, but cannot move
         // a scheduled probe earlier than the per-target batch deadline.
         inner.schedule.refill_wake_pending = !inner.batch.open
@@ -369,7 +366,8 @@ impl EcmpTarget {
             has_queued_probes: has_scope && !inner.batch.queue.is_empty(),
             next_schedule_at,
             cold_or_refilling: inner.schedule.cold || inner.schedule.refilling,
-            has_busy_ready,
+            has_busy_ready: !inner.batch.open
+                && available < inner.ports.ready_ports.len(),
         }
     }
 

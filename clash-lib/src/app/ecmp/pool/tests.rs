@@ -485,7 +485,8 @@ fn maintenance_with_full_stock_runs_exploration_and_advances_deadline_without_sp
             inner.schedule.next_maintenance_at > maint_at,
             "next_maintenance_at must advance after exploration maintenance batch"
         );
-        planner::next_schedule_at(&inner, &target.guard, &target.config, maint_at)
+        let available = inner.available_ports(&target.guard, |_, _| {});
+        planner::next_schedule_at(&inner, available, &target.config, maint_at)
     };
     assert!(
         next_after_maint.is_some_and(|ts| ts > maint_at),
@@ -535,7 +536,8 @@ fn maintenance_with_full_stock_runs_exploration_and_advances_deadline_without_sp
     assert!(constrained.pop_next_probe_at(t1, 64).is_none());
     let next_constrained = {
         let inner = constrained.inner.lock();
-        planner::next_schedule_at(&inner, &constrained.guard, &constrained.config, t1)
+        let available = inner.available_ports(&constrained.guard, |_, _| {});
+        planner::next_schedule_at(&inner, available, &constrained.config, t1)
     };
     assert!(
         next_constrained.is_some_and(|ts| ts > t1),
@@ -562,7 +564,9 @@ fn low_stock_earliest_at_is_respected_and_exploration_maintenance_preserves_good
         inner.schedule.cold = false;
         inner.ports.waiting_retest.push(61010);
         inner.schedule.next_batch_at = t0 + 30;
-        let sched = planner::next_schedule_at(&inner, &low.guard, &low.config, t0);
+        let sched = planner::next_schedule_at(
+            &inner, inner.available_ports(&low.guard, |_, _| {}), &low.config, t0,
+        );
         assert_eq!(sched, Some(t0 + 30));
     }
     assert!(low.pop_next_probe_at(t0, 16).is_none());
@@ -1699,7 +1703,9 @@ fn expired_waiting_retest_is_dropped_and_dequeue_enforces_cooldown() {
     let inner = target.inner.lock();
     assert!(!inner.ports.reserved.contains(&61020));
     assert!(
-        inner.ports.cooling_good.contains(&61020),
+        inner.ports.cooling_good.contains(&(
+            inner.ports.to_rel(t_later + 125), 61020,
+        )),
         "skipped cooling Recheck port must be restored to cooling_good"
     );
 }
@@ -2499,7 +2505,9 @@ fn disabling_mid_recheck_batch_preserves_qualified_and_waiting_retest_candidates
         // Queued qualified port returns directly to ready_ports.
         assert!(inner.ports.ready_ports.iter().any(|e| e.port == qual_queued));
         // Inflight qualified port enters cooling_good with cooldown preserved.
-        assert!(inner.ports.cooling_good.contains(&qual_inflight));
+        assert!(inner.ports.cooling_good.contains(&(
+            inner.ports.to_rel(t0 + 125), qual_inflight,
+        )));
         // Queued waiting_retest, inflight waiting_retest, and both completed
         // retest_round ports are preserved in waiting_retest (with cooldowns on
         // the probed ones).
@@ -2832,6 +2840,39 @@ fn percentile_refill_wakes_once_and_counts_pending_cooling_supply() {
 }
 
 #[test]
+fn due_refill_rechecks_recovered_inventory_before_starting_a_batch() {
+    let (target, _) = quality_target();
+    let now = now_mono();
+    let maintenance = now + MAINTENANCE_INTERVAL_SECS;
+    {
+        let mut inner = target.inner.lock();
+        inner.schedule.refilling = true;
+        inner.schedule.next_maintenance_at = maintenance;
+        inner.schedule.next_batch_at = now;
+        for port in 61000..61008 {
+            inner.ports.qualify_port(&target.config, port, 10.0, now, now);
+            assert!(target.guard.try_acquire(false, port));
+        }
+    }
+    let cached = target.schedule_status(now);
+    assert_eq!(cached.next_schedule_at, Some(now));
+    assert!(cached.cold_or_refilling);
+
+    // Shared reservations disappear without dirtying this target's cache.
+    target.take_schedule_dirty();
+    for port in 61000..61008 {
+        target.guard.release(false, port);
+    }
+    assert!(!target.take_schedule_dirty());
+    let pop = target.pop_next_probe_with_status(now + 1, 1, false);
+    assert!(pop.job.is_none());
+    assert!(!pop.status.cold_or_refilling);
+    assert!(!pop.status.has_busy_ready);
+    assert_eq!(pop.status.next_schedule_at, Some(maintenance));
+    assert!(!target.is_batch_open());
+}
+
+#[test]
 fn refill_wakes_again_after_cooling_supply_is_consumed() {
     let (target, scope) = quality_target();
     let now = now_mono();
@@ -3114,6 +3155,59 @@ fn atomic_scope_family_counters_and_best_port_order() {
 }
 
 #[test]
+fn rechecks_share_a_cooldown_deadline_without_duplicate_entries() {
+    let (target, _) = quality_target();
+    let mut ports = PortInventory::new();
+    let now = now_mono();
+    for port in 61000..61008 {
+        ports.qualify_port(&target.config, port, 15.0, now - 60, now);
+        assert!(ports.reserve_probe(port, true));
+        ports.release_reservation(port);
+        ports.mark_cooldown(port, now + 125, now);
+        let previous = ports.record_probe_measurement(port, now).unwrap();
+        assert_eq!(ports.cooling_good.len(), usize::from(port - 61000));
+        let obs = Observation {
+            port,
+            ms: 14.0,
+            measured_at: now,
+            kind: ProbeKind::Recheck,
+        };
+        assert!(ports.renew_port(&target.config, obs, previous, 20.0, now));
+    }
+    assert_eq!(ports.cooling_good.len(), 8);
+    ports.promote_cooled(now + 124);
+    assert!(ports.ready_ports.is_empty());
+    ports.promote_cooled(now + 125);
+    assert!(ports.cooling_good.is_empty());
+    assert_eq!(ports.ready_ports.len(), 8);
+    // A caller can sample the clock before waiting for the inventory lock.
+    ports.drain_expired_cooling(now + 124);
+    assert_eq!(ports.qualified_count(now + 125), 8);
+}
+
+#[test]
+fn ready_and_cooling_ports_expire_at_the_measurement_ttl() {
+    let (target, _) = quality_target();
+    let mut ports = PortInventory::new();
+    let now = now_mono();
+    let measured = now - PORT_TTL_SECS + 1;
+    for port in 61000..61003 {
+        ports.qualify_port(&target.config, port, 12.0, measured, now);
+    }
+    ports.mark_cooldown(61001, now + 125, now);
+    ports.qualify_port(&target.config, 61002, 14.0, now, now);
+    ports.drain_expired_cooling(now);
+    assert_eq!(ports.qualified_count(now), 3);
+    ports.drain_expired_cooling(now + 1);
+    assert!(ports.cooling_good.is_empty());
+    assert!(ports.is_cooling(61001, now + 1));
+    assert_eq!(ports.ready_ports.len(), 1);
+    assert_eq!(ports.ready_ports[0].port, 61002);
+    ports.drain_expired_cooling(now + 125);
+    assert_eq!(ports.qualified_count(now + 125), 1);
+}
+
+#[test]
 fn extending_port_cooldown_repromotes_after_extended_deadline_without_losing_port() {
     let target = test_target(125, None);
     let scope = PoolScope {
@@ -3129,30 +3223,29 @@ fn extending_port_cooldown_repromotes_after_extended_deadline_without_losing_por
         let mut inner = target.inner.lock();
         inner.ports.qualify_port(&target.config, 61100, 18.0, t0, t0);
         inner.ports.mark_cooldown(61100, t0 + 100, t0);
-        assert!(inner.ports.cooling_good.contains(&61100));
+        let original = (inner.ports.to_rel(t0 + 100), 61100);
+        let extended = (inner.ports.to_rel(t0 + 200), 61100);
+        assert!(inner.ports.cooling_good.contains(&original));
         assert!(inner.ports.ready_ports.is_empty());
 
-        // Extend cooldown while the port is already in cooling_good.
+        // Replace the old deadline, preserving the longer hold on shorter updates.
         inner.ports.mark_cooldown(61100, t0 + 200, t0 + 50);
-
-        // At the original expiry, stale heap entry must be skipped without
-        // prematurely restoring the port or removing it from cooling_good.
+        inner.ports.mark_cooldown(61100, t0 + 150, t0 + 60);
+        assert_eq!(inner.ports.cooling_good.len(), 1);
+        assert!(inner.ports.cooling_good.contains(&extended));
         inner.ports.drain_expired_cooling(t0 + 100);
-        assert!(inner.ports.cooling_good.contains(&61100));
         assert!(inner.ports.ready_ports.is_empty());
 
-        // At the extended expiry, the newer heap entry restores the port.
         inner.ports.drain_expired_cooling(t0 + 200);
-        assert!(!inner.ports.cooling_good.contains(&61100));
+        assert!(inner.ports.cooling_good.is_empty());
         assert!(inner.ports.ready_ports.iter().any(|e| e.port == 61100));
 
-        // Disqualifying while a stale heap entry remains must never resurrect it.
         inner.ports.mark_cooldown(61100, t0 + 300, t0 + 200);
         inner.ports.mark_cooldown(61100, t0 + 400, t0 + 210);
         inner.ports.disqualify_port(61100, t0 + 220);
+        assert!(inner.ports.cooling_good.is_empty());
         inner.ports.drain_expired_cooling(t0 + 450);
         assert!(inner.ports.ready_ports.is_empty());
-        assert!(!inner.ports.cooling_good.contains(&61100));
     }
 }
 
