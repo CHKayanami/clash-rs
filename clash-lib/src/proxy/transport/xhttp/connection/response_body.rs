@@ -3,7 +3,8 @@ use bytes::Bytes;
 use futures::ready;
 use h2::RecvStream;
 use hyper::body::{Body, Incoming};
-use super::{ConnectionLease, http2::{UploadTask, poll_data}};
+use crate::proxy::transport::h2_common::poll_recv_data;
+use super::{ConnectionLease, http2::UploadTask};
 
 pub(super) enum IncomingBody {
     Http1(Incoming),
@@ -22,7 +23,7 @@ impl IncomingBody {
                     None => return Poll::Ready(None),
                 }
             },
-            Self::Http2(body) => poll_data(body, cx),
+            Self::Http2(body) => poll_recv_data(body, cx).map(Result::transpose),
         }
     }
 }

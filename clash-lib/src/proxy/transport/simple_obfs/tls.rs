@@ -1,10 +1,9 @@
 // a rust implementation of https://github.com/shadowsocks/simple-obfs
 
-use byteorder::{BigEndian, ByteOrder, WriteBytesExt};
+use super::super::pending_write::PendingWrite;
 use bytes::BufMut;
 use chrono::Utc;
 use std::{
-    borrow::Cow,
     io,
     pin::Pin,
     task::{Context, Poll, ready},
@@ -61,15 +60,10 @@ enum ReadState {
 
 pub struct TLSObfs {
     inner: AnyStream,
-    server: String,
+    server: Option<String>,
     // bytes left to deliver from the current TLS payload record
     remain: usize,
-    // write side: current TLS-wrapped chunk being sent to the inner stream
-    first_request: bool,
-    write_buf: Vec<u8>,
-    write_pos: usize,
-    // Source byte count still owed to poll_write, even if flush drained the chunk.
-    write_committed: usize,
+    pending: PendingWrite,
     read_state: ReadState,
 }
 
@@ -87,37 +81,19 @@ impl AsyncWrite for TLSObfs {
             return Poll::Ready(Ok(0));
         }
 
-        // If a previous chunk is still being sent, finish draining it first.
-        // Returning Ok(write_committed) signals to the caller how many source
-        // bytes that chunk covered; the caller then advances its window.
-        if this.write_committed > 0 {
-            ready!(drain_write_buf(this, cx))?;
-            let committed = this.write_committed;
-            this.write_committed = 0;
-            return Poll::Ready(Ok(committed));
-        }
-
-        // Wrap the next chunk (at most CHUNK_SIZE source bytes) into a TLS
-        // Application Data record (or ClientHello for the very first write).
+        ready!(this.pending.drain(&mut this.inner, cx))?;
         let end = CHUNK_SIZE.min(buf.len());
         let chunk = &buf[..end];
-        this.write_buf = if this.first_request {
-            this.first_request = false;
-            make_client_hello_msg(chunk, &this.server).into_owned()
+        if let Some(server) = this.server.take() {
+            this.pending.bytes = make_client_hello_msg(chunk, &server);
         } else {
-            let mut v = Vec::with_capacity(5 + chunk.len());
-            v.extend_from_slice(&[0x17, 0x03, 0x03]);
-            v.push((chunk.len() >> 8) as u8);
-            v.push((chunk.len() & 0xff) as u8);
-            v.extend_from_slice(chunk);
-            v
-        };
-        this.write_pos = 0;
-        this.write_committed = end;
-
-        ready!(drain_write_buf(this, cx))?;
-        this.write_committed = 0;
-        Poll::Ready(Ok(end))
+            let record = &mut this.pending.bytes;
+            record.reserve(5 + end);
+            record.extend_from_slice(&[0x17, 0x03, 0x03]);
+            record.put_u16(end as u16);
+            record.extend_from_slice(chunk);
+        }
+        this.pending.submit(&mut this.inner, cx, end)
     }
 
     fn poll_flush(
@@ -125,7 +101,7 @@ impl AsyncWrite for TLSObfs {
         cx: &mut Context<'_>,
     ) -> Poll<Result<(), io::Error>> {
         let this = self.get_mut();
-        ready!(drain_write_buf(this, cx))?;
+        ready!(this.pending.drain(&mut this.inner, cx))?;
         Pin::new(&mut this.inner).poll_flush(cx)
     }
 
@@ -134,28 +110,9 @@ impl AsyncWrite for TLSObfs {
         cx: &mut Context<'_>,
     ) -> Poll<Result<(), io::Error>> {
         let this = self.get_mut();
-        ready!(drain_write_buf(this, cx))?;
+        ready!(this.pending.drain(&mut this.inner, cx))?;
         Pin::new(&mut this.inner).poll_shutdown(cx)
     }
-}
-
-/// Send all remaining bytes of `this.write_buf[this.write_pos..]` to the inner
-/// stream, advancing `this.write_pos` as each partial write completes.
-fn drain_write_buf(
-    this: &mut TLSObfs,
-    cx: &mut Context<'_>,
-) -> Poll<Result<(), io::Error>> {
-    while this.write_pos < this.write_buf.len() {
-        let n = ready!(
-            Pin::new(&mut this.inner)
-                .poll_write(cx, &this.write_buf[this.write_pos..])
-        )?;
-        if n == 0 {
-            return Poll::Ready(Err(io::Error::from(io::ErrorKind::WriteZero)));
-        }
-        this.write_pos += n;
-    }
-    Poll::Ready(Ok(()))
 }
 
 impl AsyncRead for TLSObfs {
@@ -238,7 +195,7 @@ impl AsyncRead for TLSObfs {
                 // Extract length and prepare for the next record header.
                 let length = match &this.read_state {
                     ReadState::ReadingLength(len_buf, _) => {
-                        BigEndian::read_u16(len_buf) as usize
+                        u16::from_be_bytes(*len_buf) as usize
                     }
                     _ => unreachable!(),
                 };
@@ -255,11 +212,11 @@ impl AsyncRead for TLSObfs {
     }
 }
 
-fn make_client_hello_msg<'a>(data: &[u8], server: &str) -> Cow<'a, [u8]> {
+fn make_client_hello_msg(data: &[u8], server: &str) -> Vec<u8> {
     let random_bytes = rand::random::<[u8; 28]>();
     let session_id = rand::random::<[u8; 32]>();
 
-    let mut buf: Vec<u8> = Vec::new();
+    let mut buf = Vec::with_capacity(217 + data.len() + server.len());
 
     // handshake, TLS 1.0 version, length
     buf.put_u8(22);
@@ -271,13 +228,11 @@ fn make_client_hello_msg<'a>(data: &[u8], server: &str) -> Cow<'a, [u8]> {
     // clientHello, length, TLS 1.2 version
     buf.put_u8(1);
     buf.put_u8(0);
-    buf.write_u16::<BigEndian>((208 + data.len() + server.len()) as u16)
-        .unwrap();
+    buf.put_u16((208 + data.len() + server.len()) as u16);
     buf.put_slice(&[0x03, 0x03]);
 
     // random with timestamp, sid len, sid
-    buf.write_u32::<BigEndian>(Utc::now().timestamp() as u32)
-        .unwrap();
+    buf.put_u32(Utc::now().timestamp() as u32);
     buf.put_slice(&random_bytes);
     buf.put_u8(32);
     buf.put_slice(&session_id);
@@ -296,22 +251,19 @@ fn make_client_hello_msg<'a>(data: &[u8], server: &str) -> Cow<'a, [u8]> {
     buf.put_slice(&[0x01, 0x00]);
 
     // extension length
-    buf.write_u16::<BigEndian>((79 + data.len() + server.len()) as u16)
-        .unwrap();
+    buf.put_u16((79 + data.len() + server.len()) as u16);
 
     // session ticket
     buf.put_slice(&[0x00, 0x23]);
-    buf.write_u16::<BigEndian>(data.len() as u16).unwrap();
+    buf.put_u16(data.len() as u16);
     buf.put_slice(data);
 
     // server name
     buf.put_slice(&[0x00, 0x00]);
-    buf.write_u16::<BigEndian>((server.len() + 5) as u16)
-        .unwrap();
-    buf.write_u16::<BigEndian>((server.len() + 3) as u16)
-        .unwrap();
+    buf.put_u16((server.len() + 5) as u16);
+    buf.put_u16((server.len() + 3) as u16);
     buf.put_u8(0);
-    buf.write_u16::<BigEndian>(server.len() as u16).unwrap();
+    buf.put_u16(server.len() as u16);
     buf.put_slice(server.as_bytes());
 
     // ec_point
@@ -335,19 +287,16 @@ fn make_client_hello_msg<'a>(data: &[u8], server: &str) -> Cow<'a, [u8]> {
 
     // extended master secret
     buf.put_slice(&[0x00, 0x17, 0x00, 0x00]);
-    Cow::Owned(buf)
+    buf
 }
 
 impl TLSObfs {
     pub fn new(inner: AnyStream, server: String) -> Self {
         TLSObfs {
             inner,
-            server,
+            server: Some(server),
             remain: 0,
-            first_request: true,
-            write_buf: Vec::new(),
-            write_pos: 0,
-            write_committed: 0,
+            pending: PendingWrite::default(),
             // First response: skip 105-byte TLS handshake preamble
             // (ServerHello 96 B + ChangeCipherSpec 6 B + type/version 3 B).
             read_state: ReadState::SkippingHeader {

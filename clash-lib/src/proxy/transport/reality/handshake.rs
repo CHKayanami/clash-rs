@@ -31,12 +31,11 @@ const SESSION_ID_LEN: usize = 32;
 pub(super) async fn reality_connect<S>(
     stream: S,
     config: &RealityConfig,
-    chrome: bool,
 ) -> io::Result<SslStream<S>>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let context = get_reality_context(chrome)
+    let context = get_reality_context(config.chrome)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
     let mut ssl = Ssl::new(context)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
@@ -49,7 +48,7 @@ where
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
     }
 
-    if chrome {
+    if config.chrome {
         ssl.set_permute_extensions(true);
         ssl.set_enable_ech_grease(true);
         if config.alps {

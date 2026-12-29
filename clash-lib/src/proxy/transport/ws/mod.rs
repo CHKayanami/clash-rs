@@ -1,13 +1,13 @@
-use std::{borrow::Cow, collections::HashMap};
+use std::{collections::HashMap, error::Error, io};
 
-use http::{Request, StatusCode, header::HOST};
+use http::{HeaderName, HeaderValue, Request, header::{HOST, SEC_WEBSOCKET_KEY}};
 use tokio_tungstenite::{
     client_async_with_config,
     tungstenite::{handshake::client::generate_key, protocol::WebSocketConfig},
 };
 
 use super::Transport;
-use crate::{common::errors::map_io_error, proxy::AnyStream};
+use crate::{common::http::format_authority_host, proxy::AnyStream};
 
 mod websocket;
 mod websocket_early_data;
@@ -16,13 +16,10 @@ pub use websocket::WebsocketConn;
 pub use websocket_early_data::WebsocketEarlyDataConn;
 
 pub struct Client {
-    server: String,
-    port: u16,
-    path: String,
-    headers: HashMap<String, String>,
+    request: Request<()>,
     ws_config: Option<WebSocketConfig>,
     max_early_data: usize,
-    early_data_header_name: String,
+    early_data_header_name: Option<HeaderName>,
 }
 
 impl Client {
@@ -34,79 +31,68 @@ impl Client {
         ws_config: Option<WebSocketConfig>,
         max_early_data: usize,
         early_data_header_name: String,
-    ) -> Self {
-        Self {
-            server,
-            port,
-            path,
-            headers,
-            ws_config,
-            max_early_data,
-            early_data_header_name,
-        }
-    }
-
-    fn req(&self) -> Request<()> {
-        let authority_host = format_authority_host(&self.server);
+    ) -> io::Result<Self> {
+        let authority_host = format_authority_host(&server);
         let mut request = Request::builder()
             .method("GET")
             .header("Connection", "Upgrade")
             .header("Upgrade", "websocket")
             .header("Sec-WebSocket-Version", "13")
-            .header("Sec-WebSocket-Key", generate_key())
-            .uri(format!("ws://{authority_host}:{}{}", self.port, self.path));
-        if !self.headers.keys().any(|k| k.eq_ignore_ascii_case("host")) {
-            if matches!(self.port, 80 | 443) {
+            .uri(format!("ws://{authority_host}:{port}{path}"));
+        if !headers.keys().any(|k| k.eq_ignore_ascii_case("host")) {
+            if matches!(port, 80 | 443) {
                 request = request.header(HOST, authority_host.as_ref());
             } else {
                 request =
-                    request.header(HOST, format!("{authority_host}:{}", self.port));
+                    request.header(HOST, format!("{authority_host}:{port}"));
             }
         }
-        for (k, v) in self.headers.iter() {
+        for (k, v) in headers.iter() {
             request = request.header(k.as_str(), v.as_str());
         }
-        if self.max_early_data > 0 {
-            // we will replace this field later
-            request = request.header(self.early_data_header_name.as_str(), "xxoo");
-        }
-        request.body(()).unwrap()
+        let request = request.body(()).map_err(invalid)?;
+        let early_data_header_name = if max_early_data > 0 {
+            Some(HeaderName::from_bytes(early_data_header_name.as_bytes()).map_err(invalid)?)
+        } else {
+            None
+        };
+        Ok(Self { request, ws_config, max_early_data, early_data_header_name })
+    }
+
+    fn req(&self) -> Request<()> {
+        let mut req = self.request.clone();
+        let key = HeaderValue::from_str(&generate_key()).expect("base64 websocket key");
+        req.headers_mut().insert(SEC_WEBSOCKET_KEY, key);
+        req
     }
 }
 
-fn format_authority_host(server: &str) -> Cow<'_, str> {
-    if server.contains(':') && !server.starts_with('[') {
-        Cow::Owned(format!("[{server}]"))
-    } else {
-        Cow::Borrowed(server)
-    }
+fn invalid(error: impl Into<Box<dyn Error + Send + Sync>>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, error)
+}
+
+async fn handshake(
+    req: Request<()>, stream: AnyStream, config: Option<WebSocketConfig>,
+) -> io::Result<WebsocketConn> {
+    let (stream, _) = client_async_with_config(req, stream, config)
+        .await.map_err(io::Error::other)?;
+    Ok(WebsocketConn::from_websocket(stream))
 }
 
 impl Transport for Client {
     async fn proxy_stream(&self, stream: AnyStream) -> std::io::Result<AnyStream> {
         let req = self.req();
-        if self.max_early_data > 0 {
+        if let Some(header) = &self.early_data_header_name {
             let early_data_conn = WebsocketEarlyDataConn::new(
                 stream,
                 req,
                 self.ws_config,
-                self.early_data_header_name.clone(),
+                header.clone(),
                 self.max_early_data,
             );
             Ok(AnyStream::new(early_data_conn))
         } else {
-            let (stream, resp) =
-                client_async_with_config(req, stream, self.ws_config)
-                    .await
-                    .map_err(map_io_error)?;
-
-            if resp.status() != StatusCode::SWITCHING_PROTOCOLS {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "invalid response",
-                ));
-            }
-            Ok(AnyStream::new(WebsocketConn::from_websocket(stream)))
+            Ok(AnyStream::new(handshake(req, stream, self.ws_config).await?))
         }
     }
 }
@@ -136,7 +122,7 @@ mod tests {
                 None,
                 0,
                 String::new(),
-            );
+            ).unwrap();
             let req = client.req();
             let hosts: Vec<_> = req.headers().get_all(HOST).iter().collect();
             assert_eq!(hosts.len(), 1);
@@ -155,8 +141,9 @@ mod tests {
             None,
             0,
             String::new(),
-        );
+        ).unwrap();
         let req = client.req();
+        assert_ne!(req.headers()[SEC_WEBSOCKET_KEY], client.req().headers()[SEC_WEBSOCKET_KEY]);
         let hosts: Vec<_> = req.headers().get_all(HOST).iter().collect();
         assert_eq!(hosts.len(), 1);
         assert_eq!(hosts[0].to_str().unwrap(), "cdn.example.com");

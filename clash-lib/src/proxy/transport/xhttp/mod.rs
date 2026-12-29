@@ -21,7 +21,7 @@ use std::{
 };
 use tokio::{sync::{mpsc, oneshot}, time::timeout};
 use crate::{config::internal::proxy::XHttpOpt, proxy::AnyStream};
-use super::{Transport, TransportDialer, dial::TransportSecurity};
+use super::{TransportDialer, dial::TransportSecurity};
 use self::{
     body::RequestBody,
     connection::{REQUEST_TIMEOUT, Tasks, drain, response},
@@ -179,11 +179,5 @@ impl Client {
             }
         }));
         Ok(XHttpStream::new(body_receiver, commands, shared, tasks, leases))
-    }
-}
-
-impl Transport for Client {
-    async fn proxy_stream(&self, _stream: AnyStream) -> io::Result<AnyStream> {
-        Err(invalid("XHTTP requires a connection factory"))
     }
 }

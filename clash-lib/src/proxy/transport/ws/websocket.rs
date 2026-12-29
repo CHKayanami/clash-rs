@@ -1,5 +1,4 @@
 use std::{
-    cmp::min,
     fmt::{self, Debug},
     io,
     pin::Pin,
@@ -7,6 +6,7 @@ use std::{
 };
 
 use bytes::Bytes;
+use super::super::copy_frame;
 use futures::{Sink, Stream, ready};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
@@ -49,32 +49,18 @@ impl AsyncRead for WebsocketConn {
         if buf.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
-        if !self.read_buffer.is_empty() {
-            let to_read = min(buf.remaining(), self.read_buffer.len());
-            let for_read = self.read_buffer.split_to(to_read);
-            buf.put_slice(&for_read);
-            return Poll::Ready(Ok(()));
+        while self.read_buffer.is_empty() {
+            match ready!(Pin::new(&mut self.inner).poll_next(cx)) {
+                Some(Ok(Message::Binary(data))) if data.is_empty() => continue,
+                Some(Ok(Message::Binary(data))) => self.read_buffer = data,
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+                Some(Ok(Message::Close(_))) | None => return Poll::Ready(Ok(())),
+                Some(Err(error)) => return Poll::Ready(Err(io::Error::other(error))),
+                Some(Ok(_)) => return Poll::Ready(Err(new_io_error("ws invalid message type"))),
+            }
         }
-        Poll::Ready(ready!(Pin::new(&mut self.inner).poll_next(cx)).map_or(
-            Err(io::Error::new(io::ErrorKind::BrokenPipe, "ws broken pipe")),
-            |item| {
-                item.map_or(
-                    Err(io::Error::new(io::ErrorKind::BrokenPipe, "ws broken pipe")),
-                    |msg| match msg {
-                        Message::Binary(data) => {
-                            let to_read = min(buf.remaining(), data.len());
-                            buf.put_slice(&data[..to_read]);
-                            if to_read < data.len() {
-                                self.read_buffer = data.slice(to_read..);
-                            }
-                            Ok(())
-                        }
-                        Message::Close(_) => Ok(()),
-                        _ => Err(new_io_error("ws invalid message type")),
-                    },
-                )
-            },
-        ))
+        copy_frame(&mut self.read_buffer, buf);
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -84,17 +70,7 @@ impl AsyncWrite for WebsocketConn {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<Result<usize, io::Error>> {
-        // poll_ready flushes any previously queued frame before accepting a
-        // new one.  Once it returns Ready the sink is empty and we can safely
-        // queue the next frame with start_send.
-        //
-        // We intentionally do NOT call poll_flush here.  Per the AsyncWrite
-        // contract poll_write should only buffer data; the caller is
-        // responsible for calling poll_flush when it needs the data on the
-        // wire.  Flushing inside poll_write caused a data-duplication bug:
-        // if poll_flush returned Poll::Pending, poll_write returned Pending
-        // without updating the caller's position counter, so the next
-        // poll_write call would re-queue the same frame and send it twice.
+        if buf.is_empty() { return Poll::Ready(Ok(0)); }
         ready!(Pin::new(&mut self.inner).poll_ready(cx)).map_err(map_io_error)?;
         let message = Message::Binary(Bytes::copy_from_slice(buf));
         Pin::new(&mut self.inner)
@@ -116,14 +92,7 @@ impl AsyncWrite for WebsocketConn {
         cx: &mut Context<'_>,
     ) -> Poll<Result<(), io::Error>> {
         let Self { inner, .. } = self.get_mut();
-        let mut pin = Pin::new(inner);
-
-        let message = Message::Close(None);
-        #[allow(unused_must_use)]
-        {
-            pin.as_mut().start_send(message);
-        }
-        pin.poll_close(cx).map_err(map_io_error)
+        Pin::new(inner).poll_close(cx).map_err(map_io_error)
     }
 }
 
@@ -149,6 +118,9 @@ mod tests {
         let expected: Vec<u8> = (0..65536).map(|i| (i % 251) as u8).collect();
         let sent = expected.clone();
         let writer = spawn(async move {
+            sender.send(Message::Ping(Bytes::new())).await.unwrap();
+            sender.send(Message::Pong(Bytes::new())).await.unwrap();
+            sender.send(Message::Binary(Bytes::new())).await.unwrap();
             sender.send(Message::Binary(sent.into())).await.unwrap();
             sender
                 .send(Message::Binary(Bytes::from_static(b"tail")))

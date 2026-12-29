@@ -13,7 +13,7 @@ use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
 };
 
-use super::{Transport, h2_common::{ConnectionDriver, MAX_WRITE_SIZE, client_builder, poll_send_capacity, release_receive_capacity, shutdown_h2_send}};
+use super::{Transport, h2_common::{ConnectionDriver, MAX_WRITE_SIZE, open_stream, poll_send_capacity, release_receive_capacity, shutdown_h2_send}};
 use crate::{
     common::errors::map_io_error,
     proxy::{AnyStream, ProxyStream},
@@ -56,15 +56,7 @@ impl Client {
 
 impl Transport for Client {
     async fn proxy_stream(&self, stream: AnyStream) -> io::Result<AnyStream> {
-        let req = self.req()?;
-        let (client, connection) = client_builder()
-            .handshake(stream)
-            .await
-            .map_err(map_io_error)?;
-        let mut client = client.ready().await.map_err(map_io_error)?;
-        let (response, send) =
-            client.send_request(req, false).map_err(map_io_error)?;
-        let connection_task = ConnectionDriver::spawn(connection, None);
+        let (response, send, connection_task) = open_stream(stream, self.req()?).await?;
         Ok(AnyStream::new(GrpcStream::new(response, send, connection_task)))
     }
 }

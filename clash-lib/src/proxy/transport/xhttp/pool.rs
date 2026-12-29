@@ -309,7 +309,7 @@ impl Pool {
             // before scanning captures any broadcast during `try_acquire` without
             // registering on the waiter list on the fast path.
             let changed = self.0.changed.notified();
-            if let Some(lease) = self.try_acquire(options.clone(), factory.clone()) { return lease; }
+            if let Some(lease) = self.try_acquire(&options, &factory) { return lease; }
             changed.await;
         }
     }
@@ -328,7 +328,7 @@ impl Pool {
         Lease { entry, pool: Weak::new() }
     }
 
-    fn try_acquire(&self, options: Arc<Options>, factory: ConnectionFactory) -> Option<Lease> {
+    fn try_acquire(&self, options: &Arc<Options>, factory: &ConnectionFactory) -> Option<Lease> {
         let settings = &self.0.settings;
         let mut evicted = Vec::new();
         let lease = {
@@ -393,7 +393,7 @@ impl Pool {
             let seconds = rand::random_range(settings.lifetime.clone());
             let entry = Arc::new(Entry {
                 key: factory.key.clone(),
-                transport: Arc::new(HttpTransport::new(options, factory, settings.keep_alive)),
+                transport: Arc::new(HttpTransport::new(options.clone(), factory.clone(), settings.keep_alive)),
                 users: AtomicUsize::new(1),
                 tasks: AtomicUsize::new(0),
                 uses: AtomicUsize::new(1),

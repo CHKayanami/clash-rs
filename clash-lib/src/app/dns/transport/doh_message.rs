@@ -1,14 +1,11 @@
+use crate::common::http::format_authority_host;
 use super::super::endpoint::DnsEndpoint;
 
 /// `host[:port]` authority string (brackets bare IPv6, elides default 443).
 fn authority(host: &str, port: u16) -> String {
-    let host_fmt = if host.contains(':') && !host.starts_with('[') {
-        format!("[{host}]")
-    } else {
-        host.to_string()
-    };
+    let host_fmt = format_authority_host(host);
     if port == 443 {
-        host_fmt
+        host_fmt.into_owned()
     } else {
         format!("{host_fmt}:{port}")
     }

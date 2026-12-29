@@ -23,6 +23,7 @@ use handshake::reality_connect;
 /// Parsed REALITY handshake parameters for one node.
 #[derive(Clone, Debug)]
 struct RealityConfig {
+    chrome: bool,
     /// Server's X25519 public key (32 bytes).
     public_key: [u8; 32],
     /// Short ID, right-zero-padded to 8 bytes.
@@ -41,12 +42,7 @@ struct RealityConfig {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone)]
-pub struct Client(Arc<ClientInner>);
-
-struct ClientInner {
-    config: RealityConfig,
-    chrome: bool,
-}
+pub struct Client(Arc<RealityConfig>);
 
 impl Client {
     pub fn new(
@@ -69,22 +65,20 @@ impl Client {
             ));
         }
         let config = RealityConfig {
+            chrome,
             public_key,
             short_id,
             server_name: sni,
             alpn_wire,
             alps: chrome && offers_h2,
         };
-        Ok(Self(Arc::new(ClientInner {
-            config,
-            chrome,
-        })))
+        Ok(Self(Arc::new(config)))
     }
 }
 
 impl Transport for Client {
     async fn proxy_stream(&self, stream: AnyStream) -> io::Result<AnyStream> {
-        let tls = reality_connect(stream, &self.0.config, self.0.chrome).await?;
+        let tls = reality_connect(stream, &self.0).await?;
         Ok(AnyStream::new(tls))
     }
 
@@ -92,9 +86,7 @@ impl Transport for Client {
         &self,
         stream: AnyStream,
     ) -> io::Result<(AnyStream, Option<VisionOptions>)> {
-        let tls = reality_connect(stream, &self.0.config, self.0.chrome).await?;
-        let flags = VisionOptions::default();
-        let splicable = SplicableTlsStream::new(tls, flags.clone());
-        Ok((AnyStream::new(splicable), Some(flags)))
+        let tls = reality_connect(stream, &self.0).await?;
+        Ok(SplicableTlsStream::wrap(tls))
     }
 }

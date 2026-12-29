@@ -1,4 +1,5 @@
 use rand::{RngExt, distr::Distribution};
+use rustls::{ClientConfig, ClientConnection, client::Resumption, pki_types::ServerName};
 use std::{io, sync::Arc};
 pub(crate) use stream::VerifiedStream;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -21,11 +22,18 @@ pub struct Client {
     host: String,
     password: String,
     strict: bool,
+    config: Arc<ClientConfig>,
 }
 
 impl Client {
     pub fn new(host: String, password: String, strict: bool) -> Self {
+        let mut config = client_config_builder()
+            .with_root_certificates(GLOBAL_ROOT_STORE.clone())
+            .with_no_client_auth();
+        // ShadowTLS authenticates a fresh ServerHello on every connection.
+        config.resumption = Resumption::disabled();
         Self {
+            config: Arc::new(config),
             host,
             password,
             strict,
@@ -36,15 +44,11 @@ impl Client {
         &self,
         mut stream: AnyStream,
     ) -> std::io::Result<AnyStream> {
-        let sni_name = rustls::pki_types::ServerName::try_from(self.host.clone())
+        let sni_name = ServerName::try_from(self.host.clone())
             .map_err(map_io_error)?;
 
-        let tls_config = client_config_builder()
-            .with_root_certificates(GLOBAL_ROOT_STORE.clone())
-            .with_no_client_auth();
-
         let mut client_conn =
-            rustls::ClientConnection::new(Arc::new(tls_config), sni_name)
+            ClientConnection::new(self.config.clone(), sni_name)
                 .map_err(map_io_error)?;
 
         let mut client_hello_buf = [0u8; 1024];
@@ -71,23 +75,22 @@ impl Client {
         let mut hmac_nop_opt = None;
         let mut authorized = false;
 
-        let mut write_frame_buf = [0u8; 16384];
-        let mut read_frame_buf = [0u8; 16384];
+        let mut frame_buf = [0u8; 16384];
 
         while client_conn.is_handshaking() || !authorized {
             if client_conn.wants_write() {
-                let mut cursor = std::io::Cursor::new(&mut write_frame_buf[..]);
+                let mut cursor = std::io::Cursor::new(&mut frame_buf[..]);
                 let nw = client_conn.write_tls(&mut cursor)?;
                 if nw > 0 {
-                    stream.write_all(&write_frame_buf[..nw]).await?;
+                    stream.write_all(&frame_buf[..nw]).await?;
                     stream.flush().await?;
                 }
                 continue;
             }
 
             let frame_len =
-                read_tls_frame(&mut stream, &mut read_frame_buf).await?;
-            let frame = &read_frame_buf[..frame_len];
+                read_tls_frame(&mut stream, &mut frame_buf).await?;
+            let frame = &frame_buf[..frame_len];
             let content_type = frame[0];
 
             if content_type == HANDSHAKE {

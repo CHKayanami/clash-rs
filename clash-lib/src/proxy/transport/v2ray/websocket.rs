@@ -1,11 +1,10 @@
 use std::{collections::HashMap, io};
 
-
 use crate::proxy::{
     AnyStream,
-    transport::{self, TlsClient, Transport},
+    transport::{TlsClient, Transport, WsClient},
 };
-
+use crate::common::http::format_authority_host;
 use super::V2RayOBFSOption;
 
 impl TryFrom<V2RayOBFSOption> for V2rayWsClient {
@@ -29,10 +28,9 @@ impl TryFrom<V2RayOBFSOption> for V2rayWsClient {
 
 pub struct V2rayWsClient {
     pub tls_client: Option<TlsClient>,
-    pub ws_client: transport::WsClient,
+    pub ws_client: WsClient,
 }
 
-// TODO: temporarily untested
 impl V2rayWsClient {
     pub fn try_new(
         host: String,
@@ -60,10 +58,10 @@ impl V2rayWsClient {
             None
         };
 
-        if !headers.contains_key("Host") {
-            headers.insert("Host".to_owned(), host.clone());
+        if !headers.keys().any(|key| key.eq_ignore_ascii_case("host")) {
+            headers.insert("Host".to_owned(), format_authority_host(&host).into_owned());
         }
-        let ws_client = transport::WsClient::new(
+        let ws_client = WsClient::new(
             host,
             port,
             if path.is_empty() {
@@ -74,19 +72,18 @@ impl V2rayWsClient {
             headers,
             None,
             0,
-            "".to_owned(),
-        );
+            String::new(),
+        )?;
 
         Ok(Self {
             tls_client,
             ws_client,
         })
     }
+}
 
-    pub async fn new_v2ray_websocket_stream(
-        &self,
-        s: AnyStream,
-    ) -> std::io::Result<AnyStream> {
+impl Transport for V2rayWsClient {
+    async fn proxy_stream(&self, s: AnyStream) -> io::Result<AnyStream> {
         let s = if let Some(tls_client) = self.tls_client.as_ref() {
             Transport::proxy_stream(tls_client, s).await?
         } else {
@@ -97,8 +94,28 @@ impl V2rayWsClient {
     }
 }
 
-impl Transport for V2rayWsClient {
-    async fn proxy_stream(&self, stream: AnyStream) -> std::io::Result<AnyStream> {
-        self.new_v2ray_websocket_stream(stream).await
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http::{Request, header::HOST};
+    use tokio::io::duplex;
+    use tokio_tungstenite::accept_hdr_async;
+
+    #[tokio::test]
+    async fn preserves_lowercase_host_without_adding_a_second_header() {
+        let client = V2rayWsClient::try_new(
+            "example.test".into(), 8080, String::new(),
+            HashMap::from([("host".into(), "cdn.example.test".into())]),
+            false, false, false,
+        ).unwrap();
+        let (raw, peer) = duplex(4096);
+        let server = accept_hdr_async(peer, |req: &Request<()>, resp| {
+            assert_eq!(req.headers().get_all(HOST).iter().count(), 1);
+            assert_eq!(req.headers()[HOST], "cdn.example.test");
+            Ok(resp)
+        });
+        let (client, server) = tokio::join!(client.proxy_stream(AnyStream::new(raw)), server);
+        client.unwrap();
+        server.unwrap();
     }
 }

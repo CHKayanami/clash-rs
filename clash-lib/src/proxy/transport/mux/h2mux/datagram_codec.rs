@@ -3,7 +3,7 @@ use std::io;
 use bytes::{Buf, BufMut, BytesMut};
 use tokio_util::codec::{Decoder, Encoder};
 
-use crate::{proxy::datagram::UdpPacket, session::{SocksAddr, SocksAddrType}};
+use crate::{proxy::datagram::UdpPacket, session::SocksAddr};
 
 /// sing-mux packet-address mode: SOCKS address, big-endian u16 length, payload.
 pub(super) struct PacketCodec;
@@ -14,19 +14,8 @@ impl Decoder for PacketCodec {
 
     fn decode(&mut self, src: &mut BytesMut) -> io::Result<Option<UdpPacket>> {
         let Some(&atyp) = src.first() else { return Ok(None); };
-        let addr_len = match atyp {
-            SocksAddrType::V4 => 7,
-            SocksAddrType::V6 => 19,
-            SocksAddrType::DOMAIN => {
-                let Some(&len) = src.get(1) else { return Ok(None); };
-                if len == 0 {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData,
-                        "empty h2mux UDP domain"));
-                }
-                usize::from(len) + 4
-            }
-            _ => return Err(io::Error::new(io::ErrorKind::InvalidData,
-                "invalid h2mux UDP address type")),
+        let Some(addr_len) = SocksAddr::wire_size(atyp, src.get(1).copied())? else {
+            return Ok(None);
         };
         let header_len = addr_len + 2;
         if src.len() < header_len { return Ok(None); }
@@ -71,12 +60,7 @@ pub(super) fn encode_header(address: &SocksAddr, payload_len: usize, dst: &mut B
     let len = u16::try_from(payload_len).map_err(|_| {
         io::Error::new(io::ErrorKind::InvalidInput, "h2mux UDP payload too large")
     })?;
-    if let SocksAddr::Domain(host, _) = address {
-        if host.is_empty() || host.len() > 255 {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput,
-                "invalid h2mux UDP domain length"));
-        }
-    }
+    address.validate_wire_domain()?;
     dst.reserve(address.size() + 2);
     address.write_buf(dst);
     dst.put_u16(len);

@@ -15,7 +15,7 @@ use super::{protocol::parse_stream_response, session::StreamLease};
 use crate::proxy::{
     ProxyStream,
     transport::h2_common::{
-        MAX_WRITE_SIZE, poll_send_capacity, release_receive_capacity, shutdown_h2_send,
+        MAX_WRITE_SIZE, poll_read_data, poll_recv_data, poll_write_data, shutdown_h2_send,
     },
 };
 
@@ -172,17 +172,7 @@ impl H2MuxStream {
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<Option<Bytes>>> {
         let recv = self.recv.as_mut().expect("recv should be resolved");
-        match Pin::new(&mut *recv).poll_data(cx) {
-            Poll::Ready(Some(Ok(data))) => {
-                release_receive_capacity(recv, data.len())?;
-                Poll::Ready(Ok(Some(data)))
-            }
-            Poll::Ready(Some(Err(e))) => {
-                Poll::Ready(Err(io::Error::new(io::ErrorKind::ConnectionReset, e)))
-            }
-            Poll::Ready(None) => Poll::Ready(Ok(None)),
-            Poll::Pending => Poll::Pending,
-        }
+        poll_recv_data(recv, cx)
     }
 }
 
@@ -206,31 +196,9 @@ impl AsyncRead for H2MuxStream {
             }
         }
 
-        if !self.recv_buf.is_empty() {
-            let to_copy = self.recv_buf.len().min(buf.remaining());
-            buf.put_slice(&self.recv_buf[..to_copy]);
-            self.recv_buf = self.recv_buf.slice(to_copy..);
-            return Poll::Ready(Ok(()));
-        }
-
-        loop {
-            match self.poll_h2_stream(cx) {
-                Poll::Ready(Ok(Some(data))) => {
-                    if data.is_empty() {
-                        continue;
-                    }
-                    let to_copy = data.len().min(buf.remaining());
-                    buf.put_slice(&data[..to_copy]);
-                    if to_copy < data.len() {
-                        self.recv_buf = data.slice(to_copy..);
-                    }
-                    return Poll::Ready(Ok(()));
-                }
-                Poll::Ready(Ok(None)) => return Poll::Ready(Ok(())),
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Pending => return Poll::Pending,
-            }
-        }
+        let this = self.get_mut();
+        let recv = this.recv.as_mut().expect("recv should be resolved");
+        poll_read_data(recv, &mut this.recv_buf, cx, buf)
     }
 }
 
@@ -252,11 +220,7 @@ impl AsyncWrite for H2MuxStream {
             let sent = self.send_prefix(buf)?;
             if sent > 0 { return Poll::Ready(Ok(sent)); }
         }
-        let capacity = ready!(poll_send_capacity(&mut self.send, cx, buf.len()))?;
-        let n = buf.len().min(capacity);
-        self.send.send_data(Bytes::copy_from_slice(&buf[..n]), false)
-            .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e))?;
-        Poll::Ready(Ok(n))
+        poll_write_data(&mut self.send, cx, buf)
     }
 
     fn poll_flush(

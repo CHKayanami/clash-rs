@@ -1,19 +1,19 @@
 use std::{
-    cmp,
     fmt::{self, Debug},
     future::Future,
     io,
-    mem::{replace, take},
+    mem::replace,
     pin::Pin,
+    sync::Arc,
     task::{Context, Poll, Waker},
 };
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use futures::ready;
-use http::{HeaderValue, Request, StatusCode};
+use futures::{ready, task::{ArcWake, AtomicWaker, waker_ref}};
+use http::{HeaderName, HeaderValue, Request, StatusCode};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio_tungstenite::{
-    WebSocketStream, client_async_with_config,
+    WebSocketStream,
     tungstenite::{
         handshake::{
             client::{Response, generate_request},
@@ -34,13 +34,41 @@ use super::websocket::WebsocketConn;
 type UpgradeFuture =
     Pin<Box<dyn Future<Output = io::Result<WebsocketConn>> + Send + Sync>>;
 
+// Both halves may drive the same future. Always give the underlying I/O a
+// stable waker so cancelling the last poller cannot strand the other half.
+#[derive(Default)]
+struct UpgradeWakers {
+    reader: AtomicWaker,
+    writer: AtomicWaker,
+}
+
+impl ArcWake for UpgradeWakers {
+    fn wake_by_ref(shared: &Arc<Self>) {
+        shared.reader.wake();
+        shared.writer.wake();
+    }
+}
+
+impl UpgradeWakers {
+    fn finish(&self, current: &Waker) {
+        for slot in [&self.reader, &self.writer] {
+            if let Some(waker) = slot.take()
+                && !waker.will_wake(current)
+            {
+                waker.wake();
+            }
+        }
+    }
+}
+
 enum State {
     Idle {
         stream: AnyStream,
         req: Request<()>,
         ws_config: Option<WebSocketConfig>,
+        reader: Option<Waker>,
     },
-    Upgrading(UpgradeFuture),
+    Upgrading(UpgradeFuture, Arc<UpgradeWakers>),
     Upgraded(WebsocketConn),
     ClosingWithoutUpgrade(AnyStream),
     Failed(io::Error),
@@ -49,11 +77,8 @@ enum State {
 
 pub struct WebsocketEarlyDataConn {
     state: State,
-    early_waker: Option<Waker>,
-    flush_waker: Option<Waker>,
-    early_data_header_name: String,
+    early_data_header_name: HeaderName,
     max_early_data: usize,
-    write_committed: usize,
 }
 
 impl crate::proxy::ProxyStream for WebsocketEarlyDataConn {}
@@ -67,7 +92,7 @@ impl Debug for WebsocketEarlyDataConn {
                     .field("req", req)
                     .field("ws_config", ws_config);
             }
-            State::Upgrading(_) => {
+            State::Upgrading(..) => {
                 s.field("state", &"Upgrading");
             }
             State::Upgraded(_) => {
@@ -83,11 +108,8 @@ impl Debug for WebsocketEarlyDataConn {
                 s.field("state", &"Transitioning");
             }
         }
-        s.field("early_waker", &self.early_waker)
-            .field("flush_waker", &self.flush_waker)
-            .field("early_data_header_name", &self.early_data_header_name)
+        s.field("early_data_header_name", &self.early_data_header_name)
             .field("max_early_data", &self.max_early_data)
-            .field("write_committed", &self.write_committed)
             .finish()
     }
 }
@@ -97,41 +119,34 @@ fn clone_io_error(error: &io::Error) -> io::Error {
 }
 
 impl WebsocketEarlyDataConn {
-    pub fn new(
+    pub(super) fn new(
         stream: AnyStream,
         req: Request<()>,
         ws_config: Option<WebSocketConfig>,
-        early_data_header_name: String,
+        early_data_header_name: HeaderName,
         max_early_data: usize,
     ) -> Self {
         Self {
             state: State::Idle {
+                reader: None,
                 stream,
                 req,
                 ws_config,
             },
-            early_waker: None,
-            flush_waker: None,
             early_data_header_name,
             max_early_data,
-            write_committed: 0,
-        }
-    }
-
-    fn wake_upgrade_waiters(&mut self) {
-        if let Some(waker) = self.early_waker.take() {
-            waker.wake();
-        }
-        if let Some(waker) = self.flush_waker.take() {
-            waker.wake();
         }
     }
 
     fn poll_upgrade(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let State::Upgrading(future) = &mut self.state else {
-            unreachable!("Upgrade started");
+        let State::Upgrading(future, wakers) = &mut self.state else {
+            unreachable!("upgrade started");
         };
-        let result = ready!(future.as_mut().poll(cx));
+        let result = {
+            let waker = waker_ref(wakers);
+            ready!(future.as_mut().poll(&mut Context::from_waker(&waker)))
+        };
+        wakers.finish(cx.waker());
         let result = match result {
             Ok(conn) => {
                 self.state = State::Upgraded(conn);
@@ -143,8 +158,15 @@ impl WebsocketEarlyDataConn {
                 Err(err)
             }
         };
-        self.wake_upgrade_waiters();
         Poll::Ready(result)
+    }
+
+    fn poll_write_upgrade(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if let State::Upgrading(_, wakers) = &self.state {
+            wakers.writer.register(cx.waker());
+            return self.poll_upgrade(cx);
+        }
+        Poll::Ready(Ok(()))
     }
 
     fn proxy_stream(
@@ -194,15 +216,7 @@ impl WebsocketEarlyDataConn {
                 ).await;
                 return Ok(WebsocketConn::from_websocket(stream));
             }
-            let (stream, resp) = client_async_with_config(req, stream, config)
-                .await
-                .map_err(map_io_error)?;
-            if resp.status() != StatusCode::SWITCHING_PROTOCOLS {
-                return Err(new_io_error(
-                    "msg: websocket early data handshake failed",
-                ));
-            }
-            Ok(WebsocketConn::from_websocket(stream))
+            super::handshake(req, stream, config).await
         }
 
         Box::pin(run(stream, req, config, early_data_subprotocol))
@@ -237,15 +251,19 @@ impl AsyncRead for WebsocketEarlyDataConn {
             return Poll::Ready(Ok(()));
         }
         let this = self.get_mut();
+        if let State::Upgrading(_, wakers) = &this.state {
+            wakers.reader.register(cx.waker());
+            ready!(this.poll_upgrade(cx))?;
+        }
         match &mut this.state {
             State::ClosingWithoutUpgrade(_) => Poll::Ready(Ok(())),
             State::Failed(error) => Poll::Ready(Err(clone_io_error(error))),
-            State::Idle { .. } | State::Upgrading(_) => {
-                this.early_waker = Some(cx.waker().clone());
+            State::Idle { reader, .. } => {
+                *reader = Some(cx.waker().clone());
                 Poll::Pending
             }
             State::Upgraded(conn) => Pin::new(conn).poll_read(cx, buf),
-            State::Transitioning => unreachable!("bad state"),
+            State::Transitioning | State::Upgrading(..) => unreachable!("bad state"),
         }
     }
 }
@@ -272,29 +290,30 @@ impl AsyncWrite for WebsocketEarlyDataConn {
                 stream,
                 mut req,
                 ws_config,
+                reader,
             } = replace(&mut this.state, State::Transitioning)
             else {
                 unreachable!("checked Idle state");
             };
-            if let Some(value) = req.headers_mut().get_mut(&this.early_data_header_name) {
-                this.write_committed = cmp::min(this.max_early_data, buf.len());
-                let encoded = URL_SAFE_NO_PAD.encode(&buf[..this.write_committed]);
-                *value = HeaderValue::from_str(&encoded).expect("bad header value");
+            let n = this.max_early_data.min(buf.len());
+            let encoded = URL_SAFE_NO_PAD.encode(&buf[..n]);
+            let value = HeaderValue::from_str(&encoded).expect("base64 early data");
+            let header = &this.early_data_header_name;
+            req.headers_mut().insert(header.clone(), value);
+            let subprotocol = header == "sec-websocket-protocol";
+            let wakers = Arc::new(UpgradeWakers::default());
+            if let Some(reader) = reader {
+                wakers.reader.register(&reader);
             }
-            let subprotocol = this
-                .early_data_header_name
-                .eq_ignore_ascii_case("Sec-WebSocket-Protocol");
-            this.state =
-                State::Upgrading(Self::proxy_stream(stream, req, ws_config, subprotocol));
+            let future = Self::proxy_stream(stream, req, ws_config, subprotocol);
+            this.state = State::Upgrading(future, wakers);
+            // The upgrade owns these bytes. The first write never waits on it.
+            if let Poll::Ready(result) = this.poll_upgrade(cx) {
+                result?;
+            }
+            return Poll::Ready(Ok(n));
         }
-        if matches!(this.state, State::Upgrading(_)) {
-            ready!(this.poll_upgrade(cx))?;
-        }
-        // An intervening flush may already have sent the bytes in the Upgrade.
-        if this.write_committed != 0 {
-            return Poll::Ready(Ok(take(&mut this.write_committed)));
-        }
-
+        ready!(this.poll_write_upgrade(cx))?;
         match &mut this.state {
             State::Upgraded(conn) => Pin::new(conn).poll_write(cx, buf),
             _ => unreachable!("bad state"),
@@ -314,16 +333,7 @@ impl AsyncWrite for WebsocketEarlyDataConn {
             }
             _ => {}
         }
-        if matches!(this.state, State::Upgrading(_)) {
-            match this.poll_upgrade(cx) {
-                Poll::Pending => {
-                    this.flush_waker = Some(cx.waker().clone());
-                    return Poll::Pending;
-                }
-                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                Poll::Ready(Ok(())) => {}
-            }
-        }
+        ready!(this.poll_write_upgrade(cx))?;
         match &mut this.state {
             State::Upgraded(conn) => Pin::new(conn).poll_flush(cx),
             _ => unreachable!("bad state"),
@@ -338,20 +348,17 @@ impl AsyncWrite for WebsocketEarlyDataConn {
         match &this.state {
             State::Failed(error) => return Poll::Ready(Err(clone_io_error(error))),
             State::Idle { .. } => {
-                let State::Idle { stream, .. } =
+                let State::Idle { stream, reader, .. } =
                     replace(&mut this.state, State::Transitioning)
                 else {
                     unreachable!("checked Idle state");
                 };
                 this.state = State::ClosingWithoutUpgrade(stream);
-                this.wake_upgrade_waiters();
+                if let Some(reader) = reader { reader.wake(); }
             }
             _ => {}
         }
-        this.write_committed = 0;
-        if matches!(this.state, State::Upgrading(_)) {
-            ready!(this.poll_upgrade(cx))?;
-        }
+        ready!(this.poll_write_upgrade(cx))?;
         match &mut this.state {
             State::ClosingWithoutUpgrade(stream) => Pin::new(stream).poll_shutdown(cx),
             State::Upgraded(conn) => Pin::new(conn).poll_shutdown(cx),
@@ -366,10 +373,10 @@ mod tests {
     use std::{future::pending, time::Duration};
     use futures::{SinkExt, StreamExt, task::noop_waker};
     use http::Response as HttpResponse;
-    use tokio::io::{DuplexStream, duplex};
+    use tokio::io::{DuplexStream, duplex, split};
     use tokio::time::timeout;
     use tokio_test::task::spawn;
-    use tokio_tungstenite::{accept_hdr_async, tungstenite::Message};
+    use tokio_tungstenite::{accept_async, accept_hdr_async, tungstenite::Message};
     use crate::proxy::transport::ws::Client;
 
     fn early_data_pair() -> (WebsocketEarlyDataConn, DuplexStream) {
@@ -379,9 +386,9 @@ mod tests {
             "localhost".to_owned(), 80, "/".to_owned(),
             [("Host".to_owned(), "localhost".to_owned())].into(), None, 2560,
             header.to_owned(),
-        );
+        ).unwrap();
         let conn = WebsocketEarlyDataConn::new(
-            AnyStream::new(client), config.req(), None, header.to_owned(), 2560,
+            AnyStream::new(client), config.req(), None, header.parse().unwrap(), 2560,
         );
         (conn, server)
     }
@@ -391,25 +398,54 @@ mod tests {
         let (mut conn, peer) = early_data_pair();
         let mut reader = spawn(pending::<()>());
         let mut flusher = spawn(pending::<()>());
-        let mut writer = spawn(pending::<()>());
         let mut bytes = [0; 1];
+        conn.write_all(b"hello").await.unwrap();
         reader.enter(|cx, _| {
-            assert!(Pin::new(&mut conn).poll_read(cx, &mut ReadBuf::new(&mut bytes)).is_pending());
-        });
-        writer.enter(|cx, _| {
-            assert!(Pin::new(&mut conn).poll_write(cx, b"hello").is_pending());
+            let buf = &mut ReadBuf::new(&mut bytes);
+            assert!(Pin::new(&mut conn).poll_read(cx, buf).is_pending());
         });
         flusher.enter(|cx, _| {
             assert!(Pin::new(&mut conn).poll_flush(cx).is_pending());
         });
+        assert!(!reader.is_woken() && !flusher.is_woken());
         drop(peer);
-
+        assert!(reader.is_woken() && flusher.is_woken());
         let error = conn.write(b"hello").await.unwrap_err();
-        assert!(reader.is_woken());
-        assert!(flusher.is_woken());
         assert_eq!(conn.read(&mut bytes).await.unwrap_err().kind(), error.kind());
         assert_eq!(conn.flush().await.unwrap_err().kind(), error.kind());
         assert_eq!(conn.write(b"hello").await.unwrap_err().to_string(), error.to_string());
+    }
+
+    #[tokio::test]
+    async fn cancelling_last_upgrade_poller_keeps_other_half_live() {
+        for cancel_reader in [true, false] {
+            let (mut conn, peer) = early_data_pair();
+            conn.write_all(b"hello").await.unwrap();
+            let (mut read, mut write) = split(conn);
+            let mut buf = [0; 1];
+            let mut reader = spawn(read.read_exact(&mut buf));
+            let mut writer = spawn(write.flush());
+            if cancel_reader {
+                assert!(writer.poll().is_pending());
+                assert!(reader.poll().is_pending());
+                drop(reader);
+                assert!(!writer.is_woken());
+                let _server = accept_async(peer).await.unwrap();
+                assert!(writer.is_woken());
+                assert!(matches!(writer.poll(), Poll::Ready(Ok(()))));
+                assert!(!writer.is_woken());
+            } else {
+                assert!(reader.poll().is_pending());
+                assert!(writer.poll().is_pending());
+                drop(writer);
+                assert!(!reader.is_woken());
+                let mut server = accept_async(peer).await.unwrap();
+                server.send(Message::Binary(vec![7].into())).await.unwrap();
+                assert!(reader.is_woken());
+                assert!(matches!(reader.poll(), Poll::Ready(Ok(1))));
+                assert!(!reader.is_woken());
+            }
+        }
     }
 
     #[tokio::test]
@@ -437,14 +473,12 @@ mod tests {
         let payload = b"hellotail";
         let waker = noop_waker();
         let mut cx = Context::from_waker(&waker);
-        assert!(Pin::new(&mut conn).poll_write(&mut cx, payload).is_pending());
+        assert!(matches!(Pin::new(&mut conn).poll_write(&mut cx, payload), Poll::Ready(Ok(5))));
 
         let send = async {
             conn.flush().await.unwrap();
             assert_eq!(conn.write(b"").await.unwrap(), 0);
-            let consumed = conn.write(payload).await.unwrap();
-            assert_eq!(consumed, 5);
-            conn.write_all(&payload[consumed..]).await.unwrap();
+            conn.write_all(&payload[5..]).await.unwrap();
             conn.flush().await.unwrap();
         };
         let receive = async {
@@ -477,11 +511,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shutdown_after_pending_write_clears_committed_early_data() {
+    async fn shutdown_after_buffered_early_data_finishes_upgrade() {
         let (mut conn, peer) = early_data_pair();
         let waker = noop_waker();
         let mut cx = Context::from_waker(&waker);
-        assert!(Pin::new(&mut conn).poll_write(&mut cx, b"hello").is_pending());
+        assert!(matches!(Pin::new(&mut conn).poll_write(&mut cx, b"hello"), Poll::Ready(Ok(5))));
 
         let server = tokio::spawn(async move {
             let mut ws = accept_hdr_async(peer, |req: &Request<()>, resp| {

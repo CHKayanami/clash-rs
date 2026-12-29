@@ -8,12 +8,17 @@ use tokio::{
 
 use crate::proxy::AnyStream;
 
-use super::{HTTPObfs, TLSObfs, http::MAX_RESPONSE_HEADER_SIZE};
+use super::{TLSObfs, http::Client};
+use super::super::{Transport, http::MAX_RESPONSE_HEADER_SIZE};
+
+async fn obfs(raw: AnyStream) -> AnyStream {
+    Client::new("example.test".into(), 80).proxy_stream(raw).await.unwrap()
+}
 
 #[tokio::test]
 async fn http_response_header_can_span_reads_and_end_without_payload() {
     let (raw, mut peer) = duplex(256);
-    let mut stream = HTTPObfs::new(AnyStream::new(raw), "example.test".into(), 80);
+    let mut stream = obfs(AnyStream::new(raw)).await;
     let waker = noop_waker();
     let mut cx = Context::from_waker(&waker);
     let mut bytes = [0; 5];
@@ -32,7 +37,7 @@ async fn http_response_header_can_span_reads_and_end_without_payload() {
 async fn http_header_limit_excludes_payload() {
     for oversized in [false, true] {
         let (raw, mut peer) = duplex(4096);
-        let mut stream = HTTPObfs::new(AnyStream::new(raw), "example.test".into(), 80);
+        let mut stream = obfs(AnyStream::new(raw)).await;
         let mut wire = b"HTTP/1.1 101 Switching Protocols\r\nX-Test: ".to_vec();
         wire.resize(MAX_RESPONSE_HEADER_SIZE - 4 + usize::from(oversized), b'x');
         wire.extend_from_slice(b"\r\n\r\nreply");
@@ -50,7 +55,7 @@ async fn http_header_limit_excludes_payload() {
 }
 
 #[tokio::test]
-async fn flush_can_finish_pending_write_without_resending_payload() {
+async fn cancelled_write_does_not_replace_or_acknowledge_buffered_payload() {
     let payload = b"payload sent exactly once";
     for tls in [false, true] {
         let (raw, mut peer) = duplex(32);
@@ -58,15 +63,16 @@ async fn flush_can_finish_pending_write_without_resending_payload() {
         let mut stream = if tls {
             AnyStream::new(TLSObfs::new(raw, "example.test".into()))
         } else {
-            AnyStream::new(HTTPObfs::new(raw, "example.test".into(), 80))
+            obfs(raw).await
         };
         let waker = noop_waker();
         let mut cx = Context::from_waker(&waker);
-        assert!(Pin::new(&mut stream).poll_write(&mut cx, payload).is_pending());
+        assert_eq!(stream.write(payload).await.unwrap(), payload.len());
+        assert!(Pin::new(&mut stream).poll_write(&mut cx, b"cancelled").is_pending());
 
         let send = async {
             stream.flush().await.unwrap();
-            assert_eq!(stream.write(payload).await.unwrap(), payload.len());
+            assert_eq!(stream.write(b"!").await.unwrap(), 1);
             stream.shutdown().await.unwrap();
         };
         let mut wire = Vec::new();
@@ -76,10 +82,10 @@ async fn flush_can_finish_pending_write_without_resending_payload() {
         }).await.unwrap();
         if tls {
             let len = u16::from_be_bytes([wire[3], wire[4]]) as usize;
-            assert_eq!(wire.len(), 5 + len, "only one TLS record should be sent");
+            assert_eq!(&wire[5 + len..], b"\x17\x03\x03\x00\x01!");
         } else {
             let header_end = wire.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
-            assert_eq!(&wire[header_end..], payload);
+            assert_eq!(&wire[header_end..], b"payload sent exactly once!");
         }
     }
 }

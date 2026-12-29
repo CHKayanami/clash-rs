@@ -360,6 +360,28 @@ impl TryFrom<&[u8]> for SocksAddr {
 }
 
 impl SocksAddr {
+    pub(crate) fn validate_wire_domain(&self) -> io::Result<()> {
+        if let Self::Domain(host, _) = self
+            && !(1..=255).contains(&host.len())
+        {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid domain length"));
+        }
+        Ok(())
+    }
+
+    /// The caller normalizes the address type. A domain needs a second length byte.
+    pub(crate) fn wire_size(atyp: u8, domain_len: Option<u8>) -> io::Result<Option<usize>> {
+        match atyp {
+            SocksAddrType::V4 => Ok(Some(7)),
+            SocksAddrType::V6 => Ok(Some(19)),
+            SocksAddrType::DOMAIN => match domain_len {
+                Some(0) => Err(io::Error::new(io::ErrorKind::InvalidData, "empty domain")),
+                len => Ok(len.map(|n| usize::from(n) + 4)),
+            },
+            _ => Err(io::Error::new(io::ErrorKind::InvalidData, "invalid address type")),
+        }
+    }
+
     /// Parse an address using the caller's normalized address type without copying.
     pub(crate) fn parse_wire_address(buf: &[u8], atyp: u8) -> io::Result<Self> {
         match atyp {

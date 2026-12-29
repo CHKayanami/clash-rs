@@ -65,7 +65,7 @@ use super::{
     shadowsocks::outbound::{
         OutboundDatagramShadowsocks, ShadowSocksStream, ShadowsocksUdpIo,
     },
-    transport::{HTTPObfs, TLSObfs, VerifiedStream},
+    transport::{TLSObfs, VerifiedStream},
 };
 #[cfg(feature = "shadowsocks")]
 use shadowsocks::{
@@ -169,8 +169,6 @@ define_transport!($, AnyStream, DynamicStream, [ProxyStream + Sync], dispatch_st
     Shadowsocks(ShadowSocksStream),
     #[cfg(feature = "shadowsocks")]
     ShadowsocksServer(ProxyServerStream<TcpStream>),
-    #[cfg(feature = "shadowsocks")]
-    HttpObfs(HTTPObfs),
     #[cfg(feature = "shadowsocks")]
     TlsObfs(TLSObfs),
     #[cfg(feature = "shadowsocks")]

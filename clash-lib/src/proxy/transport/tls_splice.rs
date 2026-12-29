@@ -92,6 +92,13 @@ impl AsyncWrite for DetachedStream {
 }
 
 impl SplicableTlsStream {
+    pub(super) fn wrap(
+        tls: tokio_boring::SslStream<AnyStream>,
+    ) -> (AnyStream, Option<VisionOptions>) {
+        let flags = VisionOptions::default();
+        (AnyStream::new(Self::new(tls, flags.clone())), Some(flags))
+    }
+
     pub fn new(
         tls: tokio_boring::SslStream<AnyStream>,
         vision: VisionOptions,

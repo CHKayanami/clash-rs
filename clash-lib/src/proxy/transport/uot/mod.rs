@@ -25,7 +25,7 @@ pub(crate) async fn read_uot_request(
             ));
         }
         let address = SocksAddr::read_from(stream).await?;
-        codec::validate_address(&address)
+        address.validate_wire_domain()
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
         Ok((is_connect == 1, address))
     }).await.map_err(|_| io::Error::new(
@@ -46,7 +46,7 @@ pub fn encode_uot_connect_request(dst_addr: &SocksAddr) -> BytesMut {
 /// Packet-address mode keeps one UDP association for all destinations.
 /// The initial destination supplies server-side routing and dial metadata.
 pub fn encode_uot_packet_request(destination: &SocksAddr) -> io::Result<BytesMut> {
-    codec::validate_address(destination)?;
+    destination.validate_wire_domain()?;
     let mut request = BytesMut::with_capacity(1 + destination.size());
     request.put_u8(0);
     destination.write_buf(&mut request);

@@ -1,7 +1,9 @@
 use std::{future::Future, io};
+use bytes::{Buf, Bytes};
+use tokio::io::ReadBuf;
 use crate::proxy::AnyStream;
 #[cfg(feature = "shadowsocks")]
-pub(crate) use simple_obfs::{HTTPObfs, TLSObfs};
+pub(crate) use simple_obfs::TLSObfs;
 pub(crate) use grpc::GrpcStream;
 pub(crate) use h2::Http2Stream;
 pub(crate) use http::HttpStream;
@@ -13,6 +15,7 @@ mod dial;
 mod h2;
 pub(crate) mod h2_common;
 mod http;
+mod pending_write;
 pub mod reality;
 #[cfg(feature = "shadowsocks")]
 mod shadow_tls;
@@ -46,6 +49,32 @@ pub use v2ray::{V2RayOBFSOption, V2rayWsClient};
 pub use ws::Client as WsClient;
 pub use xhttp::Client as XHttpClient;
 pub(crate) use xhttp::XHttpStream;
+
+fn copy_frame(frame: &mut Bytes, buf: &mut ReadBuf<'_>) {
+    let n = frame.len().min(buf.remaining());
+    buf.put_slice(&frame[..n]);
+    if n == frame.len() {
+        // advance alone would retain the backing allocation while idle.
+        *frame = Bytes::new();
+    } else {
+        frame.advance(n);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn drained_frame_releases_its_allocation() {
+    for first in [1, 32] {
+        let owner = Bytes::from(vec![1; 32]);
+        let mut frame = owner.clone();
+        copy_frame(&mut frame, &mut ReadBuf::new(&mut [0; 32][..first]));
+        if first < 32 {
+            assert!(!owner.is_unique());
+            copy_frame(&mut frame, &mut ReadBuf::new(&mut [0; 32]));
+        }
+        assert!(owner.is_unique());
+    }
+}
 
 /// Static transport contract; the enum owns runtime dispatch.
 pub trait Transport: Send + Sync {
@@ -103,7 +132,9 @@ impl TransportLayer {
             Self::H2(t) => Transport::proxy_stream(t, stream).await,
             Self::Ws(t) => Transport::proxy_stream(t, stream).await,
             Self::Http(t) => Transport::proxy_stream(t, stream).await,
-            Self::XHttp(t) => Transport::proxy_stream(t, stream).await,
+            Self::XHttp(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidInput, "XHTTP requires a connection factory",
+            )),
             #[cfg(feature = "shadowsocks")]
             // ShadowTLS retains large TLS frame buffers across awaits. Box
             // this concrete future so every other transport stays compact.

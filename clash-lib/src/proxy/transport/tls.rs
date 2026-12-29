@@ -92,9 +92,6 @@ impl TryFrom<TLSOptions<'_>> for Client {
             skip_cert_verify, sni, alpn, expected_alpn, fingerprint,
             client_fingerprint, tls_cert, tls_key,
         } = options;
-        if let Some(protocols) = &alpn {
-            validate_alpn(protocols)?;
-        }
         let pin = certificate_pin(fingerprint)?;
         if let Some(fp) = client_fingerprint {
             let fp_lower = fp.trim().to_ascii_lowercase();
@@ -123,6 +120,9 @@ impl TryFrom<TLSOptions<'_>> for Client {
             }
         }
 
+        if let Some(protocols) = &alpn {
+            validate_alpn(protocols)?;
+        }
         let verifier = Arc::new(DefaultTlsVerifier::new(pin, skip_cert_verify));
         let mut tls_config = build_tls_client_config(verifier, tls_cert, tls_key)?;
 
@@ -194,9 +194,7 @@ impl Transport for Client {
             ConnectorBackend::Rustls(backend) => backend.spliced_connector()?,
         };
         let tls = self.connect_boring(connector, stream).await?;
-        let flags = VisionOptions::default();
-        let tls = SplicableTlsStream::new(tls, flags.clone());
-        Ok((AnyStream::new(tls), Some(flags)))
+        Ok(SplicableTlsStream::wrap(tls))
     }
 
     async fn proxy_stream(&self, stream: AnyStream) -> io::Result<AnyStream> {

@@ -1,9 +1,12 @@
 use std::{future::{Future, poll_fn}, io, pin::Pin,
     sync::{Arc, OnceLock, Weak, atomic::{AtomicBool, AtomicUsize, Ordering}},
-    task::{Context, Poll}, time::Duration};
+    task::{Context, Poll, ready}, time::Duration};
 use bytes::Bytes;
-use h2::{Ping, RecvStream, SendStream, client::{Builder, Connection}};
-use tokio::{io::{AsyncRead, AsyncWrite}, spawn, sync::Notify, task::JoinHandle,
+use super::copy_frame;
+use http::Request;
+use crate::proxy::AnyStream;
+use h2::{Ping, RecvStream, SendStream, client::{Builder, Connection, ResponseFuture}};
+use tokio::{io::{AsyncRead, AsyncWrite, ReadBuf}, spawn, sync::Notify, task::JoinHandle,
     time::{sleep, timeout}};
 use tracing::debug;
 
@@ -18,6 +21,16 @@ pub(crate) fn client_builder() -> Builder {
         .max_send_buffer_size(SEND_BUFFER_SIZE)
         .enable_push(false);
     builder
+}
+
+pub(super) async fn open_stream(
+    stream: AnyStream, request: Request<()>,
+) -> io::Result<(ResponseFuture, SendStream<Bytes>, ConnectionDriver)> {
+    let (client, connection) = client_builder().handshake(stream).await.map_err(io::Error::other)?;
+    let driver = ConnectionDriver::spawn(connection, None);
+    let mut client = client.ready().await.map_err(io::Error::other)?;
+    let (response, send) = client.send_request(request, false).map_err(io::Error::other)?;
+    Ok((response, send, driver))
 }
 
 pub(super) trait CapacityListener: Send + Sync {
@@ -171,8 +184,44 @@ pub(crate) async fn send_bytes(
     Ok(())
 }
 
-/// Callers decide whether capacity is released for a bounded buffered frame
-/// or only for bytes consumed by the protocol decoder.
+// These callers retain at most one frame and return its entire window immediately.
+// Framed decoders such as gRPC account for consumed bytes separately.
+pub(super) fn poll_recv_data(
+    recv: &mut RecvStream, cx: &mut Context<'_>,
+) -> Poll<io::Result<Option<Bytes>>> {
+    let data = ready!(recv.poll_data(cx)).transpose()
+        .map_err(|e| io::Error::new(io::ErrorKind::ConnectionReset, e))?;
+    if let Some(data) = &data {
+        release_receive_capacity(recv, data.len())?;
+    }
+    Poll::Ready(Ok(data))
+}
+
+pub(super) fn poll_read_data(
+    recv: &mut RecvStream, pending: &mut Bytes, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>,
+) -> Poll<io::Result<()>> {
+    if buf.remaining() == 0 { return Poll::Ready(Ok(())); }
+    while pending.is_empty() {
+        let Some(data) = ready!(poll_recv_data(recv, cx))? else {
+            return Poll::Ready(Ok(()));
+        };
+        if !data.is_empty() { *pending = data; }
+    }
+    copy_frame(pending, buf);
+    Poll::Ready(Ok(()))
+}
+
+pub(super) fn poll_write_data(
+    send: &mut SendStream<Bytes>, cx: &mut Context<'_>, buf: &[u8],
+) -> Poll<io::Result<usize>> {
+    if buf.is_empty() { return Poll::Ready(Ok(0)); }
+    let n = ready!(poll_send_capacity(send, cx, buf.len()))?;
+    send.send_data(Bytes::copy_from_slice(&buf[..n]), false)
+        .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e))?;
+    Poll::Ready(Ok(n))
+}
+
+/// Release the whole buffered frame or only bytes consumed by a protocol decoder.
 pub(crate) fn release_receive_capacity(recv: &mut RecvStream, length: usize) -> io::Result<()> {
     recv.flow_control().release_capacity(length)
         .map_err(|error| io::Error::new(io::ErrorKind::ConnectionReset, error))

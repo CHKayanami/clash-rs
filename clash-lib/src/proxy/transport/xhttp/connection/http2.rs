@@ -1,12 +1,12 @@
 use std::{future::{Future, poll_fn}, io, pin::Pin, task::{Context, Poll}};
 use bytes::Bytes;
-use h2::{Reason, RecvStream, SendStream, client::SendRequest};
+use h2::{Reason, SendStream, client::SendRequest};
 use http::{HeaderValue, Method, Request, Response, header::CONTENT_LENGTH};
 use http_body_util::BodyExt;
 use hyper::body::Body;
 use tokio::{spawn, task::JoinHandle};
 
-use crate::proxy::transport::h2_common::{release_receive_capacity, send_bytes};
+use crate::proxy::transport::h2_common::send_bytes;
 use super::{ResponseFuture, response_body::IncomingBody};
 use super::super::body::RequestBody;
 
@@ -75,20 +75,4 @@ async fn send_body(body: RequestBody, mut guard: SendGuard) -> io::Result<()> {
     guard.stream.send_data(Bytes::new(), true).map_err(io::Error::other)?;
     guard.finished = true;
     Ok(())
-}
-
-pub(super) fn poll_data(
-    body: &mut RecvStream, cx: &mut Context<'_>,
-) -> Poll<Option<io::Result<Bytes>>> {
-    match Pin::new(&mut *body).poll_data(cx) {
-        Poll::Ready(Some(Ok(data))) => {
-            if let Err(error) = release_receive_capacity(body, data.len()) {
-                return Poll::Ready(Some(Err(error)));
-            }
-            Poll::Ready(Some(Ok(data)))
-        }
-        Poll::Ready(Some(Err(error))) => Poll::Ready(Some(Err(io::Error::other(error)))),
-        Poll::Ready(None) => Poll::Ready(None),
-        Poll::Pending => Poll::Pending,
-    }
 }

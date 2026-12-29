@@ -1,5 +1,6 @@
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use http::uri::InvalidUri;
+use std::{collections::HashMap, io};
 
 #[cfg(test)]
 #[path = "xhttp_tests.rs"]
@@ -41,25 +42,17 @@ impl TryFrom<(&WsOpt, &CommonConfigOptions)> for WsClient {
 
     fn try_from(pair: (&WsOpt, &CommonConfigOptions)) -> Result<Self, Self::Error> {
         let (x, common) = pair;
-        let path = x.path.as_ref().map(|x| x.to_owned()).unwrap_or_default();
-        let headers = x.headers.as_ref().map(|x| x.to_owned()).unwrap_or_default();
-        let max_early_data = x.max_early_data.unwrap_or_default() as usize;
-        let early_data_header_name = x
-            .early_data_header_name
-            .as_ref()
-            .map(|x| x.to_owned())
-            .unwrap_or_default();
-
-        let client = transport::WsClient::new(
+        let max_early_data = usize::try_from(x.max_early_data.unwrap_or_default())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "negative max-early-data"))?;
+        WsClient::new(
             common.server.to_owned(),
             common.port,
-            path,
-            headers,
+            x.path.clone().unwrap_or_default(),
+            x.headers.clone().unwrap_or_default(),
             None,
             max_early_data,
-            early_data_header_name,
-        );
-        Ok(client)
+            x.early_data_header_name.clone().unwrap_or_default(),
+        )
     }
 }
 
@@ -80,27 +73,23 @@ impl TryFrom<(Option<String>, &GrpcOpt, &CommonConfigOptions)> for GrpcClient {
 }
 
 impl TryFrom<(&H2Opt, &CommonConfigOptions)> for H2Client {
-    type Error = InvalidUri;
+    type Error = io::Error;
 
     fn try_from(pair: (&H2Opt, &CommonConfigOptions)) -> Result<Self, Self::Error> {
         let (x, common) = pair;
-        let host = x
-            .host
-            .as_ref()
-            .map(|x| x.to_owned())
-            .unwrap_or(vec![common.server.to_owned()]);
+        let host = x.host.clone().unwrap_or_else(|| vec![common.server.clone()]);
         let path = x
             .path
             .as_deref()
             .filter(|p| !p.is_empty())
             .unwrap_or("/");
 
-        Ok(H2Client::new(
+        H2Client::new(
             host,
-            std::collections::HashMap::new(),
+            HashMap::new(),
             http::Method::GET,
-            path.try_into()?,
-        ))
+            path.try_into().map_err(io::Error::other)?,
+        )
     }
 }
 
@@ -161,6 +150,31 @@ pub fn decode_short_id(hex_short_id: &str) -> Result<[u8; 8], Error> {
     hex::decode_to_slice(hex_short_id, &mut short_id[..hex_short_id.len() / 2])
         .map_err(|e| Error::InvalidConfig(format!("reality short-id hex: {e}")))?;
     Ok(short_id)
+}
+
+#[cfg(test)]
+mod transport_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_invalid_transport_options_before_dial() {
+        let common = CommonConfigOptions {
+            server: "example.test".into(), port: 443, ..Default::default()
+        };
+        let h2 = H2Opt { host: Some(Vec::new()), ..Default::default() };
+        assert!(H2Client::try_from((&h2, &common)).is_err());
+        for ws in [
+            WsOpt { max_early_data: Some(-1), ..Default::default() },
+            WsOpt { max_early_data: Some(1), ..Default::default() },
+            WsOpt { path: Some("/bad path".into()), ..Default::default() },
+            WsOpt {
+                headers: Some(HashMap::from([("bad name".into(), "x".into())])),
+                ..Default::default()
+            },
+        ] {
+            assert!(WsClient::try_from((&ws, &common)).is_err());
+        }
+    }
 }
 
 #[cfg(test)]

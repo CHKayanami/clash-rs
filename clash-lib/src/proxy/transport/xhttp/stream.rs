@@ -1,8 +1,7 @@
 use std::{future::Future, io, pin::Pin,
-    sync::{Arc, atomic::{AtomicBool, Ordering}}, task::{Context, Poll}};
+    sync::{Arc, OnceLock}, task::{Context, Poll}};
 use bytes::Bytes;
 use futures::{Stream, ready, task::AtomicWaker};
-use parking_lot::Mutex;
 use tokio::{io::{AsyncRead, AsyncWrite, ReadBuf}, sync::{mpsc, oneshot}};
 use tokio_util::{io::StreamReader, sync::PollSender};
 
@@ -11,26 +10,21 @@ use super::{connection::{ResponseBody, Tasks}, pool::Lease, upload::Command};
 
 #[derive(Default)]
 pub(super) struct Shared {
-    failure: Mutex<Option<(io::ErrorKind, String)>>,
-    failed: AtomicBool,
+    failure: OnceLock<Arc<io::Error>>,
     read_waker: AtomicWaker,
     write_waker: AtomicWaker,
 }
 
 impl Shared {
     pub(super) fn fail(&self, error: io::Error) {
-        let mut failure = self.failure.lock();
-        if failure.is_none() { *failure = Some((error.kind(), error.to_string())); }
-        self.failed.store(true, Ordering::Release);
-        drop(failure);
+        if self.failure.set(Arc::new(error)).is_err() { return; }
         self.read_waker.wake();
         self.write_waker.wake();
     }
 
     fn check(&self) -> io::Result<()> {
-        if !self.failed.load(Ordering::Acquire) { return Ok(()); }
-        match &*self.failure.lock() {
-            Some((kind, message)) => Err(io::Error::new(*kind, message.clone())),
+        match self.failure.get() {
+            Some(error) => Err(io::Error::new(error.kind(), error.clone())),
             None => Ok(()),
         }
     }
@@ -125,11 +119,13 @@ impl AsyncRead for XHttpStream {
         if buf.remaining() == 0 { return Poll::Ready(Ok(())); }
         self.shared.read_waker.register(cx.waker());
         self.shared.check()?;
-        let result = Pin::new(&mut self.reader).poll_read(cx, buf);
-        if let Poll::Ready(Err(error)) = &result {
-            self.shared.fail(io::Error::new(error.kind(), error.to_string()));
+        match Pin::new(&mut self.reader).poll_read(cx, buf) {
+            Poll::Ready(Err(error)) => {
+                self.shared.fail(error);
+                Poll::Ready(self.shared.check())
+            }
+            result => result,
         }
-        result
     }
 }
 

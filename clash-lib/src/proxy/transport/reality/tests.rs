@@ -18,12 +18,12 @@ fn reality_client_rejects_empty_sni_before_connecting() {
 #[test]
 fn reality_client_preencodes_alpn_and_alps_flag() {
     let default_chrome = Client::new("localhost".into(), [7; 32], [0; 8], true, None).unwrap();
-    assert_eq!(default_chrome.0.config.alpn_wire, None);
-    assert!(default_chrome.0.config.alps);
+    assert_eq!(default_chrome.0.alpn_wire, None);
+    assert!(default_chrome.0.alps);
 
     let empty_chrome = Client::new("localhost".into(), [7; 32], [0; 8], true, Some(vec![])).unwrap();
-    assert_eq!(empty_chrome.0.config.alpn_wire, Some(Vec::new()));
-    assert!(!empty_chrome.0.config.alps);
+    assert_eq!(empty_chrome.0.alpn_wire, Some(Vec::new()));
+    assert!(!empty_chrome.0.alps);
 
     let h1_chrome = Client::new(
         "localhost".into(),
@@ -33,8 +33,8 @@ fn reality_client_preencodes_alpn_and_alps_flag() {
         Some(vec!["http/1.1".into()]),
     )
     .unwrap();
-    assert_eq!(h1_chrome.0.config.alpn_wire, Some(b"\x08http/1.1".to_vec()));
-    assert!(!h1_chrome.0.config.alps);
+    assert_eq!(h1_chrome.0.alpn_wire, Some(b"\x08http/1.1".to_vec()));
+    assert!(!h1_chrome.0.alps);
 
     let h2_plain = Client::new(
         "localhost".into(),
@@ -44,8 +44,8 @@ fn reality_client_preencodes_alpn_and_alps_flag() {
         Some(vec!["h2".into()]),
     )
     .unwrap();
-    assert_eq!(h2_plain.0.config.alpn_wire, Some(b"\x02h2".to_vec()));
-    assert!(!h2_plain.0.config.alps);
+    assert_eq!(h2_plain.0.alpn_wire, Some(b"\x02h2".to_vec()));
+    assert!(!h2_plain.0.alps);
 }
 
 #[tokio::test]
@@ -103,7 +103,7 @@ async fn reality_alpn_is_present_in_client_hello() {
             };
             let (result, offered) = timeout(
                 Duration::from_secs(5), async {
-                    tokio::join!(reality_connect(client, &client_cfg.0.config, chrome), capture)
+                    tokio::join!(reality_connect(client, &client_cfg.0), capture)
                 },
             ).await.unwrap();
             assert!(result.is_err()); // The capture peer does not complete TLS.
@@ -185,7 +185,7 @@ fn extract_auth_key_rejects_missing_state_and_underived_key() {
     assert!(missing_err.to_string().contains("state missing"));
 
     let client = Client::new("localhost".into(), [7; 32], [0; 8], false, None).unwrap();
-    setup_reality_ssl(&mut ssl, &client.0.config).unwrap();
+    setup_reality_ssl(&mut ssl, &client.0).unwrap();
 
     let underived_err = extract_auth_key(&ssl).unwrap_err();
     assert_eq!(underived_err.kind(), io::ErrorKind::InvalidData);
@@ -238,7 +238,7 @@ async fn reality_client_hello_sends_mlkem768_then_x25519_key_shares() {
             Vec::new()
         };
         let (result, shares) = timeout(Duration::from_secs(5), async {
-            tokio::join!(reality_connect(client, &client_cfg.0.config, chrome), capture)
+            tokio::join!(reality_connect(client, &client_cfg.0), capture)
         })
         .await
         .unwrap();

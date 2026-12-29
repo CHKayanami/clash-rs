@@ -1,15 +1,16 @@
-use bytes::{BufMut, BytesMut};
+use bytes::{Buf, BytesMut};
 use std::{
     collections::HashMap,
-    io,
+    io::{self, Write},
     pin::Pin,
     task::{Context, Poll, ready},
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use crate::proxy::{AnyStream, transport::Transport};
+use crate::{common::http::format_authority_host, proxy::{AnyStream, ProxyStream}};
+use super::{Transport, pending_write::PendingWrite};
 
-const MAX_RESPONSE_HEADER_SIZE: usize = 64 * 1024;
+pub(super) const MAX_RESPONSE_HEADER_SIZE: usize = 64 * 1024;
 
 pub struct Client {
     host: String,
@@ -39,314 +40,226 @@ impl Client {
             headers,
         }
     }
+
+    fn request_header(&self) -> io::Result<Vec<u8>> {
+        let method = if self.method.is_empty() { "GET" } else { &self.method };
+        let path = &self.path[rand::random_range(0..self.path.len())];
+        let slash = if path.starts_with('/') { "" } else { "/" };
+        let mut buffer = Vec::with_capacity(512);
+        write!(buffer, "{method} {slash}{path} HTTP/1.1\r\n")?;
+
+        let mut has_host = false;
+        let mut has_user_agent = false;
+        let mut has_accept_encoding = false;
+        let mut has_connection = false;
+        let mut has_pragma = false;
+        for (key, values) in &self.headers {
+            has_host |= key.eq_ignore_ascii_case("host");
+            has_user_agent |= key.eq_ignore_ascii_case("user-agent");
+            has_accept_encoding |= key.eq_ignore_ascii_case("accept-encoding");
+            has_connection |= key.eq_ignore_ascii_case("connection");
+            has_pragma |= key.eq_ignore_ascii_case("pragma");
+            if !values.is_empty() {
+                let value = &values[rand::random_range(0..values.len())];
+                write!(buffer, "{key}: {value}\r\n")?;
+            }
+        }
+        if !has_host {
+            write!(buffer, "Host: {}", format_authority_host(&self.host))?;
+            if !matches!(self.port, 80 | 443) {
+                write!(buffer, ":{}", self.port)?;
+            }
+            buffer.extend_from_slice(b"\r\n");
+        }
+        if !has_user_agent {
+            buffer.extend_from_slice(
+                b"User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36\r\n",
+            );
+        }
+
+        if !has_accept_encoding {
+            buffer.extend_from_slice(b"Accept-Encoding: gzip, deflate\r\n");
+        }
+
+        if !has_connection {
+            buffer.extend_from_slice(b"Connection: keep-alive\r\n");
+        }
+
+        if !has_pragma {
+            buffer.extend_from_slice(b"Pragma: no-cache\r\n");
+        }
+
+        Ok(buffer)
+    }
 }
 
 impl Transport for Client {
-    async fn proxy_stream(&self, stream: AnyStream) -> std::io::Result<AnyStream> {
-        Ok(HttpStream::new(
-            stream,
-            self.host.clone(),
-            self.port,
-            self.method.clone(),
-            self.path.clone(),
-            self.headers.clone(),
-        )
-        .into())
+    async fn proxy_stream(&self, stream: AnyStream) -> io::Result<AnyStream> {
+        Ok(HttpStream::new(stream, self.request_header()?, Mode::Http).into())
     }
+}
+
+pub(super) enum Mode {
+    Http,
+    #[cfg(feature = "shadowsocks")]
+    Obfs,
 }
 
 pub struct HttpStream {
     inner: AnyStream,
-    host: String,
-    port: u16,
-    method: String,
-    path: Vec<String>,
-    headers: HashMap<String, Vec<String>>,
-
+    mode: Mode,
     first_request: bool,
+    pending: PendingWrite,
     first_response: bool,
-    write_buf: Vec<u8>,
-    write_pos: usize,
-    write_committed: usize,
     read_buf: BytesMut,
 }
 
-impl crate::proxy::ProxyStream for HttpStream {}
+impl ProxyStream for HttpStream {}
 
-fn drain_write_buf(
-    this: &mut HttpStream,
-    cx: &mut Context<'_>,
-) -> Poll<io::Result<()>> {
-    while this.write_pos < this.write_buf.len() {
-        let n = ready!(
-            Pin::new(&mut this.inner)
-                .poll_write(cx, &this.write_buf[this.write_pos..])
-        )?;
-        if n == 0 {
-            return Poll::Ready(Err(io::Error::from(io::ErrorKind::WriteZero)));
+impl HttpStream {
+    pub(super) fn new(inner: AnyStream, header: Vec<u8>, mode: Mode) -> Self {
+        Self {
+            inner, mode, first_request: true, pending: PendingWrite::new(header),
+            first_response: true, read_buf: BytesMut::new(),
         }
-        this.write_pos += n;
     }
-    Poll::Ready(Ok(()))
+
+    fn drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if !self.first_request && !self.pending.bytes.is_empty() {
+            ready!(self.pending.drain(&mut self.inner, cx))?;
+            self.pending = PendingWrite::default();
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_read_header(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        loop {
+            let start = self.read_buf.len().saturating_sub(3);
+            let mut tmp = [0u8; 4096];
+            let limit = (MAX_RESPONSE_HEADER_SIZE - self.read_buf.len()).min(tmp.len());
+            if limit == 0 {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::InvalidData, "HTTP response header too large",
+                )));
+            }
+            let mut chunk = ReadBuf::new(&mut tmp[..limit]);
+            ready!(Pin::new(&mut self.inner).poll_read(cx, &mut chunk))?;
+            if chunk.filled().is_empty() {
+                return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+            }
+            self.read_buf.extend_from_slice(chunk.filled());
+            if let Some(pos) = self.read_buf[start..].windows(4).position(|w| w == b"\r\n\r\n") {
+                let end = start + pos;
+                if matches!(self.mode, Mode::Http) {
+                    check_status(&self.read_buf[..end])?;
+                }
+                self.read_buf.advance(end + 4);
+                self.first_response = false;
+                return Poll::Ready(Ok(()));
+            }
+        }
+    }
+}
+
+fn check_status(header: &[u8]) -> io::Result<()> {
+    let end = header.windows(2).position(|w| w == b"\r\n").unwrap_or(header.len());
+    let line = std::str::from_utf8(&header[..end])
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let mut parts = line.split_whitespace();
+    let version = parts.next().unwrap_or_default();
+    let status = parts.next().and_then(|s| s.parse::<u16>().ok());
+    if !version.starts_with("HTTP/1.") || !matches!(status, Some(200..=299)) {
+        return Err(io::Error::new(
+            io::ErrorKind::ConnectionRefused, format!("HTTP transport rejected response: {line}"),
+        ));
+    }
+    Ok(())
 }
 
 impl AsyncWrite for HttpStream {
     fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<Result<usize, io::Error>> {
+        self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if buf.is_empty() { return Poll::Ready(Ok(0)); }
         let this = self.get_mut();
-
-        if buf.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-
-        if this.write_committed > 0 {
-            ready!(drain_write_buf(this, cx))?;
-            let committed = this.write_committed;
-            this.write_committed = 0;
-            return Poll::Ready(Ok(committed));
-        }
-
         if this.first_request {
-            let method = if this.method.is_empty() {
-                "GET"
-            } else {
-                this.method.as_str()
-            };
-
-            let path_idx = rand::random_range(0..this.path.len());
-            let raw_path = &this.path[path_idx];
-            let path = if raw_path.starts_with('/') {
-                raw_path.to_string()
-            } else {
-                format!("/{}", raw_path)
-            };
-
-            let mut buffer = Vec::new();
-            buffer.put_slice(format!("{} {} HTTP/1.1\r\n", method, path).as_bytes());
-
-            let mut has_host = false;
-            let mut has_user_agent = false;
-            let mut has_accept_encoding = false;
-            let mut has_connection = false;
-            let mut has_pragma = false;
-
-            for (key, values) in &this.headers {
-                if key.eq_ignore_ascii_case("host") {
-                    has_host = true;
-                } else if key.eq_ignore_ascii_case("user-agent") {
-                    has_user_agent = true;
-                } else if key.eq_ignore_ascii_case("accept-encoding") {
-                    has_accept_encoding = true;
-                } else if key.eq_ignore_ascii_case("connection") {
-                    has_connection = true;
-                } else if key.eq_ignore_ascii_case("pragma") {
-                    has_pragma = true;
-                }
-
-                if !values.is_empty() {
-                    let val_idx = rand::random_range(0..values.len());
-                    buffer.put_slice(
-                        format!("{}: {}\r\n", key, values[val_idx]).as_bytes(),
-                    );
-                }
+            let header = &mut this.pending.bytes;
+            #[cfg(feature = "shadowsocks")]
+            if matches!(this.mode, Mode::Obfs) {
+                write!(header, "Content-Length: {}\r\n", buf.len())?;
             }
-
-            if !has_host {
-                let host_header = if this.port != 80 && this.port != 443 {
-                    format!("{}:{}", this.host, this.port)
-                } else {
-                    this.host.clone()
-                };
-                buffer.put_slice(format!("Host: {}\r\n", host_header).as_bytes());
-            }
-
-            if !has_user_agent {
-                buffer.put_slice(
-                    b"User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36\r\n",
-                );
-            }
-
-            if !has_accept_encoding {
-                buffer.put_slice(b"Accept-Encoding: gzip, deflate\r\n");
-            }
-
-            if !has_connection {
-                buffer.put_slice(b"Connection: keep-alive\r\n");
-            }
-
-            if !has_pragma {
-                buffer.put_slice(b"Pragma: no-cache\r\n");
-            }
-
-            buffer.put_slice(b"\r\n");
-            buffer.put_slice(buf);
-
-            let n = buf.len();
+            header.extend_from_slice(b"\r\n");
+            header.extend_from_slice(buf);
             this.first_request = false;
-            this.write_buf = buffer;
-            this.write_pos = 0;
-            this.write_committed = n;
-
-            ready!(drain_write_buf(this, cx))?;
-            this.write_committed = 0;
-            Poll::Ready(Ok(n))
-        } else {
-            Pin::new(&mut this.inner).poll_write(cx, buf)
+            let result = this.pending.submit(&mut this.inner, cx, buf.len());
+            if this.pending.bytes.is_empty() {
+                this.pending = PendingWrite::default();
+            }
+            return result;
         }
+        ready!(this.drain(cx))?;
+        Pin::new(&mut this.inner).poll_write(cx, buf)
     }
 
-    fn poll_flush(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Result<(), io::Error>> {
-        let this = self.get_mut();
-        ready!(drain_write_buf(this, cx))?;
-        this.write_committed = 0;
-        Pin::new(&mut this.inner).poll_flush(cx)
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        ready!(self.drain(cx))?;
+        Pin::new(&mut self.inner).poll_flush(cx)
     }
 
-    fn poll_shutdown(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Result<(), io::Error>> {
-        let this = self.get_mut();
-        ready!(drain_write_buf(this, cx))?;
-        this.write_committed = 0;
-        Pin::new(&mut this.inner).poll_shutdown(cx)
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        ready!(self.drain(cx))?;
+        Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 
 impl AsyncRead for HttpStream {
     fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
+        mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-
-        if buf.remaining() == 0 {
-            return Poll::Ready(Ok(()));
+        if buf.remaining() == 0 { return Poll::Ready(Ok(())); }
+        if self.first_response {
+            ready!(self.poll_read_header(cx))?;
+            if self.read_buf.is_empty() { self.read_buf = BytesMut::new(); }
         }
-
-        if !this.first_response && !this.read_buf.is_empty() {
-            let to_read = std::cmp::min(buf.remaining(), this.read_buf.len());
-            let data = this.read_buf.split_to(to_read);
-            buf.put_slice(&data);
-            return Poll::Ready(Ok(()));
+        if self.read_buf.is_empty() {
+            return Pin::new(&mut self.inner).poll_read(cx, buf);
         }
-
-        if this.first_response {
-            let needle = b"\r\n\r\n";
-            loop {
-                let mut tmp = [0u8; 4096];
-                let mut tmp_buf = ReadBuf::new(&mut tmp);
-                match Pin::new(&mut this.inner).poll_read(cx, &mut tmp_buf) {
-                    Poll::Ready(Ok(())) => {
-                        let filled = tmp_buf.filled();
-                        if filled.is_empty() {
-                            return Poll::Ready(Err(io::Error::from(
-                                io::ErrorKind::UnexpectedEof,
-                            )));
-                        }
-                        this.read_buf.put_slice(filled);
-
-                        let idx = this
-                            .read_buf
-                            .windows(needle.len())
-                            .position(|w| w == needle);
-
-                        if let Some(idx) = idx {
-                            if idx + needle.len() > MAX_RESPONSE_HEADER_SIZE {
-                                return Poll::Ready(Err(io::Error::new(
-                                    io::ErrorKind::InvalidData,
-                                    "HTTP response header too large",
-                                )));
-                            }
-                            let status_line_end = this.read_buf[..idx]
-                                .windows(2)
-                                .position(|w| w == b"\r\n")
-                                .unwrap_or(idx);
-                            let status_line = std::str::from_utf8(
-                                &this.read_buf[..status_line_end],
-                            )
-                            .map_err(|e| {
-                                io::Error::new(io::ErrorKind::InvalidData, e)
-                            })?;
-                            let mut parts = status_line.split_whitespace();
-                            let version = parts.next().unwrap_or_default();
-                            let status =
-                                parts.next().and_then(|s| s.parse::<u16>().ok());
-                            if !version.starts_with("HTTP/1.")
-                                || !matches!(status, Some(200..=299))
-                            {
-                                return Poll::Ready(Err(io::Error::new(
-                                    io::ErrorKind::ConnectionRefused,
-                                    format!(
-                                        "HTTP transport rejected response: {status_line}"
-                                    ),
-                                )));
-                            }
-                            this.first_response = false;
-                            let _ = this.read_buf.split_to(idx + needle.len());
-                            let to_read =
-                                std::cmp::min(buf.remaining(), this.read_buf.len());
-                            if to_read > 0 {
-                                let data = this.read_buf.split_to(to_read);
-                                buf.put_slice(&data);
-                                return Poll::Ready(Ok(()));
-                            }
-                            return Pin::new(&mut this.inner).poll_read(cx, buf);
-                        }
-                        if this.read_buf.len() > MAX_RESPONSE_HEADER_SIZE {
-                            return Poll::Ready(Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "HTTP response header too large",
-                            )));
-                        }
-                    }
-                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                    Poll::Pending => return Poll::Pending,
-                }
-            }
-        } else {
-            Pin::new(&mut this.inner).poll_read(cx, buf)
-        }
-    }
-}
-
-impl HttpStream {
-    pub fn new(
-        inner: AnyStream,
-        host: String,
-        port: u16,
-        method: String,
-        path: Vec<String>,
-        headers: HashMap<String, Vec<String>>,
-    ) -> Self {
-        Self {
-            inner,
-            host,
-            port,
-            method,
-            path,
-            headers,
-            first_request: true,
-            first_response: true,
-            write_buf: Vec::new(),
-            write_pos: 0,
-            write_committed: 0,
-            read_buf: BytesMut::new(),
-        }
+        let n = self.read_buf.len().min(buf.remaining());
+        buf.put_slice(&self.read_buf[..n]);
+        self.read_buf.advance(n);
+        if self.read_buf.is_empty() { self.read_buf = BytesMut::new(); }
+        Poll::Ready(Ok(()))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use futures::poll;
+    use std::pin::pin;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+
+    #[tokio::test]
+    async fn cancelled_write_does_not_replay_the_first_payload() {
+        let (raw, mut peer) = duplex(16);
+        let client = Client::new(
+            "2001:db8::1".into(), 8080, String::new(), vec![], HashMap::new(),
+        );
+        let mut stream = client.proxy_stream(AnyStream::new(raw)).await.unwrap();
+        stream.write_all(b"first").await.unwrap();
+        assert!(poll!(pin!(stream.write(b"cancelled"))).is_pending());
+        let mut wire = Vec::new();
+        let send = async {
+            stream.flush().await.unwrap();
+            stream.write_all(b"!").await.unwrap();
+            stream.shutdown().await.unwrap();
+        };
+        let (_, result) = tokio::join!(send, peer.read_to_end(&mut wire));
+        result.unwrap();
+        let request = String::from_utf8(wire).unwrap();
+        assert!(request.contains("Host: [2001:db8::1]:8080\r\n"));
+        assert!(request.ends_with("\r\n\r\nfirst!"));
+    }
 
     #[tokio::test]
     async fn test_http_stream_roundtrip() {

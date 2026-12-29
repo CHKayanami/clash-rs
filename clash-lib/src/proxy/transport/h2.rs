@@ -1,12 +1,11 @@
 use bytes::Bytes;
-use futures::ready;
 use h2::{RecvStream, SendStream};
-use http::Request;
+use http::{Method, Request, Uri, Version, header::HOST, uri::{Authority, PathAndQuery}};
 use std::{
-    cmp::min,
     collections::HashMap,
     fmt::{self, Debug},
     io,
+    net::Ipv6Addr,
     pin::Pin,
     task::{Context, Poll},
 };
@@ -14,66 +13,76 @@ use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
 };
 
-use super::{Transport, h2_common::{ConnectionDriver, client_builder, poll_send_capacity, release_receive_capacity, shutdown_h2_send}};
-use crate::{common::errors::map_io_error, proxy::AnyStream};
+use super::{Transport, h2_common::{ConnectionDriver, open_stream, poll_read_data, poll_write_data, shutdown_h2_send}};
+use crate::{common::http::format_authority_host, proxy::AnyStream};
 
 pub struct Client {
-    pub hosts: Vec<String>,
-    pub headers: HashMap<String, String>,
-    pub method: http::Method,
-    pub path: http::uri::PathAndQuery,
+    uris: Vec<Uri>,
+    request: Request<()>,
 }
 
 impl Client {
     pub fn new(
         hosts: Vec<String>,
         headers: HashMap<String, String>,
-        method: http::Method,
-        path: http::uri::PathAndQuery,
-    ) -> Self {
-        Self {
-            hosts,
-            headers,
-            method,
-            path,
+        method: Method,
+        path: PathAndQuery,
+    ) -> io::Result<Self> {
+        if hosts.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty H2 host list"));
         }
+        let mut uris = Vec::with_capacity(hosts.len());
+        for host in hosts {
+            let authority = if host.parse::<Ipv6Addr>().is_ok() {
+                format_authority_host(&host).into_owned()
+            } else {
+                host
+            };
+            let authority = Authority::try_from(authority)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            let name = authority.host();
+            if name.is_empty() || authority.as_str().contains('@')
+                || (name.len() != authority.as_str().len() && authority.port().is_none())
+                || (name.starts_with('[') && name[1..name.len() - 1].parse::<Ipv6Addr>().is_err())
+            {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid H2 authority"));
+            }
+            let uri = Uri::builder()
+                .scheme("https")
+                .authority(authority)
+                .path_and_query(path.clone())
+                .build()
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            uris.push(uri);
+        }
+        let mut request = Request::builder().method(method).version(Version::HTTP_2);
+        for (k, v) in headers {
+            request = request.header(k, v);
+        }
+        let mut request = request.body(())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        request.headers_mut().remove(HOST);
+        Ok(Self { uris, request })
     }
 
-    fn req(&self) -> io::Result<Request<()>> {
-        let uri_idx = rand::random_range(0..self.hosts.len());
-        let uri = {
-            http::Uri::builder()
-                .scheme("https")
-                .authority(self.hosts[uri_idx].as_str())
-                .path_and_query(self.path.clone())
-                .build()
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
-        };
-        let mut request = Request::builder()
-            .uri(uri)
-            .method(self.method.clone())
-            .version(http::Version::HTTP_2);
-        for (k, v) in self.headers.iter() {
-            if k != "Host" {
-                request = request.header(k, v);
-            }
-        }
-
-        Ok(request.body(()).expect("build req"))
+    fn req(&self) -> Request<()> {
+        let mut request = self.request.clone();
+        *request.uri_mut() = self.uris[rand::random_range(0..self.uris.len())].clone();
+        request
     }
 }
 
 impl Transport for Client {
     async fn proxy_stream(&self, stream: AnyStream) -> io::Result<AnyStream> {
-        let (mut client, h2) =
-            client_builder().handshake(stream).await.map_err(map_io_error)?;
-        let req = self.req()?;
-        let (resp, send_stream) =
-            client.send_request(req, false).map_err(map_io_error)?;
-        let driver = ConnectionDriver::spawn(h2, None);
-
-        let recv_stream = resp.await.map_err(map_io_error)?.into_body();
-
+        let (resp, send_stream, driver) = open_stream(stream, self.req()).await?;
+        let response = resp.await.map_err(io::Error::other)?;
+        if !response.status().is_success() {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionRefused,
+                format!("H2 transport rejected response: {}", response.status()),
+            ));
+        }
+        let recv_stream = response.into_body();
         Ok(AnyStream::new(Http2Stream::new(recv_stream, send_stream, driver)))
     }
 }
@@ -112,36 +121,12 @@ impl Http2Stream {
 
 impl AsyncRead for Http2Stream {
     fn poll_read(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if buf.remaining() == 0 {
-            return Poll::Ready(Ok(()));
-        }
-        if !self.buffer.is_empty() {
-            let to_read = min(self.buffer.len(), buf.remaining());
-            let data = self.buffer.split_to(to_read);
-            buf.put_slice(&data);
-            return Poll::Ready(Ok(()));
-        }
-        Poll::Ready(match ready!(self.recv.poll_data(cx)) {
-            Some(Ok(data)) => {
-                let to_read = min(data.len(), buf.remaining());
-                buf.put_slice(&data[..to_read]);
-                if to_read < data.len() {
-                    self.buffer = data.slice(to_read..);
-                }
-                // Release capacity for the entire received frame, including
-                // bytes saved to self.buffer.  This keeps the H2 flow-control
-                // window open so the remote end can send the next frame
-                // immediately rather than stalling until the application reads
-                // the buffered bytes.
-                release_receive_capacity(&mut self.recv, data.len())
-            }
-            Some(Err(e)) => Err(map_io_error(e)),
-            None => Ok(()),
-        })
+        let this = self.get_mut();
+        poll_read_data(&mut this.recv, &mut this.buffer, cx, buf)
     }
 }
 
@@ -156,11 +141,7 @@ impl AsyncWrite for Http2Stream {
                 io::ErrorKind::BrokenPipe, "H2 stream write side is closed",
             )));
         }
-        if buf.is_empty() { return Poll::Ready(Ok(0)); }
-        let length = ready!(poll_send_capacity(&mut self.send, cx, buf.len()))?;
-        self.send.send_data(Bytes::copy_from_slice(&buf[..length]), false)
-            .map_err(map_io_error)?;
-        Poll::Ready(Ok(length))
+        poll_write_data(&mut self.send, cx, buf)
     }
 
     fn poll_flush(
@@ -184,12 +165,53 @@ mod tests {
     use super::*;
     use futures::future::poll_fn;
     use http::Response;
+    use h2::server::handshake;
     use std::time::Duration;
     use tokio::{
         io::{AsyncReadExt, duplex},
         spawn,
         time::timeout,
     };
+
+    #[test]
+    fn validates_all_authorities_and_headers_before_dial() {
+        let build = |hosts, headers| Client::new(hosts, headers, Method::GET, "/".parse().unwrap());
+        for (host, expected) in [
+            ("2001:db8::1", "[2001:db8::1]"),
+            ("[::1]:443", "[::1]:443"),
+            ("example.test:8443", "example.test:8443"),
+        ] {
+            let client = build(vec![host.into()], HashMap::new()).unwrap();
+            assert_eq!(client.req().uri().authority().unwrap().as_str(), expected);
+        }
+        for host in ["", "bad host", "host:bad", "user@host", "[bad]", ":443"] {
+            assert!(build(vec!["example.test".into(), host.into()], HashMap::new()).is_err());
+        }
+        for (key, value) in [("bad name", "x"), ("x-test", "bad\nvalue")] {
+            let headers = HashMap::from([(key.into(), value.into())]);
+            assert!(build(vec!["example.test".into()], headers).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_response_does_not_become_a_stream() {
+        let (client, server) = duplex(4096);
+        let peer = spawn(async move {
+            let mut h2 = handshake(server).await.unwrap();
+            let (_, mut respond) = h2.accept().await.unwrap().unwrap();
+            let response = Response::builder().status(403).body(()).unwrap();
+            respond.send_response(response, true).unwrap();
+            while h2.accept().await.is_some() {}
+        });
+        let transport = Client::new(
+            vec!["example.test".into()], HashMap::new(), Method::GET,
+            "/".parse().unwrap(),
+        ).unwrap();
+        let result = timeout(Duration::from_secs(2), transport.proxy_stream(AnyStream::new(client)))
+            .await.unwrap();
+        assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::ConnectionRefused));
+        peer.abort();
+    }
 
     #[tokio::test]
     async fn small_reads_preserve_frames_and_release_flow_control() {
