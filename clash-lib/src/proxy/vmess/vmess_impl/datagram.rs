@@ -1,26 +1,38 @@
-use std::{io, pin::Pin, task::Poll};
+use std::{
+    io,
+    pin::Pin,
+    task::{Context, Poll},
+};
 
 use bytes::Bytes;
 use futures::{Sink, Stream, ready};
-use tracing::{debug, error, trace};
-
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tracing::debug;
 
 use crate::{
-    common::errors::new_io_error,
-    proxy::{AnyStream, datagram::UdpPacket},
+    proxy::{
+        AnyStream,
+        datagram::{
+            UdpPacket,
+            batch::{BatchResult, DatagramBatch, PacketBatch, poll_send_single},
+        },
+    },
     session::SocksAddr,
 };
 
 use super::MAX_CHUNK_SIZE;
 
+enum SendState {
+    Idle,
+    Writing(Bytes),
+    Flushing,
+}
+
 pub struct OutboundDatagramVmess {
     inner: AnyStream,
     remote_addr: SocksAddr,
 
-    written: Option<usize>,
-    flushed: bool,
-    pkt: Option<UdpPacket>,
+    send: SendState,
     buf: Vec<u8>,
 }
 
@@ -29,116 +41,84 @@ impl OutboundDatagramVmess {
         Self {
             inner,
             remote_addr,
-            written: None,
-            flushed: true,
-            pkt: None,
+            send: SendState::Idle,
             buf: Vec::with_capacity(MAX_CHUNK_SIZE),
         }
     }
 }
 
 impl Sink<UdpPacket> for OutboundDatagramVmess {
-    type Error = std::io::Error;
+    type Error = io::Error;
 
     fn poll_ready(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Result<(), Self::Error>> {
-        if !self.flushed {
-            match self.poll_flush(cx)? {
-                Poll::Ready(()) => {}
-                Poll::Pending => return Poll::Pending,
-            }
-        }
-
-        Poll::Ready(Ok(()))
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.poll_flush(cx)
     }
 
-    fn start_send(
-        self: std::pin::Pin<&mut Self>,
-        item: UdpPacket,
-    ) -> Result<(), Self::Error> {
-        let pin = self.get_mut();
-        pin.pkt = Some(item);
-        pin.flushed = false;
+    fn start_send(mut self: Pin<&mut Self>, item: UdpPacket) -> io::Result<()> {
+        debug_assert!(matches!(self.send, SendState::Idle));
+        if item.dst_addr != self.remote_addr {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "VMess UDP destination mismatch",
+            ));
+        }
+        self.send = SendState::Writing(item.data);
         Ok(())
     }
 
     fn poll_flush(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Result<(), Self::Error>> {
-        if self.flushed {
-            return Poll::Ready(Ok(()));
-        }
-
-        let Self {
-            ref mut inner,
-            ref mut pkt,
-            ref remote_addr,
-            ref mut flushed,
-            ref mut written,
-            ..
-        } = *self;
-
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        let Self { inner, send, .. } = self.get_mut();
         let mut inner = Pin::new(inner);
-
-        let pkt_container = pkt;
-
-        if let Some(pkt) = pkt_container {
-            if &pkt.dst_addr != remote_addr {
-                error!(
-                    "udp packet dst_addr not match, pkt.dst_addr: {}, remote_addr: \
-                     {}",
-                    pkt.dst_addr, remote_addr
-                );
-                return Poll::Ready(Err(io::Error::other(
-                    "udp packet dst_addr not match",
-                )));
-            }
-
-            if written.is_none() {
-                let n = ready!(inner.as_mut().poll_write(cx, pkt.data.as_ref()))?;
-                trace!(
-                    "send udp packet to remote vmess server, len: {}, remote_addr: \
-                     {}, dst_addr: {}",
-                    n, remote_addr, pkt.dst_addr
-                );
-                *written = Some(n);
-            }
-            if !*flushed {
-                let r = inner.as_mut().poll_flush(cx)?;
-                if r.is_pending() {
-                    return Poll::Pending;
+        match send {
+            SendState::Idle => return Poll::Ready(Ok(())),
+            SendState::Writing(data) => {
+                // One write must produce exactly one VMess datagram.
+                let len = data.len();
+                let result = ready!(inner.as_mut().poll_write(cx, data));
+                *send = SendState::Idle;
+                if result? != len {
+                    return Poll::Ready(Err(io::Error::other(
+                        "incomplete VMess UDP datagram write",
+                    )));
                 }
-                *flushed = true;
+                *send = SendState::Flushing;
             }
-            let total_len = pkt.data.len();
-
-            *pkt_container = None;
-
-            let res = if written.unwrap() == total_len {
-                Ok(())
-            } else {
-                Err(new_io_error(format!(
-                    "failed to write entire datagram, written: {}",
-                    written.unwrap()
-                )))
-            };
-            *written = None;
-            Poll::Ready(res)
-        } else {
-            debug!("no udp packet to send");
-            Poll::Ready(Err(io::Error::other("no packet to send")))
+            SendState::Flushing => {}
         }
+        // A deferred write error can leave part of the frame buffered.
+        ready!(inner.poll_flush(cx))?;
+        *send = SendState::Idle;
+        Poll::Ready(Ok(()))
     }
 
     fn poll_close(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Result<(), Self::Error>> {
-        ready!(self.poll_flush(cx))?;
-        Poll::Ready(Ok(()))
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        ready!(self.as_mut().poll_flush(cx))?;
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+impl DatagramBatch for OutboundDatagramVmess {
+    fn poll_send_batch(
+        &mut self,
+        cx: &mut Context<'_>,
+        batch: &mut PacketBatch,
+    ) -> Poll<BatchResult> {
+        let mut result = ready!(poll_send_single(self, cx, batch));
+        // Only destination and size errors are local to one datagram.
+        // Stream failures, including nonce exhaustion, require a new association.
+        if let Some(error) = &result.error {
+            result.fatal = error.kind() != io::ErrorKind::InvalidInput;
+        }
+        Poll::Ready(result)
     }
 }
 
@@ -147,7 +127,7 @@ impl Stream for OutboundDatagramVmess {
 
     fn poll_next(
         mut self: Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
+        cx: &mut Context<'_>,
     ) -> Poll<Option<Self::Item>> {
         let Self {
             ref mut buf,
@@ -170,7 +150,10 @@ impl Stream for OutboundDatagramVmess {
                 dst_addr: SocksAddr::any_ipv4(),
                 inbound_user: None,
             })),
-            Err(_) => Poll::Ready(None),
+            Err(err) => {
+                debug!(%err, "VMess UDP read failed");
+                Poll::Ready(None)
+            }
         }
     }
 }
@@ -179,25 +162,115 @@ impl Stream for OutboundDatagramVmess {
 mod tests {
     use super::{
         super::{
-            SECURITY_AES_128_GCM,
+            CHUNK_SIZE, Security,
             header::new_auth_id_cipher,
             stream::{
                 VmessStream,
                 tests::{
                     decode_aead_request, encode_server_chunk, make_server_ciphers,
-                    send_aead_response_header,
+                    send_aead_response_header, setup_aead_client,
                 },
             },
             user::new_id,
         },
         *,
     };
-    use futures::StreamExt;
+    use std::{future::poll_fn, pin::pin};
+    use futures::{SinkExt, StreamExt, poll};
     use tokio::{
-        io::{AsyncWriteExt, duplex},
+        io::{AsyncReadExt, AsyncWriteExt, duplex},
         sync::oneshot,
     };
     use uuid::Uuid;
+
+    #[tokio::test]
+    async fn rejects_wrong_destination_and_short_writes() {
+        let (client, _server) = duplex(1);
+        let remote = SocksAddr::Domain("udp.example.com".into(), 53);
+        let mut dg = OutboundDatagramVmess::new(AnyStream::new(client), remote.clone());
+        let err = dg.feed(UdpPacket::default()).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        dg.feed(UdpPacket {
+            data: Bytes::from_static(b"ab"),
+            dst_addr: remote,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(dg.flush().await.unwrap_err().kind(), io::ErrorKind::Other);
+    }
+
+    #[tokio::test]
+    async fn oversized_packet_does_not_block_next_datagram() {
+        for security in [Security::None, Security::Aes128Gcm] {
+            let (stream, mut server, mut reader, ..) =
+                setup_aead_client(security, 512, true).await;
+            let remote = SocksAddr::Domain("example.com".into(), 443);
+            let mut dg = OutboundDatagramVmess::new(
+                AnyStream::dynamic(stream),
+                remote.clone(),
+            );
+            let overhead = reader.as_ref().map_or(0, |c| c.overhead_len());
+            let mut batch = PacketBatch::default();
+            for data in [
+                Bytes::from(vec![0; CHUNK_SIZE - overhead + 1]),
+                Bytes::from_static(b"ok"),
+            ] {
+                batch.push(UdpPacket {
+                    data,
+                    dst_addr: remote.clone(),
+                    ..Default::default()
+                }).unwrap();
+            }
+
+            let failed = poll_fn(|cx| dg.poll_send_batch(cx, &mut batch)).await;
+            assert!(!failed.fatal);
+            assert_eq!(failed.error.unwrap().kind(), io::ErrorKind::InvalidInput);
+            batch.complete();
+            let sent = poll_fn(|cx| dg.poll_send_batch(cx, &mut batch)).await;
+            assert_eq!(sent.sent, 1);
+            dg.close().await.unwrap();
+
+            let size = server.read_u16().await.unwrap() as usize;
+            assert_eq!(size, 2 + overhead);
+            let mut payload = vec![0; size];
+            server.read_exact(&mut payload).await.unwrap();
+            if let Some(cipher) = &mut reader {
+                assert_eq!(cipher.decrypt_inplace(&mut payload).unwrap(), 2);
+            }
+            assert_eq!(&payload[..2], b"ok");
+            let eof = pin!(server.read(&mut payload));
+            assert!(matches!(poll!(eof), Poll::Ready(Ok(0))));
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_flush_does_not_resend_datagram() {
+        let (stream, mut server, ..) =
+            setup_aead_client(Security::None, 512, true).await;
+        let remote = SocksAddr::Domain("example.com".into(), 443);
+        let mut dg = OutboundDatagramVmess::new(
+            AnyStream::dynamic(stream),
+            remote.clone(),
+        );
+        dg.feed(UdpPacket {
+            data: Bytes::from(vec![7; 512]),
+            dst_addr: remote,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert!(poll!(dg.flush()).is_pending());
+        let mut wire = [0; 514];
+        server.read_exact(&mut wire[..512]).await.unwrap();
+        assert!(matches!(poll!(dg.flush()), Poll::Ready(Ok(()))));
+        drop(dg);
+        server.read_exact(&mut wire[512..]).await.unwrap();
+        assert_eq!(&wire[..2], &512u16.to_be_bytes());
+        assert_eq!(&wire[2..], &[7; 512]);
+        assert_eq!(server.read(&mut wire).await.unwrap(), 0);
+    }
 
     #[tokio::test]
     async fn receives_up_to_max_chunk_size_without_truncation() {
@@ -242,7 +315,7 @@ mod tests {
             let (req_iv, req_key, resp_v, _) =
                 decode_aead_request(&mut server, &srv_id, &srv_auth).await;
             let (_, mut srv_write, resp_key, resp_iv) =
-                make_server_ciphers(&req_iv, &req_key, SECURITY_AES_128_GCM, true);
+                make_server_ciphers(&req_iv, &req_key, Security::Aes128Gcm, true);
             send_aead_response_header(&mut server, &resp_key, &resp_iv, resp_v)
                 .await;
             server
@@ -262,8 +335,7 @@ mod tests {
             &id,
             Some(&auth_cipher),
             &remote,
-            SECURITY_AES_128_GCM,
-            true,
+            Security::Aes128Gcm,
             true,
         )
         .await

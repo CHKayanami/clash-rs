@@ -87,6 +87,7 @@ impl Handler {
         destination: &SocksAddr,
         udp: bool,
     ) -> io::Result<AnyStream> {
+        let client = self.client()?;
         let dialer = TransportDialer {
             server: &self.opts.server,
             port: self.opts.port,
@@ -99,7 +100,7 @@ impl Handler {
             ),
         };
         let stream = dialer.dial(self.opts.transport.as_ref()).await?;
-        self.client()?.proxy_stream(stream, destination, udp).await
+        client.proxy_stream(stream, destination, udp).await
     }
 }
 

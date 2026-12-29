@@ -444,7 +444,6 @@ macro_rules! single_packet_transport {
     };
 }
 single_packet_transport!(
-    OutboundDatagramVmess,
     #[cfg(feature = "wireguard")] UdpPair,
     #[cfg(feature = "tailscale")] TailscaleDatagramOutbound,
 );

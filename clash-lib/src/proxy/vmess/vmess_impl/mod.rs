@@ -2,7 +2,6 @@ pub(crate) use stream::VmessStream;
 mod cipher;
 mod client;
 mod header;
-// pub mod http;
 mod datagram;
 mod kdf;
 mod stream;
@@ -11,14 +10,14 @@ mod user;
 pub(crate) const VERSION: u8 = 1;
 
 pub(crate) const OPTION_CHUNK_STREAM: u8 = 1;
-#[allow(unused)]
-pub(crate) const OPTION_CHUNK_MASK: u8 = 2;
 
-type Security = u8;
-
-pub(crate) const SECURITY_AES_128_GCM: Security = 3;
-pub(crate) const SECURITY_CHACHA20_POLY1305: Security = 4;
-pub(crate) const SECURITY_NONE: Security = 5;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum Security {
+    Aes128Gcm = 3,
+    ChaCha20Poly1305 = 4,
+    None = 5,
+}
 
 pub(crate) const COMMAND_TCP: u8 = 1;
 pub(crate) const COMMAND_UDP: u8 = 2;

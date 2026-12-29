@@ -23,7 +23,7 @@ impl AeadCipher {
         AEAD_TAG_SIZE
     }
 
-    pub fn decrypt_inplace(&mut self, buf: &mut [u8]) -> io::Result<()> {
+    pub fn decrypt_inplace(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if buf.len() < AEAD_TAG_SIZE {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -32,7 +32,7 @@ impl AeadCipher {
         }
         let count = self.next_count()?;
         self.nonce[..2].copy_from_slice(&count.to_be_bytes());
-        self.key.open(&self.nonce, &[], buf).map(|_| ())
+        self.key.open(&self.nonce, &[], buf)
     }
 
     pub fn encrypt_inplace(&mut self, buf: &mut [u8]) -> io::Result<()> {

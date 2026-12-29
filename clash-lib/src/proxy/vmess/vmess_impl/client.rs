@@ -1,4 +1,5 @@
-use std::{io, sync::OnceLock};
+use std::io;
+use uuid::Uuid;
 
 use crate::{
     common::{crypto::AesBlockEncryptor, utils},
@@ -7,18 +8,18 @@ use crate::{
 };
 
 use super::{
-    SECURITY_AES_128_GCM, SECURITY_CHACHA20_POLY1305, SECURITY_NONE, Security,
-    header, stream,
-    user::{self, new_alter_id_list},
+    Security, VmessStream, header,
+    user::{ID, new_alter_id_list, new_id},
 };
 
+enum Auth {
+    Aead { id: ID, cipher: AesBlockEncryptor },
+    Legacy(Vec<ID>),
+}
+
 pub struct VmessClient {
-    primary_id: user::ID,
-    alter_id_count: u16,
-    alter_ids: OnceLock<Vec<user::ID>>,
-    auth_id_cipher: Option<AesBlockEncryptor>,
+    auth: Auth,
     security: Security,
-    is_aead: bool,
 }
 
 impl VmessClient {
@@ -27,49 +28,33 @@ impl VmessClient {
         alter_id: u16,
         security: &str,
     ) -> Result<Self, &'static str> {
-        let uuid = uuid::Uuid::parse_str(uuid).map_err(|_| {
+        let uuid = Uuid::parse_str(uuid).map_err(|_| {
             "invalid uuid format, should be xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
         })?;
 
         let security = if security.eq_ignore_ascii_case("chacha20-poly1305") {
-            SECURITY_CHACHA20_POLY1305
+            Security::ChaCha20Poly1305
         } else if security.eq_ignore_ascii_case("aes-128-gcm") {
-            SECURITY_AES_128_GCM
+            Security::Aes128Gcm
         } else if security.eq_ignore_ascii_case("none") {
-            SECURITY_NONE
+            Security::None
         } else if security.eq_ignore_ascii_case("auto") {
             match std::env::consts::ARCH {
-                "x86_64" | "s390x" | "aarch64" => SECURITY_AES_128_GCM,
-                _ => SECURITY_CHACHA20_POLY1305,
+                "x86_64" | "s390x" | "aarch64" => Security::Aes128Gcm,
+                _ => Security::ChaCha20Poly1305,
             }
         } else {
             return Err("invalid security");
         };
 
-        let primary_id = user::new_id(&uuid);
-        let is_aead = alter_id == 0;
-        let auth_id_cipher =
-            is_aead.then(|| header::new_auth_id_cipher(&primary_id.cmd_key));
-
-        Ok(Self {
-            primary_id,
-            alter_id_count: alter_id,
-            alter_ids: OnceLock::new(),
-            auth_id_cipher,
-            security,
-            is_aead,
-        })
-    }
-
-    fn select_user(&self) -> &user::ID {
-        if self.alter_id_count == 0 {
-            return &self.primary_id;
-        }
-        let users = self.alter_ids.get_or_init(|| {
-            new_alter_id_list(&self.primary_id, self.alter_id_count)
-        });
-        let idx = utils::rand_range(0..users.len());
-        &users[idx]
+        let id = new_id(&uuid);
+        let auth = if alter_id == 0 {
+            let cipher = header::new_auth_id_cipher(&id.cmd_key);
+            Auth::Aead { id, cipher }
+        } else {
+            Auth::Legacy(new_alter_id_list(&id, alter_id))
+        };
+        Ok(Self { auth, security })
     }
 
     pub async fn proxy_stream(
@@ -78,15 +63,15 @@ impl VmessClient {
         dst: &SocksAddr,
         is_udp: bool,
     ) -> io::Result<AnyStream> {
-        let user = self.select_user();
-        let stream = stream::VmessStream::new(
-            stream,
-            user,
-            self.auth_id_cipher.as_ref(),
-            dst,
-            self.security,
-            self.is_aead,
-            is_udp,
+        let (user, cipher) = match &self.auth {
+            Auth::Aead { id, cipher } => (id, Some(cipher)),
+            Auth::Legacy(users) => {
+                let idx = utils::rand_range(0..users.len());
+                (&users[idx], None)
+            }
+        };
+        let stream = VmessStream::new(
+            stream, user, cipher, dst, self.security, is_udp,
         )
         .await?;
 
@@ -99,21 +84,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lazy_builds_alter_ids_only_on_first_use() {
+    fn legacy_includes_primary_and_alter_ids() {
         let client = VmessClient::new(
             "b831381d-6324-4d53-ad4f-8cda48b30811",
             4,
             "AES-128-GCM",
         )
         .unwrap();
-        assert!(!client.is_aead);
-        assert!(client.auth_id_cipher.is_none());
-        assert!(client.alter_ids.get().is_none());
-
-        let selected = client.select_user();
-        let list = client.alter_ids.get().expect("alter_ids initialized");
-        assert_eq!(list.len(), 5);
-        assert!(list.iter().any(|item| item.uuid == selected.uuid));
+        let Auth::Legacy(users) = client.auth else {
+            panic!("expected legacy authentication");
+        };
+        assert_eq!(users.len(), 5);
+        assert_eq!(users[4].uuid.to_string(), "b831381d-6324-4d53-ad4f-8cda48b30811");
+        assert_eq!(client.security, Security::Aes128Gcm);
     }
 
     #[test]
@@ -124,10 +107,6 @@ mod tests {
             "Auto",
         )
         .unwrap();
-        assert!(client.is_aead);
-        assert!(client.auth_id_cipher.is_some());
-        let user = client.select_user();
-        assert_eq!(user.uuid, client.primary_id.uuid);
-        assert!(client.alter_ids.get().is_none());
+        assert!(matches!(client.auth, Auth::Aead { .. }));
     }
 }
