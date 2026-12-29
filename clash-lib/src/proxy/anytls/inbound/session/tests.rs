@@ -522,3 +522,19 @@ async fn established_session_accepts_delayed_open_on_many_streams() {
     drop(reader);
     server.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn draining_stream_rejects_id_reuse_even_after_duplicate_fin() {
+    use std::future::pending;
+
+    let (mut client, server) = duplex(4096);
+    let task = spawn(run_session(server, |_, _stream, _| pending()));
+    send(&mut client, &open_frames(1, b"")).await;
+    send(&mut client, &[
+        Frame::control(Command::Fin, 1),
+        Frame::control(Command::Fin, 1),
+        Frame::control(Command::Syn, 1),
+    ]).await;
+    let err = timeout(Duration::from_secs(1), task).await.unwrap().unwrap().unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+}

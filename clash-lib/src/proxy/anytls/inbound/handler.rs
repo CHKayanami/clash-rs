@@ -11,43 +11,48 @@ use crate::{
     proxy::{AnyStream, transport::uot::{UDP_OVER_TCP_V2_MAGIC_HOST, read_uot_request}},
     session::{Network, Session, SocksAddr, Type},
 };
-use std::{net::SocketAddr, sync::Arc};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio_rustls::TlsAcceptor;
+use std::{net::SocketAddr, sync::Arc, time::Duration};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional},
+    net::TcpStream,
+    time::timeout,
+};
+use tokio_rustls::{TlsAcceptor, server::TlsStream};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
-/// Forward an unauthenticated TLS stream to a fallback backend for camouflage.
-///
-/// The 32 bytes already consumed for the password check are prepended before
-/// piping the rest of the (decrypted) application stream to the backend.
-async fn handle_fallback(
-    mut tls_stream: tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
-    already_read: &[u8],
-    fallback_addr: &str,
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+enum Handshake {
+    Authenticated(Option<Arc<str>>),
+    Fallback(TcpStream),
+}
+
+/// Bound connection setup, including the fallback dial and preamble, while
+/// allowing an established fallback connection to relay for its full lifetime.
+async fn handshake(
+    raw_stream: TcpStream,
     src_addr: SocketAddr,
-) {
-    let mut backend = match tokio::net::TcpStream::connect(fallback_addr).await {
-        Ok(s) => s,
-        Err(e) => {
-            debug!(
-                "anytls fallback: failed to connect to {fallback_addr} for \
-                 {src_addr}: {e}"
-            );
-            return;
+    acceptor: TlsAcceptor,
+    user_map: UserMap,
+    fallback: Option<String>,
+) -> Option<(TlsStream<TcpStream>, Option<Arc<str>>)> {
+    let setup = do_handshake(raw_stream, src_addr, acceptor, user_map, fallback);
+    let (mut tls_stream, result) = match timeout(HANDSHAKE_TIMEOUT, setup).await {
+        Ok(result) => result?,
+        Err(_) => {
+            debug!("anytls inbound handshake timeout from {src_addr}");
+            return None;
         }
     };
-
-    // Write the bytes we already consumed before bidirectional copy.
-    if let Err(e) = backend.write_all(already_read).await {
-        debug!("anytls fallback: failed to write preamble for {src_addr}: {e}");
-        return;
-    }
-
-    match tokio::io::copy_bidirectional(&mut tls_stream, &mut backend).await {
+    let mut backend = match result {
+        Handshake::Authenticated(user) => return Some((tls_stream, user)),
+        Handshake::Fallback(backend) => backend,
+    };
+    match copy_bidirectional(&mut tls_stream, &mut backend).await {
         Ok((a, b)) => {
             debug!(
-                "anytls fallback: {src_addr} proxied to {fallback_addr} ({a}↑ {b}↓ \
+                "anytls fallback: {src_addr} proxied ({a}↑ {b}↓ \
                  bytes)"
             );
         }
@@ -58,22 +63,16 @@ async fn handle_fallback(
     // Send TLS close_notify so the client sees a clean EOF instead of an
     // abrupt TCP reset.
     let _ = tls_stream.shutdown().await;
+    None
 }
 
-/// Authentication handshake: TLS + password + padding.
-/// Returns `Some((tls_stream, inbound_user))` on
-/// success. Returns `None` on any error or if auth fails (fallback is handled
-/// internally).
 async fn do_handshake(
-    raw_stream: tokio::net::TcpStream,
+    raw_stream: TcpStream,
     src_addr: SocketAddr,
     acceptor: TlsAcceptor,
     user_map: UserMap,
     fallback: Option<String>,
-) -> Option<(
-    tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
-    Option<Arc<str>>,
-)> {
+) -> Option<(TlsStream<TcpStream>, Handshake)> {
     // ── TLS handshake ────────────────────────────────────────────────────────
     let mut tls_stream = match acceptor.accept(raw_stream).await {
         Ok(s) => s,
@@ -100,7 +99,13 @@ async fn do_handshake(
         }
         None => {
             if let Some(addr) = fallback {
-                handle_fallback(tls_stream, &hash_buf, &addr, src_addr).await;
+                let mut backend = TcpStream::connect(&addr).await.inspect_err(|e| {
+                    debug!("anytls fallback: connect to {addr} for {src_addr}: {e}");
+                }).ok()?;
+                backend.write_all(&hash_buf).await.inspect_err(|e| {
+                    debug!("anytls fallback: write preamble for {src_addr}: {e}");
+                }).ok()?;
+                return Some((tls_stream, Handshake::Fallback(backend)));
             } else {
                 warn!(
                     "anytls inbound rejected connection from {src_addr}: wrong \
@@ -129,12 +134,12 @@ async fn do_handshake(
         }
     }
 
-    Some((tls_stream, inbound_user))
+    Some((tls_stream, Handshake::Authenticated(inbound_user)))
 }
 
 /// Handle one accepted TCP connection (runs in a spawned task).
 pub(super) async fn handle_connection(
-    raw_stream: tokio::net::TcpStream,
+    raw_stream: TcpStream,
     src_addr: SocketAddr,
     acceptor: TlsAcceptor,
     dispatcher: Arc<Dispatcher>,
@@ -142,26 +147,10 @@ pub(super) async fn handle_connection(
     fw_mark: Option<u32>,
     fallback: Option<String>,
 ) {
-    use std::time::Duration;
-    use tokio::time::timeout;
-
-    /// Maximum time to complete the AnyTLS handshake before closing the
-    /// connection.
-    const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-
-    let handshake_result = timeout(
-        HANDSHAKE_TIMEOUT,
-        do_handshake(raw_stream, src_addr, acceptor, user_map, fallback),
-    )
-    .await;
-
-    let (tls_stream, inbound_user) = match handshake_result {
-        Ok(Some(result)) => result,
-        Ok(None) => return, // protocol error or auth failure, already logged
-        Err(_elapsed) => {
-            debug!("anytls inbound handshake timeout from {src_addr}");
-            return;
-        }
+    let Some((tls_stream, inbound_user)) = handshake(
+        raw_stream, src_addr, acceptor, user_map, fallback,
+    ).await else {
+        return;
     };
 
     let result = run_session(tls_stream, move |dest, stream, cancel| {
@@ -222,6 +211,7 @@ async fn dispatch_udp(
 
 #[cfg(test)]
 mod tests {
+    use super::{HANDSHAKE_TIMEOUT, handshake};
     use crate::common::tls::client_config_builder;
     use crate::{
         proxy::anytls::inbound::{
@@ -230,7 +220,7 @@ mod tests {
                 read_frame,
             },
             tls::build_tls_acceptor,
-            user::{UserMap, lookup_user},
+            user::UserMap,
         },
         session::SocksAddr,
     };
@@ -240,6 +230,7 @@ mod tests {
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, TcpStream},
+        time::{advance, pause, resume},
     };
     use tokio_rustls::TlsConnector;
 
@@ -370,6 +361,7 @@ mod tests {
     /// mock server that mimics Google's generate_204 endpoint.
     #[tokio::test]
     async fn test_anytls_fallback_to_mock_generate_204() {
+        const REQUEST: &[u8] = b"GET /generate_204 HTTP/1.1\r\nHost: example.test\r\n\r\n";
         install_crypto_provider();
 
         // ── Mock backend: returns HTTP 204 (like Google generate_204) ─────────
@@ -378,8 +370,16 @@ mod tests {
 
         tokio::spawn(async move {
             let (mut conn, _) = backend_listener.accept().await.unwrap();
-            let mut buf = vec![0u8; 4096];
-            let _ = conn.read(&mut buf).await;
+            let mut prefix = [0; 32];
+            conn.read_exact(&mut prefix).await.unwrap();
+            assert_eq!(&prefix, &REQUEST[..32]);
+            // Advance only once the fallback has received the preamble.
+            pause();
+            advance(HANDSHAKE_TIMEOUT * 2).await;
+            resume();
+            let mut rest = vec![0; REQUEST.len() - 32];
+            conn.read_exact(&mut rest).await.unwrap();
+            assert_eq!(rest, &REQUEST[32..]);
             conn.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
                 .await
                 .unwrap();
@@ -402,7 +402,7 @@ mod tests {
             let hash: [u8; 32] =
                 sha2::Sha256::digest("correct-password".as_bytes()).into();
             let user_map: UserMap = Arc::from([(hash, Arc::<str>::from("user"))]);
-            handle_fallback_connection(
+            handshake(
                 stream,
                 src,
                 acceptor,
@@ -427,11 +427,7 @@ mod tests {
             .await
             .unwrap();
 
-        tls.write_all(
-            b"GET /generate_204 HTTP/1.1\r\nHost: clients3.google.com\r\nConnection: close\r\n\r\n",
-        )
-        .await
-        .unwrap();
+        tls.write_all(REQUEST).await.unwrap();
         tls.flush().await.unwrap();
 
         let mut resp = Vec::new();
@@ -442,32 +438,6 @@ mod tests {
             resp_str.contains("204"),
             "expected HTTP 204 from fallback, got: {resp_str}"
         );
-    }
-
-    /// Thin wrapper to exercise handle_fallback path without a full Dispatcher.
-    async fn handle_fallback_connection(
-        raw: tokio::net::TcpStream,
-        src: std::net::SocketAddr,
-        acceptor: tokio_rustls::TlsAcceptor,
-        user_map: UserMap,
-        fallback: Option<String>,
-    ) {
-        use tokio::io::AsyncReadExt as _;
-
-        let mut tls = match acceptor.accept(raw).await {
-            Ok(s) => s,
-            Err(_) => return,
-        };
-        let mut hash_buf = [0u8; 32];
-        if tls.read_exact(&mut hash_buf).await.is_err() {
-            return;
-        }
-        if lookup_user(&user_map, &hash_buf).is_some() {
-            return; // authenticated — not testing this path
-        }
-        if let Some(addr) = fallback {
-            super::handle_fallback(tls, &hash_buf, &addr, src).await;
-        }
     }
 
     /// Rustls certificate verifier that accepts anything (for tests).

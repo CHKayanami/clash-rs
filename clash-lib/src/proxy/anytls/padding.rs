@@ -17,23 +17,6 @@ use super::types::{Command, Frame, StringMap};
 /// Thread-safe shared padding factory handle that allows atomic runtime updates
 pub type SharedPaddingFactory = Arc<ArcSwap<PaddingFactory>>;
 
-/// Helper trait to convert various padding factory references into a SharedPaddingFactory
-pub trait IntoSharedPadding {
-    fn into_shared_padding(self) -> SharedPaddingFactory;
-}
-
-impl IntoSharedPadding for SharedPaddingFactory {
-    fn into_shared_padding(self) -> SharedPaddingFactory {
-        self
-    }
-}
-
-impl IntoSharedPadding for Arc<PaddingFactory> {
-    fn into_shared_padding(self) -> SharedPaddingFactory {
-        Arc::new(ArcSwap::from(self))
-    }
-}
-
 /// Check mark constant - indicates "stop if no more data" in padding scheme
 pub const CHECK_MARK: i32 = -1;
 

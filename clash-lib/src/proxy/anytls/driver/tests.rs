@@ -60,7 +60,7 @@ async fn steady_state_releases_padding_buf() {
 
     let (tx, rx) = mpsc::channel(4);
     let close_notify = Arc::new(Notify::new());
-    let drain_notify = Arc::new(Notify::new());
+    let (_drain_tx, drain_rx) = oneshot::channel();
     let (writer_end, mut reader_end) = duplex(4096);
     let mut state = WriteState::new(rx, Bytes::new(), &padding);
 
@@ -90,7 +90,7 @@ async fn steady_state_releases_padding_buf() {
         Arc::downgrade(&session),
         writer_end,
         close_notify,
-        drain_notify,
+        drain_rx,
         &mut state,
     )
     .await
@@ -217,7 +217,7 @@ async fn non_vectored_writer_coalesces_batch_into_single_write() {
 
     let (tx, rx) = mpsc::channel(8);
     let close_notify = Arc::new(Notify::new());
-    let drain_notify = Arc::new(Notify::new());
+    let (_drain_tx, drain_rx) = oneshot::channel();
     let (writer_end, mut reader_end) = duplex(4096);
     let write_calls = Arc::new(AtomicUsize::new(0));
     let wrapped = NonVectoredCountingWriter {
@@ -246,7 +246,7 @@ async fn non_vectored_writer_coalesces_batch_into_single_write() {
         Arc::downgrade(&session),
         wrapped,
         close_notify,
-        drain_notify,
+        drain_rx,
         &mut state,
     )
     .await
@@ -545,7 +545,7 @@ async fn assert_flush_count(count: usize, size: usize, expected: usize) {
 
     let (tx, rx) = mpsc::channel(64);
     let close_notify = Arc::new(Notify::new());
-    let drain_notify = Arc::new(Notify::new());
+    let (_drain_tx, drain_rx) = oneshot::channel();
     let (writer_end, mut reader_end) = duplex(64 * 1024);
     let flushes = Arc::new(AtomicUsize::new(0));
     let wrapped = FlushCountingWriter {
@@ -573,7 +573,7 @@ async fn assert_flush_count(count: usize, size: usize, expected: usize) {
         Arc::downgrade(&session),
         wrapped,
         close_notify,
-        drain_notify,
+        drain_rx,
         &mut state,
     )
     .await

@@ -3,10 +3,12 @@
 //! Provides AnyTLS client session management for multiplexed outbound connections.
 
 use bytes::{BufMut, Bytes, BytesMut};
-use hashbrown::HashMap;
 use parking_lot::{Mutex, RwLock};
+#[cfg(test)]
+use arc_swap::ArcSwap;
+#[cfg(test)]
 use sha2::{Digest, Sha256};
-use std::hash::{BuildHasher, Hasher};
+use std::collections::HashMap;
 use std::io;
 use std::sync::{Arc, OnceLock, Weak};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
@@ -17,11 +19,14 @@ use tokio::sync::{Notify, mpsc::{self, error::TrySendError}, oneshot};
 use tokio::time::{Instant, timeout};
 use tracing::{debug, trace, warn};
 
-use crate::proxy::{AnyStream, utils::dial_trace::PooledRoute};
+use crate::proxy::{
+    AnyStream,
+    utils::{dial_trace::PooledRoute, lease::{LeaseState, Release}},
+};
 use crate::session::SocksAddr;
 
-use super::driver;
-use super::padding::{IntoSharedPadding, PaddingFactory, SharedPaddingFactory};
+use super::driver::{self, DrainRequest};
+use super::padding::{PaddingFactory, SharedPaddingFactory};
 use super::pool::SessionPoolInner;
 use super::stream::{AnyTlsStream, STREAM_CHANNEL_BUFFER};
 use super::types::{
@@ -33,28 +38,9 @@ const OUTGOING_CHANNEL_BUFFER: usize = STREAM_CHANNEL_BUFFER * 8;
 pub(super) const PEER_VERSION_UNKNOWN: u8 = 0;
 pub(super) const PEER_VERSION_V2: u8 = 2;
 
-/// Highest bit of `stream_counts`: once set, no new stream may be reserved on
-/// this session. Packing it with the stream counters makes idle reclamation
-/// and stream reservation a single atomic transition.
-const CLOSED_BIT: u64 = 1u64 << 63;
-
 /// Upper bound for draining already-queued outgoing frames before forcing
 /// transport shutdown during graceful idle reclamation.
 const GRACEFUL_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
-
-#[inline]
-fn unpack_stream_counts(val: u64) -> (bool, usize, usize) {
-    let closed = (val & CLOSED_BIT) != 0;
-    let active = ((val & !CLOSED_BIT) >> 32) as usize;
-    let reserved = (val & 0xFFFF_FFFF) as usize;
-    (closed, active, reserved)
-}
-
-#[inline]
-fn pack_stream_counts(closed: bool, active: usize, reserved: usize) -> u64 {
-    let flag = if closed { CLOSED_BIT } else { 0 };
-    flag | (((active as u64) & 0x7FFF_FFFF) << 32) | (reserved as u64 & 0xFFFF_FFFF)
-}
 
 /// Outgoing message types for the unified writer channel
 pub(super) enum OutgoingMessage {
@@ -68,40 +54,6 @@ pub(super) enum OutgoingMessage {
 
 pub(super) const STREAM_FLAG_PEER_CLOSED: u8 = 1 << 0;
 pub(super) const STREAM_FLAG_HAS_ERROR: u8 = 1 << 1;
-
-#[derive(Default)]
-struct StreamIdHasher(u64);
-
-impl Hasher for StreamIdHasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 = self.0.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(u64::from(b));
-        }
-    }
-
-    #[inline]
-    fn write_u32(&mut self, i: u32) {
-        self.0 = u64::from(i).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    }
-}
-
-#[derive(Clone, Default)]
-struct StreamIdHasherBuilder;
-
-impl BuildHasher for StreamIdHasherBuilder {
-    type Hasher = StreamIdHasher;
-
-    #[inline]
-    fn build_hasher(&self) -> Self::Hasher {
-        StreamIdHasher::default()
-    }
-}
 
 /// Shared per-stream status flags and lazy remote rejection message.
 /// Replaces the separate `Arc<AtomicBool>` and `oneshot::channel`.
@@ -157,29 +109,48 @@ impl StreamEntry {
     }
 }
 
-enum PoolMembership {
-    Pooled(Weak<SessionPoolInner>),
-    RetireWhenIdle,
+/// Before registration we own the lease directly. After registration only
+/// removing the stream entry can release it (including peer FIN or rejection).
+#[derive(Debug)]
+enum OpenState {
+    Reserved,
+    Opening { stream_id: u32, syn_sent: bool },
+    Finished,
+}
+
+#[derive(Debug)]
+pub(super) struct Reservation {
+    pub(super) session: Arc<AnyTlsClientSession>,
+    state: OpenState,
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        match self.state {
+            OpenState::Reserved => self.session.release_lease(),
+            OpenState::Opening { stream_id, syn_sent } => {
+                self.session.enqueue_fin_and_unregister(stream_id, syn_sent);
+            }
+            OpenState::Finished => {}
+        }
+    }
 }
 
 /// AnyTLS client session - manages multiplexed streams over a connection
 pub struct AnyTlsClientSession {
     pub(super) route: PooledRoute,
     /// Active streams mapping (stream_id -> StreamEntry)
-    streams: RwLock<HashMap<u32, StreamEntry, StreamIdHasherBuilder>>,
-    /// Packed stream counters: high 32 bits for active streams, low 32 bits for reserved streams.
-    /// Packed into a single AtomicU64 to guarantee atomic updates and prevent race conditions.
-    stream_counts: AtomicU64,
+    streams: RwLock<HashMap<u32, StreamEntry>>,
+    leases: LeaseState,
     stream_id_counter: AtomicU32,
     read_epoch: AtomicU64,
-    retiring: AtomicBool,
 
     /// Channel for all outgoing messages (control and data).
     /// Bounded to provide backpressure when the writer cannot keep up.
     outgoing_tx: mpsc::Sender<OutgoingMessage>,
 
     /// Session closure flag
-    is_closed: AtomicBool,
+    transport_closed: AtomicBool,
 
     /// Shared padding handle pointing to the Client/Handler's latest scheme.
     /// Updated when receiving Command::UpdatePaddingScheme so that subsequent
@@ -199,21 +170,17 @@ pub struct AnyTlsClientSession {
 
     /// Graceful close state: driver drains queued messages and shuts down the
     /// transport before tearing down the session.
-    drain_notify: Arc<Notify>,
-    driver_exited: AtomicBool,
-    drain_keepalive: Mutex<Option<Arc<Self>>>,
+    drain_tx: Mutex<Option<oneshot::Sender<DrainRequest>>>,
+    #[cfg(test)]
     drain_timeout_ms: AtomicU64,
     runtime: Handle,
-    self_weak: OnceLock<Weak<Self>>,
-
-    /// The idle policy after the pool accepts or declines this session.
-    pool_membership: OnceLock<PoolMembership>,
+    pool: OnceLock<Weak<SessionPoolInner>>,
 }
 
 impl std::fmt::Debug for AnyTlsClientSession {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AnyTlsClientSession")
-            .field("is_closed", &self.is_closed.load(Ordering::Relaxed))
+            .field("transport_closed", &self.transport_closed.load(Ordering::Relaxed))
             .field("peer_version", &self.peer_version.load(Ordering::Relaxed))
             .finish()
     }
@@ -226,32 +193,34 @@ impl Drop for AnyTlsClientSession {
 }
 
 impl AnyTlsClientSession {
-    /// Create a new client session on the given transport.
-    pub async fn new<P: IntoSharedPadding>(
+    #[cfg(test)]
+    pub async fn new(
         transport: AnyStream,
         password: &str,
-        padding: P,
+        padding: Arc<PaddingFactory>,
     ) -> io::Result<Arc<Self>> {
         Self::with_route(transport, password, padding, PooledRoute::default()).await
     }
 
-    pub(crate) async fn with_route<P: IntoSharedPadding>(
+    #[cfg(test)]
+    pub(crate) async fn with_route(
         transport: AnyStream,
         password: &str,
-        padding: P,
+        padding: Arc<PaddingFactory>,
         route: PooledRoute,
     ) -> io::Result<Arc<Self>> {
         let password_hash: [u8; 32] = Sha256::digest(password.as_bytes()).into();
-        Self::with_route_and_hash(transport, password_hash, padding, route).await
+        Self::with_route_and_hash(
+            transport, password_hash, Arc::new(ArcSwap::from(padding)), route,
+        ).await
     }
 
-    pub(super) async fn with_route_and_hash<P: IntoSharedPadding>(
+    pub(super) async fn with_route_and_hash(
         mut transport: AnyStream,
         password_hash: [u8; 32],
-        padding: P,
+        shared_padding: SharedPaddingFactory,
         route: PooledRoute,
     ) -> io::Result<Arc<Self>> {
-        let shared_padding = padding.into_shared_padding();
         let session_padding = shared_padding.load_full();
 
         // Send authentication packet (packet 0)
@@ -260,196 +229,130 @@ impl AnyTlsClientSession {
         let (outgoing_tx, outgoing_rx) = mpsc::channel(OUTGOING_CHANNEL_BUFFER);
         let initial_settings = session_padding.settings_frame();
 
+        let (drain_tx, drain_rx) = oneshot::channel();
         let session = Arc::new(Self {
             route,
-            streams: RwLock::new(HashMap::with_hasher(StreamIdHasherBuilder)),
-            stream_counts: AtomicU64::new(0),
+            streams: RwLock::new(HashMap::new()),
+            leases: LeaseState::default(),
             stream_id_counter: AtomicU32::new(0),
             read_epoch: AtomicU64::new(0),
-            retiring: AtomicBool::new(false),
             outgoing_tx,
-            is_closed: AtomicBool::new(false),
+            transport_closed: AtomicBool::new(false),
             shared_padding,
             peer_version: AtomicU8::new(PEER_VERSION_UNKNOWN),
             clock_origin: Instant::now(),
             idle_since: AtomicU64::new(0),
             close_notify: Arc::new(Notify::new()),
-            drain_notify: Arc::new(Notify::new()),
-            driver_exited: AtomicBool::new(false),
-            drain_keepalive: Mutex::new(None),
+            drain_tx: Mutex::new(Some(drain_tx)),
+            #[cfg(test)]
             drain_timeout_ms: AtomicU64::new(
                 GRACEFUL_CLOSE_DRAIN_TIMEOUT.as_millis() as u64,
             ),
             runtime: Handle::current(),
-            self_weak: OnceLock::new(),
-            pool_membership: OnceLock::new(),
+            pool: OnceLock::new(),
         });
-        let _ = session.self_weak.set(Arc::downgrade(&session));
 
         Self::spawn_driver(
-            &session, transport, outgoing_rx, initial_settings, session_padding,
+            &session, transport, outgoing_rx, initial_settings, session_padding, drain_rx,
         );
 
         Ok(session)
     }
 
-    /// Check if the session is closed
     pub fn is_closed(&self) -> bool {
-        (self.stream_counts.load(Ordering::Acquire) & CLOSED_BIT) != 0
+        self.leases.is_closing()
     }
 
     pub(super) fn is_transport_closed(&self) -> bool {
-        self.is_closed.load(Ordering::Acquire)
+        self.transport_closed.load(Ordering::Acquire)
     }
 
-    // Notify once even when a timeout or idle close already set CLOSED_BIT.
-    fn retire(&self) {
-        if !self.retiring.swap(true, Ordering::SeqCst)
-            && let Some(PoolMembership::Pooled(weak)) = self.pool_membership.get()
-            && let Some(pool) = weak.upgrade()
-        {
+    fn pool(&self) -> Option<Arc<SessionPoolInner>> {
+        self.pool.get().and_then(Weak::upgrade)
+    }
+
+    fn notify_pool(&self) {
+        if let Some(pool) = self.pool() {
             pool.slot_released();
         }
     }
 
-    /// Explicitly mark session as closed and notify all listeners
     pub fn mark_closed(&self) {
-        self.stream_counts.fetch_or(CLOSED_BIT, Ordering::AcqRel);
-        self.retire();
-        self.is_closed.store(true, Ordering::Release);
-        self.close_notify.notify_waiters();
-        let mut streams = self.streams.write();
-        streams.clear();
-        drop(streams);
-        self.release_stream_slot(|_, reserved| (0, reserved));
-    }
-
-    /// Mark the session as no longer accepting new streams (`CLOSED_BIT`) and
-    /// signal the driver to flush all already-queued frames (data + FIN)
-    /// and shut down the transport before closing the session.
-    pub(super) fn begin_graceful_close(&self) {
-        self.stream_counts.fetch_or(CLOSED_BIT, Ordering::AcqRel);
-        self.retire();
-        if self.is_closed.load(Ordering::Acquire) {
+        self.leases.mark_closing();
+        if self.transport_closed.swap(true, Ordering::AcqRel) {
             return;
         }
-        if let Some(strong) = self.self_weak.get().and_then(Weak::upgrade) {
-            *self.drain_keepalive.lock() = Some(strong);
+        self.close_notify.notify_waiters();
+        self.drain_tx.lock().take();
+        // Only entries still in the map belong to us. Pending opens and
+        // deferred FINs release their own leases independently.
+        let mut streams = self.streams.write();
+        for _ in streams.drain() {
+            self.leases.release(false, || false);
         }
-        self.drain_notify.notify_one();
-        // If the driver already exited before we stored `drain_keepalive`,
-        // drop the self-reference immediately so the session cannot leak.
-        if self.driver_exited.load(Ordering::SeqCst) {
-            self.drain_keepalive.lock().take();
-            self.mark_closed();
+        drop(streams);
+        self.notify_pool();
+    }
+
+    pub(super) fn begin_graceful_close(self: &Arc<Self>) {
+        self.leases.mark_closing();
+        // The driver owns the last reference during drain. Cancelling the
+        // task drops even an unread request, without a session self-cycle.
+        let tx = self.drain_tx.lock().take();
+        if let Some(tx) = tx {
+            let _ = tx.send((self.clone(), self.drain_timeout()));
+            self.notify_pool();
         }
     }
 
-    /// Atomically claim an idle session (`active == 0 && reserved == 0`) for
-    /// closure by setting `CLOSED_BIT`. Caller must invoke
-    /// `begin_graceful_close()` outside the pool lock when this returns `true`.
     pub(super) fn try_claim_idle_close(&self) -> bool {
-        self.stream_counts
-            .compare_exchange(0, CLOSED_BIT, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
+        self.leases.try_close_if_idle()
     }
 
     pub(super) fn attach_pool(&self, pool: Weak<SessionPoolInner>) {
-        let _ = self.pool_membership.set(PoolMembership::Pooled(pool));
+        self.pool.set(pool).expect("session published twice");
     }
 
-    pub(super) fn retire_when_idle(&self) {
-        if self.pool_membership.set(PoolMembership::RetireWhenIdle).is_ok()
-            && self.try_claim_idle_close()
-        {
+    pub(super) fn retire_when_idle(self: &Arc<Self>) {
+        if self.leases.mark_closing() {
             self.begin_graceful_close();
         }
+        self.notify_pool();
     }
 
-    fn should_close_on_idle(&self) -> (Option<Arc<SessionPoolInner>>, bool) {
-        match self.pool_membership.get() {
-            Some(PoolMembership::Pooled(weak)) => match weak.upgrade() {
-                Some(pool) => {
-                    let close = !pool.keep_idle() || self.retiring.load(Ordering::SeqCst);
-                    (Some(pool), close)
-                }
-                // Owning pool has been dropped (e.g. config reload); never
-                // keep an orphaned session alive after its last stream exits.
-                None => (None, true),
-            },
-            Some(PoolMembership::RetireWhenIdle) => (None, true),
-            None => (None, self.retiring.load(Ordering::SeqCst)),
-        }
+    fn keep_idle(&self) -> bool {
+        self.pool.get().is_none_or(|weak| {
+            weak.upgrade().is_some_and(|pool| pool.keep_idle())
+        })
     }
 
-    fn release_stream_slot(
-        &self,
-        decrement: impl Fn(usize, usize) -> (usize, usize),
-    ) {
-        let (pool, close_on_idle) = self.should_close_on_idle();
-
-        let mut released = false;
-        let mut closed_now = false;
-        let mut became_zero = false;
-        let _ = self.stream_counts.try_update(
-            Ordering::SeqCst,
-            Ordering::SeqCst,
-            |val| {
-                let (closed, active, reserved) = unpack_stream_counts(val);
-                let (next_active, next_reserved) = decrement(active, reserved);
-                released = !closed && next_active + next_reserved < active + reserved;
-                let became_idle = !closed
-                    && (active + reserved != 0)
-                    && (next_active + next_reserved == 0);
-                if became_idle {
-                    // Publish the idle timestamp before the release CAS makes
-                    // zero visible to pruning's acquire load. A failed CAS can
-                    // conservatively refresh it; fetch_max prevents an older
-                    // concurrent attempt from moving the timestamp backwards.
-                    let elapsed = self.clock_origin.elapsed().as_nanos() as u64;
-                    self.idle_since.fetch_max(elapsed, Ordering::Relaxed);
-                }
-                let next_closed = closed || (became_idle && close_on_idle);
-                closed_now = !closed && next_closed;
-                became_zero = became_idle && !next_closed;
-                Some(pack_stream_counts(next_closed, next_active, next_reserved))
+    fn release_lease(self: &Arc<Self>) {
+        let action = self.leases.release_with_idle_hook(
+            self.keep_idle(),
+            || self.route.can_keep_idle(self.keep_idle()),
+            || {
+                let elapsed = self.clock_origin.elapsed().as_nanos() as u64;
+                self.idle_since.fetch_max(elapsed, Ordering::Relaxed);
             },
         );
-
-        // A pending dial may be much slower than reuse of this slot.
-        if released && !closed_now && let Some(pool) = &pool
-            && !self.retiring.load(Ordering::Acquire)
-        {
-            pool.slot_released();
-        }
-        if closed_now {
-            self.begin_graceful_close();
-            if let Some(pool) = pool {
+        if matches!(action, Release::Close | Release::Drained) {
+            if !self.is_transport_closed() {
+                self.begin_graceful_close();
+            }
+            if let Some(pool) = self.pool() {
                 pool.prune_closed_sessions();
             }
-        } else if became_zero {
-            // Re-check `keep_idle` / pool liveness after publishing zero
-            // (SeqCst) so a concurrent `set_keep_idle(false)` or pool drop
-            // cannot miss this session.
-            let (pool_after, close_after) = self.should_close_on_idle();
-            if !self.route.can_keep_idle(!close_after) && self.try_claim_idle_close() {
-                self.begin_graceful_close();
-                if let Some(pool) = pool_after {
-                    pool.prune_closed_sessions();
-                }
-            }
+        } else if !self.is_closed() {
+            self.notify_pool();
         }
-    }
-
-    pub(super) fn decrement_active_streams(&self) {
-        self.release_stream_slot(|active, reserved| {
-            (active.saturating_sub(1), reserved)
-        });
     }
 
     #[inline]
     pub(super) fn drain_timeout(&self) -> Duration {
-        Duration::from_millis(self.drain_timeout_ms.load(Ordering::Relaxed))
+        #[cfg(test)]
+        return Duration::from_millis(self.drain_timeout_ms.load(Ordering::Relaxed));
+        #[cfg(not(test))]
+        GRACEFUL_CLOSE_DRAIN_TIMEOUT
     }
 
     #[cfg(test)]
@@ -458,18 +361,10 @@ impl AnyTlsClientSession {
             .store(timeout.as_millis().max(1) as u64, Ordering::Relaxed);
     }
 
-    /// Unregister a stream from active streams map and decrement active_streams counter.
-    /// Returns true if the stream was present and removed (ensuring exactly-once decrement).
-    pub(super) fn unregister_stream(&self, stream_id: u32) -> bool {
-        let removed = {
-            let mut streams = self.streams.write();
-            streams.remove(&stream_id).is_some()
-        };
-        if removed {
-            self.decrement_active_streams();
-            true
-        } else {
-            false
+    pub(super) fn unregister_stream(self: &Arc<Self>, stream_id: u32) {
+        let removed = self.streams.write().remove(&stream_id);
+        if removed.is_some() {
+            self.release_lease();
         }
     }
 
@@ -477,96 +372,49 @@ impl AnyTlsClientSession {
     /// outgoing channel is full, keep the active stream slot held until the
     /// FIN enters the channel (or times out) so graceful idle drain cannot
     /// finish and close the transport before the FIN is queued.
-    pub(super) fn enqueue_fin_and_unregister(&self, stream_id: u32, send_fin: bool) {
-        if !send_fin || self.is_closed.load(Ordering::Acquire) {
-            self.unregister_stream(stream_id);
+    pub(super) fn enqueue_fin_and_unregister(
+        self: &Arc<Self>, stream_id: u32, send_fin: bool,
+    ) {
+        // Only the owner that removes the entry may send FIN. A peer FIN,
+        // rejection or a completed local shutdown may have removed it first.
+        if self.streams.write().remove(&stream_id).is_none() {
+            return;
+        }
+        if !send_fin || self.is_transport_closed() {
+            self.release_lease();
             return;
         }
         match self.outgoing_tx.try_send(OutgoingMessage::Fin { stream_id }) {
-            Ok(()) | Err(TrySendError::Closed(_)) => {
-                self.unregister_stream(stream_id);
-            }
+            Ok(()) | Err(TrySendError::Closed(_)) => self.release_lease(),
             Err(TrySendError::Full(msg)) => {
-                let removed = {
-                    let mut streams = self.streams.write();
-                    streams.remove(&stream_id).is_some()
-                };
-                if !removed {
-                    return;
-                }
-                if let Some(session) = self.self_weak.get().and_then(Weak::upgrade) {
-                    let drain_timeout = session.drain_timeout();
-                    self.runtime.spawn(async move {
-                        if timeout(drain_timeout, session.outgoing_tx.send(msg))
-                            .await.is_err()
-                        {
-                            warn!("AnyTLS FIN enqueue timed out, retiring session");
-                            session.retire();
-                        }
-                        session.decrement_active_streams();
-                    });
-                } else {
-                    self.decrement_active_streams();
-                }
+                // Keep ownership across cancellation of the deferred send.
+                let pending = Reservation::new(self.clone());
+                self.runtime.spawn(async move {
+                    let session = &pending.session;
+                    if timeout(session.drain_timeout(), session.outgoing_tx.send(msg))
+                        .await.is_err()
+                    {
+                        warn!("AnyTLS FIN enqueue timed out, retiring session");
+                        session.retire_when_idle();
+                    }
+                    drop(pending);
+                });
             }
         }
     }
 
-    /// Try to reserve a stream slot if the session is open and
-    /// `(active_streams + reserved_streams) < max_streams`.
-    /// Uses a single packed AtomicU64 to guarantee that closed/active/reserved
-    /// transitions are atomic without race conditions.
-    pub fn try_reserve_stream(&self, max_streams: usize) -> bool {
-        if self.retiring.load(Ordering::SeqCst) {
-            return false;
-        }
-        self.stream_counts
-            .try_update(Ordering::AcqRel, Ordering::Relaxed, |val| {
-                let (closed, active, reserved) = unpack_stream_counts(val);
-                if !closed && active + reserved < max_streams {
-                    Some(pack_stream_counts(false, active, reserved + 1))
-                } else {
-                    None
-                }
-            })
-            .is_ok()
+    pub(super) fn reserve(self: &Arc<Self>, limit: usize) -> Option<Reservation> {
+        self.leases.try_acquire_below(|| limit).ok()?;
+        Some(Reservation::new(self.clone()))
     }
 
-    /// Release a previously reserved stream slot without registering a stream
-    pub fn release_reserved_stream(&self) {
-        self.release_stream_slot(|active, reserved| {
-            (active, reserved.saturating_sub(1))
-        });
-    }
-
-    /// Atomically transition one reserved stream slot to an active stream
-    pub(super) fn commit_reserved_stream(&self) {
-        let _ = self.stream_counts.try_update(
-            Ordering::AcqRel,
-            Ordering::Relaxed,
-            |val| {
-                let (closed, active, reserved) = unpack_stream_counts(val);
-                Some(pack_stream_counts(
-                    closed,
-                    active + 1,
-                    reserved.saturating_sub(1),
-                ))
-            },
-        );
-    }
-
-    /// Total allocated streams count (active + reserved)
     #[cfg(test)]
     pub fn total_streams_count(&self) -> usize {
-        let (_, active, reserved) =
-            unpack_stream_counts(self.stream_counts.load(Ordering::Relaxed));
-        active + reserved
+        self.leases.count()
     }
 
-    pub(super) fn available_stream_count(&self, order: Ordering) -> Option<usize> {
-        let (closed, active, reserved) =
-            unpack_stream_counts(self.stream_counts.load(order));
-        (!closed && !self.retiring.load(Ordering::Acquire)).then_some(active + reserved)
+    pub(super) fn available_stream_count(&self) -> Option<usize> {
+        self.leases.open_count()
     }
 
     #[inline]
@@ -586,9 +434,7 @@ impl AnyTlsClientSession {
 
     /// Returns None while any active or reserved stream keeps the session busy.
     pub fn idle_duration(&self) -> Option<Duration> {
-        let (_, active, reserved) =
-            unpack_stream_counts(self.stream_counts.load(Ordering::Acquire));
-        if active + reserved != 0 {
+        if self.leases.open_count()? != 0 {
             return None;
         }
         let since = self.idle_since.load(Ordering::Relaxed);
@@ -633,6 +479,7 @@ impl AnyTlsClientSession {
         outgoing_rx: mpsc::Receiver<OutgoingMessage>,
         settings: Bytes,
         padding: Arc<PaddingFactory>,
+        drain_rx: oneshot::Receiver<DrainRequest>,
     ) {
         struct DriverExitGuard {
             session_weak: Weak<AnyTlsClientSession>,
@@ -641,8 +488,6 @@ impl AnyTlsClientSession {
         impl Drop for DriverExitGuard {
             fn drop(&mut self) {
                 if let Some(session) = self.session_weak.upgrade() {
-                    session.driver_exited.store(true, Ordering::SeqCst);
-                    let _keepalive = session.drain_keepalive.lock().take();
                     session.mark_closed();
                 }
             }
@@ -650,7 +495,6 @@ impl AnyTlsClientSession {
 
         let session_weak = Arc::downgrade(session);
         let close_notify = Arc::clone(&session.close_notify);
-        let drain_notify = Arc::clone(&session.drain_notify);
         // Construct guard synchronously before spawning so its Drop runs
         // even if the Tokio runtime shuts down while draining or before the
         // spawned task is ever polled.
@@ -664,7 +508,7 @@ impl AnyTlsClientSession {
                 transport,
                 outgoing_rx,
                 close_notify,
-                drain_notify,
+                drain_rx,
                 settings,
                 padding,
             )
@@ -681,7 +525,7 @@ impl AnyTlsClientSession {
     /// receive queue so the single-task driver can park delivery without
     /// blocking the outbound write direction.
     pub(super) fn handle_frame_sync(
-        &self,
+        self: &Arc<Self>,
         frame: Frame,
     ) -> io::Result<Option<(mpsc::Sender<Bytes>, Bytes)>> {
         match frame.cmd {
@@ -715,12 +559,12 @@ impl AnyTlsClientSession {
                 let entry = self.streams.write().remove(&frame.stream_id);
                 if let Some(entry) = entry {
                     entry.shared.set_peer_closed();
+                    self.release_lease();
                     if let Some(sender) = entry.ack_tx {
                         let _ = sender.send(Err("peer closed stream before SynAck".into()));
                     }
                     // Closing the channel delivers EOF after all queued payloads.
                     drop(entry.data_tx);
-                    self.decrement_active_streams();
                 }
             }
 
@@ -739,7 +583,7 @@ impl AnyTlsClientSession {
                     let entry = self.streams.write().remove(&frame.stream_id);
                     if let Some(StreamEntry { data_tx, ack_tx, shared }) = entry {
                         shared.set_error(err_msg.clone());
-                        self.decrement_active_streams();
+                        self.release_lease();
                         if let Some(sender) = ack_tx {
                             let _ = sender.send(Err(err_msg));
                         }
@@ -829,33 +673,47 @@ impl AnyTlsClientSession {
         Ok(None)
     }
 
-    /// Open a new multiplexed stream to destination
+    #[cfg(test)]
     pub async fn open_stream(
         self: &Arc<Self>,
         destination: &SocksAddr,
     ) -> io::Result<AnyTlsStream> {
+        self.reserve(usize::MAX).ok_or(io::ErrorKind::NotConnected)?
+            .open_stream(destination).await
+    }
+}
+
+impl Reservation {
+    fn new(session: Arc<AnyTlsClientSession>) -> Self {
+        Self { session, state: OpenState::Reserved }
+    }
+
+    #[cfg(test)]
+    pub(super) async fn open_stream(
+        self, destination: &SocksAddr,
+    ) -> io::Result<AnyTlsStream> {
         self.open_stream_with_initial_data(destination, &[]).await
     }
 
-    /// Send protocol setup bytes before waiting for the target-dial acknowledgement.
     pub(super) async fn open_stream_with_initial_data(
-        self: &Arc<Self>,
+        mut self,
         destination: &SocksAddr,
         initial_data: &[u8],
     ) -> io::Result<AnyTlsStream> {
-        if self.is_closed.load(Ordering::Relaxed) {
-            self.release_reserved_stream();
+        let payload_len = destination.size().saturating_add(initial_data.len());
+        if payload_len > MAX_FRAME_DATA_SIZE {
             return Err(io::Error::new(
-                io::ErrorKind::NotConnected,
-                "AnyTLS session is closed",
+                io::ErrorKind::InvalidInput,
+                "AnyTLS opening data exceeds frame capacity",
             ));
         }
 
-        let stream_id = self.stream_id_counter.fetch_add(1, Ordering::Relaxed) + 1;
+        let session = &self.session;
+        let stream_id = session.stream_id_counter.fetch_add(1, Ordering::Relaxed) + 1;
         let (data_tx, data_rx) = mpsc::channel(STREAM_CHANNEL_BUFFER);
-        let received = self.read_epoch.load(Ordering::Relaxed);
+        let received = session.read_epoch.load(Ordering::Relaxed);
         let (ack_tx, ack_rx) = if initial_data.is_empty()
-            && self.peer_version.load(Ordering::Acquire) >= PEER_VERSION_V2
+            && session.peer_version.load(Ordering::Acquire) >= PEER_VERSION_V2
         {
             let (tx, rx) = oneshot::channel();
             (Some(tx), Some(rx))
@@ -865,7 +723,10 @@ impl AnyTlsClientSession {
         let shared = Arc::new(StreamShared::new());
 
         {
-            let mut streams = self.streams.write();
+            let mut streams = session.streams.write();
+            if session.is_transport_closed() {
+                return Err(io::ErrorKind::NotConnected.into());
+            }
             streams.insert(
                 stream_id,
                 StreamEntry {
@@ -874,41 +735,9 @@ impl AnyTlsClientSession {
                     shared: Arc::clone(&shared),
                 },
             );
-            self.commit_reserved_stream();
+            self.state = OpenState::Opening { stream_id, syn_sent: false };
         }
 
-        // RAII guard: ensures stream registration and capacity are rolled back
-        // if this future is cancelled, times out, or errors before completion.
-        struct OpenGuard<'a> {
-            session: &'a AnyTlsClientSession,
-            stream_id: u32,
-            syn_sent: bool,
-            committed: bool,
-        }
-
-        impl<'a> Drop for OpenGuard<'a> {
-            fn drop(&mut self) {
-                if !self.committed {
-                    self.session
-                        .enqueue_fin_and_unregister(self.stream_id, self.syn_sent);
-                }
-            }
-        }
-
-        let mut guard = OpenGuard {
-            session: self,
-            stream_id,
-            syn_sent: false,
-            committed: false,
-        };
-
-        let payload_len = destination.size().saturating_add(initial_data.len());
-        if payload_len > MAX_FRAME_DATA_SIZE {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "AnyTLS opening data exceeds frame capacity",
-            ));
-        }
         let mut open_buf = BytesMut::with_capacity(FRAME_HEADER_SIZE * 2 + payload_len);
         open_buf.extend_from_slice(&Frame::encode_header(Command::Syn, stream_id, 0));
         open_buf.extend_from_slice(&Frame::encode_header(
@@ -917,16 +746,16 @@ impl AnyTlsClientSession {
         destination.write_buf(&mut open_buf);
         open_buf.extend_from_slice(initial_data);
 
-        if self.outgoing_tx.send(OutgoingMessage::Open {
+        if session.outgoing_tx.send(OutgoingMessage::Open {
             data: open_buf.freeze(),
         }).await.is_err() {
-            self.mark_closed();
+            session.mark_closed();
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "Session writer closed while opening stream",
             ));
         }
-        guard.syn_sent = true;
+        self.state = OpenState::Opening { stream_id, syn_sent: true };
 
         // UoT routing can read the first datagram before acknowledging the stream.
         // Return after setup so the caller can send it; remote rejection still
@@ -936,6 +765,8 @@ impl AnyTlsClientSession {
             match timeout(Duration::from_secs(10), ack_rx).await {
                 Ok(Ok(Ok(()))) => {}
                 Ok(Ok(Err(err_msg))) => {
+                    // The reader already removed the entry and released its lease.
+                    self.state = OpenState::Finished;
                     return Err(io::Error::new(
                         io::ErrorKind::ConnectionRefused,
                         format!("AnyTLS remote rejected stream: {err_msg}"),
@@ -950,14 +781,16 @@ impl AnyTlsClientSession {
                 Err(_) => {
                     // A blackholed transport can stay writable after a network
                     // change. Retire it instead of reusing it for every request.
-                    if self.read_epoch.load(Ordering::Relaxed) == received
-                        && self.stream_counts.compare_exchange(
-                            pack_stream_counts(false, 1, 0),
-                            pack_stream_counts(true, 1, 0),
-                            Ordering::AcqRel, Ordering::Acquire,
-                        ).is_ok()
-                    {
-                        self.mark_closed();
+                    // Keep the entry pinned until the claim so a concurrent
+                    // FIN cannot leave another caller as the sole lease.
+                    let retire = {
+                        let streams = session.streams.read();
+                        streams.contains_key(&stream_id)
+                            && session.read_epoch.load(Ordering::Relaxed) == received
+                            && session.leases.try_close_if_sole_lease()
+                    };
+                    if retire {
+                        session.mark_closed();
                     }
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
@@ -969,16 +802,38 @@ impl AnyTlsClientSession {
 
         // 首流请求入队后即可返回；版本仍标为“未知”，不要因超时永久判定为 v1。
         // 若随后收到 v2 设置和拒绝，错误已写入 shared，后续读和写都能看到它。
-        guard.committed = true;
+        self.state = OpenState::Finished;
 
         let stream = AnyTlsStream::new(
             stream_id,
             data_rx,
-            self.outgoing_tx.clone(),
-            Arc::clone(self),
+            session.outgoing_tx.clone(),
+            session.clone(),
             shared,
         );
 
         Ok(stream)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::duplex;
+
+    #[tokio::test]
+    async fn hard_close_before_first_poll_cancels_drain_and_stops_driver() {
+        let (client, _server) = duplex(4096);
+        let session = AnyTlsClientSession::new(
+            AnyStream::new(client), "secret", PaddingFactory::default_factory(),
+        ).await.unwrap();
+        let closed = session.close_notify.notified();
+        session.mark_closed();
+        assert!(session.drain_tx.lock().is_none());
+        session.begin_graceful_close();
+        timeout(Duration::from_secs(1), async {
+            closed.await;
+            session.outgoing_tx.closed().await;
+        }).await.unwrap();
     }
 }

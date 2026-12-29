@@ -7,7 +7,7 @@ use std::sync::{
 };
 use std::time::Duration;
 
-use super::session::AnyTlsClientSession;
+use super::session::{AnyTlsClientSession, Reservation};
 use crate::proxy::utils::dial_coordinator::DialCoordinator;
 
 mod dial;
@@ -93,48 +93,39 @@ impl SessionPoolInner {
     ) -> usize {
         let keep_idle = self.keep_idle();
         let minimum = self.config.min_connections;
-        // Defer expired sessions in a prefix until we know how many current
-        // sessions survived. Closed and stale sessions cannot fund eviction.
-        let mut expired = 0;
-        let mut live = 0;
-        let mut i = 0;
-        while i < sessions.len() {
-            let session = &sessions[i];
-            // Pair with the last release's SeqCst zero and keep_idle recheck.
-            let Some(count) = session.available_stream_count(Ordering::SeqCst) else {
-                sessions.swap_remove(i);
-                continue;
-            };
-            let current = mode != PruneMode::AllIdle && session.route.current();
-            if count == 0 && (!current || (mode == PruneMode::Expired && !keep_idle)) {
-                if session.try_claim_idle_close() {
-                    to_close.push(sessions.swap_remove(i));
-                }
-                // A failed claim can mean either a new reservation or closure.
-                continue;
-            }
-            if current && mode == PruneMode::Expired && count == 0
-                && session.idle_duration().is_some_and(|idle| {
-                    idle >= self.config.idle_timeout
-                })
-            {
-                sessions.swap(expired, i);
-                expired += 1;
-            } else {
-                live += usize::from(current);
-            }
-            i += 1;
+        // Count survivors before deciding which expired sessions to keep.
+        // A candidate can close while the rest of the pool is being scanned.
+        let mut expired = Vec::new();
+        if mode == PruneMode::Expired && keep_idle && sessions.len() > minimum {
+            expired.extend(sessions.extract_if(.., |s| {
+                s.idle_duration().is_some_and(|d| d >= self.config.idle_timeout)
+            }));
         }
-        // Walk backwards so swap_remove never moves an unexamined candidate.
-        for index in (0..expired).rev() {
-            let session = &sessions[index];
+
+        let close_idle = mode == PruneMode::AllIdle
+            || (mode == PruneMode::Expired && !keep_idle);
+        let mut live = 0;
+        sessions.retain(|session| {
+            let current = session.route.current();
+            if (close_idle || !current) && session.try_claim_idle_close() {
+                to_close.push(session.clone());
+                return false;
+            }
+            // A failed claim can mean either a reservation or a hard close.
+            if session.is_closed() {
+                return false;
+            }
+            live += usize::from(current);
+            true
+        });
+
+        for session in expired {
             let current = session.route.current();
             if (!current || live >= minimum) && session.try_claim_idle_close() {
-                to_close.push(sessions.swap_remove(index));
-            } else if session.available_stream_count(Ordering::SeqCst).is_none() {
-                sessions.swap_remove(index);
-            } else {
+                to_close.push(session);
+            } else if !session.is_closed() {
                 live += usize::from(current);
+                sessions.push(session);
             }
         }
         live
@@ -224,12 +215,16 @@ impl SessionPool {
         &self.inner.config
     }
 
-    /// Explicitly trigger active session pruning
+    pub(super) fn prune_closed_sessions(&self) {
+        self.inner.prune_closed_sessions();
+    }
+
+    #[cfg(test)]
     pub fn prune_sessions(&self) {
         self.inner.prune_sessions(PruneMode::Expired);
     }
 
-    pub(super) fn reserve(&self) -> Option<Arc<AnyTlsClientSession>> {
+    pub(super) fn reserve(&self) -> Option<Reservation> {
         self.reserve_or_live_count().ok()
     }
 
@@ -237,14 +232,14 @@ impl SessionPool {
     /// current sessions observed under the same read lock when none is available.
     fn reserve_or_live_count(
         &self,
-    ) -> Result<Arc<AnyTlsClientSession>, usize> {
+    ) -> Result<Reservation, usize> {
         let sessions = self.inner.sessions.read();
         let mut live = 0;
         let mut best = None;
         let mut minimum = usize::MAX;
         for session in sessions.iter() {
             if !session.route.current() { continue; }
-            let Some(count) = session.available_stream_count(Ordering::Relaxed) else {
+            let Some(count) = session.available_stream_count() else {
                 continue;
             };
             live += 1;
@@ -266,14 +261,13 @@ impl SessionPool {
         let Some(session) = best else {
             return Err(live);
         };
-        if session.try_reserve_stream(limit) {
-            return Ok(session.clone());
+        if let Some(reservation) = session.reserve(limit) {
+            return Ok(reservation);
         }
         // Concurrent reservations can fill the chosen session under the read lock.
-        sessions
-            .iter()
-            .find(|s| s.route.current() && s.try_reserve_stream(limit))
-            .cloned()
+        sessions.iter()
+            .filter(|s| s.route.current())
+            .find_map(|s| s.reserve(limit))
             .ok_or(live)
     }
 
@@ -307,7 +301,7 @@ impl SessionPool {
         // is completing. Never count that carrier as usable capacity.
         if live >= self.inner.config.max_connections
             || !session.route.current()
-            || session.available_stream_count(Ordering::Relaxed).is_none()
+            || session.available_stream_count().is_none()
         {
             return None;
         }
@@ -318,7 +312,7 @@ impl SessionPool {
 
     fn finish_publication(
         &self,
-        session: &AnyTlsClientSession,
+        session: &Arc<AnyTlsClientSession>,
         accepted: bool,
         to_close: Vec<Arc<AnyTlsClientSession>>,
     ) {
@@ -407,10 +401,10 @@ mod tests {
         pool.add_session(Arc::clone(&sess1)).await;
 
         let s = pool.reserve().unwrap();
-        assert!(Arc::ptr_eq(&s, &sess1));
+        assert!(Arc::ptr_eq(&s.session, &sess1));
 
         let dst = SocksAddr::try_from(("1.1.1.1".to_owned(), 80)).unwrap();
-        let _st1 = sess1.open_stream(&dst).await.unwrap();
+        let _st1 = s.open_stream(&dst).await.unwrap();
         let _st2 = sess1.open_stream(&dst).await.unwrap();
 
         assert!(pool.reserve().is_none());
@@ -423,7 +417,7 @@ mod tests {
         pool.add_session(Arc::clone(&sess2)).await;
 
         let s_avail = pool.reserve().unwrap();
-        assert!(Arc::ptr_eq(&s_avail, &sess2));
+        assert!(Arc::ptr_eq(&s_avail.session, &sess2));
     }
 
     #[tokio::test]
@@ -497,7 +491,6 @@ mod tests {
         pool.add_session(current_idle.clone()).await;
 
         let dst = SocksAddr::try_from(("1.1.1.1".to_owned(), 80)).unwrap();
-        assert!(stale_active.try_reserve_stream(8));
         let active_stream = stale_active.open_stream(&dst).await.unwrap();
 
         stale_change.notify();
@@ -510,8 +503,8 @@ mod tests {
         assert!(!stale_active.is_closed());
         assert!(!current_idle.is_closed());
         let reserved = pool.reserve().expect("current idle session must remain reusable");
-        assert!(Arc::ptr_eq(&reserved, &current_idle));
-        reserved.release_reserved_stream();
+        assert!(Arc::ptr_eq(&reserved.session, &current_idle));
+        drop(reserved);
 
         // Once the last active stream drops, the stale session closes cleanly.
         drop(active_stream);
@@ -537,7 +530,7 @@ mod tests {
             pool.add_session(session.clone()).await;
             sessions.push(session);
         }
-        assert!(sessions[1].try_reserve_stream(1));
+        let reservation = sessions[1].reserve(1).unwrap();
         advance(pool.config().idle_timeout).await;
         sessions[3].mark_closed();
         pool.prune_sessions();
@@ -545,7 +538,7 @@ mod tests {
         assert_eq!(pool.session_count_for_test(), 2);
         assert!(!sessions[1].is_closed());
         assert_ne!(sessions[0].is_closed(), sessions[2].is_closed());
-        sessions[1].release_reserved_stream();
+        drop(reservation);
     }
 
     #[tokio::test]
@@ -606,9 +599,9 @@ mod tests {
         let (client, _server) = duplex(65536);
         let session = AnyTlsClientSession::new(AnyStream::new(client), "secret",
             PaddingFactory::default_factory()).await.unwrap();
-        assert!(session.try_reserve_stream(1));
+        let reservation = session.reserve(1).unwrap();
         advance(Duration::from_secs(120)).await;
-        session.release_reserved_stream();
+        drop(reservation);
         assert_eq!(session.idle_duration(), Some(Duration::ZERO));
     }
 
@@ -633,7 +626,7 @@ mod tests {
         pool.prune_sessions();
         assert_eq!(pool.inner.sessions.read().len(), 1);
         advance(Duration::from_secs(120)).await;
-        pending.release_reserved_stream();
+        drop(pending);
         assert_eq!(session.idle_duration(), Some(Duration::ZERO));
         pool.prune_sessions();
         assert_eq!(pool.inner.sessions.read().len(), 1);
@@ -658,11 +651,11 @@ mod tests {
         )
         .await
         .unwrap();
-        session.try_reserve_stream(1);
+        let reservation = session.reserve(1).unwrap();
         pool.add_session(Arc::clone(&session)).await;
 
         let dest = SocksAddr::try_from(("example.com".to_owned(), 80)).unwrap();
-        let stream = session.open_stream(&dest).await.unwrap();
+        let stream = reservation.open_stream(&dest).await.unwrap();
         assert!(!session.is_closed());
         assert_eq!(pool.inner.sessions.read().len(), 1);
 
@@ -691,7 +684,7 @@ mod tests {
         pool.set_keep_idle(false);
         assert!(session.is_closed());
         assert!(pool.inner.sessions.read().is_empty());
-        assert!(!session.try_reserve_stream(8));
+        assert!(session.reserve(8).is_none());
     }
 
     #[tokio::test]
@@ -709,11 +702,11 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(session.try_reserve_stream(1));
+        let reservation = session.reserve(1).unwrap();
         pool.add_session(Arc::clone(&session)).await;
 
         let dest = SocksAddr::try_from(("example.com".to_owned(), 80)).unwrap();
-        let _stream = session.open_stream(&dest).await.unwrap();
+        let _stream = reservation.open_stream(&dest).await.unwrap();
 
         let mut fin_bytes = bytes::BytesMut::new();
         Frame::control(Command::Fin, 1).encode_into(&mut fin_bytes);
@@ -739,10 +732,10 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(session2.try_reserve_stream(1));
+        let reservation = session2.reserve(1).unwrap();
         pool2.add_session(Arc::clone(&session2)).await;
 
-        let _stream2 = session2.open_stream(&dest).await.unwrap();
+        let _stream2 = reservation.open_stream(&dest).await.unwrap();
 
         let mut rej_bytes = bytes::BytesMut::new();
         Frame::with_data(
@@ -790,11 +783,11 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(session.try_reserve_stream(1));
+        let reservation = session.reserve(1).unwrap();
         pool.add_session(Arc::clone(&session)).await;
 
         let dest = SocksAddr::try_from(("example.com".to_owned(), 80)).unwrap();
-        let mut stream = session.open_stream(&dest).await.unwrap();
+        let mut stream = reservation.open_stream(&dest).await.unwrap();
 
         let payload = [b'x'; 512];
         stream.write_all(&payload).await.unwrap();
@@ -853,11 +846,11 @@ mod tests {
         .await
         .unwrap();
         session.set_drain_timeout_for_test(Duration::from_millis(120));
-        assert!(session.try_reserve_stream(1));
+        let reservation = session.reserve(1).unwrap();
         pool.add_session(Arc::clone(&session)).await;
 
         let dest = SocksAddr::try_from(("example.com".to_owned(), 80)).unwrap();
-        let mut stream = session.open_stream(&dest).await.unwrap();
+        let mut stream = reservation.open_stream(&dest).await.unwrap();
         stream.write_all(&vec![0xAB; 512]).await.unwrap();
         // Give writer_loop a moment to pick up the frame and block on the full duplex.
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -867,7 +860,7 @@ mod tests {
         drop(session);
 
         // Even though the writer was already blocked before graceful close
-        // began, the drain timeout must abort it and drop `drain_keepalive`.
+        // began, the drain timeout must abort it and release the session.
         tokio::time::timeout(Duration::from_secs(2), async {
             while weak_session.upgrade().is_some() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -893,11 +886,11 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(session.try_reserve_stream(1));
+        let reservation = session.reserve(1).unwrap();
         pool.add_session(Arc::clone(&session)).await;
 
         let dest = SocksAddr::try_from(("example.com".to_owned(), 80)).unwrap();
-        let mut stream = session.open_stream(&dest).await.unwrap();
+        let mut stream = reservation.open_stream(&dest).await.unwrap();
 
         // Fill both the tiny duplex and the bounded `outgoing_tx` channel so
         // `try_send(Fin)` in `AnyTlsStream::drop` hits `TrySendError::Full`.
@@ -984,12 +977,12 @@ mod tests {
         .await
         .unwrap();
         session.set_drain_timeout_for_test(Duration::from_millis(120));
-        assert!(session.try_reserve_stream(1));
+        let reservation = session.reserve(1).unwrap();
         let weak_session = Arc::downgrade(&session);
         pool.add_session(Arc::clone(&session)).await;
 
         let dest = SocksAddr::try_from(("example.com".to_owned(), 80)).unwrap();
-        let mut stream = session.open_stream(&dest).await.unwrap();
+        let mut stream = reservation.open_stream(&dest).await.unwrap();
         stream.write_all(&vec![0xCD; 512]).await.unwrap();
         // Let the writer pick up the frame and block on the full duplex.
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1032,8 +1025,7 @@ mod tests {
         });
 
         // Shut down the runtime first (cancelling the writer task), then drop
-        // the pool. `WriterExitGuard` must have marked `writer_exited` / closed
-        // so `SessionPoolInner::drop` does not leave a self-reference cycle.
+        // the pool. A closed drain channel must release the session immediately.
         rt.shutdown_timeout(Duration::from_secs(1));
         drop(pool);
         assert!(
@@ -1059,16 +1051,16 @@ mod tests {
             .await
             .unwrap();
             session.set_drain_timeout_for_test(Duration::from_secs(60));
-            assert!(session.try_reserve_stream(1));
+            let reservation = session.reserve(1).unwrap();
             let weak_session = Arc::downgrade(&session);
             pool.add_session(Arc::clone(&session)).await;
 
             let dest = SocksAddr::try_from(("example.com".to_owned(), 80)).unwrap();
-            let mut stream = session.open_stream(&dest).await.unwrap();
+            let mut stream = reservation.open_stream(&dest).await.unwrap();
             stream.write_all(&vec![0xEF; 512]).await.unwrap();
             tokio::time::sleep(Duration::from_millis(20)).await;
 
-            // Enter graceful drain (self-reference stored in `drain_keepalive`)
+            // Transfer session ownership to the driver
             // while the writer is blocked and drain timeout is still far away.
             drop(stream);
             drop(session);
@@ -1079,12 +1071,11 @@ mod tests {
         });
 
         // Runtime shuts down mid-drain and cancels the writer task.
-        // `WriterExitGuard::drop` must clear `drain_keepalive` so the session
-        // is freed instead of leaking via self-reference.
+        // Dropping the task also releases the session held by the drain request.
         rt.shutdown_timeout(Duration::from_secs(1));
         assert!(
             weak_session.upgrade().is_none(),
-            "runtime shutdown during active drain must release drain_keepalive"
+            "runtime shutdown during active drain must release the draining session"
         );
     }
 

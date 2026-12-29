@@ -234,11 +234,24 @@ async fn remote_rejection_does_not_replace_healthy_session() {
         resolver, &RemoteConnector::Counting(connector.clone()),
         &sess, &sess.destination,
     )).await.unwrap().unwrap_err();
-    let _server = server_task.await.unwrap();
+    let mut server = server_task.await.unwrap();
     assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
     assert!(!session.is_closed());
     assert_eq!(session.total_streams_count(), 0);
     assert_eq!(connector.dials.load(Ordering::Relaxed), 0);
+
+    // A heartbeat reply is queued behind any spurious FIN from the failed open.
+    let request = Frame::control(Command::HeartRequest, 0).encode();
+    server.write_all(&request).await.unwrap();
+    timeout(Duration::from_secs(2), async {
+        loop {
+            let (command, _, _) = read_frame_raw(&mut server).await;
+            if command != Command::Waste as u8 {
+                assert_eq!(command, Command::HeartResponse as u8);
+                break;
+            }
+        }
+    }).await.unwrap();
 }
 
 #[tokio::test]
@@ -569,17 +582,17 @@ async fn released_slot_wakes_waiter_during_slow_dial() {
     let Poll::Ready(Ok(reused)) = poll!(&mut waiting) else {
         panic!("a free slot must not wait for the dial");
     };
-    assert!(Arc::ptr_eq(&reused, &pooled));
+    assert!(Arc::ptr_eq(&reused.session, &pooled));
     assert_eq!(counter.dials.load(Ordering::Relaxed), 1);
     let mut next = pin!(request());
     assert!(poll!(&mut next).is_pending());
-    second.release_reserved_stream();
+    drop(second);
     let Poll::Ready(Ok(again)) = poll!(&mut next) else {
         panic!("releasing a reservation must also wake a waiter");
     };
-    assert!(Arc::ptr_eq(&again, &pooled));
-    reused.release_reserved_stream();
-    again.release_reserved_stream();
+    assert!(Arc::ptr_eq(&again.session, &pooled));
+    drop(reused);
+    drop(again);
 }
 
 #[tokio::test(start_paused = true)]
@@ -603,11 +616,11 @@ async fn cold_bursts_share_dials_and_reuse_sessions_at_the_cap() {
             assert!(counts.iter().all(|&count| count == 16));
         }
         for session in sessions {
-            session.unwrap().release_reserved_stream();
+            drop(session.unwrap());
         }
         let warm = handler.get_or_create_session(&resolver, &connector, &sess)
             .await.unwrap();
         assert_eq!(counter.dials.load(Ordering::Relaxed), expected);
-        warm.release_reserved_stream();
+        drop(warm);
     }
 }

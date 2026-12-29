@@ -2,7 +2,7 @@
 
 use bytes::{Bytes, BytesMut};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, hash_map::Entry},
     future::Future,
     io,
     task::{Context, Poll, Waker},
@@ -10,7 +10,7 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, split},
     sync::mpsc,
-    task::{Id, JoinSet, spawn},
+    task::{JoinSet, spawn},
     time::{Duration, sleep, timeout},
 };
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
@@ -66,11 +66,10 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
 
 enum StreamState {
     Pending,
-    Draining(Id),
+    Draining,
     Active {
         incoming: mpsc::Sender<Bytes>,
         fin: CancellationToken,
-        task_id: Id,
     },
 }
 
@@ -165,7 +164,7 @@ where
         let peer_fin = fin.clone();
         let dispatch = (self.dispatch)(dest, app, cancel.clone());
         let cancel_on_drop = cancel.clone().drop_guard();
-        let task = self.tasks.spawn(async move {
+        self.tasks.spawn(async move {
             let _cancel_on_drop = cancel_on_drop;
             tokio::pin!(dispatch);
             tokio::select! {
@@ -187,7 +186,7 @@ where
             let _ = incoming.send(data.slice(consumed..)).await;
         }
         self.streams.insert(stream_id, StreamState::Active {
-            incoming, fin, task_id: task.id(),
+            incoming, fin,
         });
         self.started = true;
         Ok(())
@@ -215,16 +214,18 @@ where
                 _ => {}
             },
             Command::Fin => {
-                match self.streams.remove(&frame.stream_id) {
-                    Some(StreamState::Active { fin, task_id, .. }) => {
-                        // Keep the ID reserved until the old writer exits.
-                        self.streams.insert(frame.stream_id, StreamState::Draining(task_id));
-                        fin.cancel();
+                if let Entry::Occupied(mut entry) = self.streams.entry(frame.stream_id) {
+                    match entry.get() {
+                        StreamState::Active { fin, .. } => {
+                            fin.cancel();
+                            // Keep the ID reserved until the old writer exits.
+                            entry.insert(StreamState::Draining);
+                        }
+                        StreamState::Pending => {
+                            entry.remove();
+                        }
+                        StreamState::Draining => {}
                     }
-                    Some(state @ StreamState::Draining(_)) => {
-                        self.streams.insert(frame.stream_id, state);
-                    }
-                    Some(StreamState::Pending) | None => {}
                 }
             }
             Command::HeartRequest => {
@@ -273,17 +274,10 @@ where
                     }
                     None => return Ok(()),
                 },
-                Some(result) = self.tasks.join_next_with_id(), if !self.tasks.is_empty() => {
-                    let (id, stream_id) = result.map_err(io::Error::other)?;
-                    match self.streams.get(&stream_id) {
-                        Some(StreamState::Active { task_id, .. }) if *task_id == id => {
-                            self.streams.remove(&stream_id);
-                            self.send(Frame::control(Command::Fin, stream_id)).await?;
-                        }
-                        Some(StreamState::Draining(task_id)) if *task_id == id => {
-                            self.streams.remove(&stream_id);
-                        }
-                        _ => {}
+                Some(result) = self.tasks.join_next(), if !self.tasks.is_empty() => {
+                    let stream_id = result.map_err(io::Error::other)?;
+                    if matches!(self.streams.remove(&stream_id), Some(StreamState::Active { .. })) {
+                        self.send(Frame::control(Command::Fin, stream_id)).await?;
                     }
                 }
             }

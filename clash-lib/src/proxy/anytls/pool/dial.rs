@@ -2,14 +2,14 @@
 
 use std::{convert::Infallible, future::Future, io, sync::Arc};
 
-use super::{AnyTlsClientSession, SessionPool};
+use super::{AnyTlsClientSession, Reservation, SessionPool};
 use crate::proxy::utils::dial_coordinator::{AcquireOutcome, DialDecision};
 
 impl SessionPool {
     pub(in crate::proxy::anytls) async fn reserve_or_dial<F>(
         &self,
         dial: impl FnOnce() -> F,
-    ) -> io::Result<Arc<AnyTlsClientSession>>
+    ) -> io::Result<Reservation>
     where
         F: Future<Output = io::Result<Arc<AnyTlsClientSession>>>,
     {
@@ -27,6 +27,10 @@ impl SessionPool {
                         Ok(session) => return (DialDecision::Ready(session), ()),
                         Err(live) => live,
                     };
+                    // A full pool normally multiplexes beyond the threshold.
+                    // If the last candidate closed during reservation, the
+                    // live snapshot can still be at the cap with no dial to
+                    // wake us. Allow one replacement and recheck at publication.
                     let decision = if admission.in_flight() == 0
                         || (admission.needs_capacity(extra)
                             && admission.can_grow(live, config.max_connections))
@@ -49,12 +53,12 @@ impl SessionPool {
 
         let session = dial().await?;
         // The dialling caller owns the first slot before the session is visible.
-        if !session.try_reserve_stream(1) {
+        let Some(reservation) = session.reserve(1) else {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
                 "AnyTLS closed during setup",
             ));
-        }
+        };
         permit.publish(
             config.max_connections,
             extra,
@@ -67,7 +71,7 @@ impl SessionPool {
                 self.finish_publication(&session, live.is_some(), to_close);
             },
         );
-        Ok(session)
+        Ok(reservation)
     }
 }
 
@@ -98,7 +102,7 @@ mod tests {
             )
             .await
             .unwrap();
-            assert!(session.try_reserve_stream(1));
+            let reservation = session.reserve(1).unwrap();
             pool.add_session(session.clone()).await;
             let mut slow = Box::pin(pool.reserve_or_dial(pending));
             assert!(poll!(&mut slow).is_pending());
@@ -112,7 +116,7 @@ mod tests {
                 session.begin_graceful_close();
             }
             assert!(matches!(poll!(&mut waiting), Poll::Ready(Err(_))));
-            session.release_reserved_stream();
+            drop(reservation);
         }
     }
 
@@ -137,14 +141,14 @@ mod tests {
             .reserve_or_dial(|| async { Ok(session.clone()) })
             .await
             .unwrap();
-        assert!(Arc::ptr_eq(&session, &published));
+        assert!(Arc::ptr_eq(&session, &published.session));
         assert_eq!(pool.session_stream_counts(), [1]);
         assert_eq!(pool.inner.dials.in_flight(), 1);
         let mut waiting = Box::pin(pool.reserve_or_dial(|| async {
             Err(io::ErrorKind::ConnectionRefused.into())
         }));
         assert!(matches!(poll!(&mut waiting), Poll::Ready(Err(_))));
-        session.release_reserved_stream();
+        drop(published);
     }
 
     #[tokio::test]

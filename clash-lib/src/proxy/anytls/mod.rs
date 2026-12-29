@@ -33,7 +33,7 @@ use super::transport::uot::{
 };
 use padding::{PaddingFactory, SharedPaddingFactory};
 use pool::{SessionPool, SessionPoolConfig};
-use session::AnyTlsClientSession;
+use session::{AnyTlsClientSession, Reservation};
 use stream::AnyTlsStream;
 
 pub struct HandlerOptions {
@@ -132,7 +132,7 @@ impl Handler {
         resolver: &ThreadSafeDNSResolver,
         connector: &RemoteConnector,
         sess: &Session,
-    ) -> io::Result<Arc<AnyTlsClientSession>> {
+    ) -> io::Result<Reservation> {
         self.session_pool.reserve_or_dial(|| {
             self.create_fresh_session(Arc::clone(resolver), connector, sess)
         }).await
@@ -159,40 +159,35 @@ impl Handler {
         dest: &SocksAddr,
         initial_data: &[u8],
     ) -> io::Result<AnyTlsStream> {
-        let session = self
-            .get_or_create_session(&resolver, connector, sess)
-            .await?;
-
-        match session.open_stream_with_initial_data(dest, initial_data).await {
-            Err(err) if session.is_transport_closed()
-                && err.kind() != io::ErrorKind::ConnectionRefused => {
-                debug!(
-                    "AnyTLS pooled session broken ({:?}), retrying with fresh connection",
-                    err
-                );
-                session.mark_closed();
-                self.session_pool.prune_sessions();
-
-                let fresh_session =
-                    self.get_or_create_session(&resolver, connector, sess).await?;
-                let result = fresh_session.open_stream_with_initial_data(dest, initial_data).await;
-                fresh_session.route.finish(result)
+        let mut retry = true;
+        loop {
+            let reserved = self.get_or_create_session(&resolver, connector, sess).await?;
+            let session = reserved.session.clone();
+            let result = reserved.open_stream_with_initial_data(dest, initial_data).await;
+            if retry && let Err(err) = &result
+                && err.kind() != io::ErrorKind::ConnectionRefused
+                && session.is_transport_closed()
+            {
+                debug!("AnyTLS pooled session broken ({err}), retrying once");
+                self.session_pool.prune_closed_sessions();
+                retry = false;
+                continue;
             }
-            result => session.route.finish(result),
+            return session.route.finish(result);
         }
     }
 
-    /// Helper method for raw stream creation (used in unit tests / fallback)
-    #[allow(dead_code)]
+    #[cfg(test)]
     async fn open_anytls_stream(
         &self,
         stream: AnyStream,
         destination: &SocksAddr,
     ) -> io::Result<AnyStream> {
-        let session = AnyTlsClientSession::new(
+        let session = AnyTlsClientSession::with_route_and_hash(
             stream,
-            &self.opts.password,
+            self.password_hash,
             Arc::clone(&self.padding),
+            Default::default(),
         )
         .await?;
         let stream = session.open_stream(destination).await?;
@@ -925,7 +920,9 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn test_try_reserve_stream_concurrent_never_exceeds_max() {
+    async fn concurrent_reservations_respect_stream_limit() {
+        use tokio::task::yield_now;
+
         let (client, _server) = duplex(65536);
         let session = session::AnyTlsClientSession::new(
             AnyStream::new(client),
@@ -938,24 +935,16 @@ pub(crate) mod tests {
         let max_streams = 4;
         let mut handles = Vec::new();
 
-        // 启动 32 个并发协程，混合执行 try_reserve_stream、commit_reserved_stream、release 和 unregister
         for _ in 0..32 {
             let sess = Arc::clone(&session);
             handles.push(tokio::spawn(async move {
                 for _ in 0..100 {
-                    if sess.try_reserve_stream(max_streams) {
+                    if let Some(_reservation) = sess.reserve(max_streams) {
                         assert!(
                             sess.total_streams_count() <= max_streams,
                             "Total streams must never exceed max_streams!"
                         );
-                        // 模拟转化为活跃流
-                        sess.commit_reserved_stream();
-                        assert!(
-                            sess.total_streams_count() <= max_streams,
-                            "Total streams must never exceed max_streams after commit!"
-                        );
-                        // 模拟短暂中继后注销流
-                        sess.decrement_active_streams();
+                        yield_now().await;
                     }
                 }
             }));
@@ -1213,7 +1202,8 @@ pub(crate) mod tests {
             AnyStream::new(client), "secret", PaddingFactory::default_factory(),
         ).await.unwrap();
         pool.add_session(first.clone()).await;
-        assert!(Arc::ptr_eq(&first, &pool.reserve().unwrap()));
+        let first_slot = pool.reserve().unwrap();
+        assert!(Arc::ptr_eq(&first, &first_slot.session));
         assert!(pool.reserve().is_none());
 
         let (client, _other_peer) = duplex(4096);
@@ -1221,9 +1211,10 @@ pub(crate) mod tests {
             AnyStream::new(client), "secret", PaddingFactory::default_factory(),
         ).await.unwrap();
         pool.add_session(second.clone()).await;
-        assert!(Arc::ptr_eq(&second, &pool.reserve().unwrap()));
-        assert!(pool.reserve().is_some());
-        assert!(pool.reserve().is_some());
+        let second_slot = pool.reserve().unwrap();
+        assert!(Arc::ptr_eq(&second, &second_slot.session));
+        let _third = pool.reserve().unwrap();
+        let _fourth = pool.reserve().unwrap();
         assert_eq!(first.total_streams_count(), 2);
         assert_eq!(second.total_streams_count(), 2);
     }

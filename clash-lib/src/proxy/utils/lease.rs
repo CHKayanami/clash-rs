@@ -17,8 +17,8 @@ pub(crate) enum AcquireError {
 pub(crate) enum Release {
     Retained,
     Close,
-    /// Last lease on an already retiring session. Only owners that defer
-    /// shutdown until drain (H2Mux) need to initiate a close here.
+    /// Last lease on a retiring session. Owners that defer shutdown until
+    /// drain (AnyTLS, H2Mux and XUDP) can now close the transport.
     Drained,
 }
 
@@ -63,6 +63,13 @@ impl LeaseState {
 
     pub fn try_close_if_idle(&self) -> bool {
         self.0.compare_exchange(0, CLOSING, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+
+    /// Retire only if the caller holds the sole lease. The caller still
+    /// owns that lease and must release it even after a successful claim.
+    pub fn try_close_if_sole_lease(&self) -> bool {
+        self.0.compare_exchange(1, CLOSING | 1, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
     }
 
@@ -116,6 +123,20 @@ impl LeaseState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sole_lease_claim_preserves_siblings_and_requires_release() {
+        let state = LeaseState::default();
+        assert!(!state.try_close_if_sole_lease());
+        assert!(state.try_acquire());
+        assert!(state.try_acquire());
+        assert!(!state.try_close_if_sole_lease());
+        assert_eq!(state.release(true, || true), Release::Retained);
+        assert!(state.try_close_if_sole_lease());
+        assert!(!state.try_acquire());
+        assert_eq!(state.release(true, || true), Release::Drained);
+        assert_eq!(state.count(), 0);
+    }
 
     #[test]
     fn retire_rejects_new_leases_and_drains_once() {

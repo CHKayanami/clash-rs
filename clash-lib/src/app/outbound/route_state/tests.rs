@@ -1505,7 +1505,6 @@ async fn dialer_proxy_switch_prunes_active_dependent_stale_idle_connections_and_
     pool.add_session(current_idle.clone()).await;
 
     let dst = SocksAddr::try_from(("1.1.1.1".to_owned(), 80)).unwrap();
-    assert!(stale_active.try_reserve_stream(8));
     let active_stream = stale_active.open_stream(&dst).await.unwrap();
 
     let mut handlers = HashMap::new();
