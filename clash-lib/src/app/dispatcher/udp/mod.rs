@@ -30,7 +30,6 @@ mod tests;
 
 use std::{
     future::Future,
-    hash::RandomState,
     net::{IpAddr, SocketAddr},
     sync::{
         Arc,
@@ -39,7 +38,6 @@ use std::{
     time::Duration,
 };
 use futures::StreamExt;
-use hashbrown::HashMap as RouteMap;
 use shards::RouteShards;
 use tokio::{
     sync::{
@@ -67,7 +65,7 @@ use super::dispatcher_impl::{ResolvedRoute, decode_mode, resolve_route, reverse_
 #[cfg(all(target_os = "linux", feature = "ebpf"))]
 use super::dispatcher_impl::RouteOffloadSlot;
 use association::{
-    AssociationConfig, FlowClosed, ReplyActivity, UdpAssociationPool,
+    AssociationConfig, FlowClosed, UdpAssociationPool,
     UdpConnectContext, UdpFlow,
 };
 #[cfg(feature = "tun")]
@@ -82,7 +80,6 @@ const MAX_CONNECTING_SESSIONS: usize = 256;
 /// Bound all resident UDP outbound state, not just concurrent connection
 /// attempts. A permit is retained by an established session until it is
 /// expired or otherwise removed.
-const MAX_UDP_SESSIONS_PER_ACTOR: usize = 4096;
 pub(super) const MAX_GLOBAL_UDP_SESSIONS: usize = 4096;
 const PENDING_SNIFF_TIMEOUT: Duration = Duration::from_millis(100);
 const CONNECTING_SESSION_TIMEOUT: Duration = Duration::from_secs(10);
@@ -150,7 +147,6 @@ struct OutboundSession {
     idle_deadline: Instant,
     scheduled_deadline: Instant,
     last_upload: Instant,
-    reply_activity: Arc<ReplyActivity>,
     _capacity_permit: tokio::sync::OwnedSemaphorePermit,
     upload_count: u32,
     is_short_flow: bool,
@@ -174,14 +170,15 @@ impl OutboundSession {
     }
 
     fn latest_idle_deadline(&self, timeout: Duration) -> Instant {
+        let activity = self.flow.reply_activity();
         let last_upload = self.last_upload;
         let idle_deadline = self.idle_deadline;
         #[cfg(feature = "tun")]
-        let (last_upload, idle_deadline) = match self.reply_activity.latest_upload() {
+        let (last_upload, idle_deadline) = match activity.latest_upload() {
             Some(upload) if upload > last_upload => (upload, upload + timeout),
             _ => (last_upload, idle_deadline),
         };
-        match self.reply_activity.latest() {
+        match activity.latest() {
             Some(reply) if reply > last_upload => {
                 let reply_timeout = if self.is_short_flow {
                     FAST_RESPONSE_TIMEOUT
@@ -200,7 +197,6 @@ struct EstablishedSession {
     sess_id: u64,
     dest: SocksAddr,
     flow: UdpFlow,
-    reply_activity: Arc<ReplyActivity>,
 }
 
 enum EstablishOutcome {
@@ -370,66 +366,6 @@ impl Dispatcher {
 
 }
 
-fn start_connecting_session(
-    session_key: SessionKey,
-    sess: Session,
-    packets: Vec<UdpPacket>,
-    override_dest: bool,
-    ctx: &UdpDispatchContext,
-    established_tx: &mpsc::Sender<EstablishOutcome>,
-    active_session_count: usize,
-    connecting_sessions: &mut RouteMap<SessionKey, ConnectingSession, RandomState>,
-    delay_queue: &mut DelayQueue<UdpQueueEvent>,
-) {
-    if connecting_sessions.len() >= MAX_CONNECTING_SESSIONS {
-        debug!(
-            "too many UDP outbound connections in progress, dropping flow {} -> {}",
-            sess.source, sess.destination
-        );
-        return;
-    }
-    if active_session_count + connecting_sessions.len() >= MAX_UDP_SESSIONS_PER_ACTOR
-    {
-        debug!(
-            "UDP outbound session limit reached for actor, dropping flow {} -> {}",
-            sess.source, sess.destination
-        );
-        return;
-    }
-    let Ok(capacity_permit) = ctx.session_semaphore.clone().try_acquire_owned()
-    else {
-        debug!(
-            "global UDP outbound session limit reached, dropping flow {} -> {}",
-            sess.source, sess.destination
-        );
-        return;
-    };
-
-    let sess_id = sess.id;
-    let delay_key = delay_queue.insert(
-        UdpQueueEvent::Connecting(session_key.clone(), sess_id),
-        CONNECTING_SESSION_TIMEOUT,
-    );
-    let establish_handle = spawn_establish_session(
-        session_key.clone(),
-        sess,
-        override_dest,
-        ctx,
-        established_tx,
-        capacity_permit,
-    );
-
-    connecting_sessions.insert(
-        session_key,
-        ConnectingSession {
-            id: sess_id,
-            delay_key,
-            packets,
-            establish_handle,
-        },
-    );
-}
-
 fn spawn_establish_session(
     session_key: SessionKey,
     sess: Session,
@@ -520,13 +456,11 @@ async fn establish_outbound_session(
         }
     };
 
-    let reply_activity = flow.reply_activity();
     Ok(EstablishedSession {
         session_key,
         sess_id: sess.id,
         dest: sess.destination,
         flow,
-        reply_activity,
     })
 }
 

@@ -1,7 +1,6 @@
 //! UDP routes are leases; one worker owns each physical client association.
 mod flow;
 mod peer;
-mod semantics;
 mod lifecycle;
 mod traffic;
 mod worker;
@@ -20,20 +19,19 @@ use direct::{DirectPath, engine::session::Session as DirectSession};
 pub(crate) use lifecycle::{AssociationGuard, AssociationRegistry};
 pub(crate) use traffic::UserTrafficCounters;
 
-pub(crate) use flow::{FlowClosed, ReplyActivity, UdpFlow};
-use flow::FlowState;
+pub(crate) use flow::{FlowClosed, UdpFlow};
+use flow::{FlowState, ReplyActivity};
 use worker::AssociationRelay;
 use super::replies::ReplyTarget;
 use super::{mix_u32, socket_addr_hash};
 #[cfg(feature = "tun")]
 use crate::app::net::{network_generation, subscribe_network_changes};
-use semantics::{FlowIsolation, IsolationReason};
 
 use std::{
     collections::HashMap,
     hash::{Hash, Hasher},
     io::{self, ErrorKind},
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
         Arc, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -64,13 +62,17 @@ const POOL_SHARDS: usize = 16;
 #[derive(Clone)]
 struct InterfaceKey(Arc<OutboundInterface>);
 
+impl InterfaceKey {
+    // Only fields used for binding affect association reuse.
+    fn binding(&self) -> (&str, u32, Option<Ipv4Addr>, Option<Ipv6Addr>) {
+        let iface = &self.0;
+        (&iface.name, iface.index, iface.addr_v4, iface.addr_v6)
+    }
+}
+
 impl PartialEq for InterfaceKey {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-            || (self.0.index == other.0.index
-                && self.0.addr_v4 == other.0.addr_v4
-                && self.0.addr_v6 == other.0.addr_v6
-                && self.0.name == other.0.name)
+        Arc::ptr_eq(&self.0, &other.0) || self.binding() == other.binding()
     }
 }
 
@@ -78,10 +80,7 @@ impl Eq for InterfaceKey {}
 
 impl Hash for InterfaceKey {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.0.name.hash(state);
-        self.0.index.hash(state);
-        self.0.addr_v4.hash(state);
-        self.0.addr_v6.hash(state);
+        self.binding().hash(state);
     }
 }
 
@@ -99,7 +98,7 @@ struct AssociationKey {
     network_generation: u64,
     mark: Option<u32>,
     direct_ipv6: Option<bool>,
-    isolated: Option<FlowIsolation>,
+    isolated: Option<u64>,
 }
 
 pub(crate) struct AssociationConfig {
@@ -152,29 +151,46 @@ impl Drop for WorkerGuard {
             && slot.generation.load(Ordering::Relaxed) == self.1
             && let Some(pool) = slot.pool.upgrade()
         {
-            let mut slots = pool.shard(&slot.key).lock();
-            if slot.generation.load(Ordering::Relaxed) == self.1
-                && slots.get(&slot.key).is_some_and(|current| Arc::ptr_eq(current, &slot)) {
-                slots.remove(&slot.key);
-            }
+            pool.retire(&slot, self.1);
         }
     }
 }
 
 /// A cancelled or failed dial must not leave an empty slot in the pool.
-struct EmptySlotGuard(Arc<Slot>);
-impl Drop for EmptySlotGuard {
+/// Declare before the dial lock so cancellation releases the lock first.
+/// On success or retirement, drop the guard while still holding the lock.
+struct EmptySlotGuard<'a>(&'a Arc<Slot>);
+impl Drop for EmptySlotGuard<'_> {
     fn drop(&mut self) {
         if let Ok(association) = self.0.association.try_lock()
             && association.is_none()
             && let Some(pool) = self.0.pool.upgrade()
         {
             let mut slots = pool.shard(&self.0.key).lock();
-            if slots.get(&self.0.key).is_some_and(|slot| Arc::ptr_eq(slot, &self.0)) {
+            if slots.get(&self.0.key).is_some_and(|slot| Arc::ptr_eq(slot, self.0)) {
                 slots.remove(&self.0.key);
             }
         }
     }
+}
+
+async fn resolve_target(
+    sess: &Session, resolver: &ThreadSafeDNSResolver, direct: bool,
+) -> io::Result<Option<IpAddr>> {
+    let resolved = match &sess.destination {
+        SocksAddr::Domain(host, _) if direct => {
+            let ip = resolver.resolve(host, false).await.map_err(io::Error::other)?
+                .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "UDP target has no address"))?;
+            Some(ip)
+        }
+        _ => sess.resolved_ip,
+    };
+    let target = resolved.or_else(|| if direct { sess.destination.ip() } else { None });
+    if target.is_some_and(|ip| resolver.is_fake_ip(ip)) {
+        return Err(io::Error::new(ErrorKind::InvalidData,
+            "UDP target resolution returned a Fake-IP"));
+    }
+    Ok(resolved)
 }
 
 impl UdpAssociationPool {
@@ -213,95 +229,86 @@ impl UdpAssociationPool {
         self: &'a Arc<Self>, outbound: &'a ProtocolOutbound, sess: &'a Session,
         resolver: ThreadSafeDNSResolver, tracker: Arc<TrackerInfo>,
     ) -> BoxFuture<'a, io::Result<UdpFlow>> {
-        Box::pin(self.connect_inner(outbound, sess, resolver, tracker, None))
+        Box::pin(self.connect_inner(outbound, sess, resolver, tracker))
     }
 
     async fn connect_inner(
         self: &Arc<Self>, outbound: &ProtocolOutbound, sess: &Session,
-        resolver: ThreadSafeDNSResolver, tracker: Arc<TrackerInfo>, isolation: Option<IsolationReason>,
+        resolver: ThreadSafeDNSResolver, tracker: Arc<TrackerInfo>,
     ) -> io::Result<UdpFlow> {
         let chain_len = sess.proxy_chain.len();
         let original = sess.orig_destination.as_ref().unwrap_or(&sess.destination);
         let fake = original.ip().is_some_and(|ip| resolver.is_fake_ip(ip));
-        let direct = outbound.direct().is_some();
-        let mut resolved = sess.resolved_ip;
-        if direct && let SocksAddr::Domain(host, _) = &sess.destination {
-            resolved = Some(resolver.resolve(host, false).await.map_err(io::Error::other)?
-                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "UDP target has no address"))?);
-        }
-        if resolved.is_some_and(|ip| resolver.is_fake_ip(ip))
-            || (direct && resolved.is_none() && sess.destination.ip().is_some_and(|ip| resolver.is_fake_ip(ip))) {
-            return Err(io::Error::new(io::ErrorKind::InvalidData,
-                "UDP target resolution returned a Fake-IP"));
-        }
+        let handler = outbound.direct();
+        let direct = handler.is_some();
+        let resolved = resolve_target(sess, &resolver, direct).await?;
         let target_ip = resolved.or_else(|| sess.destination.ip()).map(|ip| ip.to_canonical());
-        let direct_target_ipv6 = direct.then(|| target_ip.is_some_and(|ip| ip.is_ipv6()));
+        let target_ipv6 = target_ip.is_some_and(|ip| ip.is_ipv6());
         let bind_iface = !(direct && target_ip.is_some_and(|ip| ip.is_loopback()));
         let unresolved_fake = fake && resolved.is_none() && !direct;
-        let key = AssociationKey {
+        let mut key = AssociationKey {
             outbound: outbound.identity(), source: sess.source, inbound: sess.typ,
             user: sess.inbound_user.clone(),
             interface: sess.iface.clone().map(|iface| (InterfaceKey(iface), bind_iface)),
             #[cfg(feature = "tun")]
             network_generation: if sess.typ == Type::Tun { network_generation() } else { 0 },
             mark: sess.so_mark,
-            direct_ipv6: direct_target_ipv6,
-            isolated: FlowIsolation::select(sess.id, isolation, unresolved_fake, sess.source.port()),
+            direct_ipv6: direct.then_some(target_ipv6),
+            isolated: (unresolved_fake || sess.source.port() == 0).then_some(sess.id),
         };
-        let (association, reused) = loop {
+        loop {
             let slot = self.slot(&key, outbound);
-            let _empty = EmptySlotGuard(slot.clone());
+            let empty = EmptySlotGuard(&slot);
             let mut current = slot.association.lock().await;
             // A waiter may hold a slot removed while it awaited the dial lock.
             // Claim the generation under the same shard lock as worker cleanup.
             let live = current.as_ref().filter(|a| !a.outgoing.is_closed());
             let Some(generation) = self.claim(&slot, live.map(|a| a.id)) else { continue; };
-            if let Some(association) = live {
-                break (association.clone(), true);
-            }
-            current.take();
-            let permit = self.config.capacity.clone().try_acquire_owned()
-                .map_err(|_| io::Error::new(ErrorKind::OutOfMemory, "UDP association limit reached"))?;
-            let datagram = match outbound.direct() {
-                Some(handler) => {
-                    handler.connect_native_datagram(
-                        sess, direct_target_ipv6.unwrap_or(true),
-                        sess.iface.as_deref().filter(|_| bind_iface),
-                    )?
+            let reused = live.is_some();
+            let association = if let Some(association) = live {
+                association.clone()
+            } else {
+                current.take();
+                let permit = self.config.capacity.clone().try_acquire_owned()
+                    .map_err(|_| io::Error::new(ErrorKind::OutOfMemory, "UDP association limit reached"))?;
+                let datagram = match handler {
+                    Some(handler) => handler.connect_native_datagram(
+                        sess, target_ipv6, sess.iface.as_deref().filter(|_| bind_iface),
+                    )?,
+                    None => outbound.connect_datagram(sess, resolver.clone()).await?,
+                };
+                if !datagram.supports_multi_target() && key.isolated.is_none() {
+                    key.isolated = Some(sess.id);
+                    self.retire(&slot, generation);
+                    drop(empty);
+                    drop(current);
+                    drop(slot);
+                    let private_slot = self.slot(&key, outbound);
+                    return self.install_private(private_slot, datagram, sess, tracker,
+                        resolved, unresolved_fake, permit).await;
                 }
-                None => outbound.connect_datagram(sess, resolver.clone()).await?,
+                let association = self.start(&slot, generation, datagram, sess, unresolved_fake, permit)?;
+                *current = Some(association.clone());
+                association
             };
-            if !datagram.supports_multi_target() && slot.key.isolated.is_none() {
-                let mut private_key = slot.key.clone();
-                private_key.isolated = Some(FlowIsolation::new(sess.id, IsolationReason::FixedTarget));
-                self.retire(&slot, generation);
-                drop(current);
-                let private_slot = self.slot(&private_key, outbound);
-                return self.install_private(private_slot, datagram, sess, tracker, resolved, unresolved_fake, permit).await;
-            }
-            let association = self.start(&slot, generation, datagram, sess, unresolved_fake, permit)?;
-            *current = Some(association.clone());
-            break (association, false);
-        };
-        let result = self.register(&association, sess, tracker.clone(), resolved, fake || direct).await;
-        match result {
-            Ok(flow) => {
-                if reused { sess.proxy_chain.extend(&association.chain); }
-                Ok(flow)
-            }
-            Err(err) if err.kind() == ErrorKind::AlreadyExists && isolation.is_none() => {
-                if !reused {
-                    sess.proxy_chain.truncate(chain_len);
+            drop(empty);
+            drop(current);
+            drop(slot);
+
+            match self.register(&association, sess, tracker.clone(), resolved, fake || direct).await {
+                Ok(flow) => {
+                    if reused { sess.proxy_chain.extend(&association.chain); }
+                    return Ok(flow);
                 }
-                Box::pin(self.connect_inner(outbound, sess, resolver, tracker, Some(IsolationReason::ConflictingReplyAlias))).await
-            }
-            Err(err) if err.kind() == ErrorKind::OutOfMemory && isolation.is_none() => {
-                if !reused {
-                    sess.proxy_chain.truncate(chain_len);
+                // Retry only shared registrations, keeping the original DNS result.
+                Err(err) if key.isolated.is_none()
+                    && matches!(err.kind(), ErrorKind::AlreadyExists | ErrorKind::OutOfMemory) =>
+                {
+                    if !reused { sess.proxy_chain.truncate(chain_len); }
+                    key.isolated = Some(sess.id);
                 }
-                Box::pin(self.connect_inner(outbound, sess, resolver, tracker, Some(IsolationReason::PeerCapacityReached))).await
+                Err(err) => return Err(err),
             }
-            Err(err) => Err(err),
         }
     }
 
@@ -312,19 +319,20 @@ impl UdpAssociationPool {
     ) -> io::Result<UdpFlow> {
         let mut slot = slot;
         loop {
-            let _empty = EmptySlotGuard(slot.clone());
+            let empty = EmptySlotGuard(&slot);
             let mut current = slot.association.lock().await;
             let Some(generation) = self.claim(&slot, None) else {
+                drop(empty);
                 drop(current);
-                let replacement = self.slot(&slot.key, &slot._outbound);
-                drop(_empty);
-                slot = replacement;
+                slot = self.slot(&slot.key, &slot._outbound);
                 continue;
             };
             current.take();
             let association = self.start(&slot, generation, datagram, sess, unresolved_fake, permit)?;
             *current = Some(association.clone());
+            drop(empty);
             drop(current);
+            drop(slot);
             return self.register(&association, sess, tracker, resolved, false).await;
         }
     }
@@ -405,6 +413,7 @@ impl UdpAssociationPool {
             (true, Some(ip)) => SocksAddr::Ip(SocketAddr::new(ip, sess.destination.port())),
             _ => sess.destination.clone(),
         };
+        // PeerTable counts each alias once. Keep the list unique here.
         let mut aliases = vec![target.clone()];
         if sess.destination != target { aliases.push(sess.destination.clone()); }
         if let Some(ip) = resolved {

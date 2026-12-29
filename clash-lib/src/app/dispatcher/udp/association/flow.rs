@@ -100,8 +100,8 @@ impl UdpFlow {
     pub(crate) fn is_closed(&self) -> bool {
         self.state.is_closed() || self.association.outgoing.is_closed()
     }
-    pub(crate) fn reply_activity(&self) -> Arc<ReplyActivity> {
-        self.state.activity.clone()
+    pub(crate) fn reply_activity(&self) -> &ReplyActivity {
+        &self.state.activity
     }
     pub(crate) fn try_send(&self, packet: UdpPacket) -> Result<(), mpsc::error::TrySendError<UdpPacket>> {
         if self.is_closed() {

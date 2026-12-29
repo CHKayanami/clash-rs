@@ -12,7 +12,7 @@ use super::flow::FlowState;
 #[path = "peer_tests.rs"]
 mod tests;
 
-const MAX_PEERS: usize = 16384;
+pub(super) const MAX_PEERS: usize = 16384;
 
 struct Peer {
     original: SocksAddr,
@@ -45,22 +45,19 @@ impl Default for PeerTable {
 }
 
 impl PeerTable {
+    /// Each alias must be unique so a flow claims each peer exactly once.
     pub(super) fn register(&mut self, state: &FlowState) -> io::Result<()> {
+        debug_assert!(state.aliases.iter().enumerate()
+            .all(|(i, alias)| !state.aliases[..i].contains(alias)));
         if state.aliases.iter().any(|alias| self.peers.get(alias)
             .is_some_and(|peer| peer.original != state.original)
             || matches!(alias, SocksAddr::Ip(addr) if self.real_history.contains(addr)
                 && state.original != *alias)) {
             return Err(io::Error::new(io::ErrorKind::AlreadyExists, "ambiguous UDP reply address"));
         }
-        let mut new_active = 0usize;
-        for (index, alias) in state.aliases.iter().enumerate() {
-            if state.aliases[..index].contains(alias) {
-                continue;
-            }
-            if self.peers.get(alias).is_none_or(|peer| peer.flow.is_none()) {
-                new_active += 1;
-            }
-        }
+        let new_active = state.aliases.iter()
+            .filter(|alias| self.peers.get(*alias).is_none_or(|peer| peer.flow.is_none()))
+            .count();
         if self.active_peers + new_active > MAX_PEERS {
             return Err(io::Error::new(io::ErrorKind::OutOfMemory, "UDP reply mapping limit reached"));
         }

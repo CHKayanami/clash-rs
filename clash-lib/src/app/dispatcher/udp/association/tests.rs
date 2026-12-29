@@ -1,4 +1,5 @@
 use super::*;
+use super::peer::MAX_PEERS;
 use super::super::replies::{self, Receiver as ReplyReceiver};
 use bytes::{BufMut, Bytes, BytesMut};
 use futures::StreamExt;
@@ -247,6 +248,63 @@ async fn fake_ip_restoration_survives_route_expiration_without_guessing_unknown_
     let peer: SocksAddr = "127.0.0.2:30001".parse::<SocketAddr>().unwrap().into();
     reply(&mut server, &peer, b"unknown").await;
     assert_eq!(fixture.receive().await.src_addr, peer);
+}
+
+#[tokio::test]
+async fn unknown_source_ports_do_not_share_associations() {
+    let fixture = Fixture::new(Duration::from_secs(60));
+    let (outbound, _, _servers) = outbound();
+    let mut first = session(30001);
+    let mut second = session(30002);
+    first.source.set_port(0);
+    second.source.set_port(0);
+    let a = fixture.connect(&outbound, &first).await;
+    let b = fixture.connect(&outbound, &second).await;
+    assert!(!Arc::ptr_eq(&a.association, &b.association));
+}
+
+#[tokio::test]
+async fn direct_alias_conflict_reuses_resolution_for_private_retry() {
+    use crate::proxy::direct::Handler;
+
+    let fixture = Fixture::new(Duration::from_secs(60));
+    let outbound: ProtocolOutbound = Arc::new(Handler::new("test-direct")).into();
+    let real = session(30001);
+    let first = fixture.connect(&outbound, &real).await;
+    let mut domain = session(30001);
+    domain.destination = SocksAddr::Domain("local.test".into(), 30001);
+    let mut dns = MockClashResolver::new();
+    dns.expect_is_fake_ip().returning(|_| false);
+    dns.expect_resolve().times(1).returning(|_, _| Ok(Some("127.0.0.1".parse().unwrap())));
+    let tracker = Arc::new(TrackerInfo::new(domain.clone(), None));
+    let second = fixture.pool.connect(&outbound, &domain, Arc::new(dns), tracker).await.unwrap();
+    assert!(!Arc::ptr_eq(&first.association, &second.association));
+    assert_eq!(domain.proxy_chain.snapshot(), ["test-direct"]);
+    assert_eq!(second.state.target, real.destination);
+    assert_eq!(second.state.aliases, [real.destination, domain.destination]);
+}
+
+#[tokio::test]
+async fn full_shared_peer_table_retries_on_a_private_association() {
+    let fixture = Fixture::new(Duration::from_secs(60));
+    let (outbound, count, _servers) = outbound();
+    let dns = resolver();
+    let mut flows = Vec::with_capacity(MAX_PEERS);
+    // Keep every mapping active so history eviction cannot free a peer.
+    for port in 1..=MAX_PEERS {
+        let sess = session(u16::try_from(port).unwrap());
+        let tracker = Arc::new(TrackerInfo::new(sess.clone(), None));
+        flows.push(fixture.pool.connect(&outbound, &sess, dns.clone(), tracker).await.unwrap());
+    }
+    assert_eq!(count.load(Ordering::Relaxed), 1);
+
+    let extra = session(u16::try_from(MAX_PEERS + 1).unwrap());
+    let private = fixture.connect(&outbound, &extra).await;
+    assert_eq!(count.load(Ordering::Relaxed), 2);
+    assert!(!Arc::ptr_eq(&flows[0].association, &private.association));
+    assert_eq!(extra.proxy_chain.snapshot(), ["test-proxy"]);
+    let shared = fixture.connect(&outbound, &session(1)).await;
+    assert!(Arc::ptr_eq(&flows[0].association, &shared.association));
 }
 
 #[tokio::test]

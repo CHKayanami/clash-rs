@@ -282,7 +282,6 @@ async fn active_session_retains_global_capacity_permit_until_drop() {
         idle_deadline: Instant::now() + Duration::from_secs(60),
         scheduled_deadline: Instant::now() + Duration::from_secs(60),
         last_upload: Instant::now(),
-        reply_activity: Arc::new(ReplyActivity::new()),
         _capacity_permit: permit,
         upload_count: 1,
         is_short_flow: false,
@@ -314,7 +313,6 @@ async fn active_session_defers_timer_reset_until_its_scheduled_deadline() {
         idle_deadline: deadline,
         scheduled_deadline: deadline,
         last_upload: Instant::now(),
-        reply_activity: Arc::new(ReplyActivity::new()),
         _capacity_permit: permit,
         upload_count: 1,
         is_short_flow: true,
@@ -351,7 +349,6 @@ async fn reply_activity_obeys_latest_direction_and_short_flow_timeout() {
         idle_deadline: now + SHORT_FLOW_INIT_TIMEOUT,
         scheduled_deadline: now + FAST_RESPONSE_TIMEOUT,
         last_upload: now,
-        reply_activity: Arc::new(ReplyActivity::new()),
         _capacity_permit: permit,
         upload_count: 1,
         is_short_flow: true,
@@ -360,7 +357,7 @@ async fn reply_activity_obeys_latest_direction_and_short_flow_timeout() {
     assert_eq!(session.latest_idle_deadline(timeout), now + SHORT_FLOW_INIT_TIMEOUT);
 
     tokio::time::advance(Duration::from_secs(1)).await;
-    session.reply_activity.record();
+    session.flow.reply_activity().record();
     assert_eq!(session.latest_idle_deadline(timeout), Instant::now() + FAST_RESPONSE_TIMEOUT);
 
     tokio::time::advance(Duration::from_secs(1)).await;
@@ -370,14 +367,14 @@ async fn reply_activity_obeys_latest_direction_and_short_flow_timeout() {
     // Once uploads promote the flow, later replies use the normal timeout.
     session.is_short_flow = false;
     tokio::time::advance(Duration::from_secs(1)).await;
-    session.reply_activity.record();
+    session.flow.reply_activity().record();
     assert_eq!(session.latest_idle_deadline(timeout), Instant::now() + timeout);
     #[cfg(feature = "tun")]
     {
         // Direct uploads bypass routes.packet but must extend the same lease.
         tokio::time::advance(Duration::from_secs(61)).await;
         let uploaded = Instant::now();
-        session.reply_activity.record_upload_at(uploaded);
+        session.flow.reply_activity().record_upload_at(uploaded);
         assert_eq!(session.latest_idle_deadline(timeout), uploaded + timeout);
         tokio::time::advance(Duration::from_secs(2)).await;
         assert_eq!(session.latest_idle_deadline(timeout), uploaded + timeout);

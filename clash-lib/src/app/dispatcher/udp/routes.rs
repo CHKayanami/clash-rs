@@ -13,7 +13,7 @@ use std::{
 };
 use futures::future::poll_fn;
 use crate::proxy::datagram::batch::MAX_BATCH_PACKETS;
-use hashbrown::{Equivalent, HashMap as RouteMap};
+use hashbrown::{Equivalent, HashMap as RouteMap, hash_map::Entry};
 use tokio::sync::{mpsc, watch};
 use tokio::task::consume_budget;
 use tracing::{trace, warn};
@@ -126,37 +126,85 @@ impl UdpRoutes {
         self.pending_sniff_sessions.clear();
         self.delay_queue.clear();
     }
+
+    fn start_connecting(
+        &mut self,
+        session_key: SessionKey,
+        sess: Session,
+        packets: Vec<UdpPacket>,
+        override_dest: bool,
+    ) {
+        if self.connecting_sessions.len() >= MAX_CONNECTING_SESSIONS {
+            debug!(
+                "too many UDP outbound connections in progress, dropping flow {} -> {}",
+                sess.source, sess.destination
+            );
+            return;
+        }
+        let Ok(capacity_permit) = self.ctx.session_semaphore.clone().try_acquire_owned()
+        else {
+            debug!(
+                "global UDP outbound session limit reached, dropping flow {} -> {}",
+                sess.source, sess.destination
+            );
+            return;
+        };
+
+        let sess_id = sess.id;
+        let delay_key = self.delay_queue.insert(
+            UdpQueueEvent::Connecting(session_key.clone(), sess_id),
+            CONNECTING_SESSION_TIMEOUT,
+        );
+        let establish_handle = spawn_establish_session(
+            session_key.clone(),
+            sess,
+            override_dest,
+            &self.ctx,
+            &self.session_established_tx,
+            capacity_permit,
+        );
+
+        self.connecting_sessions.insert(
+            session_key,
+            ConnectingSession {
+                id: sess_id,
+                delay_key,
+                packets,
+                establish_handle,
+            },
+        );
+    }
+
     fn closed(&mut self, closed: FlowClosed) {
         let key = (closed.source, closed.original, closed.user);
-        if self.sessions.get(&key).is_some_and(|flow| flow.id == closed.id)
-            && let Some(flow) = self.sessions.remove(&key)
-        { self.delay_queue.remove(&flow.delay_key); }
+        if let Entry::Occupied(entry) = self.sessions.entry(key)
+            && entry.get().id == closed.id
+        {
+            self.delay_queue.remove(&entry.remove().delay_key);
+        }
+    }
+
+    // Late results must never remove a newer attempt for the same route.
+    fn take_connecting(
+        &mut self, key: SessionKey, id: u64,
+    ) -> Option<(SessionKey, ConnectingSession)> {
+        match self.connecting_sessions.entry(key) {
+            Entry::Occupied(entry) if entry.get().id == id => Some(entry.remove_entry()),
+            _ => None,
+        }
     }
 
     fn established(&mut self, outcome: EstablishOutcome) {
         match outcome {
             EstablishOutcome::Success(established, capacity_permit) => {
-                let session_key = established.session_key.clone();
-                let Some(mut connecting) = self.connecting_sessions.remove(&session_key) else {
-                    // The connect attempt timed out or was superseded while
-                    // its result was in flight. Do not resurrect the flow.
-                    drop(established);
+                let EstablishedSession { session_key, sess_id, dest, flow } = established;
+                let Some((session_key, mut connecting)) =
+                    self.take_connecting(session_key, sess_id)
+                else {
                     return;
                 };
-                if connecting.id != established.sess_id {
-                    self.connecting_sessions.insert(session_key, connecting);
-                    drop(established);
-                    return;
-                }
                 self.delay_queue.remove(&connecting.delay_key);
                 let buffered_packets = take(&mut connecting.packets);
-                let EstablishedSession {
-                    sess_id,
-                    dest,
-                    flow,
-                    reply_activity,
-                    ..
-                } = established;
 
                 if flow.is_closed() { return; }
                 let initial_upload_count = (buffered_packets.len() as u32).max(1);
@@ -199,7 +247,6 @@ impl UdpRoutes {
                         idle_deadline,
                         scheduled_deadline,
                         last_upload,
-                        reply_activity,
                         _capacity_permit: capacity_permit,
                         upload_count: initial_upload_count,
                         is_short_flow,
@@ -207,15 +254,11 @@ impl UdpRoutes {
                 );
             }
             EstablishOutcome::Failed(session_key, sess_id) => {
-                if self.connecting_sessions
-                    .get(&session_key)
-                    .is_some_and(|connecting| connecting.id == sess_id)
-                    && let Some(connecting) = self.connecting_sessions.remove(&session_key)
+                if let Some((_, connecting)) = self.take_connecting(session_key, sess_id)
                 {
                     self.delay_queue.remove(&connecting.delay_key);
                 }
             }
-
         }
     }
 
@@ -242,29 +285,20 @@ impl UdpRoutes {
                         "UDP pending sniff timed out for src: {}, dst: {}, flushing buffered packets",
                         key.0, key.1
                     );
-                    start_connecting_session(
+                    self.start_connecting(
                         key,
                         pending.sess,
                         pending.packets,
                         false,
-                        &self.ctx,
-                        &self.session_established_tx,
-                        self.sessions.len(),
-                        &mut self.connecting_sessions,
-                        &mut self.delay_queue,
                     );
                 }
             }
             UdpQueueEvent::Connecting(key, sess_id) => {
-                if self.connecting_sessions
-                    .get(&key)
-                    .is_some_and(|connecting| connecting.id == sess_id)
-                {
+                if let Some((key, _)) = self.take_connecting(key, sess_id) {
                     trace!(
                         "UDP outbound connection timed out for src: {}, dst: {}",
                         key.0, key.1
                     );
-                    self.connecting_sessions.remove(&key);
                 }
             }
         }
@@ -363,16 +397,11 @@ impl UdpRoutes {
             let mut packets = pending.packets;
             packets.push(packet);
 
-            start_connecting_session(
+            self.start_connecting(
                 session_key,
                 pending.sess,
                 packets,
                 override_dest,
-                &self.ctx,
-                &self.session_established_tx,
-                self.sessions.len(),
-                &mut self.connecting_sessions,
-                &mut self.delay_queue,
             );
             return;
         }
@@ -440,16 +469,11 @@ impl UdpRoutes {
             }
         }
 
-        start_connecting_session(
+        self.start_connecting(
             session_key,
             flow_sess,
             vec![packet],
             override_dest,
-            &self.ctx,
-            &self.session_established_tx,
-            self.sessions.len(),
-            &mut self.connecting_sessions,
-            &mut self.delay_queue,
         );
     }
 }
@@ -580,6 +604,34 @@ mod tests {
         }
         assert_eq!(routes.pending_sniff_sessions.len(), MAX_CONNECTING_SESSIONS);
         assert_eq!(routes.connecting_sessions.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn late_dial_events_preserve_the_replacement_and_its_timer() {
+        let (mut routes, mut established, _replies, _closed) = test_routes().await;
+        let source: SocketAddr = "127.0.0.1:54321".parse().unwrap();
+        let destination = SocksAddr::Ip("127.0.0.1:30001".parse().unwrap());
+        let key = (source, destination.clone(), None);
+        let packet = || UdpPacket::new(Bytes::from_static(b"test"), source.into(), destination.clone());
+        routes.packet(packet(), Instant::now());
+        let old_id = routes.connecting_sessions[&key].id;
+        let outcome = tokio::time::timeout(Duration::from_secs(2), established.recv())
+            .await.unwrap().unwrap();
+        assert!(matches!(&outcome, EstablishOutcome::Success(..)));
+        routes.reset_network();
+        routes.packet(packet(), Instant::now());
+        let new_id = routes.connecting_sessions[&key].id;
+        assert_ne!(old_id, new_id);
+
+        routes.established(outcome);
+        routes.established(EstablishOutcome::Failed(key.clone(), old_id));
+        routes.expired(UdpQueueEvent::Connecting(key.clone(), old_id));
+        assert_eq!(routes.connecting_sessions[&key].id, new_id);
+        assert_eq!(routes.delay_queue.len(), 1);
+        assert!(routes.sessions.is_empty());
+        routes.established(EstablishOutcome::Failed(key, new_id));
+        assert!(routes.connecting_sessions.is_empty());
+        assert!(routes.delay_queue.is_empty());
     }
 
     #[tokio::test]
