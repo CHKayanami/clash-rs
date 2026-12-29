@@ -194,6 +194,7 @@ pub trait AsyncService: Send + Sync {
     async fn start(&self, ctx: &ServiceContext) -> Result<(), crate::Error>;
 
     /// Signal the service to stop and clean up any external resources (e.g. routes, interfaces).
+    #[cfg(any(test, feature = "tun", all(target_os = "linux", feature = "ebpf")))]
     async fn stop(&self) -> Result<(), crate::Error> {
         Ok(())
     }
