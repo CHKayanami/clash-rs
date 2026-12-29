@@ -12,8 +12,6 @@ pub struct CryptoReassembly {
 }
 
 impl CryptoReassembly {
-    pub fn new() -> Self { Self::default() }
-
     pub fn insert(&mut self, offset: u64, data: &[u8]) {
         if self.overflowed || data.is_empty() { return; }
         if offset > MAX_CRYPTO_STREAM as u64
@@ -73,11 +71,11 @@ mod tests {
     #[test]
     fn bounds_offsets_and_total_pending_bytes() {
         for offset in [MAX_CRYPTO_STREAM as u64, u64::MAX] {
-            let mut state = CryptoReassembly::new();
+            let mut state = CryptoReassembly::default();
             state.insert(offset, b"x");
             assert!(state.is_overflowed());
         }
-        let mut state = CryptoReassembly::new();
+        let mut state = CryptoReassembly::default();
         state.insert(1, &vec![0; MAX_CRYPTO_STREAM - 1]);
         state.insert(2, b"xx");
         assert!(state.is_overflowed());
@@ -87,7 +85,7 @@ mod tests {
 
     #[test]
     fn bounds_fragment_count_and_releases_storage() {
-        let mut state = CryptoReassembly::new();
+        let mut state = CryptoReassembly::default();
         for offset in 1..=MAX_CRYPTO_FRAGMENTS {
             state.insert(offset as u64, b"x");
         }
@@ -99,7 +97,7 @@ mod tests {
 
     #[test]
     fn contiguous_data_and_overlaps_do_not_require_pending_fragments() {
-        let mut state = CryptoReassembly::new();
+        let mut state = CryptoReassembly::default();
         state.insert(0, b"abcd");
         state.insert(2, b"cdef");
         assert_eq!(state.assembled(), b"abcdef");

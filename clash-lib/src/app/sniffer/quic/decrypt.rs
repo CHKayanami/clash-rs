@@ -1,160 +1,105 @@
-use super::{
-    CryptoReassembly, QUIC_VERSION_1, QUIC_VERSION_2,
-    QUIC_VERSION_2_DRAFT, QUIC_VERSION_DRAFT29,
-    keys::{InitialId, InitialKeys},
-};
-use crate::app::sniffer::tls::parse_client_hello_handshake;
+use super::{CryptoReassembly, QuicSniffer, keys::{InitialId, InitialKeys}};
 
-/// Decrypts all Initial packets in a UDP datagram and extracts all CRYPTO frame fragments as `(offset, data)`.
-pub(super) fn decrypt_initial_datagram(
-    data: &[u8], keys: &mut Option<InitialKeys>,
-    mut collect: impl FnMut(u64, &[u8]),
-) -> bool {
-    let mut found = false;
-    let identity = InitialId::from_packet(data);
-    let mut offset = 0;
-
-    while offset < data.len() {
-        let remaining = &data[offset..];
-        if remaining.len() < 7 {
-            break;
-        }
-
-        let first_byte = remaining[0];
-        // Long Header bit (0x80) and Fixed bit (0x40)
-        if (first_byte & 0x80) == 0 || (first_byte & 0x40) == 0 {
-            break;
-        }
-
-        let version = u32::from_be_bytes([
-            remaining[1],
-            remaining[2],
-            remaining[3],
-            remaining[4],
-        ]);
-        if version == 0 {
-            // Version negotiation packet
-            break;
-        }
-
-        let is_v2 = match version {
-            QUIC_VERSION_1 | QUIC_VERSION_DRAFT29 => false,
-            QUIC_VERSION_2 | QUIC_VERSION_2_DRAFT => true,
-            _ => break,
-        };
-
-        // Packet type check
-        let packet_type = (first_byte & 0x30) >> 4;
-        if is_v2 {
-            if packet_type != 0x01 {
+impl QuicSniffer {
+    /// Coalesced Initial packets must belong to the same connection.
+    pub(super) fn decrypt_initial_datagram(&mut self, data: &[u8]) -> bool {
+        let pending = self.keys.is_some();
+        let mut usable = false;
+        let mut offset = 0;
+        while offset < data.len() {
+            let remaining = &data[offset..];
+            let Some((id, initial)) = InitialId::long_header(remaining) else { break; };
+            if self.keys.as_ref().is_some_and(|keys| keys.id != id) {
+                if offset == 0 {
+                    *self = Self::default();
+                    return false;
+                }
                 break;
             }
-        } else if packet_type != 0x00 {
-            break;
+            // A matching 0-RTT or Handshake packet can interrupt a split hello.
+            // Only an existing reassembly may wait for another Initial.
+            if !initial { return usable || pending; }
+            let first_byte = remaining[0];
+            let mut pos = 6 + usize::from(remaining[5]);
+
+            // SCID
+            if pos >= remaining.len() {
+                break;
+            }
+            let scil = remaining[pos] as usize;
+            pos += 1;
+            if scil > 20 || pos + scil > remaining.len() {
+                break;
+            }
+            pos += scil;
+
+            // Token
+            let Some((token_len, varint_len)) = read_varint(&remaining[pos..]) else {
+                break;
+            };
+            pos += varint_len;
+            if token_len > (remaining.len() - pos) as u64 {
+                break;
+            }
+            pos += token_len as usize;
+
+            // Payload Length (Packet Number + AEAD payload + Tag)
+            let Some((payload_len, varint_len)) = read_varint(&remaining[pos..]) else {
+                break;
+            };
+            pos += varint_len;
+            let pn_offset = pos;
+            if payload_len < 4 + 16 || payload_len > (remaining.len() - pos) as u64 {
+                break;
+            }
+            let total_len = pn_offset + payload_len as usize;
+
+            let keys = self.keys.get_or_insert_with(|| InitialKeys::new(id));
+
+            // The payload bound above covers the longest packet number and sample.
+            let sample_offset = pn_offset + 4;
+            let sample = &remaining[sample_offset..sample_offset + 16];
+
+            let mut mask = [0u8; 16];
+            mask.copy_from_slice(sample);
+            keys.hp.encrypt_block(&mut mask);
+
+            let unmasked_first_byte = first_byte ^ (mask[0] & 0x0f);
+            let pn_len = ((unmasked_first_byte & 0x03) + 1) as usize;
+
+            let mut pn_bytes = [0u8; 4];
+            for i in 0..pn_len {
+                pn_bytes[i] = remaining[pn_offset + i] ^ mask[1 + i];
+            }
+
+            // Prepare AAD & Nonce
+            let mut aad = remaining[..pn_offset + pn_len].to_vec();
+            aad[0] = unmasked_first_byte;
+            for i in 0..pn_len {
+                aad[pn_offset + i] = pn_bytes[i];
+            }
+
+            let mut nonce_bytes = keys.iv;
+            for i in 0..pn_len {
+                nonce_bytes[12 - pn_len + i] ^= pn_bytes[i];
+            }
+
+            // Decrypt AES-128-GCM payload
+            let mut payload = remaining[pn_offset + pn_len..total_len].to_vec();
+            if let Ok(plaintext_len) = keys.gcm.open(&nonce_bytes, &aad, &mut payload) {
+                let crypto = collect_crypto_frames(&payload[..plaintext_len], &mut self.crypto);
+                usable |= crypto || pending;
+            }
+
+            offset += total_len;
         }
 
-        let mut pos = 5;
-        if pos >= remaining.len() {
-            break;
-        }
-
-        // DCID
-        let dcil = remaining[pos] as usize;
-        pos += 1;
-        if dcil > 20 || pos + dcil > remaining.len() {
-            break;
-        }
-        let dcid = &remaining[pos..pos + dcil];
-        pos += dcil;
-
-        // SCID
-        if pos >= remaining.len() {
-            break;
-        }
-        let scil = remaining[pos] as usize;
-        pos += 1;
-        if scil > 20 || pos + scil > remaining.len() {
-            break;
-        }
-        pos += scil;
-
-        // Token
-        let Some((token_len, varint_len)) = read_varint(&remaining[pos..]) else {
-            break;
-        };
-        pos += varint_len;
-        if pos + (token_len as usize) > remaining.len() {
-            break;
-        }
-        pos += token_len as usize;
-
-        // Payload Length (Packet Number + AEAD payload + Tag)
-        let Some((payload_len, varint_len)) = read_varint(&remaining[pos..]) else {
-            break;
-        };
-        pos += varint_len;
-        let pn_offset = pos;
-        let total_len = pn_offset + (payload_len as usize);
-
-        if remaining.len() < total_len || pn_offset + 4 + 16 > total_len {
-            break;
-        }
-
-        let Some(id) = InitialId::new(version, dcid) else { break; };
-        if Some(id) != identity { break; }
-        if keys.as_ref().is_none_or(|keys| keys.id != id) {
-            *keys = Some(InitialKeys::new(id));
-        }
-        let keys = keys.as_ref().unwrap();
-
-        // Header Protection Removal
-        let sample_offset = pn_offset + 4;
-        if sample_offset + 16 > total_len {
-            break;
-        }
-        let sample = &remaining[sample_offset..sample_offset + 16];
-
-        let mut mask = [0u8; 16];
-        mask.copy_from_slice(sample);
-        keys.hp.encrypt_block(&mut mask);
-
-        let unmasked_first_byte = first_byte ^ (mask[0] & 0x0f);
-        let pn_len = ((unmasked_first_byte & 0x03) + 1) as usize;
-        if pn_offset + pn_len > total_len {
-            break;
-        }
-
-        let mut pn_bytes = [0u8; 4];
-        for i in 0..pn_len {
-            pn_bytes[i] = remaining[pn_offset + i] ^ mask[1 + i];
-        }
-
-        // Prepare AAD & Nonce
-        let mut aad = remaining[..pn_offset + pn_len].to_vec();
-        aad[0] = unmasked_first_byte;
-        for i in 0..pn_len {
-            aad[pn_offset + i] = pn_bytes[i];
-        }
-
-        let mut nonce_bytes = keys.iv;
-        for i in 0..pn_len {
-            nonce_bytes[12 - pn_len + i] ^= pn_bytes[i];
-        }
-
-        // Decrypt AES-128-GCM payload
-        let mut payload = remaining[pn_offset + pn_len..total_len].to_vec();
-        if let Ok(plaintext_len) = keys.gcm.open(&nonce_bytes, &aad, &mut payload) {
-            found |= collect_crypto_frames(&payload[..plaintext_len], &mut collect);
-        }
-
-        offset += total_len;
+        usable
     }
-
-    found
 }
 
 /// Collect CRYPTO frames from decrypted QUIC payload.
-fn collect_crypto_frames(data: &[u8], collect: &mut impl FnMut(u64, &[u8])) -> bool {
+fn collect_crypto_frames(data: &[u8], crypto: &mut CryptoReassembly) -> bool {
     let mut found = false;
     let mut pos = 0;
     while pos < data.len() {
@@ -222,13 +167,13 @@ fn collect_crypto_frames(data: &[u8], collect: &mut impl FnMut(u64, &[u8])) -> b
                 };
                 pos += var_len2;
 
-                let crypto_len = crypto_len as usize;
-                if pos + crypto_len > data.len() {
+                if crypto_len > (data.len() - pos) as u64 {
                     break;
                 }
+                let crypto_len = crypto_len as usize;
 
                 let crypto_data = &data[pos..pos + crypto_len];
-                collect(offset, crypto_data);
+                crypto.insert(offset, crypto_data);
                 found = true;
                 pos += crypto_len;
             }
@@ -247,7 +192,9 @@ fn collect_crypto_frames(data: &[u8], collect: &mut impl FnMut(u64, &[u8])) -> b
                 let Some((reason_len, l3)) = read_varint(&data[pos..]) else {
                     break;
                 };
-                pos += l3 + (reason_len as usize);
+                pos += l3;
+                if reason_len > (data.len() - pos) as u64 { break; }
+                pos += reason_len as usize;
             }
             _ => {
                 // Unknown frame in Initial packet
@@ -256,15 +203,6 @@ fn collect_crypto_frames(data: &[u8], collect: &mut impl FnMut(u64, &[u8])) -> b
         }
     }
     found
-}
-
-/// Extract TLS SNI from a single QUIC datagram.
-pub fn parse_quic_sni(data: &[u8]) -> Option<String> {
-    let mut reassembly = CryptoReassembly::new();
-    if !decrypt_initial_datagram(data, &mut None, |offset, chunk| {
-        reassembly.insert(offset, chunk);
-    }) { return None; }
-    parse_client_hello_handshake(reassembly.assembled())
 }
 
 pub(super) fn read_varint(data: &[u8]) -> Option<(u64, usize)> {

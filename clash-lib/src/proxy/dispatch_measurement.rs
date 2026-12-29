@@ -112,9 +112,6 @@ pub async fn measure_dispatch_futures(start: impl Fn(), finish: impl Fn(&str, us
     let sniff_session = Session { destination: "192.0.2.1:443".parse().unwrap(), ..Default::default() };
     let (stream, _) = tokio::io::duplex(64);
     measurement.measure("TCP sniff", || sniffer.sniff_stream(&sniff_session, stream.into()), 0);
-    // Warm the failure-cache entry before counting an empty prefetch.
-    let (stream, _) = tokio::io::duplex(64);
-    sniffer.sniff_stream(&sniff_session, stream.into()).await;
     let (stream, _) = tokio::io::duplex(64);
     let future = sniffer.sniff_stream(&sniff_session, stream.into());
     let bytes = size_of_val(&future);

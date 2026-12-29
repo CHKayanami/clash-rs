@@ -23,7 +23,7 @@ impl InitialId {
         Some(Self { version, dcid: bytes, length: dcid.len() as u8 })
     }
 
-    pub(super) fn from_packet(data: &[u8]) -> Option<Self> {
+    pub(super) fn long_header(data: &[u8]) -> Option<(Self, bool)> {
         if data.len() < 6 || data[0] & 0xc0 != 0xc0 { return None; }
         let version = u32::from_be_bytes(data[1..5].try_into().ok()?);
         let packet_type = (data[0] & 0x30) >> 4;
@@ -32,8 +32,8 @@ impl InitialId {
             QUIC_VERSION_2 | QUIC_VERSION_2_DRAFT => 1,
             _ => return None,
         };
-        if packet_type != expected { return None; }
-        Self::new(version, data.get(6..6 + usize::from(data[5]))?)
+        let id = Self::new(version, data.get(6..6 + usize::from(data[5]))?)?;
+        Some((id, packet_type == expected))
     }
 }
 

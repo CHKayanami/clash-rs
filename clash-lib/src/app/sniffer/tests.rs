@@ -1,6 +1,9 @@
 use crate::proxy::AnyStream;
-use std::task::Context;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use std::{io, pin::Pin, task::{Context, Poll}};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf},
+    time::timeout_at,
+};
 
 use super::*;
 use crate::session::Session;
@@ -431,7 +434,7 @@ async fn test_sniffer_tcp_negative_cache() {
         ..Default::default()
     };
     let sniffer = Sniffer::new(config.clone());
-    let target_addr: std::net::SocketAddr = "192.168.1.100:443".parse().unwrap();
+    let target_addr: SocketAddr = "192.168.1.100:443".parse().unwrap();
     let sess = Session {
         destination: SocksAddr::Ip(target_addr),
         ..Default::default()
@@ -452,7 +455,7 @@ async fn test_sniffer_tcp_negative_cache() {
     assert!(
         sniffer
             .tcp_neg_cache
-            .should_skip(&target_addr, std::time::Instant::now())
+            .should_skip(&target_addr, Instant::now())
     );
 
     // 3. Now send valid TLS with force sniff (or after clear) to restore success
@@ -489,50 +492,67 @@ fn test_hostname_validation() {
 }
 
 #[test]
-fn test_tcp_neg_cache_capacity_limit_and_batch_eviction() {
+fn test_tcp_neg_cache_lru_eviction() {
     let cache = TcpSniffNegCache::new();
-    let now = std::time::Instant::now();
+    let now = Instant::now();
 
     for i in 0..4100 {
         let port = (1024 + (i % 60000)) as u16;
         let ip_last = (i / 60000) as u8;
-        let addr: std::net::SocketAddr =
+        let addr: SocketAddr =
             format!("10.0.{}.1:{}", ip_last, port).parse().unwrap();
-        cache.note_failure(addr, now);
+        cache.note_failure(addr, now, Failure::Unsupported);
     }
 
-    // Hard capacity guaranteed <= 4096 (evicted to 3071 + 4 = 3075)
-    assert!(cache.len() <= 4096);
-    assert_eq!(cache.len(), 3075);
+    let entries = cache.entries.read();
+    assert_eq!(entries.len(), MAX_NEG_CACHE_ENTRIES);
+    assert!(!entries.contains(&"10.0.0.1:1027".parse().unwrap()));
+    assert!(entries.contains(&"10.0.0.1:1028".parse().unwrap()));
+}
+
+#[test]
+fn expired_failures_do_not_count_towards_a_new_window() {
+    let cache = TcpSniffNegCache::new();
+    let addr = "192.0.2.1:443".parse().unwrap();
+    let now = Instant::now();
+    for _ in 0..SNIFF_FAILURE_THRESHOLD {
+        cache.note_failure(addr, now, Failure::Unsupported);
+    }
+    assert!(cache.should_skip(&addr, now));
+    let later = now + NEGATIVE_CACHE_TTL;
+    assert!(!cache.should_skip(&addr, later));
+    assert!(cache.entries.read().is_empty());
+    cache.note_failure(addr, later, Failure::Unsupported);
+    assert!(!cache.should_skip(&addr, later));
 }
 
 #[test]
 fn test_tcp_neg_cache_existing_key_does_not_evict() {
     let cache = TcpSniffNegCache::new();
-    let now = std::time::Instant::now();
+    let now = Instant::now();
 
     // 1. Fill exactly to 4096 (full capacity)
     for i in 0..4096 {
-        let addr: std::net::SocketAddr =
+        let addr: SocketAddr =
             format!("10.0.{}.1:{}", (i / 60000) as u8, (1024 + (i % 60000)) as u16)
                 .parse()
                 .unwrap();
-        cache.note_failure(addr, now);
+        cache.note_failure(addr, now, Failure::Unsupported);
     }
-    assert_eq!(cache.len(), 4096);
+    assert_eq!(cache.entries.read().len(), 4096);
 
-    // 2. Accessing existing keys must NOT trigger batch eviction
-    let existing_addr: std::net::SocketAddr = "10.0.0.1:1024".parse().unwrap();
+    // 2. Accessing existing keys must NOT evict other entries
+    let existing_addr: SocketAddr = "10.0.0.1:1024".parse().unwrap();
     for _ in 0..10 {
-        cache.note_failure(existing_addr, now);
-        assert_eq!(cache.len(), 4096);
+        cache.note_failure(existing_addr, now, Failure::Unsupported);
+        assert_eq!(cache.entries.read().len(), 4096);
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn test_tcp_neg_cache_concurrent_hard_capacity_limit() {
-    let cache = std::sync::Arc::new(TcpSniffNegCache::new());
-    let now = std::time::Instant::now();
+    let cache = Arc::new(TcpSniffNegCache::new());
+    let now = Instant::now();
 
     // Spawn 10 concurrent tasks inserting 500 distinct new IPs each (total 5000 new IPs)
     let mut handles = Vec::new();
@@ -540,12 +560,12 @@ async fn test_tcp_neg_cache_concurrent_hard_capacity_limit() {
         let cache_clone = cache.clone();
         handles.push(tokio::spawn(async move {
             for i in 0..500 {
-                let addr: std::net::SocketAddr =
+                let addr: SocketAddr =
                     format!("10.{}.{}.{}:{}", t, (i / 256) as u8, (i % 256) as u8, 1024 + i)
                         .parse()
                         .unwrap();
-                cache_clone.note_failure(addr, now);
-                assert!(cache_clone.len() <= 4096);
+                cache_clone.note_failure(addr, now, Failure::Unsupported);
+                assert!(cache_clone.entries.read().len() <= 4096);
             }
         }));
     }
@@ -555,24 +575,130 @@ async fn test_tcp_neg_cache_concurrent_hard_capacity_limit() {
     }
 
     // Must never exceed 4096 under multi-threaded concurrency
-    assert!(cache.len() <= 4096);
+    assert!(cache.entries.read().len() <= 4096);
 }
 
 #[tokio::test(start_paused = true)]
-async fn empty_prefetch_keeps_stream_and_updates_negative_cache() {
+async fn empty_prefetch_keeps_stream_without_caching_failure() {
     let sniffer = Sniffer::new(SnifferConfig { enable: true, ..Default::default() });
     let target: SocketAddr = "192.0.2.1:443".parse().unwrap();
     let sess = Session { destination: target.into(), ..Default::default() };
-    for eof in [true, false, true] {
+    for _ in 0..3 {
         let (client, server) = tokio::io::duplex(64);
-        let server = if eof { drop(server); None } else { Some(server) };
+        drop(server);
         let (domain, stream, override_dest) = sniffer.sniff_stream(&sess, client.into()).await;
         assert!(domain.is_none());
         assert!(!override_dest);
         assert!(matches!(stream, AnyStream::Duplex(_)));
-        drop(server);
     }
-    assert!(sniffer.tcp_neg_cache.should_skip(&target, Instant::now()));
+    assert!(sniffer.tcp_neg_cache.entries.read().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn silent_servers_use_a_short_window_separate_from_protocol_mismatches() {
+    let sniffer = Sniffer::new(SnifferConfig { enable: true, ..Default::default() });
+    let addr: SocketAddr = "192.0.2.1:443".parse().unwrap();
+    let sess = Session { destination: addr.into(), ..Default::default() };
+    let cache = &sniffer.tcp_neg_cache;
+    cache.note_failure(addr, Instant::now(), Failure::Unsupported);
+    for _ in 0..SNIFF_FAILURE_THRESHOLD {
+        assert!(!cache.should_skip(&addr, Instant::now()));
+        let (client, _server) = tokio::io::duplex(64);
+        sniffer.sniff_stream(&sess, client.into()).await;
+    }
+    let now = Instant::now();
+    assert!(cache.should_skip(&addr, now));
+    let (client, _server) = tokio::io::duplex(64);
+    let start = tokio::time::Instant::now();
+    sniffer.sniff_stream(&sess, client.into()).await;
+    assert_eq!(start.elapsed(), Duration::ZERO);
+    assert!(!cache.should_skip(&addr, now + Duration::from_secs(30)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn non_client_hello_is_a_definite_mismatch_even_with_a_split_header() {
+    let sniffer = Sniffer::new(SnifferConfig { enable: true, ..Default::default() });
+    let addr: SocketAddr = "192.0.2.1:443".parse().unwrap();
+    let sess = Session { destination: addr.into(), ..Default::default() };
+    let start = tokio::time::Instant::now();
+    for _ in 0..SNIFF_FAILURE_THRESHOLD {
+        let (client, mut server) = tokio::io::duplex(64);
+        server.write_all(&[0x16, 3, 3, 0, 1, 2]).await.unwrap();
+        let (domain, _, _) = sniffer.sniff_stream(&sess, client.into()).await;
+        assert!(domain.is_none());
+    }
+    assert_eq!(start.elapsed(), Duration::ZERO);
+    assert!(sniffer.tcp_neg_cache.should_skip(
+        &addr, Instant::now() + Duration::from_secs(60),
+    ));
+}
+
+#[tokio::test]
+async fn alert_after_partial_client_hello_preserves_sni_without_caching_failure() {
+    let sniffer = Sniffer::new(SnifferConfig { enable: true, ..Default::default() });
+    let sess = Session { destination: "192.0.2.1:443".parse().unwrap(), ..Default::default() };
+    for expected in [None, Some("early.example")] {
+        let mut data = build_tls_client_hello("early.example");
+        // The next extension was announced but the client sent an Alert instead.
+        data[8] += 4;
+        data[51] += 4;
+        if expected.is_none() {
+            data.truncate(9);
+            data[3..5].copy_from_slice(&4u16.to_be_bytes());
+        }
+        data.extend_from_slice(&[0x15, 3, 3, 0, 2, 2, 40]);
+        let (client, mut server) = tokio::io::duplex(data.len());
+        server.write_all(&data).await.unwrap();
+        drop(server);
+        let (domain, mut stream, _) = sniffer.sniff_stream(&sess, client.into()).await;
+        assert_eq!(domain.as_deref(), expected);
+        assert!(sniffer.tcp_neg_cache.entries.read().is_empty());
+        let mut replay = Vec::new();
+        stream.read_to_end(&mut replay).await.unwrap();
+        assert_eq!(replay, data);
+    }
+}
+
+#[tokio::test]
+async fn early_sni_survives_prefetch_limit_and_replays_the_whole_hello() {
+    let sniffer = Sniffer::new(SnifferConfig { enable: true, ..Default::default() });
+    let sess = Session { destination: "192.0.2.1:443".parse().unwrap(), ..Default::default() };
+    let mut hello = build_tls_client_hello("early.example");
+    // Add a padding extension after SNI, updating all enclosing lengths.
+    hello.extend_from_slice(&[0, 21, 0x10, 0]);
+    hello.resize(hello.len() + 4096, 0);
+    let len = hello.len() as u16;
+    hello[3..5].copy_from_slice(&(len - 5).to_be_bytes());
+    hello[7..9].copy_from_slice(&(len - 9).to_be_bytes());
+    hello[50..52].copy_from_slice(&(len - 52).to_be_bytes());
+    let (client, mut server) = tokio::io::duplex(hello.len());
+    server.write_all(&hello).await.unwrap();
+    drop(server);
+    let (domain, mut stream, _) = sniffer.sniff_stream(&sess, client.into()).await;
+    assert_eq!(domain.as_deref(), Some("early.example"));
+    let mut replay = Vec::new();
+    stream.read_to_end(&mut replay).await.unwrap();
+    assert_eq!(replay, hello);
+}
+
+#[test]
+fn quic_sniff_respects_ports_skips_and_override_precedence() {
+    use super::quic::tests::v2_initial;
+
+    let hello = build_tls_client_hello("quic.example");
+    let packet = v2_initial(0, &hello[5..]);
+    let mut sniffer = Sniffer::new(SnifferConfig {
+        enable: true, override_destination: true, ..Default::default()
+    });
+    let sniff = |s: &Sniffer, port| {
+        s.sniff_datagram(port, &packet, &mut QuicSniffer::default())
+    };
+    assert_eq!(sniff(&sniffer, 80), Break(None));
+    assert_eq!(sniff(&sniffer, 443), Break(Some(("quic.example".into(), true))));
+    sniffer.config.quic.as_mut().unwrap().override_destination = Some(false);
+    assert_eq!(sniff(&sniffer, 443), Break(Some(("quic.example".into(), false))));
+    sniffer.config.skip_domains = domains(&["quic.example"]);
+    assert_eq!(sniff(&sniffer, 443), Break(None));
 }
 
 #[tokio::test(start_paused = true)]
@@ -585,6 +711,7 @@ async fn shared_sniff_deadline_preserves_partial_prefetch() {
     let (domain, mut stream, _) = sniffer.sniff_stream(&sess, client.into()).await;
     assert!(domain.is_none());
     let elapsed = tokio::time::Instant::now() - started;
+    assert!(sniffer.tcp_neg_cache.entries.read().is_empty());
     assert!(elapsed >= DEFAULT_SNIFF_TIMEOUT);
     assert!(elapsed <= DEFAULT_SNIFF_TIMEOUT + Duration::from_millis(1));
     let mut byte = [0];
@@ -599,12 +726,11 @@ async fn shared_sniff_deadline_preserves_partial_prefetch() {
 async fn deadline_keeps_read_ready_priority() {
     let (mut client, mut server) = tokio::io::duplex(64);
     server.write_all(b"x").await.unwrap();
-    let timer = tokio::time::sleep(Duration::ZERO);
-    tokio::pin!(timer);
-    timer.as_mut().await;
-    let mut byte = [0];
-    assert_eq!(read_until_deadline(&mut client, &mut byte, timer.as_mut()).await.unwrap().unwrap(), 1);
-    assert_eq!(byte, *b"x");
+    let mut buf = SlideBuffer::new(MAX_SNIFF_BUFFER_SIZE);
+    let mut prefetch = Prefetch::new(true, false);
+    timeout_at(tokio::time::Instant::now(), prefetch.read(&mut client, &mut buf))
+        .await.unwrap().unwrap();
+    assert_eq!(buf.as_slice(), b"x");
 }
 
 struct BudgetExhaustingReader { polls: u8 }
@@ -629,12 +755,12 @@ impl AsyncRead for BudgetExhaustingReader {
 #[tokio::test]
 async fn exhausted_read_budget_does_not_starve_deadline() {
     tokio::spawn(async {
-        let timer = tokio::time::sleep(Duration::ZERO);
-        tokio::pin!(timer);
-        timer.as_mut().await;
+        let deadline = tokio::time::Instant::now();
+        tokio::time::sleep_until(deadline).await;
         let mut reader = BudgetExhaustingReader { polls: 0 };
-        let mut byte = [0];
-        assert!(read_until_deadline(&mut reader, &mut byte, timer.as_mut()).await.is_none());
+        let mut buf = SlideBuffer::new(MAX_SNIFF_BUFFER_SIZE);
+        let mut prefetch = Prefetch::new(true, false);
+        assert!(timeout_at(deadline, prefetch.read(&mut reader, &mut buf)).await.is_err());
         assert_eq!(reader.polls, 1);
     }).await.unwrap();
 }
@@ -653,7 +779,7 @@ async fn skipped_domains_do_not_suppress_other_hosts_on_same_target() {
             ..Default::default()
         };
         // An identified but skipped host should also clear earlier failures.
-        sniffer.tcp_neg_cache.note_failure(target, Instant::now());
+        sniffer.tcp_neg_cache.note_failure(target, Instant::now(), Failure::Unsupported);
         for host in [
             "skip.example", "skip.example", "skip.example", "other.example",
         ] {
@@ -668,7 +794,7 @@ async fn skipped_domains_do_not_suppress_other_hosts_on_same_target() {
                 sniffer.sniff_stream(&sess, client.into()).await;
             let expected = (host == "other.example").then(|| host.to_string());
             assert_eq!(domain, expected);
-            assert!(sniffer.tcp_neg_cache.is_empty());
+            assert!(sniffer.tcp_neg_cache.entries.read().is_empty());
             let mut forwarded = vec![0; sample.len()];
             stream.read_exact(&mut forwarded).await.unwrap();
             assert_eq!(forwarded, sample);

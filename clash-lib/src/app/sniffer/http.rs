@@ -39,17 +39,7 @@ pub fn parse_http_host(data: &[u8]) -> Option<String> {
     // Search line by line for the `Host:` header (case-insensitive)
     let s = match from_utf8(header_bytes) {
         Ok(s) => s,
-        Err(_) => {
-            // Even if whole buffer is not valid UTF-8, try converting lossily or slice up to headers
-            let valid_len = match from_utf8(&header_bytes[..header_bytes.len().min(4096)]) {
-                Ok(s) => s.len(),
-                Err(e) => e.valid_up_to(),
-            };
-            if valid_len < 10 {
-                return None;
-            }
-            from_utf8(&header_bytes[..valid_len]).unwrap_or("")
-        }
+        Err(e) => from_utf8(&header_bytes[..e.valid_up_to()]).ok()?,
     };
 
     for line in s.lines() {

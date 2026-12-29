@@ -1,68 +1,78 @@
-/// TLS SNI (Server Name Indication) parser
-/// Supports extracting SNI from TLS Record (TCP) or directly from TLS Handshake ClientHello (QUIC CRYPTO frames).
+use super::prefetch::Step;
 
-pub fn parse_tls_sni(data: &[u8]) -> Option<String> {
-    if data.len() < 5 {
-        return None;
-    }
-
-    // Check TLS Record header:
-    // ContentType: 0x16 (Handshake)
-    // Version: 0x03, 0x00..=0x04 (SSLv3, TLS 1.0, 1.1, 1.2, 1.3)
-    if data[0] != 0x16 || data[1] != 0x03 {
-        return None;
-    }
-
-    let first_record_len = u16::from_be_bytes([data[3], data[4]]) as usize;
-    if data.len() <= 5 + first_record_len {
-        // Single record (or partial single record).
-        // Zero allocation: no subsequent record headers can corrupt the handshake payload.
-        return parse_client_hello_handshake(&data[5..]);
-    }
-
-    // ClientHello may be fragmented across multiple TLS records.
-    // Strip TLS record headers and reassemble consecutive handshake fragments.
-    let mut handshake_data = Vec::with_capacity(data.len() - 5);
-    let mut offset = 0;
-    while offset + 5 <= data.len() {
-        if data[offset] != 0x16 || data[offset + 1] != 0x03 {
-            break;
-        }
-        let record_len = u16::from_be_bytes([data[offset + 3], data[offset + 4]]) as usize;
-        let payload_start = offset + 5;
-        let payload_end = (payload_start + record_len).min(data.len());
-        if payload_start < payload_end {
-            handshake_data.extend_from_slice(&data[payload_start..payload_end]);
-        }
-        if handshake_data.len() >= 4 && handshake_data[0] == 0x01 {
-            let hello_len = ((handshake_data[1] as usize) << 16)
-                | ((handshake_data[2] as usize) << 8)
-                | (handshake_data[3] as usize);
-            if handshake_data.len() >= 4 + hello_len {
-                break;
-            }
-        }
-        offset += 5 + record_len;
-    }
-
-    parse_client_hello_handshake(&handshake_data)
+/// Borrow the first record in place. Only fragmented handshakes need storage
+/// to remove intervening TLS record headers.
+#[derive(Default)]
+pub(super) struct TlsPrefix {
+    cursor: usize,
+    record_end: usize,
+    fragments: Option<Vec<u8>>,
 }
 
-/// Parse raw TLS Handshake ClientHello (starting from Handshake Type `0x01`)
-pub fn parse_client_hello_handshake(data: &[u8]) -> Option<String> {
-    if data.len() < 4 {
-        return None;
+impl TlsPrefix {
+    fn handshake<'a>(&'a self, data: &'a [u8]) -> &'a [u8] {
+        self.fragments.as_deref().unwrap_or_else(|| {
+            data.get(5..self.cursor).unwrap_or_default()
+        })
     }
 
-    // Handshake Type: 0x01 (Client Hello)
-    if data[0] != 0x01 {
-        return None;
+    pub(super) fn next(&mut self, data: &[u8]) -> Step {
+        loop {
+            if self.cursor == self.record_end {
+                let start = self.cursor;
+                let header = &data[start..];
+                if header.first().is_some_and(|&b| b != 0x16)
+                    || header.get(1).is_some_and(|&b| b != 0x03)
+                {
+                    // An Alert can interrupt a valid, fragmented ClientHello.
+                    return if start == 0 { Step::Unsupported } else { Step::Done };
+                }
+                if header.len() < 5 { return Step::Read(start + 5); }
+                if start > 0 && self.fragments.is_none() {
+                    self.fragments = Some(data[5..start].to_vec());
+                }
+                self.cursor += 5;
+                self.record_end = self.cursor
+                    + usize::from(u16::from_be_bytes([header[3], header[4]]));
+            }
+            let end = self.record_end.min(data.len());
+            if let Some(fragments) = &mut self.fragments {
+                fragments.extend_from_slice(&data[self.cursor..end]);
+            }
+            self.cursor = end;
+            let hello = self.handshake(data);
+            if hello.first().is_some_and(|&kind| kind != 0x01) {
+                return Step::Unsupported;
+            }
+            let required = client_hello_len(hello).unwrap_or(4);
+            if hello.len() >= required { return Step::Done; }
+            if self.cursor < self.record_end {
+                return Step::Read(self.record_end.min(self.cursor + required - hello.len()));
+            }
+        }
     }
 
-    let handshake_len =
-        ((data[1] as usize) << 16) | ((data[2] as usize) << 8) | (data[3] as usize);
+    pub(super) fn domain(&self, data: &[u8]) -> Option<String> {
+        parse_client_hello_handshake(self.handshake(data))
+    }
+}
+
+#[cfg(test)]
+pub(super) fn parse_tls_sni(data: &[u8]) -> Option<String> {
+    let mut prefix = TlsPrefix::default();
+    prefix.next(data);
+    prefix.domain(data)
+}
+
+pub(super) fn client_hello_len(data: &[u8]) -> Option<usize> {
+    let [0x01, a, b, c, ..] = *data else { return None; };
+    Some(4 + u32::from_be_bytes([0, a, b, c]) as usize)
+}
+
+/// Parse raw TLS Handshake ClientHello from TLS records or QUIC CRYPTO frames.
+pub(super) fn parse_client_hello_handshake(data: &[u8]) -> Option<String> {
+    let limit = data.len().min(client_hello_len(data)?);
     let mut pos = 4;
-    let limit = data.len().min(4 + handshake_len);
 
     // Client Version (2 bytes) + Random (32 bytes)
     if pos + 34 > limit {

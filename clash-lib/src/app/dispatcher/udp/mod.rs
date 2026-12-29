@@ -57,7 +57,7 @@ use crate::{
         dns::ThreadSafeDNSResolver,
         outbound::manager::ThreadSafeOutboundManager,
         router::ArcRouter,
-        sniffer::ArcSniffer,
+        sniffer::{ArcSniffer, quic::QuicSniffer},
     },
     proxy::{AnyInboundDatagram, datagram::UdpPacket, reject::is_reject_error},
     session::{ProxyChain, Session, SocksAddr, generate_session_id},
@@ -216,6 +216,7 @@ enum UdpQueueEvent {
 }
 
 struct PendingSniffSession {
+    sniffer: Box<QuicSniffer>,
     delay_key: tokio_util::time::delay_queue::Key,
     packets: Vec<UdpPacket>,
     sess: Session,

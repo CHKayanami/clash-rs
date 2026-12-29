@@ -1,16 +1,14 @@
 //! Route caches own leases, never protocol I/O or forwarding tasks.
 use super::*;
-use crate::{
-    app::dispatcher::{
-        dispatcher_impl::apply_sniffed_domain, udp::association::FlowClosed,
-    },
-    app::sniffer::SniffUdpOutcome,
+use crate::app::dispatcher::{
+    dispatcher_impl::apply_sniffed_domain, udp::association::FlowClosed,
 };
 #[cfg(feature = "tun")]
 use crate::{app::net::subscribe_network_changes, session::Type};
 use std::{
     hash::{Hash, Hasher, RandomState},
     mem::take,
+    ops::ControlFlow::{Break, Continue},
     task::{Context, Poll},
 };
 use futures::future::poll_fn;
@@ -344,27 +342,21 @@ impl UdpRoutes {
         }
 
         // Check if this flow is currently in the pending sniff buffer
-        if let Some(pending) = self.pending_sniff_sessions.get_mut(&lookup) {
-            let dst_sock = match packet.dst_addr {
-                SocksAddr::Ip(addr) => Some(addr),
-                SocksAddr::Domain(..) => None,
-            };
-            let outcome = if let (Some(s), Some(dst_sock)) = (self.sniffer.as_ref(), dst_sock) {
-                s.sniff_udp_datagram_full(src_addr, dst_sock, &packet.data)
-            } else {
-                SniffUdpOutcome::NotMatched
-            };
-
-            let incomplete = matches!(outcome, SniffUdpOutcome::Incomplete);
-            if incomplete && pending.packets.len() < MAX_PENDING_SNIFF_PACKETS {
+        if let Some(sniffer) = &self.sniffer
+            && let Some(pending) = self.pending_sniff_sessions.get_mut(&lookup)
+        {
+            let outcome = sniffer.sniff_datagram(
+                packet.dst_addr.port(), &packet.data, &mut pending.sniffer,
+            );
+            if outcome.is_continue() && pending.packets.len() < MAX_PENDING_SNIFF_PACKETS {
                 pending.packets.push(packet);
                 return;
             }
             let (session_key, mut pending) = self.pending_sniff_sessions.remove_entry(&lookup).unwrap();
             self.delay_queue.remove(&pending.delay_key);
             let override_dest = match outcome {
-                SniffUdpOutcome::Domain(domain, should_override) => {
-                    apply_sniffed_domain(&mut pending.sess, domain, should_override)
+                Break(Some((domain, should_override))) => {
+                    apply_quic_domain(&mut pending.sess, domain, should_override)
                 }
                 _ => false,
             };
@@ -402,12 +394,10 @@ impl UdpRoutes {
         };
 
         // 2. Determine if sniffing is needed
-        let should_sniff = self.sniffer.as_ref().map_or(false, |s| {
+        let sniffer = self.sniffer.as_ref().filter(|s| {
             if target_dest.is_domain() {
-                // Known domain: only sniff if explicitly configured in force-domain
                 s.should_force_sniff(&target_dest) || s.should_force_sniff(&packet.dst_addr)
             } else {
-                // Pure IP: follow parse_pure_ip configuration
                 s.parse_pure_ip()
             }
         });
@@ -423,65 +413,31 @@ impl UdpRoutes {
             packet.inbound_user.clone(),
         );
 
-        // 3. Fast-path: no sniffing needed (Fake-IP / domain inbound / pure IP with parse_pure_ip=false)
-        if !should_sniff {
-            start_connecting_session(
-                session_key,
-                flow_sess,
-                vec![packet],
-                false,
-                &self.ctx,
-                &self.session_established_tx,
-                self.sessions.len(),
-                &mut self.connecting_sessions,
-                &mut self.delay_queue,
-            );
-            return;
-        }
-
-        // 4. Sniffing path: perform QUIC SNI sniffing
         let mut override_dest = false;
-        let mut should_buffer = false;
-
-        if let Some(ref sniffer) = self.sniffer {
-            let outcome = if let SocksAddr::Ip(dst_sock) = packet.dst_addr {
-                sniffer.sniff_udp_datagram_full(src_addr, dst_sock, &packet.data)
-            } else {
-                match sniffer.sniff_datagram(packet.dst_addr.port(), &packet.data) {
-                    Some((d, o)) => SniffUdpOutcome::Domain(d, o),
-                    None => SniffUdpOutcome::NotMatched,
+        if let Some(sniffer) = sniffer {
+            let mut state = QuicSniffer::default();
+            match sniffer.sniff_datagram(packet.dst_addr.port(), &packet.data, &mut state) {
+                Continue(()) if self.pending_sniff_sessions.len() < MAX_CONNECTING_SESSIONS => {
+                    trace!("buffering incomplete QUIC packet for {} -> {}", src_addr, packet.dst_addr);
+                    let delay_key = self.delay_queue.insert(
+                        UdpQueueEvent::PendingSniff(session_key.clone()),
+                        PENDING_SNIFF_TIMEOUT,
+                    );
+                    self.pending_sniff_sessions.insert(session_key, PendingSniffSession {
+                        sniffer: Box::new(state),
+                        delay_key,
+                        packets: vec![packet],
+                        sess: flow_sess,
+                    });
+                    return;
                 }
-            };
-
-            match outcome {
-                SniffUdpOutcome::Incomplete => {
-                    should_buffer = true;
-                }
-                SniffUdpOutcome::Domain(domain, should_override) => {
-                    override_dest = apply_sniffed_domain(
+                Break(Some((domain, should_override))) => {
+                    override_dest = apply_quic_domain(
                         &mut flow_sess, domain, should_override,
                     );
                 }
                 _ => {}
             }
-        }
-
-        if should_buffer {
-            if self.pending_sniff_sessions.len() >= MAX_CONNECTING_SESSIONS { return; }
-            trace!("buffering incomplete QUIC packet for {} -> {}", src_addr, packet.dst_addr);
-            let delay_key = self.delay_queue.insert(
-                UdpQueueEvent::PendingSniff(session_key.clone()),
-                PENDING_SNIFF_TIMEOUT,
-            );
-            self.pending_sniff_sessions.insert(
-                session_key,
-                PendingSniffSession {
-                    delay_key,
-                    packets: vec![packet],
-                    sess: flow_sess,
-                },
-            );
-            return;
         }
 
         start_connecting_session(
@@ -498,22 +454,30 @@ impl UdpRoutes {
     }
 }
 
+fn apply_quic_domain(sess: &mut Session, domain: String, should_override: bool) -> bool {
+    debug!("sniffed QUIC SNI `{}` for {} -> {}", domain, sess.source, sess.destination);
+    apply_sniffed_domain(sess, domain, should_override)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::sniffer::{
+        DomainMatcher, Sniffer, SnifferConfig,
+        quic::tests::{build_tls_client_hello, v2_initial},
+    };
     use crate::proxy::OutboundType;
     use bytes::Bytes;
     use tokio::net::UdpSocket;
     use super::super::{tests::test_dispatcher, replies};
 
-    #[tokio::test]
-    async fn first_udp_burst_survives_outbound_establishment() {
+    async fn test_routes() -> (
+        UdpRoutes, mpsc::Receiver<EstablishOutcome>, replies::Receiver,
+        mpsc::UnboundedReceiver<FlowClosed>,
+    ) {
         let dispatcher = test_dispatcher(OutboundType::Direct).await;
-        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let destination: SocksAddr = server.local_addr().unwrap().into();
-        let source: SocketAddr = "127.0.0.1:54321".parse().unwrap();
-        let (replies, _reply_rx) = replies::channel(UDP_CHANNEL_CAPACITY);
-        let (closed_flows, _closed) = mpsc::unbounded_channel();
+        let (replies, reply_rx) = replies::channel(UDP_CHANNEL_CAPACITY);
+        let (closed_flows, closed) = mpsc::unbounded_channel();
         let associations = UdpAssociationPool::new(AssociationConfig {
             #[cfg(feature = "tun")] direct: None,
             replies: replies.clone().into(), closed_flows, manager: dispatcher.manager.clone(),
@@ -527,8 +491,8 @@ mod tests {
             #[cfg(all(target_os = "linux", feature = "ebpf"))]
             route_offload: dispatcher.route_offload.clone(),
         };
-        let (session_established_tx, mut established) = mpsc::channel(64);
-        let mut routes = UdpRoutes {
+        let (session_established_tx, established) = mpsc::channel(64);
+        let routes = UdpRoutes {
             sess: Session::default(), ctx, sniffer: None, allow_quic: dispatcher.allow_quic.clone(),
             force_dns_mapping: false, has_explicit_timeout: false, timeout_duration: Duration::from_secs(60),
             sessions: RouteMap::with_hasher(RandomState::new()),
@@ -537,6 +501,93 @@ mod tests {
             delay_queue: DelayQueue::new(),
             session_established_tx,
         };
+        (routes, established, reply_rx, closed)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pending_quic_state_follows_route_until_completion_or_timeout() {
+        let (mut routes, _established, _replies, _closed) = test_routes().await;
+        routes.sniffer = Some(Arc::new(Sniffer::new(SnifferConfig {
+            enable: true, ..Default::default()
+        })));
+        routes.allow_quic.store(true, Ordering::Relaxed);
+        let source = SocketAddr::from(([127, 0, 0, 1], 54321));
+        let destination = SocksAddr::Ip(SocketAddr::from(([127, 0, 0, 1], 443)));
+        let packet = |offset, bytes: &[u8]| UdpPacket::new(
+            Bytes::from(v2_initial(offset, bytes)), source.into(), destination.clone(),
+        );
+        routes.packet(packet(0, &[1, 0]), Instant::now());
+        assert_eq!(routes.pending_sniff_sessions.len(), 1);
+        let event = routes.delay_queue.next().await.unwrap().into_inner();
+        assert!(matches!(event, UdpQueueEvent::PendingSniff(_)));
+        routes.expired(event);
+        assert!(routes.pending_sniff_sessions.is_empty());
+        assert_eq!(routes.connecting_sessions.values().next().unwrap().packets.len(), 1);
+        routes.connecting_sessions.clear();
+
+        // The previous prefix must not complete this flow's out-of-order tail.
+        routes.packet(packet(2, &[0, 0]), Instant::now());
+        assert_eq!(routes.pending_sniff_sessions.len(), 1);
+        routes.packet(packet(0, &[1, 0]), Instant::now());
+        assert!(routes.pending_sniff_sessions.is_empty());
+        assert_eq!(routes.connecting_sessions.values().next().unwrap().packets.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn forced_domain_reassembles_quic_and_dials_the_sniffed_destination() {
+        let (mut routes, mut established, _replies, _closed) = test_routes().await;
+        routes.sniffer = Some(Arc::new(Sniffer::new(SnifferConfig {
+            enable: true,
+            override_destination: true,
+            force_domains: DomainMatcher::try_new("force-domain", &["old.example".into()])
+                .unwrap(),
+            ..Default::default()
+        })));
+        routes.allow_quic.store(true, Ordering::Relaxed);
+        let src = SocketAddr::from(([127, 0, 0, 1], 54321));
+        let dst: SocksAddr = "old.example:443".parse().unwrap();
+        let hello = build_tls_client_hello("new.example");
+        let head = v2_initial(0, &hello[5..8]);
+        let mut early = head.clone();
+        early[0] = 0xe0;
+        for data in [head, early, v2_initial(3, &hello[8..])] {
+            routes.packet(UdpPacket::new(data.into(), src.into(), dst.clone()), Instant::now());
+        }
+        assert!(routes.pending_sniff_sessions.is_empty());
+        let flow = routes.connecting_sessions.values().next().unwrap();
+        assert_eq!(flow.packets.len(), 3);
+        let outcome = tokio::time::timeout(Duration::from_secs(2), established.recv())
+            .await.unwrap().unwrap();
+        let EstablishOutcome::Success(session, _) = outcome else {
+            panic!("expected an established UDP session");
+        };
+        assert_eq!(session.session_key.1, dst);
+        assert_eq!(session.dest, SocksAddr::Domain("new.example".into(), 443));
+    }
+
+    #[tokio::test]
+    async fn full_pending_queue_falls_back_to_connecting() {
+        let (mut routes, _established, _replies, _closed) = test_routes().await;
+        routes.sniffer = Some(Arc::new(Sniffer::new(SnifferConfig {
+            enable: true, ..Default::default()
+        })));
+        routes.allow_quic.store(true, Ordering::Relaxed);
+        let dst = SocksAddr::Ip(SocketAddr::from(([127, 0, 0, 1], 443)));
+        let head = Bytes::from(v2_initial(0, &[1]));
+        for port in 1..=MAX_CONNECTING_SESSIONS + 1 {
+            let src = SocketAddr::from(([127, 0, 0, 1], port as u16));
+            routes.packet(UdpPacket::new(head.clone(), src.into(), dst.clone()), Instant::now());
+        }
+        assert_eq!(routes.pending_sniff_sessions.len(), MAX_CONNECTING_SESSIONS);
+        assert_eq!(routes.connecting_sessions.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn first_udp_burst_survives_outbound_establishment() {
+        let (mut routes, mut established, _replies, _closed) = test_routes().await;
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let destination: SocksAddr = server.local_addr().unwrap().into();
+        let source: SocketAddr = "127.0.0.1:54321".parse().unwrap();
         // This current-thread test does not yield while delivering the burst:
         // the spawned dial cannot complete until all 32 packets are admitted.
         let now = Instant::now();
