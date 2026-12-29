@@ -108,13 +108,19 @@ async fn mux_uses_carrier_target_and_only_tcp_preserves_native_udp() {
 }
 
 #[tokio::test]
-async fn failed_dial_does_not_append_to_chain() {
+async fn invalid_domain_is_rejected_before_dial_without_updating_chain() {
     let handler = local_handler(9, false, false);
-    let sess = Session {
-        destination: SocksAddr::Domain("".into(), 443),
-        ..Session::default()
-    };
-    let result = handler.connect_stream(&sess, Arc::new(NoopResolver)).await;
-    assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::InvalidInput));
-    assert!(sess.proxy_chain.is_empty());
+    for len in [0, 256] {
+        let sess = Session {
+            destination: SocksAddr::Domain("x".repeat(len).into(), 443),
+            ..Session::default()
+        };
+        let result = handler.connect_stream(&sess, Arc::new(NoopResolver)).await;
+        assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::InvalidInput));
+        assert!(sess.proxy_chain.is_empty());
+
+        let result = handler.connect_datagram(&sess, Arc::new(NoopResolver)).await;
+        assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::InvalidInput));
+        assert!(sess.proxy_chain.is_empty());
+    }
 }

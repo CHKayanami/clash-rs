@@ -32,7 +32,7 @@ pub fn build_handler(
         warn!("skip_cert_verify is set to true for {}", s.common_opts.name);
     }
 
-    let h = Handler::new(
+    Ok(Handler::new(
         HandlerOptions {
             name: s.common_opts.name.to_owned(),
             common_opts: HandlerCommonOptions {
@@ -56,45 +56,38 @@ pub fn build_handler(
                 tls_key: s.tls_key.as_deref(),
                 ..Default::default()
             })?),
-            transport: s
-                .network
-                .as_ref()
-                .map(|x| match x.as_str() {
-                    "tcp" => Ok(None),
-                    "ws" => s
-                        .ws_opts
-                        .as_ref()
-                        .map(|x| {
-                            let client: WsClient = (x, &s.common_opts)
-                                .try_into()
-                                .expect("invalid ws_opts");
-                            Some(TransportLayer::Ws(client))
-                        })
-                        .ok_or(Error::InvalidConfig(
-                            "ws_opts is required for ws".to_owned(),
-                        )),
-                    "grpc" => {
-                        let opts = s.grpc_opts.as_ref().ok_or_else(|| {
-                            Error::InvalidConfig("grpc_opts is required for grpc".to_owned())
+            transport: match s.network.as_deref() {
+                None | Some("tcp") => None,
+                Some("ws") => {
+                    let opts = s.ws_opts.as_ref().ok_or_else(|| {
+                        Error::InvalidConfig("ws_opts is required for ws".to_owned())
+                    })?;
+                    let client = WsClient::try_from((opts, &s.common_opts))
+                        .map_err(|e| {
+                            Error::InvalidConfig(format!("invalid ws options: {e}"))
                         })?;
-                        let client: GrpcClient = (s.sni.clone(), opts, &s.common_opts)
-                            .try_into()
-                            .map_err(|e| {
-                                Error::InvalidConfig(format!("invalid grpc options: {e}"))
-                            })?;
-                        Ok(Some(TransportLayer::Grpc(client)))
-                    }
-                    _ => Err(Error::InvalidConfig(format!(
-                        "unsupported trojan network: {x}"
-                    ))),
-                })
-                .transpose()?
-                .flatten(),
+                    Some(TransportLayer::Ws(client))
+                }
+                Some("grpc") => {
+                    let opts = s.grpc_opts.as_ref().ok_or_else(|| {
+                        Error::InvalidConfig("grpc_opts is required for grpc".to_owned())
+                    })?;
+                    let client = GrpcClient::try_from((
+                        s.sni.clone(), opts, &s.common_opts,
+                    ))
+                        .map_err(|e| {
+                            Error::InvalidConfig(format!("invalid grpc options: {e}"))
+                        })?;
+                    Some(TransportLayer::Grpc(client))
+                }
+                Some(network) => return Err(Error::InvalidConfig(format!(
+                    "unsupported trojan network: {network}"
+                ))),
+            },
             smux: s.smux.clone(),
         },
         connector,
-    );
-    Ok(h)
+    ))
 }
 
 impl TryFrom<&OutboundTrojan> for Handler {
@@ -131,6 +124,30 @@ mod tests {
             handler.is_ok(),
             "Trojan handler with network: tcp should parse successfully"
         );
+    }
+
+    #[test]
+    fn invalid_transport_config_returns_error() {
+        crate::tests::initialize();
+        for (network, expected) in [
+            ("ws", "ws_opts is required for ws"),
+            ("grpc", "grpc_opts is required for grpc"),
+            ("unknown", "unsupported trojan network: unknown"),
+        ] {
+            let config = OutboundTrojan {
+                common_opts: CommonConfigOptions {
+                    server: "example.com".into(),
+                    port: 443,
+                    ..Default::default()
+                },
+                network: Some(network.into()),
+                ..Default::default()
+            };
+            assert!(matches!(
+                Handler::try_from(&config),
+                Err(Error::InvalidConfig(message)) if message == expected
+            ));
+        }
     }
 
     #[test]

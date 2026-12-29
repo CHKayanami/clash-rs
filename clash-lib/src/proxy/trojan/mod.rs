@@ -32,7 +32,6 @@ pub struct HandlerOptions {
     pub port: u16,
     pub password: String,
     pub udp: bool,
-    // might support shadow-tls?
     pub tls: Option<TransportLayer>,
     pub transport: Option<TransportLayer>,
     pub smux: Option<MuxOption>,
@@ -112,7 +111,8 @@ impl Handler {
         destination: &SocksAddr,
         udp: bool,
     ) -> io::Result<AnyStream> {
-        validate_address(destination)?;
+        let mut header = [0; MAX_HEADER_LEN];
+        let len = encode_request(&mut header, &self.auth, destination, udp)?;
         let dialer = TransportDialer {
             server: &self.opts.server,
             port: self.opts.port,
@@ -125,8 +125,6 @@ impl Handler {
             ),
         };
         let mut stream = dialer.dial(self.opts.transport.as_ref()).await?;
-        let mut header = [0; MAX_HEADER_LEN];
-        let len = encode_request(&mut header, &self.auth, destination, udp)?;
         stream.write_all(&header[..len]).await?;
         stream.flush().await?;
         Ok(stream)

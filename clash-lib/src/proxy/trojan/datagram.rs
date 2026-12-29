@@ -1,6 +1,5 @@
 use std::{
     io,
-    net::{Ipv4Addr, Ipv6Addr},
     pin::Pin,
     str::from_utf8,
     task::{Context, Poll},
@@ -178,20 +177,12 @@ fn parse_packet(buf: &[u8]) -> io::Result<Frame> {
         return Ok(Frame::Need(frame_len));
     }
 
-    let port = u16::from_be_bytes([buf[addr_len], buf[addr_len + 1]]);
-    let addr = match atyp {
-        SocksAddrType::V4 => {
-            SocksAddr::from((Ipv4Addr::new(buf[1], buf[2], buf[3], buf[4]), port))
-        }
-        SocksAddrType::V6 => {
-            let ip = Ipv6Addr::from(<[u8; 16]>::try_from(&buf[1..17]).unwrap());
-            SocksAddr::from((ip, port))
-        }
-        SocksAddrType::DOMAIN => {
-            SocksAddr::try_from((domain()?, port))
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
-        }
-        _ => unreachable!(),
+    let addr = if atyp == SocksAddrType::DOMAIN {
+        let port = u16::from_be_bytes([buf[addr_len], buf[addr_len + 1]]);
+        SocksAddr::try_from((domain()?, port))
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+    } else {
+        SocksAddr::parse_wire_address(&buf[..addr_len + 2], atyp)?
     };
 
     Ok(Frame::Ready { addr, header_len, frame_len })
@@ -235,6 +226,7 @@ impl Stream for OutboundDatagramTrojan {
                     let mut frame = self.read_buf.split_to(frame_len);
                     frame.advance(header_len);
                     if frame_len > MAX_WINDOW {
+                        // poll_fill stops at the frame boundary for oversized reads.
                         debug_assert!(self.read_buf.is_empty());
                         if self.read_buf.is_empty() {
                             self.read_buf = BytesMut::new();
