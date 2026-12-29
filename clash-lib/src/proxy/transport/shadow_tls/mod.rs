@@ -1,6 +1,6 @@
 use rand::{RngExt, distr::Distribution};
 use rustls::{ClientConfig, ClientConnection, client::Resumption, pki_types::ServerName};
-use std::{io, sync::Arc};
+use std::{io::{self, Cursor}, sync::Arc};
 pub(crate) use stream::VerifiedStream;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use utils::{
@@ -17,6 +17,9 @@ use crate::{
     proxy::AnyStream,
 };
 use prelude::*;
+
+// RFC 8446 §5.2 allows 256 bytes of expansion beyond the 16 KiB plaintext.
+const MAX_TLS_FRAME_SIZE: usize = TLS_HEADER_SIZE + 16 * 1024 + 256;
 
 pub struct Client {
     host: String,
@@ -51,22 +54,18 @@ impl Client {
             ClientConnection::new(self.config.clone(), sni_name)
                 .map_err(map_io_error)?;
 
-        let mut client_hello_buf = [0u8; 1024];
-        let n = if client_conn.wants_write() {
-            client_conn
-                .write_tls(&mut std::io::Cursor::new(&mut client_hello_buf[..]))?
-        } else {
-            0
-        };
-        if n == 0 {
-            return Err(std::io::Error::other(
-                "ClientConnection did not produce ClientHello",
+        // The default hybrid key share can make ClientHello larger than 1 KiB.
+        let mut frame_buf = [0u8; MAX_TLS_FRAME_SIZE];
+        let n = client_conn.write_tls(&mut Cursor::new(&mut frame_buf[..]))?;
+        if n == 0 || client_conn.wants_write() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData, "expected a complete ShadowTLS ClientHello",
             ));
         }
 
         let hmac_handshake = Hmac::new(&self.password, (&[], &[]));
         let modified_client_hello =
-            modify_client_hello(&client_hello_buf[..n], &hmac_handshake)?;
+            modify_client_hello(&frame_buf[..n], &hmac_handshake)?;
 
         stream.write_all(&modified_client_hello).await?;
         stream.flush().await?;
@@ -75,11 +74,9 @@ impl Client {
         let mut hmac_nop_opt = None;
         let mut authorized = false;
 
-        let mut frame_buf = [0u8; 16384];
-
         while client_conn.is_handshaking() || !authorized {
             if client_conn.wants_write() {
-                let mut cursor = std::io::Cursor::new(&mut frame_buf[..]);
+                let mut cursor = Cursor::new(&mut frame_buf[..]);
                 let nw = client_conn.write_tls(&mut cursor)?;
                 if nw > 0 {
                     stream.write_all(&frame_buf[..nw]).await?;
@@ -243,4 +240,43 @@ async fn fake_request<S: AsyncRead + AsyncWrite + Unpin>(
     Ok(())
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::duplex;
 
+    #[tokio::test]
+    async fn accepts_full_tls13_record_and_rejects_one_byte_over() {
+        let mut frame = [0; MAX_TLS_FRAME_SIZE];
+        let mut record = vec![APPLICATION_DATA, 3, 3, 0x41, 0x00];
+        record.resize(TLS_HEADER_SIZE + 0x4100, 0x5a);
+        let len = read_tls_frame(&mut record.as_slice(), &mut frame).await.unwrap();
+        assert_eq!(&frame[..len], record.as_slice());
+
+        let mut oversized = &[APPLICATION_DATA, 3, 3, 0x41, 0x01][..];
+        let err = read_tls_frame(&mut oversized, &mut frame).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn sends_complete_large_client_hello() {
+        let mut client = Client::new("localhost".into(), "test".into(), true);
+        // Make the regression independent of the provider's preferred key share.
+        Arc::make_mut(&mut client.config).alpn_protocols =
+            (b'a'..=b'f').map(|c| vec![c; 200]).collect();
+
+        let (raw, mut peer) = duplex(256);
+        let receive = async move {
+            let mut frame = [0; 4096];
+            let len = read_tls_frame(&mut peer, &mut frame).await.unwrap();
+            assert!(len > 1024);
+            assert_eq!(frame[0], HANDSHAKE);
+            assert_eq!(frame[TLS_HEADER_SIZE], 1);
+            assert!(frame[..len].windows(200).any(|w| w == [b'f'; 200]));
+        };
+        let (result, ()) = tokio::join!(
+            client.wrap_shadow_tls_stream(AnyStream::new(raw)), receive,
+        );
+        assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::UnexpectedEof));
+    }
+}
