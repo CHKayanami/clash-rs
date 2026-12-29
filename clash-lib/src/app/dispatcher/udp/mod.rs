@@ -212,7 +212,7 @@ enum UdpQueueEvent {
 }
 
 struct PendingSniffSession {
-    sniffer: Box<QuicSniffer>,
+    sniffer: QuicSniffer,
     delay_key: tokio_util::time::delay_queue::Key,
     packets: Vec<UdpPacket>,
     sess: Session,
