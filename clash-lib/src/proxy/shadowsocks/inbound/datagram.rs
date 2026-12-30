@@ -11,7 +11,6 @@ use std::{
 
 use bytes::{Bytes, BytesMut};
 use futures::ready;
-use network_interface::{NetworkInterface, NetworkInterfaceConfig};
 use shadowsocks::{
     ProxySocket,
     net::UdpSocket as SsUdpSocket,
@@ -25,9 +24,9 @@ use tokio::{
 use tracing::debug;
 
 use crate::{
-    common::errors::new_io_error,
     proxy::{
         datagram::UdpPacket,
+        inbound::udp_allowed_sources,
         shadowsocks::batch::{
             FreshEncode, MAX_EMPTY_RECV_BATCHES_PER_POLL, RecvErrorTracker, SpillQueue,
         },
@@ -147,23 +146,7 @@ impl InboundShadowsocksDatagram {
         socket: ProxySocket<SsUdpSocket>,
         allow_lan: bool,
     ) -> io::Result<Self> {
-        let local_ip = socket.local_addr()?.ip().to_canonical();
-        let allowed_sources = if allow_lan {
-            None
-        } else if local_ip.is_unspecified() {
-            // Wildcard UDP sockets have no per-packet local endpoint. Resolve
-            // local interface addresses once instead of allowing remote hosts.
-            let interfaces = NetworkInterface::show().map_err(new_io_error)?;
-            Some(
-                interfaces
-                    .into_iter()
-                    .flat_map(|iface| iface.addr)
-                    .map(|addr| addr.ip().to_canonical())
-                    .collect(),
-            )
-        } else {
-            Some(HashSet::from([local_ip]))
-        };
+        let allowed_sources = udp_allowed_sources(socket.local_addr()?, allow_lan)?;
         Ok(Self {
             sessions: SessionTable::default(),
             allowed_sources,

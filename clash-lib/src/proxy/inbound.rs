@@ -3,9 +3,11 @@ mod forward;
 pub(crate) use forward::{Protocol, ProxyInbound};
 
 use async_trait::async_trait;
+use network_interface::{NetworkInterface, NetworkInterfaceConfig};
 use std::{
+    collections::HashSet,
     io::{self, ErrorKind},
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     time::Duration,
 };
 use tokio::time::sleep;
@@ -13,6 +15,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tracing::warn;
 
 use crate::{
+    common::errors::new_io_error,
     proxy::utils::{ToCanonical, apply_tcp_options, try_create_dualstack_tcplistener},
     runner::{ListenerReady, ServiceContext},
 };
@@ -55,10 +58,26 @@ where
     Fut: Future + Send + 'static,
     Fut::Output: Send + 'static,
 {
+    loop {
+        let (socket, peer) = accept_with_backoff(&listener, label).await;
+        if let Some((src, _)) = accept_tcp(&socket, peer, allow_lan, label) {
+            // Client reads (including mixed protocol detection) run off this loop.
+            connections.spawn_connection(handle(socket, src));
+        }
+    }
+}
+
+pub(super) fn listener_backoff(previous: Duration) -> Duration {
+    (previous * 2).clamp(Duration::from_millis(50), Duration::from_secs(1))
+}
+
+pub(super) async fn accept_with_backoff(
+    listener: &TcpListener, label: &str,
+) -> (TcpStream, SocketAddr) {
     let mut backoff = Duration::ZERO;
     loop {
-        let (socket, peer) = match listener.accept().await {
-            Ok(pair) => pair,
+        match listener.accept().await {
+            Ok(pair) => return pair,
             Err(e) => {
                 if matches!(
                     e.kind(),
@@ -69,27 +88,18 @@ where
                     continue;
                 }
                 // Limit CPU and log usage during descriptor exhaustion.
-                backoff = (backoff * 2).clamp(
-                    Duration::from_millis(50),
-                    Duration::from_secs(1),
-                );
+                backoff = listener_backoff(backoff);
                 warn!("{label} accept error: {e}, retrying in {backoff:?}");
                 sleep(backoff).await;
-                continue;
             }
-        };
-        backoff = Duration::ZERO;
-        if let Some(src) = accept_tcp(&socket, peer, allow_lan, label) {
-            // Client reads (including mixed protocol detection) run off this loop.
-            connections.spawn_connection(handle(socket, src));
         }
     }
 }
 
-/// Accept-time gate shared by every TCP inbound.
+/// Accept-time gate for ordinary TCP listeners.
 ///
 /// Canonicalizes the peer address, enforces `allow_lan`, and applies the
-/// standard socket options. Returns the canonical source address, or `None` if
+/// standard socket options. Returns the canonical peer and local addresses, or `None` if
 /// the connection was rejected and should be dropped.
 ///
 /// Note this rejects after `accept()` rather than by binding to loopback — the
@@ -99,18 +109,18 @@ pub(crate) fn accept_tcp(
     peer_addr: SocketAddr,
     allow_lan: bool,
     who: &str,
-) -> Option<SocketAddr> {
+) -> Option<(SocketAddr, SocketAddr)> {
     let src_addr = peer_addr.to_canonical();
 
-    let local_ip = match socket.local_addr() {
-        Ok(addr) => addr.ip().to_canonical(),
+    let local = match socket.local_addr() {
+        Ok(addr) => addr.to_canonical(),
         Err(e) => {
             warn!("{who} failed to get local address for {src_addr}: {e}");
             return None;
         }
     };
 
-    if !allow_lan && src_addr.ip() != local_ip {
+    if !allow_lan && src_addr.ip() != local.ip() {
         warn!("{who}: connection from {src_addr} is not allowed");
         return None;
     }
@@ -120,7 +130,30 @@ pub(crate) fn accept_tcp(
         return None;
     }
 
-    Some(src_addr)
+    Some((src_addr, local))
+}
+
+pub(super) fn udp_allowed_sources(
+    local: SocketAddr, allow_lan: bool,
+) -> io::Result<Option<HashSet<IpAddr>>> {
+    let local_ip = local.ip().to_canonical();
+    Ok(if allow_lan {
+        None
+    } else if local_ip.is_unspecified() {
+        // Wildcard UDP sockets have no per-packet local endpoint. Resolve
+        // local interface addresses instead of allowing remote hosts.
+        Some(local_udp_ips()?)
+    } else {
+        Some(HashSet::from([local_ip]))
+    })
+}
+
+pub(super) fn local_udp_ips() -> io::Result<HashSet<IpAddr>> {
+    Ok(NetworkInterface::show().map_err(new_io_error)?
+        .into_iter()
+        .flat_map(|iface| iface.addr)
+        .map(|addr| addr.ip().to_canonical())
+        .collect())
 }
 
 #[cfg(test)]

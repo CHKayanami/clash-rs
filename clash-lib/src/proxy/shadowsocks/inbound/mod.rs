@@ -144,7 +144,7 @@ impl InboundHandlerTrait for ShadowsocksInbound {
                     // the *accepted* socket's local address. Comparing against
                     // the listener's instead silently disabled allow-lan
                     // whenever it was bound to a wildcard address.
-                    let Some(src_addr) = accept_tcp(
+                    let Some((src_addr, _)) = accept_tcp(
                         &stream,
                         peer_addr,
                         self.allow_lan,

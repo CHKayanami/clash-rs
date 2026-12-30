@@ -179,8 +179,8 @@ fn build_handler(
             (common_opts.listen.0, common_opts.port).into(),
             common_opts.allow_lan,
             dispatcher,
-            network.clone(),
-            target.clone(),
+            network,
+            target,
             fw_mark,
         )
         .inspect_err(|x| {

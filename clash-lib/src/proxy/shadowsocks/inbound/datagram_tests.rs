@@ -1,5 +1,6 @@
 use std::{collections::HashMap, net::SocketAddr, time::Duration};
 use super::*;
+use crate::common::errors::new_io_error;
 use crate::proxy::{
     datagram::batch::{DatagramBatch, PacketBatch},
     shadowsocks::batch::PendingPacket,

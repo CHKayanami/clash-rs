@@ -4,6 +4,12 @@ use futures::{SinkExt, StreamExt};
 use crate::proxy::utils::new_dual_stack_udp_socket;
 use tokio::time::{timeout, Duration};
 
+impl NativeDatagram {
+    pub(crate) fn queue_received_for_test(&mut self, packet: UdpPacket) {
+        self.recv_queue.push_back(Received::mapped(packet));
+    }
+}
+
 #[tokio::test]
 async fn native_udp_rejects_domains_and_recovers_after_send_errors() {
     let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();

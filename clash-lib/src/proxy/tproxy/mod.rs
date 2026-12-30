@@ -2,7 +2,7 @@ use crate::runner::ListenerReady;
 use crate::proxy::AnyStream;
 use super::{
     datagram::UdpPacket,
-    inbound::InboundHandlerTrait,
+    inbound::{InboundHandlerTrait, accept_with_backoff, listener_backoff},
 };
 use crate::{
     app::dispatcher::Dispatcher,
@@ -14,15 +14,16 @@ use crate::{
 
 use async_trait::async_trait;
 use clash_common::udp::{BatchReceiver, MAX_BATCH, enable_gro};
-use socket2::{Domain, Protocol, Socket, Type as SocketType};
+use socket2::{Socket, Type as SocketType};
 use std::{
     io,
     mem::size_of_val,
     net::{IpAddr, SocketAddr},
     os::fd::AsRawFd,
     sync::Arc,
+    time::Duration,
 };
-use tokio::{net::{TcpListener, UdpSocket}, task::consume_budget};
+use tokio::{net::{TcpListener, UdpSocket}, task::consume_budget, time::sleep};
 use tracing::{debug, trace, warn};
 
 pub struct TproxyInbound {
@@ -30,32 +31,6 @@ pub struct TproxyInbound {
     udp: bool,
     dispatcher: Arc<Dispatcher>,
     fw_mark: Option<u32>,
-}
-
-impl Drop for TproxyInbound {
-    fn drop(&mut self) {
-        debug!("Tproxy inbound listener on {} stopped", self.addr);
-    }
-}
-
-/// TPROXY receives traffic that was redirected in the mangle PREROUTING chain,
-/// which is by definition traffic from *other* hosts — a locally originated
-/// connection never reaches it. Filtering by source the way the http/socks
-/// inbounds do would therefore reject essentially everything, and the
-/// `IP_TRANSPARENT` socket's local address is the pre-redirect destination
-/// rather than our own, so that comparison would not even be meaningful here.
-///
-/// `allow-lan` is consequently not enforced for tproxy. Say so out loud rather
-/// than silently discarding the setting.
-fn warn_allow_lan_unenforced(addr: SocketAddr, allow_lan: bool) {
-    if !allow_lan {
-        warn!(
-            "tproxy inbound {} does not enforce allow-lan: TPROXY only receives \
-             traffic from other hosts, so filtering by source would reject \
-             everything. Restrict access with firewall rules instead.",
-            addr
-        );
-    }
 }
 
 impl TproxyInbound {
@@ -66,7 +41,9 @@ impl TproxyInbound {
         dispatcher: Arc<Dispatcher>,
         fw_mark: Option<u32>,
     ) -> Self {
-        warn_allow_lan_unenforced(addr, allow_lan);
+        if !allow_lan {
+            warn!("tproxy {addr} ignores allow-lan; restrict access with firewall rules");
+        }
         Self {
             addr,
             udp,
@@ -87,40 +64,13 @@ impl InboundHandlerTrait for TproxyInbound {
     }
 
     async fn listen_tcp(&self, ready: ListenerReady) -> io::Result<()> {
-        let (socket, dualstack) =
-            try_create_dualstack_socket(self.addr, SocketType::STREAM)?;
-        if dualstack || self.addr.is_ipv4() {
-            // set ipv4 transparent
-            socket.set_ip_transparent_v4(true)?;
-        }
-        if self.addr.is_ipv6() {
-            socket.set_ip_transparent_v6(true)?;
-        }
-        socket.set_nonblocking(true)?;
-        // For fast restart, avoid Address In Use while old sockets linger in
-        // TIME_WAIT — the shared `try_create_dualstack_tcplistener` does this
-        // too, but tproxy builds its listener by hand.
-        socket.set_reuse_address(true)?;
-        // Set keepalive & TCP_NODELAY on the listener so accepted sockets inherit them.
-        apply_tcp_socket_options(&socket)?;
-        socket.bind(&self.addr.into())?;
-        socket.listen(1024)?;
-
-        let listener = TcpListener::from_std(socket.into())?;
-
+        let listener = bind_tcp(self.addr)?;
         ready.notify();
 
         loop {
-            let (socket, peer_addr) = match listener.accept().await {
-                Ok(s) => s,
-                Err(e) => {
-                    warn!("tproxy inbound accept error: {e}");
-                    continue;
-                }
-            };
+            let (socket, peer_addr) = accept_with_backoff(&listener, "tproxy").await;
             let src_addr = peer_addr.to_canonical();
 
-            // local_addr is getsockname
             let orig_dst = match socket.local_addr() {
                 Ok(addr) => addr.to_canonical(),
                 Err(e) => {
@@ -150,43 +100,7 @@ impl InboundHandlerTrait for TproxyInbound {
     }
 
     async fn listen_udp(&self, ready: ListenerReady) -> io::Result<()> {
-        let (socket, dual_stack) =
-            try_create_dualstack_socket(self.addr, SocketType::DGRAM)?;
-        if dual_stack || self.addr.is_ipv4() {
-            // set ipv4 transparent
-            // IPv6 doesn't require this
-            socket.set_ip_transparent_v4(true)?;
-        }
-        if self.addr.is_ipv6() {
-            // This might not be necessary
-            socket.set_ip_transparent_v6(true)?;
-        }
-        socket.set_reuse_port(true)?;
-        socket.set_nonblocking(true)?;
-        socket.set_broadcast(true)?;
-        if let Err(error) = socket.set_recv_buffer_size(UDP_RECV_BUFFER_SIZE) {
-            debug!(
-                "TProxy UDP failed to set SO_RCVBUF to {UDP_RECV_BUFFER_SIZE}: {error}"
-            );
-        }
-        set_ip_recv_orig_dstaddr(
-            if self.addr.is_ipv4() {
-                libc::IPPROTO_IP
-            } else {
-                libc::IPPROTO_IPV6
-            },
-            &socket,
-        )?;
-        if dual_stack {
-            set_ip_recv_orig_dstaddr(libc::IPPROTO_IP, &socket)?;
-        }
-        socket.bind(&self.addr.into())?;
-
-        let listener = UdpSocket::from_std(socket.into())?;
-        if let Err(error) = enable_gro(&listener) {
-            debug!("TProxy UDP GRO unavailable; using ordinary datagrams: {error}");
-        }
-
+        let listener = bind_udp(self.addr)?;
         ready.notify();
 
         handle_inbound_datagram(
@@ -196,6 +110,52 @@ impl InboundHandlerTrait for TproxyInbound {
         )
         .await
     }
+}
+
+fn bind_tcp(addr: SocketAddr) -> io::Result<TcpListener> {
+    let (socket, _) = transparent_socket(addr, SocketType::STREAM)?;
+    socket.set_reuse_address(true)?;
+    // Set keepalive & TCP_NODELAY on the listener so accepted sockets inherit them.
+    apply_tcp_socket_options(&socket)?;
+    socket.bind(&addr.into())?;
+    socket.listen(1024)?;
+
+    TcpListener::from_std(socket.into())
+}
+
+fn bind_udp(addr: SocketAddr) -> io::Result<UdpSocket> {
+    let (socket, dual_stack) = transparent_socket(addr, SocketType::DGRAM)?;
+    socket.set_reuse_port(true)?;
+    if let Err(error) = socket.set_recv_buffer_size(UDP_RECV_BUFFER_SIZE) {
+        debug!(
+            "TProxy UDP failed to set SO_RCVBUF to {UDP_RECV_BUFFER_SIZE}: {error}"
+        );
+    }
+    if addr.is_ipv4() || dual_stack {
+        enable_original_dst(&socket, libc::IPPROTO_IP, libc::IP_RECVORIGDSTADDR)?;
+    }
+    if addr.is_ipv6() {
+        enable_original_dst(&socket, libc::IPPROTO_IPV6, libc::IPV6_RECVORIGDSTADDR)?;
+    }
+    socket.bind(&addr.into())?;
+
+    let listener = UdpSocket::from_std(socket.into())?;
+    if let Err(error) = enable_gro(&listener) {
+        debug!("TProxy UDP GRO unavailable; using ordinary datagrams: {error}");
+    }
+    Ok(listener)
+}
+
+fn transparent_socket(addr: SocketAddr, kind: SocketType) -> io::Result<(Socket, bool)> {
+    let (socket, dual_stack) = try_create_dualstack_socket(addr, kind)?;
+    if addr.is_ipv4() || dual_stack {
+        socket.set_ip_transparent_v4(true)?;
+    }
+    if addr.is_ipv6() {
+        socket.set_ip_transparent_v6(true)?;
+    }
+    socket.set_nonblocking(true)?;
+    Ok((socket, dual_stack))
 }
 
 /// Target receive socket buffer size for high-throughput UDP/QUIC traffic.
@@ -211,22 +171,7 @@ fn create_transparent_reply_socket(
     fw_mark: Option<u32>,
 ) -> io::Result<UdpSocket> {
     let src = src.to_canonical();
-    let domain = if src.is_ipv4() {
-        Domain::IPV4
-    } else {
-        Domain::IPV6
-    };
-
-    let socket = Socket::new(domain, SocketType::DGRAM, Some(Protocol::UDP))?;
-
-    // Allow binding to a non-local address.
-    if src.is_ipv4() {
-        socket.set_ip_transparent_v4(true)?;
-    } else {
-        socket.set_ip_transparent_v6(true)?;
-    }
-
-    socket.set_nonblocking(true)?;
+    let (socket, _) = transparent_socket(src, SocketType::DGRAM)?;
     socket.set_reuse_address(true)?;
     socket.set_reuse_port(true)?;
 
@@ -239,11 +184,25 @@ fn create_transparent_reply_socket(
     UdpSocket::from_std(socket.into())
 }
 
-/// How many consecutive receive failures to tolerate before concluding the
-/// socket is unusable. Guards against a hot loop on a permanent error while
-/// still riding out the transient ones (`ECONNREFUSED` from an inbound ICMP
-/// port-unreachable, `EINTR`, and friends) that used to kill the listener.
-const MAX_CONSECUTIVE_RECV_ERRORS: usize = 32;
+// A single ICMP error belongs to a datagram. Repeated errors still need
+// backoff so a broken socket cannot occupy a worker indefinitely.
+fn recv_delay(error: &io::Error, backoff: &mut Duration) -> Option<Duration> {
+    match error.raw_os_error() {
+        Some(libc::EBADF | libc::ENOTSOCK | libc::EINVAL) => return None,
+        Some(libc::EINTR) => return Some(Duration::ZERO),
+        _ => {}
+    }
+    let previous = *backoff;
+    *backoff = listener_backoff(previous);
+    if matches!(error.kind(), io::ErrorKind::ConnectionRefused
+        | io::ErrorKind::ConnectionReset | io::ErrorKind::HostUnreachable
+        | io::ErrorKind::NetworkUnreachable | io::ErrorKind::TimedOut)
+    {
+        Some(previous)
+    } else {
+        Some(*backoff)
+    }
+}
 
 async fn handle_inbound_datagram(
     fw_mark: Option<u32>,
@@ -260,21 +219,22 @@ async fn handle_inbound_datagram(
     dispatcher.dispatch_transparent_udp(sess, move |ingress| async move {
         let mut receiver = BatchReceiver::default();
         let mut packets = Vec::with_capacity(UDP_RECV_VEC_CAPACITY);
-        let mut consecutive_errors = 0usize;
+        let mut backoff = Duration::ZERO;
 
         loop {
             match receiver.recv_batch(&socket, &mut packets, MAX_BATCH).await {
-                Ok(_) => consecutive_errors = 0,
+                Ok(_) => backoff = Duration::ZERO,
                 Err(e) => {
-                    consecutive_errors += 1;
-                    if consecutive_errors >= MAX_CONSECUTIVE_RECV_ERRORS {
-                        warn!(
-                            "tproxy udp recv failed {} times in a row: {}",
-                            consecutive_errors, e
-                        );
+                    let Some(delay) = recv_delay(&e, &mut backoff) else {
+                        warn!("tproxy UDP socket unusable: {e}");
                         break;
+                    };
+                    if !delay.is_zero() {
+                        if delay < Duration::from_secs(1) {
+                            warn!("tproxy UDP receive error: {e}, retrying in {delay:?}");
+                        }
+                        sleep(delay).await;
                     }
-                    debug!("tproxy udp recv error (continuing): {}", e);
                     continue;
                 }
             }
@@ -294,35 +254,13 @@ async fn handle_inbound_datagram(
         }
     }, move |source| create_transparent_reply_socket(source, fw_mark)).await;
 
-    // Inbound TCP and UDP listeners share a single `try_join_all` inside a
-    // critical task; return `Ok(())` so a UDP-only failure stops only UDP
-    // without cancelling TCP or triggering global shutdown.
+    // Keep the sibling TCP listener alive if UDP routing shuts down.
     Ok(())
 }
 
-fn set_ip_recv_orig_dstaddr(
-    level: libc::c_int,
-    socket: &Socket,
-) -> io::Result<()> {
-    let opt = match level {
-        libc::IPPROTO_IP => libc::IP_RECVORIGDSTADDR,
-        libc::IPPROTO_IPV6 => libc::IPV6_RECVORIGDSTADDR,
-        _ => unreachable!("invalid sockopt level {}", level),
-    };
-
-    let enable: libc::c_int = 1;
-    set_socket_option(socket, level, opt, enable)
-}
-
-fn set_socket_option(
-    socket: &Socket,
-    level: i32,
-    opt: i32,
-    val: i32,
-) -> io::Result<()> {
+fn enable_original_dst(socket: &Socket, level: i32, opt: i32) -> io::Result<()> {
     let fd = socket.as_raw_fd();
-
-    let enable: libc::c_int = val;
+    let enable: libc::c_int = 1;
 
     // SAFETY: `fd` belongs to a live `Socket`, and `enable` is a valid
     // initialized `libc::c_int` matching the passed option length.
@@ -342,3 +280,6 @@ fn set_socket_option(
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;
