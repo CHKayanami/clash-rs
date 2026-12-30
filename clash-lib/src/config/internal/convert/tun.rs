@@ -185,7 +185,7 @@ pub fn convert(
                 })
                 .collect::<Result<Vec<_>, _>>()?;
 
-            Ok(config::TunConfig {
+            let cfg = config::TunConfig {
                 enable: t.enable,
                 enable_tcp: t.enable_tcp.unwrap_or(true),
                 device_id,
@@ -253,7 +253,12 @@ pub fn convert(
                         }
                     }
                 },
-            })
+            };
+            #[cfg(target_os = "linux")]
+            if cfg.enable && (cfg.route_all || !cfg.routes.is_empty()) {
+                cfg.validate_policy().map_err(|error| Error::InvalidConfig(error.into()))?;
+            }
+            Ok(cfg)
         }
         None => Ok(config::TunConfig::default()),
     }
@@ -327,6 +332,39 @@ mod tests {
                 "enable: true\nauto-route: true\nauto-redirect: true\nso-mark: {mark}\n",
             )).unwrap();
             assert!(convert(Some(raw)).unwrap_err().to_string().contains("nonzero so-mark"));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn policy_routes_require_an_independent_table_and_mark() {
+        for mode in ["routes: [192.0.2.0/24]", "auto-route: true",
+            "auto-route: true\nauto-redirect: true"] {
+            for field in ["so-mark: 0", "iproute2-table-index: 0", "iproute2-table-index: 253",
+                "iproute2-table-index: 254", "iproute2-table-index: 255"] {
+                let raw = yaml_serde::from_str(&format!("enable: true\n{mode}\n{field}\n")).unwrap();
+                assert!(convert(Some(raw)).is_err(), "{mode}: {field}");
+            }
+        }
+        let raw = yaml_serde::from_str(
+            "enable: true\ngateway-v6: null\ninet6-route-address: ['2001:db8::/64']",
+        ).unwrap();
+        assert!(convert(Some(raw)).unwrap_err().to_string().contains("gateway-v6"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn policy_priorities_leave_room_for_local_and_adjacent_rules() {
+        for index in [0, 1, 2, 3, 4, u32::MAX - 1, u32::MAX] {
+            let raw = yaml_serde::from_str(&format!(
+                "enable: true\nauto-route: true\niproute2-rule-index: {index}\n",
+            )).unwrap();
+            let result = convert(Some(raw));
+            if (4..u32::MAX).contains(&index) {
+                assert_eq!(result.unwrap().iproute2_rule_index, Some(index));
+            } else {
+                assert!(result.unwrap_err().to_string().contains("iproute2-rule-index"));
+            }
         }
     }
 

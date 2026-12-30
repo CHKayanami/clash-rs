@@ -33,7 +33,7 @@ use std::{
 use tracing::warn;
 use ipnet::IpNet;
 
-use crate::config::internal::{config::TunConfig, tun::validate_interface_name};
+use crate::config::internal::{config::TunConfig, tun::{DEFAULT_SO_MARK, validate_interface_name}};
 use nft_sets::write_sets;
 
 // Distinct from the outbound socket bypass mark. Only packets selected by our
@@ -196,7 +196,7 @@ fn rules(cfg: &TunConfig, device: &str, table: &str, tcp_port: Option<u16>) -> i
 
 fn rules_with_sources(cfg: &TunConfig, device: &str, table: &str, tcp_port: Option<u16>,
     sources: &[IpNet]) -> io::Result<String> {
-    let bypass = cfg.so_mark.unwrap_or(0x162);
+    let bypass = cfg.so_mark.unwrap_or(DEFAULT_SO_MARK);
     debug_assert!(!matches!(bypass, 0 | INPUT_MARK | BYPASS_MARK));
     let device = quote(device)?;
     let mut script = format!("add table inet {table}\n");

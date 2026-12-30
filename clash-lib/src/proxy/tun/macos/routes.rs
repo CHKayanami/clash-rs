@@ -4,6 +4,7 @@ use ipnet::IpNet;
 use route_manager::{Route as NativeRoute, RouteKind, RouteManager};
 use tracing::warn;
 
+use super::super::prefixes::exclude_networks;
 use crate::{app::net::{get_explicit_outbound_interface, get_interface_by_name},
     config::internal::config::TunConfig};
 
@@ -55,15 +56,17 @@ pub(super) struct Plan {
 
 impl Plan {
     pub(super) fn new(cfg: &TunConfig, name: &str) -> Self {
+        let defaults;
         let networks = if cfg.route_all {
             let mut networks = vec!["0.0.0.0/1".parse().unwrap(), "128.0.0.0/1".parse().unwrap()];
             if cfg.gateway_v6.is_some() {
                 networks.extend(["::/1".parse::<IpNet>().unwrap(), "8000::/1".parse::<IpNet>().unwrap()]);
             }
-            networks
-        } else { cfg.routes.clone() };
+            defaults = networks;
+            &defaults
+        } else { &cfg.routes };
         let mut capture: BTreeSet<_> = exclude_networks(networks, &cfg.route_exclude_address)
-            .into_iter().flat_map(|net| net.subnets(net.prefix_len().max(1)).unwrap())
+            .into_iter().flat_map(|(net, _)| net.subnets(net.prefix_len().max(1)).unwrap())
             .map(|destination| Route { destination, interface: name.to_owned(),
                 gateway: None, scoped: false }).collect();
         if let Some(server) = super::dns::server(cfg) {
@@ -100,22 +103,6 @@ impl Plan {
         }
         &self.routes
     }
-}
-
-/// Leave exclusions to the original LAN/VPN routes. Aggregate exclusions first
-/// to avoid repeatedly splitting overlapping prefixes.
-fn exclude_networks(mut networks: Vec<IpNet>, excludes: &[IpNet]) -> Vec<IpNet> {
-    for exclude in IpNet::aggregate(&excludes.to_vec()) {
-        let mut pending = networks;
-        networks = Vec::new();
-        while let Some(network) = pending.pop() {
-            if exclude.contains(&network) { continue; }
-            if network.contains(&exclude) {
-                pending.extend(network.subnets(network.prefix_len() + 1).unwrap());
-            } else { networks.push(network.trunc()); }
-        }
-    }
-    IpNet::aggregate(&networks)
 }
 
 pub(super) trait Backend {

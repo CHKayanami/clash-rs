@@ -26,6 +26,7 @@ mod tun;
 
 use super::{
     config::{self, Profile},
+    tun::DEFAULT_SO_MARK,
     proxy::{OutboundGroupProtocol, map_serde_error},
 };
 
@@ -49,7 +50,10 @@ pub(super) fn convert(mut c: def::Config) -> Result<config::Config, Error> {
         );
     }
     let ebpf_enabled = c.ebpf.as_ref().map(|e| e.enable).unwrap_or(false);
-    let tun_route_all = c.tun.as_ref().map(|t| t.route_all).unwrap_or(false);
+    let tun_policy = c.tun.as_ref().is_some_and(|t| {
+        t.enable && (t.route_all || [&t.routes, &t.inet4_route_address, &t.inet6_route_address]
+            .into_iter().any(|routes| routes.as_ref().is_some_and(|r| !r.is_empty())))
+    });
 
     let conf_routing_mark = c.routing_mark;
     let conf_tun_mark = c.tun.as_ref().and_then(|t| t.so_mark);
@@ -92,8 +96,8 @@ pub(super) fn convert(mut c: def::Config) -> Result<config::Config, Error> {
         {
             Some(0x2dae)
         }
-    } else if tun_route_all {
-        Some(0x162)
+    } else if tun_policy {
+        Some(DEFAULT_SO_MARK)
     } else {
         None
     };
@@ -264,9 +268,41 @@ mod tests {
             let yaml = format!("{dns}tun:\n  enable: true\n  auto-route: true\n");
             let cfg = convert(yaml_serde::from_str(&yaml).unwrap()).unwrap();
             let expected = cfg!(target_os = "linux").then_some(0x162);
+            assert_eq!(cfg.general.routing_mask, expected);
             assert_eq!(cfg.tun.so_mark, expected);
             assert_eq!(cfg.dns.fw_mark, expected);
         }
+    }
+
+    #[test]
+    fn explicit_tun_routes_set_outbound_and_dns_marks() {
+        for route in ["routes: [192.0.2.1/32]", "inet4-route-address: [192.0.2.0/24]",
+            "inet6-route-address: ['2001:db8::/32']"] {
+            let yaml = format!("tun:\n  enable: true\n  {route}\n");
+            let cfg = convert(yaml_serde::from_str(&yaml).unwrap()).unwrap();
+            let expected = cfg!(target_os = "linux").then_some(0x162);
+            assert_eq!(cfg.general.routing_mask, expected);
+            assert_eq!(cfg.tun.so_mark, expected);
+            assert_eq!(cfg.dns.fw_mark, expected);
+        }
+    }
+
+    #[test]
+    fn disabled_tun_does_not_inject_a_mark() {
+        for route in ["auto-route: true", "routes: [192.0.2.1/32]"] {
+            let yaml = format!("tun:\n  enable: false\n  {route}\n");
+            let cfg = convert(yaml_serde::from_str(&yaml).unwrap()).unwrap();
+            assert_eq!(cfg.general.routing_mask, None);
+            assert_eq!(cfg.tun.so_mark, None);
+            assert_eq!(cfg.dns.fw_mark, None);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn zero_routing_mark_cannot_override_tun_bypass() {
+        let yaml = "routing-mark: 0\ntun: {enable: true, auto-route: true}";
+        assert!(convert(yaml_serde::from_str(yaml).unwrap()).is_err());
     }
 
     #[test]

@@ -654,7 +654,7 @@ mod route_rollback_tests {
                 gateway: "198.18.0.1/30".parse().unwrap(),
                 gateway_v6: Some("fd00::1/64".parse().unwrap()), ..Default::default() };
             let error = TunRunner::prepare_device(&cfg).await.err().unwrap().to_string();
-            assert!(error.contains("default route") && error.contains("expected"), "{error}");
+            assert!(error.contains("::/0 in table 2022"), "{error}");
             let remaining = ip(&["-4", "route", "show", "table", "2022"]);
             assert!(!remaining.contains("default"));
             assert!(remaining.contains("198.51.100.0/24"));

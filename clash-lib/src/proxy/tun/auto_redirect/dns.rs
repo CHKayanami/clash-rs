@@ -6,7 +6,7 @@ use crate::{
     config::internal::config::{DnsHijack, DnsHijackRule, TunConfig},
     session::Network,
 };
-use super::{INPUT_MARK, scope_exclusions, nft_sets::write_set};
+use super::{DEFAULT_SO_MARK, INPUT_MARK, scope_exclusions, nft_sets::write_set};
 
 // Output packets selected by the route/mangle chain already leave through TUN
 // with their original destination and use the original hijack rules. DNS DNAT
@@ -75,7 +75,7 @@ fn write_local_rules(script: &mut String, cfg: &TunConfig, quoted_device: &str,
         }
     }
     let mut add = |rule: String| script.push_str(&format!("add rule inet {table} {chain} {rule}\n"));
-    add(format!("meta mark {} return", cfg.so_mark.unwrap_or(0x162)));
+    add(format!("meta mark {} return", cfg.so_mark.unwrap_or(DEFAULT_SO_MARK)));
     add(format!("iifname {quoted_device} return"));
     add("iifname \"lo\" return".into());
     add("ct direction reply return".into());
@@ -112,7 +112,7 @@ pub(super) fn write_rules(script: &mut String, cfg: &TunConfig, quoted_device: &
     let mut add = |rule: String| {
         script.push_str(&format!("add rule inet {table} {chain} {rule}\n"));
     };
-    add(format!("meta mark {} return", cfg.so_mark.unwrap_or(0x162)));
+    add(format!("meta mark {} return", cfg.so_mark.unwrap_or(DEFAULT_SO_MARK)));
     add(format!("{interface} {quoted_device} return"));
     // Never expose the resolver on host addresses, including WAN, bridge
     // and LAN service addresses. This applies to both UDP and TCP DNS.

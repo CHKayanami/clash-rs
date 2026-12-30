@@ -12,7 +12,7 @@ use std::{
 };
 use yaml_serde::Value;
 
-const DEFAULT_ROUTE_TABLE: u32 = 2468;
+pub(crate) const DEFAULT_ROUTE_TABLE: u32 = 2468;
 
 use super::{
     config::BindAddress,

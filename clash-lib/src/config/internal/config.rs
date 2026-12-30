@@ -10,7 +10,7 @@ use crate::{
     },
     common::auth,
     config::{
-        def::{self, LogLevel, RunMode},
+        def::{self, DEFAULT_ROUTE_TABLE, LogLevel, RunMode},
         internal::{proxy::OutboundProxy, rule::RuleType},
         utils::deserialize_map_string_or_seq,
     },
@@ -303,6 +303,28 @@ pub(crate) struct TunConfig {
     pub(crate) dns_hijack: DnsHijack,
 }
 
+#[cfg(target_os = "linux")]
+impl TunConfig {
+    pub(crate) fn validate_policy(&self) -> Result<(), &'static str> {
+        if matches!(self.route_table, 0 | 253..=255) {
+            return Err("tun.iproute2-table-index must select a dedicated routing table");
+        }
+        // Reserve priority zero for local routes and room for priority - 3 .. + 1.
+        if matches!(self.iproute2_rule_index, Some(0..=3 | u32::MAX)) {
+            return Err("tun.iproute2-rule-index must be in 4..=4294967294");
+        }
+        if self.so_mark == Some(0) {
+            return Err("TUN policy routing requires a nonzero so-mark");
+        }
+        if !self.route_all && self.gateway_v6.is_none()
+            && self.routes.iter().any(|net| net.addr().is_ipv6())
+        {
+            return Err("explicit IPv6 routes require tun.gateway-v6");
+        }
+        Ok(())
+    }
+}
+
 impl Default for TunConfig {
     fn default() -> Self {
         Self {
@@ -323,7 +345,7 @@ impl Default for TunConfig {
             mtu: None,
             gso: None,
             so_mark: None,
-            route_table: 0,
+            route_table: DEFAULT_ROUTE_TABLE,
             iproute2_rule_index: None,
             strict_route: false,
             endpoint_independent_nat: false,

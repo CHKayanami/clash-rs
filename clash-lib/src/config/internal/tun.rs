@@ -3,6 +3,8 @@ use url::Url;
 #[cfg(windows)]
 use uuid::Uuid;
 
+pub(crate) const DEFAULT_SO_MARK: u32 = 0x162;
+
 // Auto-redirect uses complete packet/conntrack mark values. Zero is unknown.
 pub(crate) const AUTO_REDIRECT_INPUT_MARK: u32 = 0x163;
 pub(crate) const AUTO_REDIRECT_BYPASS_MARK: u32 = 0x164;

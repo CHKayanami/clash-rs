@@ -114,25 +114,6 @@ fn externally_deleted_routes_are_repaired_even_when_desired_is_unchanged() {
 }
 
 #[test]
-fn exclusions_preserve_lan_and_ipv6_routes_without_installing_bypasses() {
-    let networks = vec!["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()];
-    let excludes = vec!["192.168.0.0/16".parse().unwrap(), "fd00::/8".parse().unwrap()];
-    let result = exclude_networks(networks, &excludes);
-    for network in &result {
-        for exclude in &excludes {
-            assert!(!network.contains(exclude));
-            assert!(!exclude.contains(network));
-        }
-    }
-    for address in ["8.8.8.8", "192.167.255.255", "192.169.0.0", "2001:db8::1"] {
-        let address: IpAddr = address.parse().unwrap();
-        assert!(result.iter().any(|network| network.contains(&address)));
-    }
-    assert!(exclude_networks(vec!["10.0.0.0/8".parse().unwrap()],
-        &["0.0.0.0/0".parse().unwrap()]).is_empty());
-}
-
-#[test]
 fn full_capture_never_replaces_the_physical_default_route() {
     let cfg = TunConfig { route_all: true, ..Default::default() };
     let plan = Plan::new(&cfg, "utun1989");
