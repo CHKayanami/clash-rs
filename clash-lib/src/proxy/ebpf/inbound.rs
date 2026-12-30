@@ -79,7 +79,7 @@ impl EbpfInbound {
                 dns_resolver.clone(),
                 Arc::new(bypass_trie),
                 Arc::new(proxy_trie),
-                Arc::downgrade(&dispatcher),
+                &dispatcher,
             );
             let weak = Arc::downgrade(&offloader);
             let hook: DnsResolutionHook = Arc::new(move |domain: &str, ips: &[IpAddr], _ttl: Duration| {

@@ -7,18 +7,22 @@ use nix::sys::socket::{setsockopt, sockopt};
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use std::io;
 use std::mem::{size_of, zeroed};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
-use std::os::fd::{AsRawFd, RawFd};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
 use std::sync::Arc;
 use thiserror::Error;
 use tokio::io::Interest;
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tracing::{debug, info, warn};
+use tracing::debug;
 
 #[derive(Error, Debug)]
 pub enum ListenerError {
-    #[error("IO error: {0}")]
-    Io(#[from] io::Error),
+    #[error("Failed to bind transparent {protocol} listener on {addr}: {source}")]
+    Bind {
+        protocol: &'static str,
+        addr: SocketAddr,
+        source: io::Error,
+    },
     #[error("NetNS error: {0}")]
     NetNs(#[from] NetNsError),
 }
@@ -36,126 +40,71 @@ pub struct EbpfListener {
 
 impl EbpfListener {
     /// Binds the transparent proxy TCP/UDP sockets inside the daens network namespace for IPv4 and IPv6.
-    pub(crate) fn bind(ns: &DaeNs, tproxy_port: u16) -> Result<Self, ListenerError> {
-        let ns_clone = Arc::new(ns.try_clone()?);
-        ns.with_daens(|| -> io::Result<Self> {
-            // 1. TCP IPv4 Transparent Listener
-            let tcp_sock_v4 = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
-            tcp_sock_v4.set_nonblocking(true)?;
-            tcp_sock_v4.set_cloexec(true)?;
-            tcp_sock_v4.set_reuse_address(true)?;
-            tcp_sock_v4.set_tcp_nodelay(true)?;
-            tcp_sock_v4.set_ip_transparent_v4(true)?;
-            let _ = setsockopt(&tcp_sock_v4, sockopt::Mark, &DAE_BYPASS_MARK);
-            let addr_v4 =
-                SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, tproxy_port));
-            tcp_sock_v4.bind(&addr_v4.into())?;
-            tcp_sock_v4.listen(1024)?;
-            let tcp_listener_v4 = TcpListener::from_std(tcp_sock_v4.into())?;
-
-            // 2. TCP IPv6 Transparent Listener (Optional)
-            let tcp_listener_v6 = match (|| -> io::Result<TcpListener> {
-                let tcp_sock_v6 = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))?;
-                tcp_sock_v6.set_nonblocking(true)?;
-                tcp_sock_v6.set_cloexec(true)?;
-                tcp_sock_v6.set_reuse_address(true)?;
-                tcp_sock_v6.set_only_v6(true)?;
-                tcp_sock_v6.set_tcp_nodelay(true)?;
-                tcp_sock_v6.set_ip_transparent_v6(true)?;
-                let _ = setsockopt(&tcp_sock_v6, sockopt::Mark, &DAE_BYPASS_MARK);
-                let addr_v6 = SocketAddr::V6(SocketAddrV6::new(
-                    Ipv6Addr::UNSPECIFIED,
-                    tproxy_port,
-                    0,
-                    0,
-                ));
-                tcp_sock_v6.bind(&addr_v6.into())?;
-                tcp_sock_v6.listen(1024)?;
-                TcpListener::from_std(tcp_sock_v6.into())
-            })() {
-                Ok(l) => {
-                    info!(
-                        "Bound TCP IPv6 transparent listener on port {}",
-                        tproxy_port
-                    );
-                    Some(l)
-                }
-                Err(e) => {
-                    warn!("Failed to bind TCP IPv6 transparent listener: {e}");
-                    None
-                }
-            };
-
-            // 3. UDP IPv4 Transparent Listener
-            let udp_sock_v4 = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
-            udp_sock_v4.set_nonblocking(true)?;
-            udp_sock_v4.set_cloexec(true)?;
-            udp_sock_v4.set_reuse_address(true)?;
-            let _ = udp_sock_v4.set_recv_buffer_size(8 << 20);
-            let _ = udp_sock_v4.set_reuse_port(true);
-            udp_sock_v4.set_ip_transparent_v4(true)?;
-            setsockopt(&udp_sock_v4, sockopt::Ipv4OrigDstAddr, &true)?;
-            let _ = setsockopt(&udp_sock_v4, sockopt::Ipv4PacketInfo, &true);
-            let _ = setsockopt(&udp_sock_v4, sockopt::Mark, &DAE_BYPASS_MARK);
-            let udp_addr_v4 =
-                SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, tproxy_port));
-            udp_sock_v4.bind(&udp_addr_v4.into())?;
-            let udp_socket_v4 = UdpSocket::from_std(udp_sock_v4.into())?;
-            if let Err(error) = enable_gro(&udp_socket_v4) {
-                debug!("eBPF IPv4 UDP GRO unavailable: {error}");
-            }
-
-            // 4. UDP IPv6 Transparent Listener (Optional)
-            let udp_socket_v6 = match (|| -> io::Result<UdpSocket> {
-                let udp_sock_v6 = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
-                udp_sock_v6.set_nonblocking(true)?;
-                udp_sock_v6.set_cloexec(true)?;
-                udp_sock_v6.set_reuse_address(true)?;
-                udp_sock_v6.set_only_v6(true)?;
-                let _ = udp_sock_v6.set_recv_buffer_size(8 << 20);
-                let _ = udp_sock_v6.set_reuse_port(true);
-                udp_sock_v6.set_ip_transparent_v6(true)?;
-                setsockopt(&udp_sock_v6, sockopt::Ipv6OrigDstAddr, &true)?;
-                let _ = setsockopt(&udp_sock_v6, sockopt::Ipv6RecvPacketInfo, &true);
-                let _ = setsockopt(&udp_sock_v6, sockopt::Mark, &DAE_BYPASS_MARK);
-                let udp_addr_v6 = SocketAddr::V6(SocketAddrV6::new(
-                    Ipv6Addr::UNSPECIFIED,
-                    tproxy_port,
-                    0,
-                    0,
-                ));
-                udp_sock_v6.bind(&udp_addr_v6.into())?;
-                let socket = UdpSocket::from_std(udp_sock_v6.into())?;
-                if let Err(error) = enable_gro(&socket) {
-                    debug!("eBPF IPv6 UDP GRO unavailable: {error}");
-                }
-                Ok(socket)
-            })() {
-                Ok(s) => {
-                    info!(
-                        "Bound UDP IPv6 transparent listener on port {}",
-                        tproxy_port
-                    );
-                    Some(s)
-                }
-                Err(e) => {
-                    warn!("Failed to bind UDP IPv6 transparent listener: {e}");
-                    None
-                }
-            };
-
+    pub(crate) fn bind(
+        ns: &Arc<DaeNs>, tproxy_port: u16, ipv6: bool,
+    ) -> Result<Self, ListenerError> {
+        let v4 = SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), tproxy_port);
+        let v6 = ipv6.then(|| SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), tproxy_port));
+        ns.with_daens(|| {
+            let tcp = |addr| Self::bind_tcp(addr).map_err(|source| ListenerError::Bind {
+                protocol: "TCP", addr, source,
+            });
+            let udp = |addr| Self::bind_udp(addr).map(Arc::new)
+                .map_err(|source| ListenerError::Bind { protocol: "UDP", addr, source });
             Ok(Self {
                 owners: TcpOwners::default(),
-                tcp_listener_v4,
-                tcp_listener_v6,
-                udp_socket_v4: Arc::new(udp_socket_v4),
-                udp_socket_v6: udp_socket_v6.map(Arc::new),
+                tcp_listener_v4: tcp(v4)?,
+                tcp_listener_v6: v6.map(tcp).transpose()?,
+                udp_socket_v4: udp(v4)?,
+                udp_socket_v6: v6.map(udp).transpose()?,
                 dns_reply_socket_v4: Self::dns_socket(Ipv4Addr::UNSPECIFIED.into()),
-                dns_reply_socket_v6: Self::dns_socket(Ipv6Addr::UNSPECIFIED.into()),
-                ns: ns_clone,
+                dns_reply_socket_v6: v6.and_then(|addr| Self::dns_socket(addr.ip())),
+                ns: ns.clone(),
             })
         })?
-        .map_err(ListenerError::Io)
+    }
+
+    fn transparent_socket(addr: SocketAddr, kind: Type, protocol: Protocol) -> io::Result<Socket> {
+        let socket = Socket::new(Domain::for_address(addr), kind, Some(protocol))?;
+        socket.set_nonblocking(true)?;
+        socket.set_cloexec(true)?;
+        socket.set_reuse_address(true)?;
+        if addr.is_ipv4() {
+            socket.set_ip_transparent_v4(true)?;
+        } else {
+            socket.set_only_v6(true)?;
+            socket.set_ip_transparent_v6(true)?;
+        }
+        Ok(socket)
+    }
+
+    fn bind_tcp(addr: SocketAddr) -> io::Result<TcpListener> {
+        let socket = Self::transparent_socket(addr, Type::STREAM, Protocol::TCP)?;
+        socket.set_tcp_nodelay(true)?;
+        let _ = setsockopt(&socket, sockopt::Mark, &DAE_BYPASS_MARK);
+        socket.bind(&addr.into())?;
+        socket.listen(1024)?;
+        TcpListener::from_std(socket.into())
+    }
+
+    fn bind_udp(addr: SocketAddr) -> io::Result<UdpSocket> {
+        let socket = Self::transparent_socket(addr, Type::DGRAM, Protocol::UDP)?;
+        let _ = socket.set_recv_buffer_size(8 << 20);
+        let _ = socket.set_reuse_port(true);
+        if addr.is_ipv4() {
+            setsockopt(&socket, sockopt::Ipv4OrigDstAddr, &true)?;
+            let _ = setsockopt(&socket, sockopt::Ipv4PacketInfo, &true);
+        } else {
+            setsockopt(&socket, sockopt::Ipv6OrigDstAddr, &true)?;
+            let _ = setsockopt(&socket, sockopt::Ipv6RecvPacketInfo, &true);
+        }
+        let _ = setsockopt(&socket, sockopt::Mark, &DAE_BYPASS_MARK);
+        socket.bind(&addr.into())?;
+        let socket = UdpSocket::from_std(socket.into())?;
+        if let Err(error) = enable_gro(&socket) {
+            debug!("eBPF UDP GRO unavailable on {addr}: {error}");
+        }
+        Ok(socket)
     }
 
     // Called inside daens. A failed wildcard bind still permits per-address replies.
@@ -199,46 +148,20 @@ impl EbpfListener {
     }
 
     fn bind_reply_socket(original_dst: SocketAddr) -> io::Result<UdpSocket> {
-        let domain = if original_dst.is_ipv4() {
-            Domain::IPV4
-        } else {
-            Domain::IPV6
-        };
-        let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
-        socket.set_nonblocking(true)?;
-        socket.set_cloexec(true)?;
-        socket.set_reuse_address(true)?;
+        let socket = Self::transparent_socket(original_dst, Type::DGRAM, Protocol::UDP)?;
         let _ = socket.set_reuse_port(true);
-        if original_dst.is_ipv4() {
-            socket.set_ip_transparent_v4(true)?;
-        } else {
-            socket.set_only_v6(true)?;
-            socket.set_ip_transparent_v6(true)?;
-        }
         socket.bind(&original_dst.into())?;
-
-        let udp_std: std::net::UdpSocket = socket.into();
-        UdpSocket::from_std(udp_std)
+        UdpSocket::from_std(socket.into())
     }
 
-    /// Returns the raw file descriptor of the TCP IPv4 listener socket.
-    pub(crate) fn tcp_v4_raw_fd(&self) -> RawFd {
-        self.tcp_listener_v4.as_raw_fd()
-    }
-
-    /// Returns the raw file descriptor of the TCP IPv6 listener socket.
-    pub(crate) fn tcp_v6_raw_fd(&self) -> Option<RawFd> {
-        self.tcp_listener_v6.as_ref().map(|l| l.as_raw_fd())
-    }
-
-    /// Returns the raw file descriptor of the UDP IPv4 socket.
-    pub(crate) fn udp_v4_raw_fd(&self) -> RawFd {
-        self.udp_socket_v4.as_raw_fd()
-    }
-
-    /// Returns the raw file descriptor of the UDP IPv6 socket.
-    pub(crate) fn udp_v6_raw_fd(&self) -> Option<RawFd> {
-        self.udp_socket_v6.as_ref().map(|s| s.as_raw_fd())
+    /// Socket order matches LISTEN_SOCKET_MAP keys.
+    pub(crate) fn socket_fds(&self) -> [Option<BorrowedFd<'_>>; 4] {
+        [
+            Some(self.tcp_listener_v4.as_fd()),
+            self.tcp_listener_v6.as_ref().map(AsFd::as_fd),
+            Some(self.udp_socket_v4.as_fd()),
+            self.udp_socket_v6.as_ref().map(AsFd::as_fd),
+        ]
     }
 
     /// Accepts the next incoming transparent TCP connection (IPv4 or IPv6) and extracts its session info.
@@ -365,14 +288,31 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires root, network namespaces and IPv6"]
+    async fn ipv6_bind_failure_reports_protocol_and_address() {
+        let ns = Arc::new(DaeNs::new().unwrap());
+        let addr = SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 12345);
+        let _occupied = ns.with_daens(|| EbpfListener::bind_tcp(addr)).unwrap().unwrap();
+        let Err(error) = EbpfListener::bind(&ns, addr.port(), true) else {
+            panic!("duplicate IPv6 listener succeeded");
+        };
+        assert!(matches!(error, ListenerError::Bind {
+            protocol: "TCP", addr: failed, ..
+        } if failed == addr));
+        let v4 = EbpfListener::bind(&ns, addr.port(), false).unwrap();
+        assert!(v4.socket_fds()[1].is_none());
+        assert!(v4.udp_socket_v6().is_none());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires root, network namespaces and IPv6"]
     async fn dns_replies_preserve_source_with_and_without_cached_sockets() {
-        let ns = DaeNs::new().unwrap();
+        let ns = Arc::new(DaeNs::new().unwrap());
         ns.with_daens(|| {
             let mut nl = NlSock::new().unwrap();
             let (lo, _) = nl.get_link("lo").unwrap();
             nl.set_link_up(lo, true).unwrap();
         }).unwrap();
-        let mut listener = EbpfListener::bind(&ns, 12345).unwrap();
+        let mut listener = EbpfListener::bind(&ns, 12345, true).unwrap();
         assert!(listener.dns_reply_socket_v4.is_some());
         assert!(listener.dns_reply_socket_v6.is_some());
         for cached in [true, false] {

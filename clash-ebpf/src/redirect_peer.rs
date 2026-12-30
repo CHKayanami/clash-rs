@@ -1,7 +1,7 @@
 //! Startup eligibility for ingress-to-ingress namespace redirection.
 use std::fs;
 use tracing::{debug, info};
-use crate::netlink::{LinkPairKind, NlSock};
+use crate::netlink::LinkPairKind;
 
 fn safe_kernel(release: &str) -> bool {
     // Known upstream CVE-2025-37959 fixes. Unknown vendor backports remain
@@ -34,20 +34,12 @@ pub(crate) fn kernel_supported() -> bool {
     }
 }
 
-pub(crate) fn detect(nl: &mut NlSock, kind: LinkPairKind, name: &str) -> bool {
-    if !kernel_supported() { return false; }
-    if kind == LinkPairKind::Netkit {
-        match nl.netkit_redirect_peer_ready(name) {
-            Ok(true) => {}
-            Ok(false) => {
-                debug!("Netkit scrub=NONE readback unavailable; using ordinary redirect");
-                return false;
-            }
-            Err(error) => {
-                debug!(%error, "Cannot read netkit scrub configuration; using ordinary redirect");
-                return false;
-            }
-        }
+pub(crate) fn detect(kernel_supported: bool, kind: LinkPairKind, scrub_none: bool) -> bool {
+    if !kernel_supported { return false; }
+    // Old kernels can ignore scrub attributes. Require readback for both ends.
+    if kind == LinkPairKind::Netkit && !scrub_none {
+        debug!("Netkit scrub=NONE readback unavailable; using ordinary redirect");
+        return false;
     }
     // The actual TC programs must still pass verifier loading before hooks
     // are attached. The paired endpoint is subsequently moved into daens.
@@ -58,6 +50,15 @@ pub(crate) fn detect(nl: &mut NlSock, kind: LinkPairKind, name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peer_redirect_requires_kernel_and_link_support() {
+        assert!(!detect(false, LinkPairKind::Veth, false));
+        assert!(!detect(false, LinkPairKind::Netkit, true));
+        assert!(!detect(true, LinkPairKind::Netkit, false));
+        assert!(detect(true, LinkPairKind::Netkit, true));
+        assert!(detect(true, LinkPairKind::Veth, false));
+    }
 
     #[test]
     fn only_known_fixed_kernel_branches_are_enabled() {

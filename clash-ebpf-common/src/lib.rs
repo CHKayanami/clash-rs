@@ -57,6 +57,8 @@ pub struct DaeParam {
     pub log_events: u8,
     /// Bits set by the loader for redundant static map lookups.
     pub skip_bypass: u8,
+    /// Nonzero when the namespace cannot receive redirected IPv6 traffic.
+    pub ipv4_only: u32,
 }
 
 impl DaeParam {
@@ -135,6 +137,7 @@ pub struct UdpReplyEntry {
 }
 
 #[cfg(all(feature = "user", target_os = "linux"))]
+// SAFETY: repr(C) contains only integers and byte arrays, with no padding.
 unsafe impl Pod for DaeParam {}
 
 #[cfg(all(feature = "user", target_os = "linux"))]
@@ -208,9 +211,10 @@ unsafe impl Pod for FlowTrackEntry {}
 pub mod tracking;
 
 const _: () = {
-    assert!(size_of::<DaeParam>() == 36);
+    assert!(size_of::<DaeParam>() == 40);
     assert!(offset_of!(DaeParam, log_events) == 34);
     assert!(offset_of!(DaeParam, skip_bypass) == 35);
+    assert!(offset_of!(DaeParam, ipv4_only) == 36);
     assert!(size_of::<RedirectEntry>() == 20);
     assert!(size_of::<FlowTrackEntry>() == 40);
     assert!(align_of::<FlowTrackEntry>() >= 8);

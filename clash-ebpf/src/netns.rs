@@ -1,62 +1,37 @@
+use std::fs::File;
+use std::io;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::process::abort;
+use std::thread;
 use thiserror::Error;
 
 #[derive(Error, Debug)]
 pub enum NetNsError {
     #[error("IO error: {0}")]
-    Io(#[from] std::io::Error),
-    #[error("Failed to switch netns: {0}")]
-    SetnsFailed(i32),
+    Io(#[from] io::Error),
 }
-
-use std::fs::File;
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 
 pub struct DaeNs {
     dae_ns: OwnedFd,
 }
 
+impl AsFd for DaeNs {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.dae_ns.as_fd()
+    }
+}
+
 impl DaeNs {
-    /// Creates a new network namespace for daens.
     pub fn new() -> Result<Self, NetNsError> {
-        // Create new namespace in an isolated thread so worker threads remain in host ns
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let res = (|| -> Result<OwnedFd, std::io::Error> {
-                let ret = unsafe { libc::unshare(libc::CLONE_NEWNET) };
-                if ret != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                let ns_file = File::open("/proc/thread-self/ns/net")?;
-                Ok(ns_file.into())
-            })();
-            let _ = tx.send(res);
-        });
-
-        let dae_ns = rx
-            .recv()
-            .map_err(|_| {
-                NetNsError::Io(std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    "Thread failed",
-                ))
-            })?
-            .map_err(NetNsError::Io)?;
-
+        // Only the short-lived creator thread changes namespace permanently.
+        let dae_ns = thread::Builder::new().spawn(|| -> io::Result<OwnedFd> {
+            if unsafe { libc::unshare(libc::CLONE_NEWNET) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(File::open("/proc/thread-self/ns/net")?.into())
+        })?.join().map_err(|_| io::Error::other("netns creator panicked"))??;
         Ok(Self { dae_ns })
-    }
-
-    pub fn dae_fd(&self) -> RawFd {
-        self.dae_ns.as_raw_fd()
-    }
-
-    pub fn try_clone(&self) -> Result<Self, NetNsError> {
-        let dae_ns = self.dae_ns.try_clone().map_err(NetNsError::Io)?;
-        Ok(Self { dae_ns })
-    }
-
-    pub fn dae_file(&self) -> Result<File, NetNsError> {
-        let cloned = self.dae_ns.try_clone().map_err(NetNsError::Io)?;
-        Ok(File::from(cloned))
     }
 
     /// Executes a synchronous closure within the isolated daens network namespace.
@@ -69,24 +44,24 @@ impl DaeNs {
 
         unsafe {
             if libc::setns(self.dae_ns.as_raw_fd(), libc::CLONE_NEWNET) != 0 {
-                return Err(NetNsError::Io(std::io::Error::last_os_error()));
+                return Err(NetNsError::Io(io::Error::last_os_error()));
             }
         }
 
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+        let result = catch_unwind(AssertUnwindSafe(f));
 
         unsafe {
             if libc::setns(current_ns.as_raw_fd(), libc::CLONE_NEWNET) != 0 {
                 eprintln!(
                     "FATAL: Failed to restore host netns after with_daens call"
                 );
-                std::process::abort();
+                abort();
             }
         }
 
         match result {
             Ok(val) => Ok(val),
-            Err(err) => std::panic::resume_unwind(err),
+            Err(err) => resume_unwind(err),
         }
     }
 }

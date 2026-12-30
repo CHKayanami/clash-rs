@@ -89,9 +89,7 @@ pub(crate) async fn evaluate_dns_offload(
 struct Runtime {
     state: OffloadDesiredState,
     mode: RunMode,
-    version: u64,
-    /// Last authoritative DIRECT set published by `RouteStateHub`.
-    direct: Option<HashSet<Arc<str>>>,
+    snapshot: Arc<DirectOutboundsState>,
     uncertain: HashSet<IpAddr>,
     pending: HashMap<DomainKey, Pending>,
     dns_sequence: u64,
@@ -99,39 +97,35 @@ struct Runtime {
 }
 
 impl Runtime {
-    fn new(direct: Option<HashSet<Arc<str>>>, version: u64) -> Self {
+    fn new(snapshot: Arc<DirectOutboundsState>) -> Self {
         Self {
             state: OffloadDesiredState::new(), mode: RunMode::Rule,
-            version, direct, uncertain: HashSet::new(),
+            snapshot, uncertain: HashSet::new(),
             pending: HashMap::new(), dns_sequence: 0, affected: HashSet::new(),
         }
     }
 
-    fn reconcile(&mut self, current: HashSet<Arc<str>>, generation: u64) -> bool {
-        if generation <= self.version {
+    fn reconcile(&mut self, snapshot: Arc<DirectOutboundsState>) -> bool {
+        if snapshot.generation <= self.snapshot.generation {
             return false;
         }
-        if let Some(previous) = &self.direct {
-            let mut changes = HashMap::new();
-            for name in previous.difference(&current) {
-                changes.insert(name.clone(), RoutingAction::Proxy);
-            }
-            for name in current.difference(previous) {
-                changes.insert(name.clone(), RoutingAction::Direct);
-            }
-            if !changes.is_empty() {
-                self.state.reconcile_outbounds(&changes);
-            }
+        let previous = &self.snapshot.direct;
+        let mut changes = HashMap::new();
+        for name in previous.difference(&snapshot.direct) {
+            changes.insert(name.clone(), RoutingAction::Proxy);
         }
-        self.direct = Some(current);
-        self.version = generation;
+        for name in snapshot.direct.difference(previous) {
+            changes.insert(name.clone(), RoutingAction::Direct);
+        }
+        if !changes.is_empty() {
+            self.state.reconcile_outbounds(&changes);
+        }
+        self.snapshot = snapshot;
         !self.state.dirty_ips.is_empty()
     }
 
     fn observe(&mut self, mut observation: Observation) {
-        if let Some(direct) = &self.direct {
-            observation.reconcile(direct);
-        }
+        observation.reconcile(&self.snapshot.direct);
         self.state.observe(observation, &mut self.affected);
         self.state.recompute_ips(self.affected.iter().copied());
         // During kernel backoff, evicted addresses that never reached the
@@ -149,7 +143,7 @@ impl Runtime {
 pub struct DirectOffloader {
     runtime: Mutex<Runtime>,
     notify: Arc<Notify>,
-    route_state: Option<Arc<RouteStateHub>>,
+    route_state: Arc<RouteStateHub>,
     dns_tx: mpsc::Sender<DomainKey>,
     resolver: Weak<dyn ClashResolver>,
     bypass_dst_trie: Arc<CidrTrie>,
@@ -171,31 +165,36 @@ impl DirectOffloader {
         resolver: ThreadSafeDNSResolver,
         bypass_dst_trie: Arc<CidrTrie>,
         proxy_dst_trie: Arc<CidrTrie>,
-        dispatcher: Weak<Dispatcher>,
+        dispatcher: &Arc<Dispatcher>,
     ) -> Arc<Self> {
-        let (direct, initial_version, route_state, direct_rx) =
-            match dispatcher.upgrade() {
-                Some(disp) => {
-                    let outbound_manager = disp.outbound_manager();
-                    let hub = outbound_manager.route_state().clone();
-                    let initial_direct = outbound_manager.direct_outbound_names();
-                    hub.seed_direct_outbounds(initial_direct);
-                    let rx = hub.subscribe_direct_outbounds();
-                    outbound_manager.ensure_route_state_tracker();
-                    let snapshot = rx.borrow().clone();
-                    (
-                        Some(snapshot.direct.clone()),
-                        snapshot.generation,
-                        Some(hub),
-                        Some(rx),
-                    )
-                }
-                None => (None, 0, None, None),
-            };
+        let outbound = dispatcher.outbound_manager();
+        let hub = outbound.route_state().clone();
+        let handle = Self::spawn(
+            manager, resolver, bypass_dst_trie, proxy_dst_trie,
+            Arc::downgrade(dispatcher), hub, outbound.direct_outbound_names(),
+        );
+        outbound.ensure_route_state_tracker();
+        handle
+    }
+
+    fn spawn(
+        manager: Weak<EbpfManager>,
+        resolver: ThreadSafeDNSResolver,
+        bypass_dst_trie: Arc<CidrTrie>,
+        proxy_dst_trie: Arc<CidrTrie>,
+        dispatcher: Weak<Dispatcher>,
+        route_state: Arc<RouteStateHub>,
+        initial_direct: HashSet<Arc<str>>,
+    ) -> Arc<Self> {
+        // Pin the subscription before seeding so a retiring worker cannot
+        // clear the snapshot between initialization and the first read.
+        let mut rx = route_state.subscribe_direct_outbounds();
+        route_state.seed_direct_outbounds(initial_direct);
+        let snapshot = rx.borrow().clone();
         let (dns_tx, dns_rx) = mpsc::channel(DNS_QUEUE_CAPACITY);
         let notify = Arc::new(Notify::new());
         let handle = Arc::new(Self {
-            runtime: Mutex::new(Runtime::new(direct, initial_version)),
+            runtime: Mutex::new(Runtime::new(snapshot)),
             notify: notify.clone(),
             route_state,
             dns_tx,
@@ -212,9 +211,6 @@ impl DirectOffloader {
         let dns = tokio::spawn(dns_queue::run(weak.clone(), dispatcher, dns_rx));
         let flush = tokio::spawn(flush::run(weak.clone(), manager, notify));
         let routes = tokio::spawn(async move {
-            let Some(mut rx) = direct_rx else {
-                return;
-            };
             while rx.changed().await.is_ok() {
                 let Some(handle) = weak.upgrade() else {
                     break;
@@ -231,24 +227,29 @@ impl DirectOffloader {
     #[cfg(test)]
     pub(crate) fn recording() -> Arc<Self> {
         use crate::app::dns::MockClashResolver;
-        Self::new(Weak::new(), Arc::new(MockClashResolver::new()),
-            Arc::new(CidrTrie::new()), Arc::new(CidrTrie::new()), Weak::new())
+        Self::for_test(Arc::new(MockClashResolver::new()),
+            Arc::new(CidrTrie::new()), Arc::new(CidrTrie::new()))
     }
 
-    pub(super) fn route_state(&self) -> Option<&Arc<RouteStateHub>> {
-        self.route_state.as_ref()
+    #[cfg(test)]
+    fn for_test(
+        resolver: ThreadSafeDNSResolver,
+        bypass: Arc<CidrTrie>,
+        proxy: Arc<CidrTrie>,
+    ) -> Arc<Self> {
+        let hub = Arc::new(RouteStateHub::new());
+        Self::spawn(Weak::new(), resolver, bypass, proxy, Weak::new(), hub,
+            HashSet::from(["DIRECT".into()]))
     }
 
     pub(super) fn is_direct_epoch_synced(&self) -> bool {
-        self.route_state
-            .as_ref()
-            .is_none_or(|hub| hub.is_direct_epoch_synced())
+        self.route_state.is_direct_epoch_synced()
     }
 
     fn apply_direct_snapshot(&self, snapshot: Arc<DirectOutboundsState>) {
         let should_notify = {
             let mut runtime = self.runtime.lock();
-            runtime.reconcile(snapshot.direct.clone(), snapshot.generation)
+            runtime.reconcile(snapshot)
         };
         if should_notify {
             self.notify.notify_one();
@@ -259,14 +260,12 @@ impl DirectOffloader {
     /// `direct_generation`, avoiding the `watch` channel's `RwLock` unless a
     /// newer authoritative DIRECT snapshot was published.
     fn sync_published_direct_snapshot_locked(&self, runtime: &mut Runtime) -> bool {
-        let Some(hub) = &self.route_state else {
-            return false;
-        };
-        if hub.direct_generation() <= runtime.version {
+        let hub = &self.route_state;
+        if hub.direct_generation() <= runtime.snapshot.generation {
             return false;
         }
         let snapshot = hub.direct_outbounds();
-        runtime.reconcile(snapshot.direct.clone(), snapshot.generation)
+        runtime.reconcile(snapshot)
     }
 
     pub(super) fn sync_published_direct_snapshot(&self) {
@@ -450,16 +449,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn restart_keeps_a_seeded_snapshot_across_subscription_handoff() {
+        for overlap in [false, true] {
+            let hub = Arc::new(RouteStateHub::new());
+            let mut old = Some(hub.subscribe_direct_outbounds());
+            hub.seed_direct_outbounds(HashSet::from(["AUTO".into()]));
+            if !overlap { drop(old.take()); }
+            let handle = DirectOffloader::spawn(
+                Weak::new(), Arc::new(MockClashResolver::new()),
+                Arc::new(CidrTrie::new()), Arc::new(CidrTrie::new()),
+                Weak::new(), hub.clone(), HashSet::from(["DIRECT".into()]),
+            );
+            drop(old);
+            let expected = if overlap { "AUTO" } else { "DIRECT" };
+            assert!(hub.direct_outbounds().direct.contains(expected));
+            assert!(handle.runtime.lock().snapshot.direct.contains(expected));
+        }
+    }
+
+    #[tokio::test]
     async fn direct_offloader_does_not_retain_resolver() {
         use tokio::task::yield_now;
         let resolver: ThreadSafeDNSResolver = Arc::new(MockClashResolver::new());
         let weak_resolver = Arc::downgrade(&resolver);
-        let offloader = DirectOffloader::new(
-            Weak::new(),
+        let offloader = DirectOffloader::for_test(
             resolver.clone(),
             Arc::new(CidrTrie::new()),
             Arc::new(CidrTrie::new()),
-            Weak::new(),
         );
         drop(resolver);
         assert!(weak_resolver.upgrade().is_none());
@@ -520,12 +536,10 @@ mod tests {
         let mut proxy_trie = CidrTrie::new();
         proxy_trie.insert("198.51.100.0/24");
 
-        let offloader = DirectOffloader::new(
-            Weak::new(),
+        let offloader = DirectOffloader::for_test(
             resolver,
             Arc::new(bypass_trie),
             Arc::new(proxy_trie),
-            Weak::new(),
         );
 
         let bypass_ip: IpAddr = "192.0.2.10".parse().unwrap();
@@ -706,7 +720,7 @@ mod tests {
 
         let offloader = DirectOffloader::new(
             Weak::new(), resolver, Arc::new(CidrTrie::new()), Arc::new(CidrTrie::new()),
-            weak_disp.clone(),
+            &dispatcher,
         );
         let ip = IpAddr::from([203, 0, 113, 77]);
         let event = |action| RouteOffloadEvent {
@@ -753,12 +767,10 @@ mod tests {
         let mut bypass_trie = CidrTrie::new();
         bypass_trie.insert("192.0.2.0/24");
 
-        let offloader = DirectOffloader::new(
-            Weak::new(),
+        let offloader = DirectOffloader::for_test(
             resolver.clone(),
             Arc::new(bypass_trie),
             Arc::new(CidrTrie::new()),
-            Weak::new(),
         );
 
         let normal_ip: IpAddr = "203.0.113.20".parse().unwrap();
@@ -824,7 +836,8 @@ mod tests {
                     else { RoutingAction::Proxy };
                 handle.on_route(RouteOffloadEvent {
                     domain: Some("flip.example".into()), ip, action,
-                    outbound: "AUTO".into(), rule_offloadable: true,
+                    outbound: if n % 2 == 0 { "DIRECT" } else { "PROXY" }.into(),
+                    rule_offloadable: true,
                 });
             }
         });
@@ -965,7 +978,7 @@ mod tests {
             resolver,
             Arc::new(CidrTrie::new()),
             Arc::new(CidrTrie::new()),
-            Arc::downgrade(&dispatcher),
+            &dispatcher,
         );
         // Wait for fallback tracker initial topology build to settle.
         sleep(Duration::from_millis(80)).await;
@@ -1065,7 +1078,7 @@ mod tests {
             resolver,
             Arc::new(CidrTrie::new()),
             Arc::new(CidrTrie::new()),
-            Arc::downgrade(&dispatcher),
+            &dispatcher,
         );
         timeout(Duration::from_secs(2), async {
             while !hub.is_direct_epoch_synced() {
@@ -1330,7 +1343,7 @@ mod tests {
             resolver,
             Arc::new(CidrTrie::new()),
             Arc::new(CidrTrie::new()),
-            Arc::downgrade(&dispatcher),
+            &dispatcher,
         );
         timeout(Duration::from_secs(2), async {
             while !hub.is_direct_epoch_synced() {

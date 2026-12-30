@@ -5,7 +5,7 @@
 //! local routing tables, and static neighbours.
 
 use std::io;
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
 
 use nix::sys::socket::{
     AddressFamily, MsgFlags, NetlinkAddr, SockFlag, SockProtocol, SockType, bind,
@@ -58,10 +58,10 @@ pub enum LinkPairKind {
 }
 
 #[derive(Default)]
-struct LinkState {
-    ifindex: u32,
-    mac: [u8; 6],
-    scrub_none: bool,
+pub(crate) struct LinkState {
+    pub ifindex: u32,
+    pub mac: [u8; 6],
+    pub scrub_none: bool,
 }
 
 // Nested netlink attributes carry native-endian headers, padded to four bytes.
@@ -429,12 +429,6 @@ impl NlSock {
         result
     }
 
-    /// Unknown attributes may be ignored on old kernels; require explicit
-    /// readback of both ends before enabling peer redirection.
-    pub fn netkit_redirect_peer_ready(&mut self, name: &str) -> io::Result<bool> {
-        Ok(self.get_link_state(name)?.scrub_none)
-    }
-
     /// Create a veth pair (`name` <-> `peer_name`).
     pub fn add_veth_pair(&mut self, name: &str, peer: &str) -> io::Result<()> {
         let header = ifinfo(0, 0, 0);
@@ -480,7 +474,7 @@ impl NlSock {
     pub fn set_link_netns_fd(
         &mut self,
         ifindex: u32,
-        ns_fd: &OwnedFd,
+        ns_fd: BorrowedFd<'_>,
     ) -> io::Result<()> {
         let header = ifinfo(ifindex as i32, 0, 0);
         let fd_no = ns_fd.as_raw_fd() as u32;
@@ -667,7 +661,7 @@ impl NlSock {
         Ok((state.ifindex, state.mac))
     }
 
-    fn get_link_state(&mut self, name: &str) -> io::Result<LinkState> {
+    pub(crate) fn get_link_state(&mut self, name: &str) -> io::Result<LinkState> {
         const RTM_GETLINK: u16 = 18;
         const NLM_F_DUMP: u16 = 0x300;
         const NLMSG_DONE: u16 = 3;
@@ -802,30 +796,6 @@ pub fn ifindex_of(name: &str) -> io::Result<u32> {
     content.trim().parse::<u32>().map_err(|e| {
         io::Error::new(io::ErrorKind::InvalidData, format!("parse ifindex: {e}"))
     })
-}
-
-pub fn mac_of(name: &str) -> io::Result<[u8; 6]> {
-    let path = format!("/sys/class/net/{name}/address");
-    let content = std::fs::read_to_string(&path).map_err(|e| {
-        io::Error::new(e.kind(), format!("read MAC for {name}: {e}"))
-    })?;
-    let mut mac = [0u8; 6];
-    let parts: Vec<&str> = content.trim().split(':').collect();
-    if parts.len() != 6 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("malformed MAC: {content}"),
-        ));
-    }
-    for (i, part) in parts.iter().enumerate() {
-        mac[i] = u8::from_str_radix(part, 16).map_err(|e| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("parse MAC byte: {e}"),
-            )
-        })?;
-    }
-    Ok(mac)
 }
 
 pub fn set_sysctl(path: &str, value: &str) -> io::Result<()> {

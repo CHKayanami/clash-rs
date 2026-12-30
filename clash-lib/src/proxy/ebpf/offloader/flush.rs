@@ -129,24 +129,17 @@ pub(super) async fn run(
     loop {
         if deferred_adds {
             deferred_adds = false;
-            let route_state = owner
-                .upgrade()
-                .and_then(|handle| handle.route_state().cloned());
-            if let Some(hub) = route_state {
-                let epoch_wait = hub.direct_epoch_notified();
-                tokio::pin!(epoch_wait);
-                epoch_wait.as_mut().enable();
-                let still_stale = owner
-                    .upgrade()
-                    .is_some_and(|handle| !handle.is_direct_epoch_synced());
-                if still_stale {
-                    tokio::select! {
-                        _ = notify.notified() => {}
-                        _ = epoch_wait => {}
-                    }
+            let Some(hub) = owner.upgrade().map(|handle| handle.route_state.clone()) else {
+                return;
+            };
+            let epoch_wait = hub.direct_epoch_notified();
+            tokio::pin!(epoch_wait);
+            epoch_wait.as_mut().enable();
+            if !hub.is_direct_epoch_synced() {
+                tokio::select! {
+                    _ = notify.notified() => {}
+                    _ = epoch_wait => {}
                 }
-            } else {
-                notify.notified().await;
             }
         } else {
             notify.notified().await;
@@ -167,7 +160,7 @@ pub(super) async fn run(
             let Some(mgr) = manager.upgrade() else { return; };
             let result = mgr.update_dynamic_bypass_batch(
                 &batch.add4, &batch.add6, &batch.del4, &batch.del6,
-            ).await;
+            );
             drop(mgr);
             let Some(handle) = owner.upgrade() else { return; };
             batch.finish(&mut handle.runtime.lock(), result.is_ok());
@@ -191,7 +184,7 @@ mod tests {
     #[test]
     fn veto_during_flush_repairs_success_and_partial_failure() {
         for success in [true, false] {
-            let mut runtime = Runtime::new(None, 0);
+            let mut runtime = Runtime::new(Arc::default());
             let mut batch = Batch::default();
             let ip = IpAddr::from([1, 2, 3, 4]);
             runtime.state.dirty_ips.insert(ip);
@@ -211,7 +204,7 @@ mod tests {
     #[test]
     fn repeated_failure_bounds_retries_until_the_old_batch_is_repaired() {
         use super::super::{DnsObservation, Observation, Policy, RoutingAction};
-        let mut runtime = Runtime::new(None, 0);
+        let mut runtime = Runtime::new(Arc::default());
         let mut batch = Batch::default();
         for n in 1..1000u32 {
             let ip = IpAddr::from(n.to_be_bytes());
@@ -236,7 +229,7 @@ mod tests {
 
     #[test]
     fn prepare_defers_additions_but_flushes_deletes_when_epoch_is_stale() {
-        let mut runtime = Runtime::new(None, 0);
+        let mut runtime = Runtime::new(Arc::default());
         let mut batch = Batch::default();
         let add_ip = IpAddr::from([1, 2, 3, 4]);
         let del_ip = IpAddr::from([5, 6, 7, 8]);

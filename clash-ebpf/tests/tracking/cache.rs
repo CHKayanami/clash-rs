@@ -198,6 +198,31 @@ fn ipv6_udp() -> Vec<u8> {
 
 #[test]
 #[ignore = "requires freshly built BPF bytecode and root; attaches no hooks"]
+fn ipv4_only_passes_ipv6_before_tracking_and_cached_redirects() {
+    let mut bpf = load();
+    let v6 = ipv6_udp();
+    let mut ext = v6.clone();
+    ext[18..20].copy_from_slice(&16u16.to_be_bytes());
+    ext[20] = 60;
+    ext.splice(54..54, [17, 0, 0, 0, 0, 0, 0, 0]);
+    let ipv4_only = DaeParam { ipv4_only: 1, ..DaeParam::default() };
+    params(&mut bpf, ipv4_only);
+    assert_eq!(run(&mut bpf, &v6), 0);
+    assert_eq!(run(&mut bpf, &ext), 0);
+    let flows = HashMap::<_, RedirectTuple, FlowTrackEntry>::try_from(
+        bpf.map("FLOW_TRACK").unwrap()).unwrap();
+    assert_eq!(flows.keys().count(), 0);
+    params(&mut bpf, DaeParam::default());
+    assert_eq!(run(&mut bpf, &v6), 7);
+    assert_eq!(run(&mut bpf, &ext), 7);
+    params(&mut bpf, ipv4_only);
+    assert_eq!(run(&mut bpf, &v6), 0);
+    assert_eq!(run(&mut bpf, &ext), 0);
+    assert_eq!(run(&mut bpf, &packet(10)), 7);
+}
+
+#[test]
+#[ignore = "requires freshly built BPF bytecode and root; attaches no hooks"]
 fn full_parser_checks_ip_versions_and_ipv6_fragment_offsets() {
     let mut bpf = load();
     let mut v4 = packet(10);

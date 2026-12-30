@@ -314,17 +314,18 @@ fn failed_batches_back_off_independently_and_preserve_peer_progress() {
 #[tokio::test]
 #[ignore = "requires root and freshly built BPF bytecode; uses isolated loopback"]
 async fn proxy_ownership_survives_idle_route_replacement_and_half_close() {
+    use std::sync::Arc;
     use crate::{EbpfListener, netlink::NlSock, netns::DaeNs};
     use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::TcpSocket, time::timeout};
 
-    let ns = DaeNs::new().unwrap();
+    let ns = Arc::new(DaeNs::new().unwrap());
     let client = ns.with_daens(|| {
         let mut nl = NlSock::new().unwrap();
         let (lo, _) = nl.get_link("lo").unwrap();
         nl.set_link_up(lo, true).unwrap();
         TcpSocket::new_v4().unwrap()
     }).unwrap();
-    let listener = EbpfListener::bind(&ns, 12345).unwrap();
+    let listener = EbpfListener::bind(&ns, 12345, true).unwrap();
     let target = SocketAddr::from((Ipv4Addr::LOCALHOST, 12345));
     let (mut client, (mut accepted, session)) = timeout(Duration::from_secs(3), async {
         tokio::try_join!(client.connect(target), listener.accept_tcp())

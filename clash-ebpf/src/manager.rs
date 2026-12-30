@@ -3,17 +3,18 @@ use crate::redirect_peer;
 use crate::listener::{EbpfListener, ListenerError};
 use crate::netns::{DaeNs, NetNsError};
 use crate::interfaces::Interfaces;
-use clash_ebpf_common::{DAE_BYPASS_MARK, DaeParam};
+use clash_ebpf_common::{DAE_BYPASS_MARK, DAE_TPROXY_MARK, DaeParam};
 use ipnet::IpNet;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::os::fd::{AsRawFd, BorrowedFd};
+use std::os::fd::{AsFd, AsRawFd};
+use std::path::Path;
 use std::process::id;
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
 use tokio::task::spawn_blocking;
-use tracing::{Level, enabled, error, info, warn};
+use tracing::{Level, debug, enabled, error, info, warn};
 
 use crate::bpf::BpfProgramManager;
 use crate::netlink::{
@@ -21,15 +22,10 @@ use crate::netlink::{
     SCOPE_HOST, SCOPE_LINK, SCOPE_UNIVERSE,
 };
 
-const DAENS_HOST_IP: &str = "169.254.0.1";
-
-const DAENS_PEER_IP: &str = "169.254.0.2";
-
-const DAENS_HOST_IPV6: &str = "fd00::1";
-
-const DAENS_PEER_IPV6: &str = "fd00::2";
-
-const TPROXY_MARK: u32 = 0x1dae;
+const DAENS_HOST_IP: Ipv4Addr = Ipv4Addr::new(169, 254, 0, 1);
+const DAENS_PEER_IP: Ipv4Addr = Ipv4Addr::new(169, 254, 0, 2);
+const DAENS_HOST_IPV6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1);
+const DAENS_PEER_IPV6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 2);
 const INSTANCE_LOCK_PATH: &str = "/run/clash-rs-ebpf.lock";
 
 fn lock_instance() -> Result<File, EbpfError> {
@@ -81,9 +77,9 @@ pub enum EbpfError {
 }
 
 struct EbpfRunningState {
-    netns: Arc<DaeNs>,
-    _listener: Arc<EbpfListener>,
+    // Drop hooks before the listener, host link and instance lock.
     bpf_manager: BpfProgramManager,
+    _listener: Arc<EbpfListener>,
     direct_offload_enabled: bool,
     _host_link: OwnedHostLink,
     _instance_lock: File,
@@ -107,11 +103,93 @@ impl Drop for OwnedHostLink {
     }
 }
 
-impl Drop for EbpfRunningState {
-    fn drop(&mut self) {
-        self.bpf_manager.unload(Some(&self.netns));
-        // host_link is dropped after BPF links have been detached.
+fn required_sysctl(key: &str, value: &str) -> io::Result<()> {
+    netlink::set_sysctl(key, value)
+        .map_err(|e| io::Error::new(e.kind(), format!("set {key}={value}: {e}")))
+}
+
+fn ipv6_policy_available(result: io::Result<()>) -> io::Result<bool> {
+    match result {
+        Ok(()) => Ok(true),
+        Err(e) if matches!(e.raw_os_error(), Some(libc::EOPNOTSUPP | libc::EAFNOSUPPORT)) => {
+            warn!("IPv6 policy routing unavailable ({e}), eBPF will pass IPv6 traffic through");
+            Ok(false)
+        }
+        Err(e) => Err(e),
     }
+}
+
+fn configure_peer(host_mac: &[u8; 6]) -> io::Result<([u8; 6], bool)> {
+    let mut nl = NlSock::new()?;
+    let (lo, _) = nl.get_link("lo")?;
+    let (peer, mac) = nl.get_link("dae0peer")?;
+    if mac == [0; 6] {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "missing dae0peer MAC"));
+    }
+    // Probe the receiving namespace, independently of host interface defaults.
+    let ipv6 = Path::new("/proc/sys/net/ipv6").try_exists()?
+        && ipv6_policy_available(nl.add_rule_fwmark(FAM_V6, DAE_TPROXY_MARK, 100))?;
+    if ipv6 {
+        for key in [
+            "net.ipv6.conf.all.disable_ipv6",
+            "net.ipv6.conf.lo.disable_ipv6",
+            "net.ipv6.conf.dae0peer.disable_ipv6",
+        ] {
+            required_sysctl(key, "0")?;
+        }
+    }
+    nl.set_link_up(lo, true)?;
+    nl.set_link_up(peer, true)?;
+    nl.add_rule_fwmark(FAM_V4, DAE_TPROXY_MARK, 100)?;
+    for family in [FAM_V4, FAM_V6] {
+        if family == FAM_V6 && !ipv6 { continue; }
+        nl.add_route(family, 100, ROUTE_LOCAL, SCOPE_HOST, PROTO_STATIC,
+            None, None, Some(lo))?;
+    }
+
+    let host = DAENS_HOST_IP.octets();
+    let addr = DAENS_PEER_IP.octets();
+    nl.addr_op(true, peer, FAM_V4, &addr, 32)?;
+    nl.add_route(FAM_V4, 254, ROUTE_UNICAST, SCOPE_LINK, PROTO_STATIC,
+        Some((&host, 32)), None, Some(peer))?;
+    nl.add_route(FAM_V4, 254, ROUTE_UNICAST, SCOPE_UNIVERSE, PROTO_STATIC,
+        None, Some(&host), Some(peer))?;
+    nl.neigh_replace(peer, FAM_V4, &host, host_mac)?;
+
+    if ipv6 {
+        let host = DAENS_HOST_IPV6.octets();
+        let addr = DAENS_PEER_IPV6.octets();
+        nl.addr_op(true, peer, FAM_V6, &addr, 64)?;
+        nl.add_route(FAM_V6, 254, ROUTE_UNICAST, SCOPE_UNIVERSE, PROTO_STATIC,
+            None, Some(&host), Some(peer))?;
+        nl.neigh_replace(peer, FAM_V6, &host, host_mac)?;
+    }
+    for (key, val) in [
+        ("net.ipv4.conf.all.rp_filter", "0"),
+        ("net.ipv4.conf.all.accept_local", "1"),
+        ("net.ipv4.conf.all.route_localnet", "1"),
+        ("net.ipv4.conf.dae0peer.rp_filter", "0"),
+        ("net.ipv4.conf.dae0peer.accept_local", "1"),
+        ("net.ipv4.conf.dae0peer.route_localnet", "1"),
+        ("net.ipv4.conf.lo.accept_local", "1"),
+        ("net.ipv4.conf.lo.route_localnet", "1"),
+    ] {
+        required_sysctl(key, val)?;
+    }
+    // Transparent sockets bind independently of the namespace-wide bind default.
+    for (key, val) in [
+        ("net.ipv4.ip_nonlocal_bind", "1"),
+        ("net.ipv6.ip_nonlocal_bind", "1"),
+        ("net.ipv6.conf.all.forwarding", "1"),
+        ("net.ipv6.conf.dae0peer.forwarding", "1"),
+        ("net.ipv6.conf.dae0peer.accept_ra", "0"),
+    ] {
+        if !ipv6 && key.starts_with("net.ipv6.") { continue; }
+        if let Err(e) = netlink::set_sysctl(key, val) {
+            debug!("Optional sysctl {key}={val} unavailable: {e}");
+        }
+    }
+    Ok((mac, ipv6))
 }
 
 pub struct EbpfManager {
@@ -121,7 +199,12 @@ pub struct EbpfManager {
 
 impl EbpfManager {
     /// Initializes the eBPF datapath, veth topology, and transparent listener.
-    pub async fn start(mut config: EbpfConfig) -> Result<(Self, Arc<EbpfListener>), EbpfError> {
+    pub async fn start(config: EbpfConfig) -> Result<(Self, Arc<EbpfListener>), EbpfError> {
+        spawn_blocking(move || Self::start_blocking(config)).await
+            .map_err(|e| EbpfError::Bpf(format!("startup task failed: {e}")))?
+    }
+
+    fn start_blocking(mut config: EbpfConfig) -> Result<(Self, Arc<EbpfListener>), EbpfError> {
         if config.tproxy_port == 0 {
             return Err(EbpfError::Bpf("tproxy_port must be non-zero".to_string()));
         }
@@ -132,10 +215,11 @@ impl EbpfManager {
         let ns = Arc::new(DaeNs::new()?);
 
         // Create host <-> daens link pair (L2 netkit if supported, fallback to veth)
-        let link_kind = host_nl.add_link_pair("dae0", "dae0peer", redirect_peer::kernel_supported())?;
+        let peer_supported = redirect_peer::kernel_supported();
+        let link_kind = host_nl.add_link_pair("dae0", "dae0peer", peer_supported)?;
         info!("Created dae0/dae0peer link pair (kind: {:?})", link_kind);
-        let dae0_idx = match host_nl.get_link("dae0") {
-            Ok((index, _)) => index,
+        let host = match host_nl.get_link_state("dae0") {
+            Ok(host) => host,
             Err(error) => {
                 if let Ok(index) = netlink::ifindex_of("dae0") {
                     let _ = host_nl.del_link(index);
@@ -143,146 +227,34 @@ impl EbpfManager {
                 return Err(error.into());
             }
         };
+        let dae0_idx = host.ifindex;
         let host_link = OwnedHostLink { ifindex: dae0_idx };
-
-        let dae0_mac = match netlink::mac_of("dae0") {
-            Ok(m) => m,
-            Err(_) => {
-                let (_, mac) = host_nl.get_link("dae0")?;
-                mac
-            }
-        };
-        let (peer_idx, _dae0peer_mac) = host_nl.get_link("dae0peer")?;
-
-        let use_redirect_peer = redirect_peer::detect(&mut host_nl, link_kind, "dae0");
-
-        // Host side configuration
-        let host_v4: Ipv4Addr = DAENS_HOST_IP.parse().unwrap();
-        let peer_v4: Ipv4Addr = DAENS_PEER_IP.parse().unwrap();
-        let host_v6: Ipv6Addr = DAENS_HOST_IPV6.parse().unwrap();
-        let peer_v6: Ipv6Addr = DAENS_PEER_IPV6.parse().unwrap();
-
-        host_nl.addr_op(true, dae0_idx, FAM_V4, &host_v4.octets(), 32)?;
-        let _ = host_nl.addr_op(true, dae0_idx, FAM_V6, &host_v6.octets(), 64);
+        if host.mac == [0; 6] {
+            return Err(EbpfError::Bpf("missing dae0 MAC".into()));
+        }
+        let use_redirect_peer = redirect_peer::detect(
+            peer_supported, link_kind, host.scrub_none,
+        );
+        host_nl.addr_op(true, dae0_idx, FAM_V4, &DAENS_HOST_IP.octets(), 32)?;
+        let (peer_idx, _) = host_nl.get_link("dae0peer")?;
+        host_nl.set_link_netns_fd(peer_idx, ns.as_fd())?;
+        let (dae0peer_mac, ipv6) = ns.with_daens(|| configure_peer(&host.mac))??;
+        if ipv6 {
+            // Only the private host endpoint is ours to configure.
+            required_sysctl("net.ipv6.conf.dae0.disable_ipv6", "0")?;
+            host_nl.addr_op(true, dae0_idx, FAM_V6, &DAENS_HOST_IPV6.octets(), 64)?;
+        } else {
+            info!("Starting IPv4-only eBPF listeners and routes");
+        }
         host_nl.set_link_up(dae0_idx, true)?;
-
-        // Move peer to daens
-        let dae_fd = ns.dae_fd();
-        // SAFETY: borrowing raw fd from owned fd inside daens
-        let borrowed_fd = unsafe { BorrowedFd::borrow_raw(dae_fd) };
-        let owned_fd = borrowed_fd.try_clone_to_owned().map_err(EbpfError::Io)?;
-        host_nl.set_link_netns_fd(peer_idx, &owned_fd)?;
-
-        // Configure within daens
-        let dae0peer_mac = ns.with_daens(|| -> io::Result<[u8; 6]> {
-            let mut n = NlSock::new()?;
-            let (lo_idx, _) = n.get_link("lo")?;
-            let (dae0peer_idx, mac) = n.get_link("dae0peer")?;
-
-            n.set_link_up(lo_idx, true)?;
-            n.set_link_up(dae0peer_idx, true)?;
-
-            let final_mac = if mac != [0; 6] {
-                mac
-            } else {
-                n.get_link("dae0peer")?.1
-            };
-
-            // Fwmark -> table 100 with local route
-            n.add_rule_fwmark(FAM_V4, TPROXY_MARK, 100)?;
-            n.add_route(
-                FAM_V4,
-                100,
-                ROUTE_LOCAL,
-                SCOPE_HOST,
-                PROTO_STATIC,
-                None,
-                None,
-                Some(lo_idx),
-            )?;
-
-            let _ = n.add_rule_fwmark(FAM_V6, TPROXY_MARK, 100);
-            let _ = n.add_route(
-                FAM_V6,
-                100,
-                ROUTE_LOCAL,
-                SCOPE_HOST,
-                PROTO_STATIC,
-                None,
-                None,
-                Some(lo_idx),
-            );
-
-            // Add peer IP & default route to host via dae0peer
-            n.addr_op(true, dae0peer_idx, FAM_V4, &peer_v4.octets(), 32)?;
-            n.add_route(
-                FAM_V4,
-                254,
-                ROUTE_UNICAST,
-                SCOPE_LINK,
-                PROTO_STATIC,
-                Some((&host_v4.octets(), 32)),
-                None,
-                Some(dae0peer_idx),
-            )?;
-            n.add_route(
-                FAM_V4,
-                254,
-                ROUTE_UNICAST,
-                SCOPE_UNIVERSE,
-                PROTO_STATIC,
-                None,
-                Some(&host_v4.octets()),
-                Some(dae0peer_idx),
-            )?;
-
-            let _ = n.addr_op(true, dae0peer_idx, FAM_V6, &peer_v6.octets(), 64);
-            let _ = n.add_route(
-                FAM_V6,
-                254,
-                ROUTE_UNICAST,
-                SCOPE_UNIVERSE,
-                PROTO_STATIC,
-                None,
-                Some(&host_v6.octets()),
-                Some(dae0peer_idx),
-            );
-
-            // Static neighbour entry for dae0
-            n.neigh_replace(dae0peer_idx, FAM_V4, &host_v4.octets(), &dae0_mac)?;
-            let _ =
-                n.neigh_replace(dae0peer_idx, FAM_V6, &host_v6.octets(), &dae0_mac);
-
-            // Netns sysctls
-            for (key, val) in [
-                ("net.ipv4.ip_nonlocal_bind", "1"),
-                ("net.ipv6.ip_nonlocal_bind", "1"),
-                ("net.ipv4.conf.all.rp_filter", "0"),
-                ("net.ipv4.conf.all.accept_local", "1"),
-                ("net.ipv4.conf.all.route_localnet", "1"),
-                ("net.ipv4.conf.dae0peer.rp_filter", "0"),
-                ("net.ipv4.conf.dae0peer.accept_local", "1"),
-                ("net.ipv4.conf.dae0peer.route_localnet", "1"),
-                ("net.ipv4.conf.lo.accept_local", "1"),
-                ("net.ipv4.conf.lo.route_localnet", "1"),
-                ("net.ipv6.conf.all.forwarding", "1"),
-                ("net.ipv6.conf.dae0peer.forwarding", "1"),
-                ("net.ipv6.conf.dae0peer.accept_ra", "0"),
-            ] {
-                let _ = netlink::set_sysctl(key, val);
-            }
-
-            Ok(final_mac)
-        })??;
-
-        // Bind transparent listener inside daens
-        let listener = Arc::new(EbpfListener::bind(&ns, config.tproxy_port)?);
+        let listener = Arc::new(EbpfListener::bind(&ns, config.tproxy_port, ipv6)?);
 
         let interfaces = Interfaces::resolve(&mut config).map_err(EbpfError::Bpf)?;
         let param = DaeParam {
             tproxy_port: config.tproxy_port.into(),
             dae0_ifindex: dae0_idx,
             dae0peer_mac,
+            ipv4_only: u32::from(!ipv6),
             use_redirect_peer: use_redirect_peer as u8,
             proxy_local: config.proxy_local as u8,
             dae_socket_mark: config.routing_mark.unwrap_or(DAE_BYPASS_MARK),
@@ -291,17 +263,12 @@ impl EbpfManager {
             log_events: enabled!(target: "clash-ebpf", Level::DEBUG) as u8,
             ..DaeParam::default()
         };
-        let mut bpf_manager = BpfProgramManager::new();
-        if let Err(e) = bpf_manager.load_and_attach(
-            param, &interfaces, config.rules, &ns, &listener,
-        ) {
-            bpf_manager.unload(Some(&ns));
-            return Err(EbpfError::Bpf(e));
-        }
+        let bpf_manager = BpfProgramManager::load_and_attach(
+            param, &interfaces, config.rules, ns, &listener,
+        ).map_err(EbpfError::Bpf)?;
 
         let manager = Self {
             state: Mutex::new(Some(EbpfRunningState {
-                netns: ns,
                 _listener: listener.clone(),
                 bpf_manager,
                 direct_offload_enabled: config.auto_direct_offload,
@@ -338,7 +305,7 @@ impl EbpfManager {
     }
 
     /// Update direct bypass IP destinations while automatic offload is enabled.
-    pub async fn update_dynamic_bypass_batch(
+    pub fn update_dynamic_bypass_batch(
         &self,
         add_v4: &[Ipv4Addr],
         add_v6: &[Ipv6Addr],
@@ -355,5 +322,44 @@ impl EbpfManager {
         state
             .bpf_manager
             .update_dynamic_bypass_batch(add_v4, add_v6, remove_v4, remove_v6)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires root, veth, IPv6 and policy routing"]
+    fn peer_reenables_ipv6_inside_its_own_namespace() {
+        use std::fs::read_to_string;
+
+        let ns = DaeNs::new().unwrap();
+        ns.with_daens(|| {
+            let mut nl = NlSock::new().unwrap();
+            nl.add_veth_pair("dae0", "dae0peer").unwrap();
+            let (host, mac) = nl.get_link("dae0").unwrap();
+            nl.set_link_up(host, true).unwrap();
+            required_sysctl("net.ipv6.conf.all.disable_ipv6", "1").unwrap();
+            let peer = "/proc/sys/net/ipv6/conf/dae0peer/disable_ipv6";
+            assert_eq!(read_to_string(peer).unwrap().trim(), "1");
+            let (_, ipv6) = configure_peer(&mac).unwrap();
+            assert!(ipv6);
+            assert_eq!(read_to_string(peer).unwrap().trim(), "0");
+            let lo = "/proc/sys/net/ipv6/conf/lo/disable_ipv6";
+            assert_eq!(read_to_string(lo).unwrap().trim(), "0");
+        }).unwrap();
+    }
+
+    #[test]
+    fn ipv6_policy_only_degrades_for_missing_kernel_support() {
+        assert!(ipv6_policy_available(Ok(())).unwrap());
+        for code in [libc::EOPNOTSUPP, libc::EAFNOSUPPORT] {
+            assert!(!ipv6_policy_available(Err(io::Error::from_raw_os_error(code))).unwrap());
+        }
+        for code in [libc::EPERM, libc::EACCES, libc::EINVAL] {
+            let err = ipv6_policy_available(Err(io::Error::from_raw_os_error(code)));
+            assert_eq!(err.unwrap_err().raw_os_error(), Some(code));
+        }
     }
 }

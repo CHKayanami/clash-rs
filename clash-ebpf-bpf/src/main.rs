@@ -349,13 +349,14 @@ fn handle_lan_ingress_impl<const LINK: usize>(tc_ctx: &TcContext) -> i32 {
 // intervening parser writes that map, and lifecycle transitions run only once.
 #[inline(always)]
 fn parse_miss<'a>(
-    tc_ctx: &'a TcContext, link_h_len: u32, observed: bool,
+    tc_ctx: &'a TcContext, param: &DaeParam, link_h_len: u32, observed: bool,
 ) -> Option<&'a ParsedPacket> {
     if observed {
         // The fast parser already excluded special destinations.
         PARSED_PKT_MAP.get_ptr(0).map(|ptr| unsafe { &*ptr })
     } else {
         let pkt = parse_packet(tc_ctx, link_h_len)?;
+        if pkt.tuple.ip_version == 6 && param.ipv4_only != 0 { return None; }
         (!dst_is_special(pkt, link_h_len)).then_some(pkt)
     }
 }
@@ -363,7 +364,7 @@ fn parse_miss<'a>(
 #[inline(never)]
 fn handle_lan_miss(tc_ctx: &TcContext, param: &DaeParam, link_h_len: usize, observed: bool) -> i32 {
     let ctx = tc_ctx.as_ptr().cast::<__sk_buff>();
-    let Some(pkt) = parse_miss(tc_ctx, link_h_len as u32, observed) else {
+    let Some(pkt) = parse_miss(tc_ctx, param, link_h_len as u32, observed) else {
         return TC_ACT_OK;
     };
 
@@ -480,7 +481,7 @@ fn handle_wan_miss(tc_ctx: &TcContext, param: &DaeParam, link_h_len: usize,
 ) -> i32 {
     let ctx = tc_ctx.as_ptr().cast::<__sk_buff>();
     let (pid_pname, tcp_policy, observed) = *state;
-    let Some(pkt) = parse_miss(tc_ctx, link_h_len as u32, observed) else {
+    let Some(pkt) = parse_miss(tc_ctx, param, link_h_len as u32, observed) else {
         return TC_ACT_OK;
     };
 

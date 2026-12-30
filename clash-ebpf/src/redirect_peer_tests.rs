@@ -1,11 +1,11 @@
 //! Real packets traverse isolated interfaces; no host routes or hooks are changed.
-use std::{io, net::{SocketAddr, UdpSocket}, mem::{size_of_val, zeroed}, os::fd::{AsRawFd, FromRawFd, OwnedFd}, thread, time::Duration};
+use std::{io, net::{SocketAddr, UdpSocket}, mem::{size_of_val, zeroed}, os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd}, thread, time::Duration};
 use aya::{EbpfLoader, maps::Array, programs::{SchedClassifier, TcAttachType, tc::qdisc_add_clsact}};
 use socket2::{Domain, Protocol, Socket, Type};
 use clash_ebpf_common::{DaeParam, DAE_TPROXY_MARK};
 use crate::{bpf::EMBEDDED_BPF_OBJECT, netns::DaeNs,
     netlink::{NlSock, LinkPairKind, set_sysctl, FAM_V4, FAM_V6, ROUTE_LOCAL, SCOPE_HOST, PROTO_STATIC}};
-use super::detect;
+use super::{detect, kernel_supported};
 
 fn checksum(data: &[u8]) -> u16 {
     let mut sum = 0u32;
@@ -62,16 +62,16 @@ fn deliver(kind: LinkPairKind, peer_redirect: bool) {
         LinkPairKind::Netkit => nl.add_netkit_pair("dae0", "dae0peer", true).unwrap(),
         LinkPairKind::Veth => nl.add_veth_pair("dae0", "dae0peer").unwrap(),
     }
-    let enabled = detect(&mut nl, kind, "dae0");
+    let host = nl.get_link_state("dae0").unwrap();
+    let enabled = detect(kernel_supported(), kind, host.scrub_none);
     if peer_redirect { assert!(enabled, "test host must support safe redirect_peer for {kind:?}"); }
     let (lan, lan_mac) = nl.get_link("lan").unwrap();
     let (src, src_mac) = nl.get_link("src").unwrap();
-    let (dae0, _) = nl.get_link("dae0").unwrap();
+    let dae0 = host.ifindex;
     let (peer, _) = nl.get_link("dae0peer").unwrap();
     for index in [lan, src, dae0] { nl.set_link_up(index, true).unwrap(); }
     let ns = DaeNs::new().unwrap();
-    let fd: OwnedFd = ns.dae_file().unwrap().into();
-    nl.set_link_netns_fd(peer, &fd).unwrap();
+    nl.set_link_netns_fd(peer, ns.as_fd()).unwrap();
     let mut bpf = EbpfLoader::new().load(EMBEDDED_BPF_OBJECT).unwrap();
     let (peer_mac, sockets) = ns.with_daens(|| {
         let mut nl = NlSock::new().unwrap();

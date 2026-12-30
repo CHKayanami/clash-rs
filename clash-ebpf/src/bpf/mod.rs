@@ -9,12 +9,10 @@ use clash_ebpf_common::{DaeEvent, DaeEventType, DaeParam};
 pub const EMBEDDED_BPF_OBJECT: &[u8] = include_bytes!(env!("CLASH_EBPF_OBJECT"));
 
 use aya::maps::{Array, MapData, RingBuf, SockMap};
-use aya::programs::cgroup_sock::CgroupSockLink;
-use aya::programs::cgroup_sock_addr::CgroupSockAddrLink;
-use aya::programs::sk_lookup::{SkLookup, SkLookupLink};
+use aya::programs::sk_lookup::SkLookup;
 use aya::programs::tc::{SchedClassifierLink, TcError, qdisc_add_clsact};
 use aya::programs::{
-    CgroupAttachMode, CgroupSock, CgroupSockAddr, SchedClassifier, TcAttachType,
+    CgroupAttachMode, CgroupSock, CgroupSockAddr, ProgramError, SchedClassifier, TcAttachType,
 };
 use aya::{Ebpf, EbpfLoader};
 
@@ -24,12 +22,12 @@ use std::fs::{File, read_to_string};
 use std::io;
 use std::mem::{size_of, take};
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::os::fd::{BorrowedFd, RawFd};
+use std::sync::Arc;
 use std::ptr::read_unaligned;
 use std::time::Instant;
 use tokio::io::{Interest, unix::AsyncFd};
 use tokio::task::AbortHandle;
-use tracing::{debug, error, info, trace, warn};
+use tracing::{debug, info, trace, warn};
 
 mod dynamic;
 mod event_log;
@@ -108,44 +106,26 @@ pub struct BpfProgramManager {
     daens_tc_links: Vec<SchedClassifierLink>,
     prepared_qdiscs: HashSet<(bool, String)>,
     created_qdiscs: HashSet<(String, u32)>,
-    cgroup_sock_links: Vec<CgroupSockLink>,
-    cgroup_sock_addr_links: Vec<CgroupSockAddrLink>,
-    sk_lookup_link: Option<SkLookupLink>,
+    netns: Arc<DaeNs>,
     event_abort: Option<AbortHandle>,
     tracking_worker: Option<tracking_gc::Worker>,
     dynamic: DynamicBypass,
     // Keep last so natural drop order releases links/workers before maps/programs.
-    bpf: Option<Ebpf>,
-}
-
-impl Drop for BpfProgramManager {
-    fn drop(&mut self) {
-        if self.bpf.is_some()
-            || self.event_abort.is_some()
-            || self.tracking_worker.is_some()
-            || !self.created_qdiscs.is_empty()
-            || !self.tc_links.is_empty()
-            || !self.daens_tc_links.is_empty()
-        {
-            self.unload(None);
-        }
-    }
+    bpf: Ebpf,
 }
 
 impl BpfProgramManager {
-    pub fn new() -> Self {
+    fn new(bpf: Ebpf, netns: Arc<DaeNs>) -> Self {
         Self {
             tc_links: Vec::new(),
             daens_tc_links: Vec::new(),
             prepared_qdiscs: HashSet::new(),
             created_qdiscs: HashSet::new(),
-            cgroup_sock_links: Vec::new(),
-            cgroup_sock_addr_links: Vec::new(),
-            sk_lookup_link: None,
+            netns,
             event_abort: None,
             tracking_worker: None,
             dynamic: DynamicBypass::default(),
-            bpf: None,
+            bpf,
         }
     }
 
@@ -153,9 +133,10 @@ impl BpfProgramManager {
     fn detect_cgroup_path() -> Option<String> {
         let mounts = read_to_string("/proc/mounts").ok()?;
         for line in mounts.lines() {
-            let fields: Vec<&str> = line.split_whitespace().collect();
-            if fields.len() >= 3 && fields[2] == "cgroup2" {
-                return Some(fields[1].to_string());
+            let mut fields = line.split_whitespace();
+            let path = fields.nth(1);
+            if fields.next() == Some("cgroup2") {
+                return path.map(str::to_owned);
             }
         }
         None
@@ -163,27 +144,25 @@ impl BpfProgramManager {
 
     /// Load eBPF programs and attach TC and cgroup hooks.
     pub fn load_and_attach(
-        &mut self,
         mut param: DaeParam,
         interfaces: &Interfaces,
         rules: StaticRules,
-        ns: &DaeNs,
+        ns: Arc<DaeNs>,
         listener: &EbpfListener,
-    ) -> Result<(), String> {
+    ) -> Result<Self, String> {
         let maps = StaticMaps::new(rules, param.tproxy_port as u16);
         maps.configure(&mut param);
         let mut bpf = load_object(EMBEDDED_BPF_OBJECT, &param, &maps)?;
         maps.populate(&mut bpf)?;
         Self::initialize_param(&mut bpf, &param)?;
         let collector = tracking_gc::Collector::new(&mut bpf)?;
-        self.start_events(&mut bpf)?;
-        self.bpf = Some(bpf);
-        if param.proxy_local != 0 { self.attach_cgroup()?; }
-        self.attach_listeners(ns, listener)?;
-        self.attach_interfaces(interfaces, param.proxy_local != 0)?;
-        self.tracking_worker = Some(tracking_gc::start(collector, listener.owners.clone())?);
-        info!("eBPF programs and TC/cgroup hooks successfully attached");
-        Ok(())
+        let mut manager = Self::new(bpf, ns);
+        manager.start_events()?;
+        if param.proxy_local != 0 { manager.attach_cgroup()?; }
+        manager.attach_listeners(listener)?;
+        manager.attach_interfaces(interfaces, param.proxy_local != 0)?;
+        manager.tracking_worker = Some(tracking_gc::start(collector, listener.owners.clone())?);
+        Ok(manager)
     }
 
     fn initialize_param(bpf: &mut Ebpf, param: &DaeParam) -> Result<(), String> {
@@ -204,8 +183,8 @@ impl BpfProgramManager {
         Ok(())
     }
 
-    fn start_events(&mut self, bpf: &mut Ebpf) -> Result<(), String> {
-        let map = bpf.take_map("EVENT_RINGBUF").ok_or("missing EVENT_RINGBUF")?;
+    fn start_events(&mut self) -> Result<(), String> {
+        let map = self.bpf.take_map("EVENT_RINGBUF").ok_or("missing EVENT_RINGBUF")?;
         let ring = RingBuf::try_from(map).map_err(|e| format!("EVENT_RINGBUF: {e}"))?;
         // RingBuf owns the registered FD until the consumer drops it.
         let fd = unsafe { AsyncFd::register_with_interest(ring, Interest::READABLE) }
@@ -214,22 +193,17 @@ impl BpfProgramManager {
         Ok(())
     }
 
-    fn attach_listeners(&mut self, ns: &DaeNs, listener: &EbpfListener) -> Result<(), String> {
+    fn attach_listeners(&mut self, listener: &EbpfListener) -> Result<(), String> {
         // Populate sockets and prepare the complete receive/reply path before
         // enabling any LAN/WAN hook that can redirect live traffic.
-        self.publish_listener_sockets(
-            listener.tcp_v4_raw_fd(),
-            listener.tcp_v6_raw_fd(),
-            listener.udp_v4_raw_fd(),
-            listener.udp_v6_raw_fd(),
-        )?;
+        self.publish_listener_sockets(listener)?;
 
         // Attach TC Ingress on dae0 for reply short-circuit and MAC restoration (in host netns)
         self.attach_tc_interface("dae0", true, "dae0_ingress", false)?;
 
         // Attach sk_lookup and TC Ingress on dae0peer inside daens
-        self.attach_sk_lookup(ns)?;
-        ns.with_daens(|| {
+        self.attach_sk_lookup()?;
+        self.netns.clone().with_daens(|| {
             self.attach_tc_interface("dae0peer", true, "dae0peer_ingress", true)
         })
         .map_err(|e| format!("failed to enter daens for TC attachment: {e}"))??;
@@ -268,207 +242,55 @@ impl BpfProgramManager {
         add_v4: &[Ipv4Addr], add_v6: &[Ipv6Addr],
         remove_v4: &[Ipv4Addr], remove_v6: &[Ipv6Addr],
     ) -> Result<(), String> {
-        let bpf = self.bpf.as_mut().ok_or("eBPF not loaded")?;
-        self.dynamic.update(bpf, add_v4, add_v6, remove_v4, remove_v6)
+        self.dynamic.update(&mut self.bpf, add_v4, add_v6, remove_v4, remove_v6)
     }
 
-    /// Publish listener socket fds into LISTEN_SOCKET_MAP for bpf_sk_assign.
-    /// Keys: 0=TCP4, 1=TCP6, 2=UDP4, 3=UDP6
-    pub fn publish_listener_sockets(
-        &mut self,
-        tcp4_fd: RawFd,
-        tcp6_fd: Option<RawFd>,
-        udp4_fd: RawFd,
-        udp6_fd: Option<RawFd>,
-    ) -> Result<(), String> {
-        let Some(bpf) = self.bpf.as_mut() else {
-            return Err("eBPF not loaded".to_string());
-        };
-
-        let map = bpf
-            .map_mut("LISTEN_SOCKET_MAP")
-            .ok_or_else(|| "map 'LISTEN_SOCKET_MAP' not found".to_string())?;
+    fn publish_listener_sockets(&mut self, listener: &EbpfListener) -> Result<(), String> {
+        let map = self.bpf.map_mut("LISTEN_SOCKET_MAP").ok_or("missing LISTEN_SOCKET_MAP")?;
         let mut sockets = SockMap::try_from(map)
-            .map_err(|e| format!("map 'LISTEN_SOCKET_MAP': {e}"))?;
-
-        // TCP4 at key 0
-        let tcp4_bfd = unsafe { BorrowedFd::borrow_raw(tcp4_fd) };
-        sockets
-            .set(0, &tcp4_bfd, 0)
-            .map_err(|e| format!("LISTEN_SOCKET_MAP set[0/TCP4]: {e}"))?;
-        info!(
-            fd = tcp4_fd,
-            key = 0,
-            "Published TCP4 listener to LISTEN_SOCKET_MAP"
-        );
-
-        // TCP6 at key 1
-        if let Some(fd6) = tcp6_fd {
-            let tcp6_bfd = unsafe { BorrowedFd::borrow_raw(fd6) };
-            sockets
-                .set(1, &tcp6_bfd, 0)
-                .map_err(|e| format!("LISTEN_SOCKET_MAP set[1/TCP6]: {e}"))?;
-            info!(
-                fd = fd6,
-                key = 1,
-                "Published TCP6 listener to LISTEN_SOCKET_MAP"
-            );
+            .map_err(|e| format!("LISTEN_SOCKET_MAP: {e}"))?;
+        for (key, fd) in listener.socket_fds().into_iter().enumerate() {
+            if let Some(fd) = fd {
+                sockets.set(key as u32, &fd, 0)
+                    .map_err(|e| format!("LISTEN_SOCKET_MAP[{key}]: {e}"))?;
+            }
         }
-
-        // UDP4 at key 2
-        let udp4_bfd = unsafe { BorrowedFd::borrow_raw(udp4_fd) };
-        sockets
-            .set(2, &udp4_bfd, 0)
-            .map_err(|e| format!("LISTEN_SOCKET_MAP set[2/UDP4]: {e}"))?;
-        info!(
-            fd = udp4_fd,
-            key = 2,
-            "Published UDP4 listener to LISTEN_SOCKET_MAP"
-        );
-
-        // UDP6 at key 3
-        if let Some(fd6) = udp6_fd {
-            let udp6_bfd = unsafe { BorrowedFd::borrow_raw(fd6) };
-            sockets
-                .set(3, &udp6_bfd, 0)
-                .map_err(|e| format!("LISTEN_SOCKET_MAP set[3/UDP6]: {e}"))?;
-            info!(
-                fd = fd6,
-                key = 3,
-                "Published UDP6 listener to LISTEN_SOCKET_MAP"
-            );
-        }
-
         Ok(())
     }
 
-    /// Attach cgroup socket programs to root cgroup2 for process bypass and tracking.
     fn attach_cgroup(&mut self) -> Result<(), String> {
-        let Some(bpf) = self.bpf.as_mut() else {
-            return Err("eBPF not loaded".to_string());
-        };
-
-        let cgroup_path = Self::detect_cgroup_path().ok_or_else(|| {
+        let path = Self::detect_cgroup_path().ok_or(
             "cgroup2 not mounted; local-process proxying requires cgroup hooks"
-                .to_string()
-        })?;
+        )?;
+        let file = File::open(&path).map_err(|e| format!("open cgroup {path}: {e}"))?;
 
-        let cgroup_file = File::open(&cgroup_path)
-            .map_err(|e| format!("Failed to open cgroup {}: {e}", cgroup_path))?;
-
-        let mut attached_count = 0;
-
-        for name in &["tproxy_wan_cg_sock_create", "tproxy_wan_cg_sock_release"] {
-            let Some(prog) = bpf.program_mut(name) else {
-                error!("Cgroup program '{}' not found in eBPF object", name);
-                continue;
-            };
-            let p: &mut CgroupSock = match prog.try_into() {
-                Ok(p) => p,
-                Err(e) => {
-                    error!(
-                        "Failed to convert program '{}' to CgroupSock: {e}",
-                        name
-                    );
-                    continue;
-                }
-            };
-            if let Err(e) = p.load() {
-                error!("Failed to load cgroup program '{}': {e}", name);
-                continue;
-            }
-            let (link_id, mode_name) = match p
-                .attach(&cgroup_file, CgroupAttachMode::AllowMultiple)
-            {
-                Ok(id) => (id, "AllowMultiple"),
-                Err(e1) => match p.attach(&cgroup_file, CgroupAttachMode::Single) {
-                    Ok(id) => (id, "Single"),
-                    Err(e2) => {
-                        error!(
-                            "Failed to attach cgroup hook '{}' (AllowMultiple: {e1}, Single: {e2})",
-                            name
-                        );
-                        continue;
-                    }
-                },
-            };
-            match p.take_link(link_id) {
-                Ok(link) => {
-                    self.cgroup_sock_links.push(link);
-                    attached_count += 1;
-                    info!("Attached cgroup hook '{}' (mode: {})", name, mode_name);
-                }
-                Err(e) => {
-                    error!("Failed to take link for cgroup hook '{}': {e}", name);
-                }
-            }
-        }
-
-        for name in &[
-            "tproxy_wan_cg_connect4",
-            "tproxy_wan_cg_connect6",
-            "tproxy_wan_cg_sendmsg4",
-            "tproxy_wan_cg_sendmsg6",
-        ] {
-            let Some(prog) = bpf.program_mut(name) else {
-                error!("Cgroup program '{}' not found in eBPF object", name);
-                continue;
-            };
-            let p: &mut CgroupSockAddr = match prog.try_into() {
-                Ok(p) => p,
-                Err(e) => {
-                    error!(
-                        "Failed to convert program '{}' to CgroupSockAddr: {e}",
-                        name
-                    );
-                    continue;
-                }
-            };
-            if let Err(e) = p.load() {
-                error!("Failed to load cgroup program '{}': {e}", name);
-                continue;
-            }
-            let (link_id, mode_name) = match p
-                .attach(&cgroup_file, CgroupAttachMode::AllowMultiple)
-            {
-                Ok(id) => (id, "AllowMultiple"),
-                Err(e1) => match p.attach(&cgroup_file, CgroupAttachMode::Single) {
-                    Ok(id) => (id, "Single"),
-                    Err(e2) => {
-                        error!(
-                            "Failed to attach cgroup hook '{}' (AllowMultiple: {e1}, Single: {e2})",
-                            name
-                        );
-                        continue;
-                    }
-                },
-            };
-            match p.take_link(link_id) {
-                Ok(link) => {
-                    self.cgroup_sock_addr_links.push(link);
-                    attached_count += 1;
-                    info!("Attached cgroup hook '{}' (mode: {})", name, mode_name);
-                }
-                Err(e) => {
-                    error!("Failed to take link for cgroup hook '{}': {e}", name);
-                }
-            }
-        }
-
-        const REQUIRED_CGROUP_PROGRAMS: usize = 6;
-        if attached_count != REQUIRED_CGROUP_PROGRAMS {
-            return Err(format!(
-                "attached only {attached_count}/{REQUIRED_CGROUP_PROGRAMS} required cgroup programs to {cgroup_path}"
-            ));
-        }
-
-        info!(
-            "Successfully attached {attached_count} cgroup programs to {}",
-            cgroup_path
-        );
-
+        self.attach_cgroup_programs(&file)?;
+        info!("Attached cgroup hooks to {path}");
         Ok(())
     }
+
+    fn attach_cgroup_programs(&mut self, file: &File) -> Result<(), String> {
+        // Aya owns these links until the program drops, including partial startup.
+        for name in ["tproxy_wan_cg_sock_create", "tproxy_wan_cg_sock_release"] {
+            let program: &mut CgroupSock = self.bpf.program_mut(name)
+                .ok_or_else(|| format!("missing {name}"))?
+                .try_into().map_err(|e| format!("{name}: {e}"))?;
+            program.load().map_err(|e| format!("load {name}: {e}"))?;
+            attach_with_fallback(name, |mode| program.attach(file, mode))?;
+        }
+        for name in [
+            "tproxy_wan_cg_connect4", "tproxy_wan_cg_connect6",
+            "tproxy_wan_cg_sendmsg4", "tproxy_wan_cg_sendmsg6",
+        ] {
+            let program: &mut CgroupSockAddr = self.bpf.program_mut(name)
+                .ok_or_else(|| format!("missing {name}"))?
+                .try_into().map_err(|e| format!("{name}: {e}"))?;
+            program.load().map_err(|e| format!("load {name}: {e}"))?;
+            attach_with_fallback(name, |mode| program.attach(file, mode))?;
+        }
+        Ok(())
+    }
+
     /// Check whether a network interface is an Ethernet device (ARPHRD_ETHER = 1).
     fn iface_is_ethernet(iface: &str) -> bool {
         read_to_string(format!("/sys/class/net/{iface}/type"))
@@ -488,19 +310,14 @@ impl BpfProgramManager {
     ) -> Result<(), String> {
         let iface_c = CString::new(iface)
             .map_err(|e| format!("Invalid interface name {iface:?}: {e}"))?;
-        let Some(bpf) = self.bpf.as_mut() else {
-            return Err("eBPF not loaded".to_string());
-        };
-
-        let owned_ifindex = if !in_daens && iface != "dae0" {
-            Some(netlink::ifindex_of(iface).map_err(|e| {
-                format!("Failed to resolve interface {iface} before creating clsact qdisc: {e}")
-            })?)
-        } else {
-            None
-        };
-
         if self.prepared_qdiscs.insert((in_daens, iface.to_string())) {
+            let owned_ifindex = if !in_daens && iface != "dae0" {
+                Some(netlink::ifindex_of(iface).map_err(|e| {
+                    format!("Failed to resolve interface {iface} before creating clsact qdisc: {e}")
+                })?)
+            } else {
+                None
+            };
             match qdisc_add_clsact(iface_c.as_c_str()) {
                 Ok(()) => {
                     info!("Added clsact qdisc to {}", iface);
@@ -528,7 +345,7 @@ impl BpfProgramManager {
             TcAttachType::Egress
         };
 
-        let Some(prog) = bpf.program_mut(prog_name) else {
+        let Some(prog) = self.bpf.program_mut(prog_name) else {
             return Err(format!(
                 "TC program '{prog_name}' not found in eBPF object"
             ));
@@ -569,15 +386,8 @@ impl BpfProgramManager {
     }
 
     /// Attach sk_lookup program to daens namespace for transparent listener routing.
-    fn attach_sk_lookup(
-        &mut self,
-        netns: &DaeNs,
-    ) -> Result<(), String> {
-        let Some(bpf) = self.bpf.as_mut() else {
-            return Err("eBPF not loaded".to_string());
-        };
-
-        let Some(prog) = bpf.program_mut("tproxy_sk_lookup") else {
+    fn attach_sk_lookup(&mut self) -> Result<(), String> {
+        let Some(prog) = self.bpf.program_mut("tproxy_sk_lookup") else {
             return Err(
                 "Program 'tproxy_sk_lookup' not found in eBPF object".to_string()
             );
@@ -590,53 +400,43 @@ impl BpfProgramManager {
         p.load()
             .map_err(|e| format!("Failed to load 'tproxy_sk_lookup': {e}"))?;
 
-        let netns_file = netns
-            .dae_file()
-            .map_err(|e| format!("Failed to get daens fd: {e}"))?;
-
-        let link_id = p
-            .attach(&netns_file)
+        p.attach(&*self.netns)
             .map_err(|e| format!("Failed to attach sk_lookup to daens: {e}"))?;
-
-        let link = p
-            .take_link(link_id)
-            .map_err(|e| format!("Failed to take sk_lookup link: {e}"))?;
-
-        self.sk_lookup_link = Some(link);
-        info!("Attached sk_lookup program 'tproxy_sk_lookup' to daens namespace");
         Ok(())
     }
+}
 
-    /// Detach all active TC and cgroup links, delete created clsact qdiscs, and stop event consumer.
-    pub fn unload(&mut self, netns: Option<&DaeNs>) {
-        info!("Unloading all eBPF TC and cgroup links...");
+fn attach_with_fallback<T>(
+    name: &str, mut attach: impl FnMut(CgroupAttachMode) -> Result<T, ProgramError>,
+) -> Result<(), String> {
+    match attach(CgroupAttachMode::AllowMultiple) {
+        Ok(_) => Ok(()),
+        Err(ProgramError::SyscallError(e)) if matches!(
+            e.io_error.raw_os_error(), Some(libc::EINVAL | libc::EOPNOTSUPP)
+        ) => attach(CgroupAttachMode::Single).map(|_| ())
+            .map_err(|second| format!("attach {name} (AllowMultiple: {e}, Single: {second})")),
+        Err(e) => Err(format!("attach {name}: {e}")),
+    }
+}
+
+impl Drop for BpfProgramManager {
+    fn drop(&mut self) {
         if let Some(handle) = self.event_abort.take() {
             handle.abort();
         }
 
         drop(self.tracking_worker.take());
 
-        // 1. In kernels < 6.6, Aya detaches TC filters via netlink.
-        // dae0peer's TC filter was attached inside daens, so it must be detached inside daens.
-        let mut daens_tc_links = take(&mut self.daens_tc_links);
-        if let Some(ns) = netns {
-            let _ = ns.with_daens(move || {
-                daens_tc_links.clear();
-            });
-        } else {
-            daens_tc_links.clear();
+        // Stop redirecting live traffic before dismantling the receive path.
+        while let Some(link) = self.tc_links.pop() { drop(link); }
+        // Legacy TC detaches via netlink in the attaching namespace.
+        if !self.daens_tc_links.is_empty() {
+            let links = take(&mut self.daens_tc_links);
+            if let Err(e) = self.netns.with_daens(move || drop(links)) {
+                warn!("Failed to enter daens for TC cleanup: {e}");
+            }
         }
 
-        // 2. Detach host TC links
-        self.tc_links.clear();
-        self.prepared_qdiscs.clear();
-
-        // 3. Detach cgroup and sk_lookup links
-        self.cgroup_sock_links.clear();
-        self.cgroup_sock_addr_links.clear();
-        self.sk_lookup_link = None;
-
-        // 4. Remove clsact qdiscs created by us on physical/host interfaces
         for (iface, ifindex) in self.created_qdiscs.drain() {
             if netlink::ifindex_of(&iface).ok() != Some(ifindex) {
                 continue;
@@ -651,11 +451,6 @@ impl BpfProgramManager {
                 }
             }
         }
-
-        // 5. Release aya Ebpf object (free maps and programs)
-        self.bpf = None;
-
-        info!("All eBPF links detached and resources cleaned successfully");
     }
 }
 
@@ -776,6 +571,51 @@ mod tests {
     use super::*;
     use aya::maps::{HashMap, LpmTrie, Map, lpm_trie::Key};
     use aya::programs::Program;
+    use aya::sys::SyscallError;
+
+    #[test]
+    #[ignore = "requires root, writable cgroup2 and freshly built BPF bytecode"]
+    fn cgroup_failure_stops_before_loading_later_hooks() {
+        use std::{fs, process::id};
+
+        let bpf = EbpfLoader::new().load(EMBEDDED_BPF_OBJECT).unwrap();
+        let mut manager = BpfProgramManager::new(bpf, Arc::new(DaeNs::new().unwrap()));
+        // Preload the third program so the second load fails deterministically.
+        let third: &mut CgroupSockAddr = manager.bpf
+            .program_mut("tproxy_wan_cg_connect4").unwrap().try_into().unwrap();
+        third.load().unwrap();
+        let path = format!("/sys/fs/cgroup/clash-ebpf-partial-{}", id());
+        fs::create_dir(&path).unwrap();
+        let result = manager.attach_cgroup_programs(&File::open(&path).unwrap());
+        let later = manager.bpf.program("tproxy_wan_cg_connect6").unwrap().fd().is_ok();
+        drop(manager);
+        fs::remove_dir(path).unwrap();
+        assert!(result.unwrap_err().contains("load tproxy_wan_cg_connect4"));
+        assert!(!later);
+    }
+
+    #[test]
+    fn cgroup_single_only_retries_unsupported_modes() {
+        for errno in [libc::EINVAL, libc::EOPNOTSUPP, libc::EPERM, libc::EBUSY] {
+            let mut attempts = 0;
+            let result = attach_with_fallback("test", |mode| {
+                attempts += 1;
+                if matches!(mode, CgroupAttachMode::AllowMultiple) {
+                    Err(ProgramError::SyscallError(SyscallError {
+                        call: "bpf_link_create",
+                        io_error: io::Error::from_raw_os_error(errno),
+                    }))
+                } else {
+                    assert!(matches!(mode, CgroupAttachMode::Single));
+                    Ok(())
+                }
+            });
+            let retry = matches!(errno, libc::EINVAL | libc::EOPNOTSUPP);
+            assert_eq!(result.is_ok(), retry);
+            assert_eq!(attempts, if retry { 2 } else { 1 });
+        }
+    }
+
 
     #[tokio::test]
     #[ignore = "requires root, freshly built eBPF bytecode, and IPv6"]
@@ -784,7 +624,7 @@ mod tests {
         use std::{net::SocketAddr, time::Duration};
         use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::TcpSocket, time::timeout};
 
-        let ns = DaeNs::new().unwrap();
+        let ns = Arc::new(DaeNs::new().unwrap());
         ns.with_daens(|| {
             let mut nl = NlSock::new().unwrap();
             let (lo, _) = nl.get_link("lo").unwrap();
@@ -792,17 +632,11 @@ mod tests {
         }).unwrap();
         let tproxy_port = 12345;
         let maps = StaticMaps::default();
-        let listener = EbpfListener::bind(&ns, tproxy_port).unwrap();
-        let mut manager = BpfProgramManager::new();
-        manager.bpf = Some(load_object(EMBEDDED_BPF_OBJECT, &DaeParam::default(),
-            &maps).unwrap());
-        manager.publish_listener_sockets(
-            listener.tcp_v4_raw_fd(),
-            Some(listener.tcp_v6_raw_fd().expect("IPv6 listener")),
-            listener.udp_v4_raw_fd(),
-            listener.udp_v6_raw_fd(),
-        ).unwrap();
-        manager.attach_sk_lookup(&ns).unwrap();
+        let listener = EbpfListener::bind(&ns, tproxy_port, true).unwrap();
+        let bpf = load_object(EMBEDDED_BPF_OBJECT, &DaeParam::default(), &maps).unwrap();
+        let mut manager = BpfProgramManager::new(bpf, ns.clone());
+        manager.publish_listener_sockets(&listener).unwrap();
+        manager.attach_sk_lookup().unwrap();
 
         for target in ["127.0.0.1:8443", "[::1]:8443"] {
             let target: SocketAddr = target.parse().unwrap();

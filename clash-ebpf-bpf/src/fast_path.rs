@@ -23,7 +23,9 @@ pub fn forward<const LINK: usize, const WAN: bool>(
         Err(ForwardParseError::Pass) => return TC_ACT_OK,
         Err(ForwardParseError::Fallback) => return FULL_PARSE,
     }
-    if dst_ip_is_special(&packet.tuple.dst_ip) {
+    if (packet.tuple.ip_version == 6 && param.ipv4_only != 0)
+        || dst_ip_is_special(&packet.tuple.dst_ip)
+    {
         return TC_ACT_OK;
     }
     let tcp = packet.tuple.proto == IPPROTO_TCP;
