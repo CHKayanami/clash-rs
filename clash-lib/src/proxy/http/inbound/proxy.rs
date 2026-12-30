@@ -1,4 +1,5 @@
 use std::{
+    convert::Infallible,
     io,
     net::{IpAddr, SocketAddr},
     sync::Arc,
@@ -9,11 +10,12 @@ use std::{
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 use bytes::Bytes;
-use futures::{TryFutureExt, future::BoxFuture};
+use tokio::net::TcpStream;
 
 use http_body_util::{BodyExt, Empty, Full, combinators::BoxBody};
 use hyper::{
-    Method, Request, Response, Uri,
+    Method, Request, Response, StatusCode, Uri,
+    header::{HeaderValue, PROXY_AUTHENTICATE}, service::service_fn, upgrade,
     body::Incoming, server::conn::http1, upgrade::Upgraded,
 };
 
@@ -28,11 +30,11 @@ use crate::{
     common::{
         auth::ThreadSafeAuthenticator, errors::map_io_error, io::SlideBuffer,
     },
-    proxy::{AnyStream, ProxyError},
+    proxy::AnyStream,
     session::{Network, Session, SocksAddr, Type},
 };
 
-use super::{auth::authenticate_req, connector::Connector};
+use super::{auth::authorized, connector::Connector};
 
 /// The server owns TokioIo<AnyStream>. Recover it rather than retaining
 /// Hyper's Send-only erased upgrade, and replay any eagerly read tunnel bytes.
@@ -102,121 +104,97 @@ fn strip_hop_by_hop(headers: &mut hyper::HeaderMap) {
     headers.remove("keep-alive");
 }
 
-async fn proxy(
-    mut req: Request<hyper::body::Incoming>,
-    src: SocketAddr,
-    dispatcher: Arc<Dispatcher>,
-    authenticator: ThreadSafeAuthenticator,
-    fw_mark: Option<u32>,
-    client: ProxyClient,
-) -> Result<Response<BoxBody<Bytes, std::io::Error>>, ProxyError> {
-    if authenticator.enabled()
-        && let Some(res) = authenticate_req(&req, authenticator)
-    {
-        return Ok(res);
-    }
-
-    // TODO: handle other upgrades: https://github.com/hyperium/hyper/blob/master/examples/upgrades.rs
-    if req.method() == Method::CONNECT {
-        match maybe_socks_addr(req.uri()) {
-            Some(addr) => {
-                dispatcher.connections.clone().spawn_connection(async move {
-                    match hyper::upgrade::on(req).await {
-                        Ok(upgraded) => {
-                            let stream = match recover_connect_stream(upgraded) {
-                                Ok(stream) => stream,
-                                Err(err) => {
-                                    warn!("HTTP CONNECT upgrade failed: {err}");
-                                    return;
-                                }
-                            };
-                            let sess = Session {
-                                network: Network::Tcp,
-                                typ: Type::HttpConnect,
-                                source: src,
-                                destination: addr,
-                                so_mark: fw_mark,
-
-                                ..Default::default()
-                            };
-
-                            dispatcher
-                                .dispatch_stream(
-                                    sess,
-                                    stream,
-                                )
-                                .await
-                        }
-                        Err(e) => warn!("HTTP handshake failure, {}", e),
-                    }
-                });
-
-                Ok(Response::new(Empty::new().map_err(map_io_error).boxed()))
-            }
-            _ => Ok(Response::builder()
-                .status(hyper::StatusCode::BAD_REQUEST)
-                .body(
-                    Full::new(format!("invalid request uri: {}", req.uri()).into())
-                        .map_err(map_io_error)
-                        .boxed(),
-                )
-                .unwrap()),
-        }
-    } else {
-        strip_hop_by_hop(req.headers_mut());
-
-        match client
-            .request(req)
-            .map_err(|x| ProxyError::General(x.to_string()))
-            .await
-        {
-            Ok(mut res) => {
-                strip_hop_by_hop(res.headers_mut());
-                Ok(res.map(|b| b.map_err(map_io_error).boxed()))
-            }
-            Err(e) => {
-                warn!("http proxy error: {}", e);
-                Ok(Response::builder()
-                    .status(hyper::StatusCode::BAD_GATEWAY)
-                    .body(Empty::new().map_err(map_io_error).boxed())
-                    .unwrap())
-            }
-        }
-    }
-}
-
-type ProxyClient = Client<Connector, Incoming>;
-
 struct ProxyService {
     src: SocketAddr,
     dispatcher: Arc<Dispatcher>,
     authenticator: ThreadSafeAuthenticator,
     fw_mark: Option<u32>,
-    /// Built once per accepted connection. Building it per request threw away
-    /// the connection pool on every call.
-    client: ProxyClient,
+    client: Client<Connector, Incoming>,
 }
 
-impl hyper::service::Service<Request<hyper::body::Incoming>> for ProxyService {
-    type Error = ProxyError;
-    type Future = BoxFuture<'static, Result<Self::Response, Self::Error>>;
-    type Response = Response<BoxBody<Bytes, std::io::Error>>;
+type ProxyResponse = Response<BoxBody<Bytes, io::Error>>;
 
-    fn call(&self, req: Request<Incoming>) -> Self::Future {
-        Box::pin(proxy(
-            req,
-            self.src,
-            self.dispatcher.clone(),
-            self.authenticator.clone(),
-            self.fw_mark,
-            self.client.clone(),
-        ))
+fn error_response(status: StatusCode, message: impl Into<Bytes>) -> ProxyResponse {
+    Response::builder()
+        .status(status)
+        .body(Full::new(message.into()).map_err(map_io_error).boxed())
+        .unwrap()
+}
+
+impl ProxyService {
+    async fn serve(
+        self: Arc<Self>,
+        mut req: Request<Incoming>,
+    ) -> Result<ProxyResponse, Infallible> {
+        if !authorized(req.headers(), self.authenticator.as_ref()) {
+            let mut res = error_response(
+                StatusCode::PROXY_AUTHENTICATION_REQUIRED,
+                "Proxy Auth Required",
+            );
+            res.headers_mut()
+                .insert(PROXY_AUTHENTICATE, HeaderValue::from_static("Basic"));
+            return Ok(res);
+        }
+        if req.method() == Method::CONNECT {
+            return Ok(self.connect(req));
+        }
+
+        strip_hop_by_hop(req.headers_mut());
+        match self.client.request(req).await {
+            Ok(mut res) => {
+                strip_hop_by_hop(res.headers_mut());
+                Ok(res.map(|b| b.map_err(map_io_error).boxed()))
+            }
+            Err(e) => {
+                warn!("http proxy error: {e}");
+                Ok(error_response(StatusCode::BAD_GATEWAY, Bytes::new()))
+            }
+        }
+    }
+
+    fn connect(&self, req: Request<Incoming>) -> ProxyResponse {
+        let Some(destination) = maybe_socks_addr(req.uri()) else {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                format!("invalid request uri: {}", req.uri()),
+            );
+        };
+        let dispatcher = self.dispatcher.clone();
+        let src = self.src;
+        let fw_mark = self.fw_mark;
+        let upgrade = upgrade::on(req);
+        self.dispatcher.connections.spawn_connection(async move {
+            let upgraded = match upgrade.await {
+                Ok(upgraded) => upgraded,
+                Err(e) => {
+                    warn!("HTTP handshake failure: {e}");
+                    return;
+                }
+            };
+            let stream = match recover_connect_stream(upgraded) {
+                Ok(stream) => stream,
+                Err(e) => {
+                    warn!("HTTP CONNECT upgrade failed: {e}");
+                    return;
+                }
+            };
+            let sess = Session {
+                network: Network::Tcp,
+                typ: Type::HttpConnect,
+                source: src,
+                destination,
+                so_mark: fw_mark,
+                ..Default::default()
+            };
+            dispatcher.dispatch_stream(sess, stream).await;
+        });
+        Response::new(Empty::new().map_err(map_io_error).boxed())
     }
 }
 
 #[instrument(skip(stream, dispatcher, authenticator))]
 pub async fn handle(
-    stream: TokioIo<AnyStream>,
+    stream: TcpStream,
     src: SocketAddr,
     dispatcher: Arc<Dispatcher>,
     authenticator: ThreadSafeAuthenticator,
@@ -227,6 +205,9 @@ pub async fn handle(
         .http1_preserve_header_case(true)
         .build(Connector::new(src, dispatcher.clone(), fw_mark));
 
+    let service = Arc::new(ProxyService {
+        src, dispatcher, authenticator, fw_mark, client,
+    });
     let result = http1::Builder::new()
         .preserve_header_case(true)
         .title_case_headers(true)
@@ -235,14 +216,8 @@ pub async fn handle(
         .timer(hyper_util::rt::TokioTimer::new())
         .header_read_timeout(HEADER_READ_TIMEOUT)
         .serve_connection(
-            stream,
-            ProxyService {
-                src,
-                dispatcher,
-                authenticator,
-                fw_mark,
-                client,
-            },
+            TokioIo::new(AnyStream::Tcp(stream)),
+            service_fn(move |req| service.clone().serve(req)),
         )
         .with_upgrades()
         .await;
@@ -255,8 +230,7 @@ pub async fn handle(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hyper::service::service_fn;
-    use std::{convert::Infallible, sync::Mutex};
+    use std::sync::Mutex;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         sync::oneshot,

@@ -1,72 +1,52 @@
-use base64::Engine;
+use base64::{Engine, engine::general_purpose::STANDARD};
+use hyper::{HeaderMap, header::PROXY_AUTHORIZATION};
+use std::str;
 
-use bytes::Bytes;
-use http_body_util::{BodyExt, Full, combinators::BoxBody};
-use hyper::{Request, Response};
-use tracing::warn;
+use crate::common::auth::Authenticator;
 
-use crate::common::{auth::ThreadSafeAuthenticator, errors::map_io_error};
-
-fn parse_basic_proxy_authorization(
-    req: &Request<hyper::body::Incoming>,
-) -> Option<&str> {
-    let value = req
-        .headers()
-        .get(hyper::header::PROXY_AUTHORIZATION)?
-        .to_str()
-        .ok()?;
-
-    // RFC 9110 §11.1: the auth-scheme token is case-insensitive
-    let (scheme, credentials) = value.split_once(' ')?;
+fn credentials(headers: &HeaderMap) -> Option<Vec<u8>> {
+    let value = headers.get(PROXY_AUTHORIZATION)?.to_str().ok()?;
+    let (scheme, token) = value.split_once(' ')?;
     if !scheme.eq_ignore_ascii_case("basic") {
         return None;
     }
-    Some(credentials.trim_start())
+    STANDARD.decode(token.trim_start()).ok()
 }
 
-fn decode_basic_proxy_authorization(cred: &str) -> Option<(String, String)> {
-    let decoded = base64::engine::general_purpose::STANDARD
-        .decode(cred)
-        .ok()?;
-    let s = std::str::from_utf8(&decoded).ok()?;
-
-    let (user, pass) = s.split_once(':')?;
-
-    Some((user.to_owned(), pass.to_owned()))
-}
-
-/// returns a auth required response on auth failure
-pub fn authenticate_req(
-    req: &Request<hyper::body::Incoming>,
-    authenticator: ThreadSafeAuthenticator,
-) -> Option<Response<BoxBody<Bytes, std::io::Error>>> {
-    let auth_resp = Response::builder()
-        .status(hyper::StatusCode::PROXY_AUTHENTICATION_REQUIRED)
-        .header(hyper::header::PROXY_AUTHENTICATE, "Basic")
-        .body(
-            Full::new("Proxy Auth Required".into())
-                .map_err(map_io_error)
-                .boxed(),
-        )
-        .unwrap();
-    let cred = parse_basic_proxy_authorization(req);
-    if cred.is_none() {
-        return Some(auth_resp);
+pub(super) fn authorized(headers: &HeaderMap, auth: &dyn Authenticator) -> bool {
+    if !auth.enabled() {
+        return true;
     }
-    let cred = decode_basic_proxy_authorization(cred.unwrap());
+    let Some(decoded) = credentials(headers) else {
+        return false;
+    };
+    let Ok(value) = str::from_utf8(&decoded) else {
+        return false;
+    };
+    let Some((user, pass)) = value.split_once(':') else {
+        return false;
+    };
+    auth.authenticate(user, pass)
+}
 
-    match cred {
-        None => {
-            warn!("failed to decode proxy authorization header");
-            Some(auth_resp)
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::auth::{PlainAuthenticator, User};
+
+    #[test]
+    fn basic_auth_accepts_colons_in_password_and_rejects_invalid_headers() {
+        let auth = PlainAuthenticator::new(vec![User::new("a".into(), "b:c".into())]);
+        let mut headers = HeaderMap::new();
+        assert!(authorized(&headers, &PlainAuthenticator::new(vec![])));
+        assert!(!authorized(&headers, &auth));
+        for value in [
+            "Bearer YTpiOmM=", "Basic !", "Basic /w==", "Basic YQ==", "Basic YTpi",
+        ] {
+            headers.insert(PROXY_AUTHORIZATION, value.parse().unwrap());
+            assert!(!authorized(&headers, &auth));
         }
-        Some((user, pass)) => {
-            if authenticator.authenticate(&user, &pass) {
-                None // Authenticated successfully
-            } else {
-                warn!("proxy authentication failed for user: {}", user);
-                Some(auth_resp)
-            }
-        }
+        headers.insert(PROXY_AUTHORIZATION, "bAsIc  YTpiOmM=".parse().unwrap());
+        assert!(authorized(&headers, &auth));
     }
 }

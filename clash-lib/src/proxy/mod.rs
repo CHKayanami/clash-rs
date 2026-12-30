@@ -22,7 +22,6 @@ pub mod reject;
 #[cfg(all(target_os = "linux", feature = "ebpf"))]
 pub mod ebpf;
 pub mod http;
-pub mod mixed;
 #[cfg(all(target_os = "linux", feature = "tproxy"))]
 pub mod tproxy;
 
@@ -76,19 +75,6 @@ pub use options::HandlerCommonOptions;
 
 #[cfg(test)]
 pub mod mocks;
-
-#[derive(thiserror::Error, Debug)]
-pub enum ProxyError {
-    #[error(transparent)]
-    Io(#[from] io::Error),
-    #[error("proxy error: {0}")]
-    General(String),
-    #[error("invalid url: {0}")]
-    InvalidUrl(String),
-    #[allow(dead_code)]
-    #[error("socks5 error: {0}")]
-    Socks5(String),
-}
 
 pub trait ProxyStream: AsyncRead + AsyncWrite + Send + Unpin {
     /// Whether the next read can consume a cached prefix without waiting for I/O.

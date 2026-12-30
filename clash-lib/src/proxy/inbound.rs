@@ -1,3 +1,7 @@
+mod forward;
+
+pub(crate) use forward::{Protocol, ProxyInbound};
+
 use async_trait::async_trait;
 use std::{
     io::{self, ErrorKind},

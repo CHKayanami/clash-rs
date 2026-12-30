@@ -241,3 +241,51 @@ async fn stream_write_failure_terminates_single_and_multi_packet_replies() {
         assert!(reply_tx.is_closed());
     }
 }
+
+#[tokio::test]
+async fn socks_ipv4_association_survives_control_data_until_eof() {
+    use super::super::tests::test_dispatcher;
+    use crate::{
+        common::auth::PlainAuthenticator,
+        proxy::{
+            OutboundType, socks::inbound::handle_tcp,
+            utils::{ToCanonical, try_create_dualstack_tcplistener},
+        },
+    };
+    use std::net::Ipv4Addr;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpStream, UdpSocket},
+    };
+
+    timeout(Duration::from_secs(5), async {
+        let listener = try_create_dualstack_tcplistener("[::]:0".parse().unwrap()).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await.unwrap();
+        let (server, peer) = listener.accept().await.unwrap();
+        let handler = tokio::spawn(handle_tcp(
+            server, peer.to_canonical(), test_dispatcher(OutboundType::Direct).await,
+            Arc::new(PlainAuthenticator::new(vec![])), None,
+        ));
+        // Pipeline a control byte after the UDP_ASSOCIATE request.
+        client.write_all(&[5, 1, 0, 5, 3, 0, 1, 0, 0, 0, 0, 0, 0, 42]).await.unwrap();
+        let mut reply = [0; 12];
+        client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply[..10], &[5, 0, 5, 0, 0, 1, 127, 0, 0, 1]);
+        let relay_port = u16::from_be_bytes([reply[10], reply[11]]);
+        let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut wire = vec![0, 0, 0];
+        SocksAddr::Ip(target.local_addr().unwrap()).write_buf(&mut wire);
+        wire.extend_from_slice(b"test");
+        sender.send_to(&wire, (Ipv4Addr::LOCALHOST, relay_port)).await.unwrap();
+        let mut buf = [0; 32];
+        let (n, src) = target.recv_from(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"test");
+        target.send_to(&buf[..n], src).await.unwrap();
+        let n = sender.recv(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], wire);
+        client.shutdown().await.unwrap();
+        handler.await.unwrap().unwrap();
+    }).await.unwrap();
+}

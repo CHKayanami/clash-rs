@@ -1,235 +1,212 @@
-use crate::proxy::AnyStream;
+use std::{io, net::SocketAddr, str, sync::Arc, time::Duration};
+
+use bytes::BytesMut;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+    time::timeout,
+};
+use tracing::instrument;
+
+use super::datagram::InboundUdp;
 use crate::{
     Dispatcher,
-    common::{auth::ThreadSafeAuthenticator, errors::new_io_error},
+    common::auth::ThreadSafeAuthenticator,
     proxy::{
+        AnyStream,
         socks::{
             SOCKS5_VERSION,
-            inbound::datagram::{InboundUdp, Socks5UdpFramed},
             socks5::{auth_methods, response_code, socks_command},
         },
-        utils::new_udp_socket,
+        utils::{ToCanonical, new_udp_socket},
     },
     session::{Network, Session, SocksAddr, Type},
 };
 
-use bytes::{BufMut, BytesMut};
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
-use std::{io, net::SocketAddr, sync::Arc};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpStream,
-};
-use tracing::{instrument, trace, warn};
+async fn authenticate(
+    s: &mut TcpStream,
+    auth: &ThreadSafeAuthenticator,
+) -> io::Result<()> {
+    let mut hdr = [0; 2];
+    s.read_exact(&mut hdr).await?;
+    if hdr[0] != SOCKS5_VERSION || hdr[1] == 0 {
+        return Err(io::Error::other("invalid SOCKS greeting"));
+    }
 
-/// A client that connects but never completes the SOCKS handshake would
-/// otherwise hold its task and file descriptor forever.
-const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+    let mut methods = vec![0; hdr[1] as usize];
+    s.read_exact(&mut methods).await?;
+    let method = if auth.enabled() {
+        auth_methods::USER_PASS
+    } else {
+        auth_methods::NO_AUTH
+    };
+    if !methods.contains(&method) {
+        s.write_all(&[SOCKS5_VERSION, auth_methods::NO_METHODS]).await?;
+        return Err(io::Error::other("no acceptable SOCKS auth method"));
+    }
+    s.write_all(&[SOCKS5_VERSION, method]).await?;
+    if method == auth_methods::NO_AUTH {
+        return Ok(());
+    }
 
-/// Method negotiation, optional username/password auth, and the request
-/// header. Returns the command byte and the requested destination.
+    // RFC 1929: version, length-prefixed username and password.
+    s.read_exact(&mut hdr).await?;
+    if hdr[0] != 1 {
+        s.write_all(&[1, response_code::FAILURE]).await?;
+        return Err(io::Error::other("unsupported SOCKS auth version"));
+    }
+    let mut user = vec![0; hdr[1] as usize];
+    s.read_exact(&mut user).await?;
+    let mut pass = vec![0; s.read_u8().await? as usize];
+    s.read_exact(&mut pass).await?;
+    let valid = matches!(
+        (str::from_utf8(&user), str::from_utf8(&pass)),
+        (Ok(user), Ok(pass)) if auth.authenticate(user, pass)
+    );
+    if !valid {
+        s.write_all(&[1, response_code::FAILURE]).await?;
+        return Err(io::Error::other("SOCKS authentication failed"));
+    }
+    s.write_all(&[1, response_code::SUCCEEDED]).await
+}
+
+async fn reply(s: &mut TcpStream, status: u8, bound: SocksAddr) -> io::Result<()> {
+    let mut buf = BytesMut::with_capacity(3 + bound.size());
+    buf.extend_from_slice(&[SOCKS5_VERSION, status, 0]);
+    bound.write_buf(&mut buf);
+    s.write_all(&buf).await
+}
+
 async fn handshake(
     s: &mut TcpStream,
-    authenticator: &ThreadSafeAuthenticator,
-) -> io::Result<(u8, SocksAddr)> {
-    let mut hdr = [0u8; 2];
-    s.read_exact(&mut hdr).await?;
-
-    if hdr[0] != SOCKS5_VERSION {
-        return Err(io::Error::other("unsupported SOCKS version"));
-    }
-
-    let n_methods = hdr[1] as usize;
-    if n_methods == 0 {
-        return Err(io::Error::other("malformed SOCKS data"));
-    }
-
-    let mut methods = vec![0u8; n_methods];
-    s.read_exact(&mut methods).await?;
-
-    let mut response = [SOCKS5_VERSION, auth_methods::NO_METHODS];
-
-    if authenticator.enabled() {
-        if !methods.contains(&auth_methods::USER_PASS) {
-            // RFC 1928: X'FF' means "no acceptable methods"
-            response[1] = auth_methods::NO_METHODS;
-            s.write_all(&response).await?;
-            s.shutdown().await?;
-            return Err(new_io_error("auth required"));
-        }
-
-        response[1] = auth_methods::USER_PASS;
-        s.write_all(&response).await?;
-
-        // +----+------+----------+------+----------+
-        // |VER | ULEN |  UNAME   | PLEN |  PASSWD  |
-        // +----+------+----------+------+----------+
-        // | 1  |  1   | 1 to 255 |  1   | 1 to 255 |
-        // +----+------+----------+------+----------+
-        let mut auth_hdr = [0u8; 2];
-        s.read_exact(&mut auth_hdr).await?;
-
-        let mut user = vec![0u8; auth_hdr[1] as usize];
-        s.read_exact(&mut user).await?;
-
-        let mut plen = [0u8; 1];
-        s.read_exact(&mut plen).await?;
-
-        let mut pass = vec![0u8; plen[0] as usize];
-        s.read_exact(&mut pass).await?;
-
-        // credentials are attacker-controlled bytes and are not required to be
-        // valid UTF-8 — never hand them to `from_utf8_unchecked`
-        let user = String::from_utf8_lossy(&user);
-        let pass = String::from_utf8_lossy(&pass);
-
-        match authenticator.authenticate(&user, &pass) {
-            // +----+--------+
-            // |VER | STATUS |
-            // +----+--------+
-            // | 1  |   1    |
-            // +----+--------+
-            true => {
-                s.write_all(&[0x1, response_code::SUCCEEDED]).await?;
-            }
-            false => {
-                s.write_all(&[0x1, response_code::FAILURE]).await?;
-                s.shutdown().await?;
-                return Err(io::Error::other("auth failure"));
-            }
-        }
-    } else if methods.contains(&auth_methods::NO_AUTH) {
-        response[1] = auth_methods::NO_AUTH;
-        s.write_all(&response).await?;
-    } else {
-        response[1] = auth_methods::NO_METHODS;
-        s.write_all(&response).await?;
-        s.shutdown().await?;
-        return Err(io::Error::other("auth failure"));
-    }
-
-    // +----+-----+-------+------+----------+----------+
-    // |VER | CMD |  RSV  | ATYP | DST.ADDR | DST.PORT |
-    // +----+-----+-------+------+----------+----------+
-    let mut req = [0u8; 3];
+    src: SocketAddr,
+    auth: &ThreadSafeAuthenticator,
+    fw_mark: Option<u32>,
+) -> io::Result<Session> {
+    authenticate(s, auth).await?;
+    let mut req = [0; 3];
     s.read_exact(&mut req).await?;
     if req[0] != SOCKS5_VERSION {
         return Err(io::Error::other("unsupported SOCKS version"));
     }
-
     let dst = SocksAddr::read_from(s).await?;
-    Ok((req[1], dst))
-}
-
-#[instrument(skip(sess, s, dispatcher, authenticator))]
-pub async fn handle_tcp(
-    sess: &mut Session,
-    mut s: TcpStream,
-    dispatcher: Arc<Dispatcher>,
-    authenticator: ThreadSafeAuthenticator,
-) -> io::Result<()> {
-    let (command, dst) = match tokio::time::timeout(
-        HANDSHAKE_TIMEOUT,
-        handshake(&mut s, &authenticator),
-    )
-    .await
-    {
-        Ok(res) => res?,
-        Err(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "SOCKS handshake timed out",
-            ));
+    let (network, destination) = match req[1] {
+        socks_command::CONNECT => (Network::Tcp, dst),
+        // UDP_ASSOCIATE describes the client, not the per-packet destination.
+        socks_command::UDP_ASSOCIATE => (Network::Udp, SocksAddr::any_ipv4()),
+        _ => {
+            reply(s, response_code::COMMAND_NOT_SUPPORTED, SocksAddr::any_ipv4()).await?;
+            return Err(io::Error::other("unsupported SOCKS command"));
         }
     };
+    Ok(Session {
+        network,
+        typ: Type::Socks5,
+        source: src,
+        destination,
+        so_mark: fw_mark,
+        ..Default::default()
+    })
+}
 
-    let mut buf = BytesMut::new();
-
-    match command {
-        socks_command::CONNECT => {
-            trace!("Got a CONNECT request from {}", s.peer_addr()?);
-
-            buf.clear();
-            buf.put_u8(SOCKS5_VERSION);
-            buf.put_u8(response_code::SUCCEEDED);
-            buf.put_u8(0x0);
-            let bnd = SocksAddr::from(s.local_addr()?);
-            bnd.write_buf(&mut buf);
-            s.write_all(&buf[..]).await?;
-            sess.destination = dst;
-
-            dispatcher
-                .dispatch_stream(sess.to_owned(), AnyStream::Tcp(s))
-                .await;
-
-            Ok(())
+#[instrument(skip(s, dispatcher, auth))]
+pub(crate) async fn handle_tcp(
+    mut s: TcpStream,
+    src: SocketAddr,
+    dispatcher: Arc<Dispatcher>,
+    auth: ThreadSafeAuthenticator,
+    fw_mark: Option<u32>,
+) -> io::Result<()> {
+    let sess = timeout(HANDSHAKE_TIMEOUT, handshake(&mut s, src, &auth, fw_mark))
+        .await??;
+    let local = s.local_addr()?.to_canonical();
+    match sess.network {
+        Network::Tcp => {
+            reply(&mut s, response_code::SUCCEEDED, local.into()).await?;
+            dispatcher.dispatch_stream(sess, AnyStream::Tcp(s)).await;
         }
-        socks_command::UDP_ASSOCIATE => {
-            let udp_addr = SocketAddr::new(s.local_addr()?.ip(), 0);
-            let udp_inbound = new_udp_socket(
-                Some(udp_addr),
+        Network::Udp => {
+            let socket = new_udp_socket(
+                Some(SocketAddr::new(local.ip(), 0)),
                 None,
                 #[cfg(target_os = "linux")]
                 None,
                 None,
-            )
-            .await?;
-
-            trace!(
-                "Got a UDP_ASSOCIATE request from {}, UDP assigned at {}",
-                s.peer_addr()?,
-                udp_inbound.local_addr()?
-            );
-
-            buf.clear();
-            buf.put_u8(SOCKS5_VERSION);
-            buf.put_u8(response_code::SUCCEEDED);
-            buf.put_u8(0x0);
-            let bnd = SocksAddr::from(udp_inbound.local_addr()?);
-            bnd.write_buf(&mut buf);
-
-            let framed = Socks5UdpFramed::new(udp_inbound);
-            // Pin the association to the client that requested it. The relay
-            // socket is reachable by anything that can route to this host, so
-            // without this it is an open UDP relay.
-            let framed = InboundUdp::new(framed, sess.source.ip());
-            let source = sess.source;
-            let so_mark = sess.so_mark;
-            let iface = sess.iface.clone();
-            let sess = Session {
-                network: Network::Udp,
-                typ: Type::Socks5,
-                source,
-                so_mark,
-                iface,
-                ..Default::default()
-            };
-
-            // Dropping the sender closes the relay on EOF, error or cancellation.
-            let _udp_closer = dispatcher.dispatch_datagram(sess, Box::new(framed)).await;
-
-            s.write_all(&buf[..]).await?;
-
-            buf.resize(1, 0);
-            match s.read(&mut buf[..]).await {
-                Ok(_) => {
-                    trace!("UDP association finished, closing");
-                }
-                Err(e) => {
-                    warn!("SOCKS client closed connection: {}", e);
-                }
-            }
-
-            Ok(())
+            ).await?;
+            let bound = socket.local_addr()?;
+            let inbound = InboundUdp::new(socket, src.ip())?;
+            // Keep the relay alive until the control connection closes.
+            let _closer = dispatcher.dispatch_datagram(sess, Box::new(inbound)).await;
+            reply(&mut s, response_code::SUCCEEDED, bound.into()).await?;
+            let mut discard = [0; 64];
+            while s.read(&mut discard).await? != 0 {}
         }
-        _ => {
-            buf.clear();
-            buf.put_u8(SOCKS5_VERSION);
-            buf.put_u8(response_code::COMMAND_NOT_SUPPORTED);
-            buf.put_u8(0x0);
-            SocksAddr::any_ipv4().write_buf(&mut buf);
-            s.write_all(&buf).await?;
-            Err(io::Error::other("unsupported SOCKS command"))
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        common::auth::{PlainAuthenticator, User},
+        proxy::inbound::Protocol,
+    };
+    use tokio::net::TcpListener;
+
+    async fn pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        (client, server)
+    }
+
+    #[tokio::test]
+    async fn mixed_and_socks_preserve_session_metadata() {
+        let auth: ThreadSafeAuthenticator = Arc::new(PlainAuthenticator::new(vec![]));
+        for protocol in [Protocol::Mixed, Protocol::Socks5] {
+            let (mut client, mut server) = pair().await;
+            let src = client.local_addr().unwrap();
+            client.write_all(&[5, 1, 0, 5, 1, 0, 1, 192, 0, 2, 1, 0, 80]).await.unwrap();
+            client.shutdown().await.unwrap();
+            assert!(protocol.is_socks(&server).await.unwrap());
+            let sess = handshake(&mut server, src, &auth, Some(7)).await.unwrap();
+            assert_eq!(sess.typ, Type::Socks5);
+            assert_eq!(sess.network, Network::Tcp);
+            assert_eq!(sess.source, src);
+            assert_eq!(sess.so_mark, Some(7));
+            assert_eq!(sess.destination, "192.0.2.1:80".parse().unwrap());
+        }
+        let (mut client, mut server) = pair().await;
+        client.write_all(b"GET ").await.unwrap();
+        assert!(!Protocol::Mixed.is_socks(&server).await.unwrap());
+        assert_eq!(server.read_u8().await.unwrap(), b'G');
+    }
+
+    #[tokio::test]
+    async fn auth_failures_send_status_before_close() {
+        let auth: ThreadSafeAuthenticator = Arc::new(PlainAuthenticator::new(vec![
+            User::new("a".into(), "b".into()),
+            User::new("\u{fffd}".into(), "b".into()),
+            User::new("c".into(), "\u{fffd}".into()),
+        ]));
+        for (request, expected) in [
+            (&[5, 1, 0][..], &[5, 255][..]),
+            (&[5, 1, 2, 2, 1], &[5, 2, 1, 1]),
+            (&[5, 1, 2, 1, 1, 0xff, 1, b'b'], &[5, 2, 1, 1]),
+            (&[5, 1, 2, 1, 1, b'c', 1, 0xff], &[5, 2, 1, 1]),
+            (&[5, 1, 2, 1, 1, b'a', 1, b'c'], &[5, 2, 1, 1]),
+        ] {
+            let (mut client, mut server) = pair().await;
+            client.write_all(request).await.unwrap();
+            client.shutdown().await.unwrap();
+            assert!(authenticate(&mut server, &auth).await.is_err());
+            drop(server);
+            let mut reply = Vec::new();
+            client.read_to_end(&mut reply).await.unwrap();
+            assert_eq!(reply, expected);
         }
     }
 }

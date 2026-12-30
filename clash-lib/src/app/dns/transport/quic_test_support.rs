@@ -14,7 +14,9 @@ use super::dial::DialContext;
 use crate::common::tls::{client_config_builder, server_config_builder};
 use crate::app::dns::endpoint::{DnsEndpoint, DnsProtocol, DnsStrategy};
 use crate::proxy::OutboundNode;
-use crate::proxy::socks::inbound::Socks5UdpFramed;
+use crate::proxy::datagram::UdpPacket;
+use crate::proxy::socks::inbound::InboundUdp;
+use bytes::Bytes;
 use crate::proxy::socks::outbound::{Handler, HandlerOptions};
 use crate::session::SocksAddr;
 
@@ -67,7 +69,7 @@ impl SocksProxy {
         let count = Arc::clone(&associations);
         let packets = Arc::clone(&forwarded);
         let task = tokio::spawn(async move {
-            let (mut control, _) = listener.accept().await.unwrap();
+            let (mut control, peer) = listener.accept().await.unwrap();
             let mut greeting = [0; 2];
             control.read_exact(&mut greeting).await.unwrap();
             assert_eq!(greeting[0], 5);
@@ -83,22 +85,26 @@ impl SocksProxy {
             SocksAddr::Ip(relay.local_addr().unwrap()).write_buf(&mut response);
             control.write_all(&response).await.unwrap();
             count.fetch_add(1, Ordering::SeqCst);
-            let mut relay = Socks5UdpFramed::new(relay);
+            let mut relay = InboundUdp::new(relay, peer.ip()).unwrap();
             let mut client_peer = None;
             let mut buffer = [0; 65535];
             loop {
                 tokio::select! {
                     _ = control.read_u8() => break,
                     packet = relay.next() => {
-                        let Some(Ok(((target, data), peer))) = packet else { break; };
-                        let SocksAddr::Ip(target) = target else { panic!("QUIC peer must be an IP"); };
-                        client_peer = Some(peer);
-                        forward.send_to(&data, target).await.unwrap();
+                        let Some(packet) = packet else { break; };
+                        let SocksAddr::Ip(target) = packet.dst_addr else { panic!("QUIC peer must be an IP"); };
+                        client_peer = Some(packet.src_addr);
+                        forward.send_to(&packet.data, target).await.unwrap();
                         packets.fetch_add(1, Ordering::SeqCst);
                     }
                     response = forward.recv_from(&mut buffer) => {
                         let (len, target) = response.unwrap();
-                        relay.send(((bytes::Bytes::copy_from_slice(&buffer[..len]), SocksAddr::Ip(target)), client_peer.unwrap())).await.unwrap();
+                        relay.send(UdpPacket::new(
+                            Bytes::copy_from_slice(&buffer[..len]),
+                            SocksAddr::Ip(target),
+                            client_peer.clone().unwrap(),
+                        )).await.unwrap();
                     }
                 }
             }

@@ -1,15 +1,14 @@
 use crate::{
     Dispatcher,
-    proxy::{AnyStream, ProxyError},
+    proxy::AnyStream,
     session::{Network, Session, Type},
 };
-use futures::FutureExt;
+use futures::{FutureExt, future::BoxFuture};
 use hyper::Uri;
 use hyper_util::rt::TokioIo;
 use std::{
-    future::Future,
+    io,
     net::SocketAddr,
-    pin::Pin,
     sync::Arc,
     task::{Context, Poll},
 };
@@ -45,15 +44,13 @@ impl hyper_util::client::legacy::connect::Connection for AnyStream {
 }
 
 impl tower::Service<Uri> for Connector {
-    type Error = ProxyError;
-    type Future = Pin<
-        Box<dyn Future<Output = Result<TokioIo<AnyStream>, Self::Error>> + Send>,
-    >;
+    type Error = io::Error;
+    type Future = BoxFuture<'static, io::Result<Self::Response>>;
     type Response = TokioIo<AnyStream>;
 
     fn poll_ready(
         &mut self,
-        #[allow(unused_variables)] cx: &mut Context<'_>,
+        _cx: &mut Context<'_>,
     ) -> Poll<Result<(), Self::Error>> {
         Poll::Ready(Ok(()))
     }
@@ -61,18 +58,18 @@ impl tower::Service<Uri> for Connector {
     fn call(&mut self, url: Uri) -> Self::Future {
         let src = self.src;
         let dispatcher = self.dispatcher.clone();
-
-        let destination = maybe_socks_addr(&url);
         let fw_mark = self.fw_mark;
         async move {
-            let (left, right) = duplex(1024 * 1024);
+            let destination = maybe_socks_addr(&url).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "invalid proxy URL")
+            })?;
+            let (left, right) = duplex(256 * 1024);
 
             let sess = Session {
                 network: Network::Tcp,
                 typ: Type::Http,
                 source: src,
-                destination: destination
-                    .ok_or(ProxyError::InvalidUrl(url.to_string()))?,
+                destination,
                 so_mark: fw_mark,
                 ..Default::default()
             };

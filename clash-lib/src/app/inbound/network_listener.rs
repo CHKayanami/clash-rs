@@ -3,10 +3,7 @@ use crate::{
     config::listener::{InboundOpts, InboundUser},
     proxy::{
         anytls::inbound::{AnytlsInbound, InboundOptions as AnytlsInboundOptions},
-        http::HttpInbound,
-        inbound::InboundHandlerTrait,
-        mixed::MixedInbound,
-        socks::inbound::SocksInbound,
+        inbound::{InboundHandlerTrait, Protocol, ProxyInbound},
         tunnel::TunnelInbound,
     },
 };
@@ -113,29 +110,21 @@ fn build_handler(
     >,
 ) -> Option<Arc<dyn InboundHandlerTrait>> {
     let fw_mark = listener.common_opts().fw_mark;
+    let proxy = |protocol, dispatcher| {
+        let opts = listener.common_opts();
+        Some(Arc::new(ProxyInbound {
+            protocol,
+            addr: (opts.listen.0, opts.port).into(),
+            allow_lan: opts.allow_lan,
+            dispatcher,
+            authenticator,
+            fw_mark,
+        }) as Arc<dyn InboundHandlerTrait>)
+    };
     match listener {
-        InboundOpts::Http { common_opts, .. } => Some(Arc::new(HttpInbound::new(
-            (common_opts.listen.0, common_opts.port).into(),
-            common_opts.allow_lan,
-            dispatcher,
-            authenticator,
-            fw_mark,
-        ))),
-
-        InboundOpts::Socks { common_opts, .. } => Some(Arc::new(SocksInbound::new(
-            (common_opts.listen.0, common_opts.port).into(),
-            common_opts.allow_lan,
-            dispatcher,
-            authenticator,
-            fw_mark,
-        ))),
-        InboundOpts::Mixed { common_opts, .. } => Some(Arc::new(MixedInbound::new(
-            (common_opts.listen.0, common_opts.port).into(),
-            common_opts.allow_lan,
-            dispatcher,
-            authenticator,
-            fw_mark,
-        ))),
+        InboundOpts::Http { .. } => proxy(Protocol::Http, dispatcher),
+        InboundOpts::Socks { .. } => proxy(Protocol::Socks5, dispatcher),
+        InboundOpts::Mixed { .. } => proxy(Protocol::Mixed, dispatcher),
         #[cfg(feature = "tproxy")]
         InboundOpts::TProxy {
             #[cfg(target_os = "linux")]
