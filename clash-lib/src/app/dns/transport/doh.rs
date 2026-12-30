@@ -1,6 +1,9 @@
 //! DNS over HTTPS (RFC 8484) over HTTP/2.
 
-use std::sync::{Arc, atomic::AtomicUsize};
+use super::TaskCounter;
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
+use std::sync::Arc;
 
 use anyhow::Context;
 use bytes::Bytes;
@@ -24,7 +27,7 @@ use super::tls::dns_tls_connector;
 use super::doh_message::{build_doh_request, finish_doh_response};
 use super::lifecycle::LifecycleSlot;
 use super::owned_task::OwnedTask;
-use super::retry::exchange_with_budget;
+use super::retry::exchange_with_retry;
 use super::session::{CloseReason, ReusableSession};
 
 type H2Sender = SendRequest<Bytes>;
@@ -65,13 +68,13 @@ pub(in crate::app::dns) struct DohClient {
     dial: DialContext,
     connector: TlsConnector,
     session: LifecycleSlot<H2Session>,
-    active_tasks: Arc<AtomicUsize>,
+    active_tasks: TaskCounter,
 }
 
 impl DohClient {
     pub(in crate::app::dns) fn new_tracked(
         dial: DialContext,
-        active_tasks: Arc<AtomicUsize>,
+        active_tasks: TaskCounter,
     ) -> anyhow::Result<Arc<Self>> {
         Ok(Arc::new(Self {
             dial,
@@ -85,13 +88,7 @@ impl DohClient {
         self: &Arc<Self>,
         query: &QueryContext,
     ) -> anyhow::Result<Vec<u8>> {
-        exchange_with_budget(
-            "DoH",
-            self.dial.query_timeout,
-            self.dial.dial_timeout,
-            || self.exchange_once(query),
-        )
-        .await
+        exchange_with_retry("DoH", || self.exchange_once(query)).await
     }
 
     async fn exchange_once(&self, query: &QueryContext) -> anyhow::Result<Vec<u8>> {
@@ -149,7 +146,7 @@ impl DohClient {
         let driver_state = Arc::clone(&state);
         let driver = OwnedTask::spawn(
             drive_connection(connection, driver_state, None),
-            Arc::clone(&self.active_tasks),
+            self.active_tasks.clone(),
         );
 
         Ok(H2Session {
@@ -170,7 +167,7 @@ mod tests {
     use crate::app::dns::query::{IngressProfile, QueryContext};
     use super::*;
     use std::time::Duration;
-    use crate::app::dns::endpoint::{DnsEndpoint, DnsProtocol, DnsStrategy};
+    use crate::app::dns::endpoint::{DnsEndpoint, DnsProtocol};
 
     #[tokio::test]
     async fn sender_retired_after_acquire_is_retryable() {
@@ -224,7 +221,6 @@ mod tests {
             DnsProtocol::Https,
             None,
             None,
-            DnsStrategy::PreferIpv4,
         )
         .unwrap();
         let dial = DialContext {
@@ -234,7 +230,6 @@ mod tests {
             outbound: None,
             iface: None,
             so_mark: None,
-            resolver: None,
         };
         let client = DohClient::new_tracked(dial, Arc::new(AtomicUsize::new(0))).unwrap();
         let state = Arc::new(ConnectionState::default());

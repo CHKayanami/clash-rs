@@ -6,7 +6,7 @@ use super::udp::UdpUpstream;
 use super::routes::{TransportKey};
 use crate::app::dns::ClashResolver;
 use crate::app::dns::config::{EdnsClientSubnet, NameServer};
-use crate::app::dns::endpoint::{DnsEndpoint, DnsProtocol, DnsStrategy};
+use crate::app::dns::endpoint::{DnsEndpoint, DnsProtocol};
 
 /// Only the connection state used by this upstream's protocol is allocated.
 pub enum UpstreamState {
@@ -57,33 +57,8 @@ impl UpstreamEntry {
         ns: &NameServer,
         bootstrap_resolver: Option<Arc<dyn ClashResolver>>,
     ) -> anyhow::Result<Self> {
-        let protocol = match ns.net {
-            crate::app::dns::config::DNSNetMode::Udp => DnsProtocol::Udp,
-            crate::app::dns::config::DNSNetMode::Tcp => DnsProtocol::Tcp,
-            crate::app::dns::config::DNSNetMode::Tls => DnsProtocol::Tls,
-            crate::app::dns::config::DNSNetMode::Https => DnsProtocol::Https,
-            crate::app::dns::config::DNSNetMode::Quic => DnsProtocol::Quic,
-            crate::app::dns::config::DNSNetMode::H3 => DnsProtocol::H3,
-        };
-
-        let host = ns.host.to_string();
-        let host = if host.contains(':') && !host.starts_with('[') {
-            format!("[{}]", ns.host)
-        } else {
-            host
-        };
-        let address = format!("{host}{}", ns.path.as_deref().unwrap_or(""));
-        let mut endpoint = DnsEndpoint::parse(
-            &address,
-            protocol,
-            None,
-            bootstrap_resolver,
-            DnsStrategy::PreferIpv4,
-        )?;
-        if ns.port != 0 {
-            endpoint.port = ns.port;
-        }
-
+        let protocol = ns.net;
+        let endpoint = DnsEndpoint::from_nameserver(ns, bootstrap_resolver)?;
         let state = Arc::new(match protocol {
             DnsProtocol::Udp => {
                 UpstreamState::Udp(UdpUpstream::new(&endpoint, ns.proxy.clone()))
@@ -141,7 +116,7 @@ mod tests {
                     if matches!(protocol, DNSNetMode::Https | DNSNetMode::H3) {
                         assert_eq!(entry.endpoint.path, "/custom");
                     }
-                    assert!(!entry.endpoint.host.starts_with('['));
+                    assert!(!entry.endpoint.host().starts_with('['));
                 }
             }
         }

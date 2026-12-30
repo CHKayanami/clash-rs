@@ -21,6 +21,16 @@ pub enum DNSNetMode {
     H3,
 }
 
+impl DNSNetMode {
+    pub fn default_port(self) -> u16 {
+        match self {
+            Self::Udp | Self::Tcp => 53,
+            Self::Tls | Self::Quic => 853,
+            Self::Https | Self::H3 => 443,
+        }
+    }
+}
+
 impl std::fmt::Display for DNSNetMode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -210,50 +220,12 @@ impl Config {
 
             let iface = Self::parse_outbound_interface(&url);
             let proxy = Self::parse_outbound_proxy(&url);
-            let net: &str;
-            let port: u16;
-
-            match url.scheme() {
-                "udp" => {
-                    port = url.port().unwrap_or(53);
-                    net = "UDP";
-                }
-                "tcp" => {
-                    port = url.port().unwrap_or(53);
-                    net = "TCP";
-                }
-                "tls" | "dot" => {
-                    port = url.port().unwrap_or(853);
-                    net = "DoT";
-                }
-                "https" | "doh" => {
-                    port = url.port().unwrap_or(443);
-                    net = "DoH";
-                }
-                "quic" | "doq" => {
-                    port = url.port().unwrap_or(853);
-                    net = "DoQ";
-                }
-                "h3" | "doh3" => {
-                    port = url.port().unwrap_or(443);
-                    net = "DoH3";
-                }
-                "dhcp" => {
-                    port = url.port().unwrap_or(0);
-                    net = "DHCP";
-                }
-
-                _ => {
-                    return Err(Error::InvalidConfig(format!(
-                        "DNS nameserver [{}] unsupported scheme: {}",
-                        i,
-                        url.scheme()
-                    )));
-                }
-            }
-
-            let path = match url.scheme() {
-                "https" | "doh" | "h3" | "doh3" => {
+            let net = url.scheme().parse::<DNSNetMode>().map_err(|error| {
+                Error::InvalidConfig(format!("DNS nameserver[{i}]: {error}"))
+            })?;
+            let port = url.port().unwrap_or_else(|| net.default_port());
+            let path = match net {
+                DNSNetMode::Https | DNSNetMode::H3 => {
                     let p = url.path();
                     if !p.is_empty() && p != "/" {
                         Some(p.to_string())
@@ -264,7 +236,6 @@ impl Config {
                 _ => None,
             };
 
-            let net = net.parse()?;
             nameservers.push(NameServer {
                 host: host.to_owned(),
                 port,
@@ -456,9 +427,7 @@ impl TryFrom<&crate::config::def::Config> for Config {
             }
         }
 
-        // Domain hostnames are allowed here: they are bootstrapped through
-        // `default-nameserver` at client-construction time, mirroring how
-        // `nameserver` resolves its own DoH/DoT hosts.
+        // Upstream hostnames resolve through default-nameserver on first use.
         let proxy_server_nameserver = if !dc.proxy_server_nameserver.is_empty() {
             let ns = Config::parse_nameserver(&dc.proxy_server_nameserver).map_err(|e| {
                 Error::InvalidConfig(format!("dns.proxy-server-nameserver: {e}"))

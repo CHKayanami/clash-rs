@@ -1,7 +1,10 @@
+use super::TaskCounter;
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use arc_swap::ArcSwapOption;
@@ -72,13 +75,13 @@ pub(super) struct SharedQuicEndpoint {
     iface: Option<Arc<OutboundInterface>>,
     so_mark: Option<u32>,
     dial: Option<DialContext>,
-    active_tasks: Arc<AtomicUsize>,
+    active_tasks: TaskCounter,
 }
 
 impl SharedQuicEndpoint {
     pub(super) fn with_dial(
         dial: DialContext,
-        active_tasks: Arc<AtomicUsize>,
+        active_tasks: TaskCounter,
     ) -> Self {
         Self {
             endpoints: Mutex::new(HashMap::new()),
@@ -136,7 +139,7 @@ impl SharedQuicEndpoint {
             let socket = ProxyQuicSocket::new(
                 datagram,
                 address,
-                Arc::clone(&self.active_tasks),
+                self.active_tasks.clone(),
             );
             let endpoint = match Endpoint::new_with_abstract_socket(
                 EndpointConfig::default(),

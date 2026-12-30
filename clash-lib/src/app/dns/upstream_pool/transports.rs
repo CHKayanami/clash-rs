@@ -86,7 +86,6 @@ impl UpstreamPool {
             outbound,
             iface: self.outbound_interface(entry),
             so_mark: self.fw_mark,
-            resolver: self.bootstrap_resolver.clone(),
         }
     }
 
@@ -96,7 +95,7 @@ impl UpstreamPool {
         outbound: Option<OutboundNode>,
     ) -> anyhow::Result<PooledTransport> {
         let dial = self.dial_context(entry, outbound);
-        let active = Arc::clone(&self.active_transport_tasks);
+        let active = self.active_transport_tasks.clone();
         Ok(match entry.protocol {
             DnsProtocol::Udp => anyhow::bail!("UDP upstream uses its UDP state"),
             DnsProtocol::Tcp => PooledTransport::Tcp(TcpPool::new_tracked(dial, active)),
@@ -132,13 +131,7 @@ impl UpstreamPool {
                     }
                     _ => crate::session::Network::Tcp,
                 };
-                if let Some(handler) =
-                    rd.resolve_outbound(&entry.endpoint, network).await
-                {
-                    Some(handler)
-                } else {
-                    None
-                }
+                rd.resolve_outbound(&entry.endpoint, network).await
             } else {
                 None
             };
@@ -190,7 +183,7 @@ mod tests {
         // Selection must happen at dial time so interface changes take effect
         // without rebuilding the upstream pool.
         let mut pool = UpstreamPool::new(HashMap::new(),
-            Arc::new(ArcSwap::from_pointee(HashMap::new())), None, None, None, None);
+            Arc::new(ArcSwap::from_pointee(HashMap::new())), None, None, None);
         assert!(pool.dial_context(&entry, None).iface.is_none());
         apply_network_config(Some("lo0"), false, None, TcpKeepaliveConfig::default());
         let runtime = get_default_outbound_interface().unwrap();
@@ -235,7 +228,6 @@ mod tests {
                 None,
                 None,
                 None,
-                None,
             );
             let server = tokio::spawn(async move {
                 let mut drivers = tokio::task::JoinSet::new();
@@ -270,8 +262,11 @@ mod tests {
                     let pool = pool.clone();
                     let query = query.clone();
                     queries.spawn(async move {
+                        let context = QueryContext::parse(
+                            Bytes::copy_from_slice(&query), IngressProfile::Internal,
+                        ).unwrap();
                         let response = pool
-                            .query("test", &QueryContext::parse(Bytes::copy_from_slice(&query), IngressProfile::Internal).unwrap(), outbound)
+                            .query_entry(&pool.entries["test"], &context, outbound, None)
                             .await
                             .unwrap();
                         assert_eq!(response[..2], query[..2]);

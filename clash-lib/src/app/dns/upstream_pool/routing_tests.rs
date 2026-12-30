@@ -6,6 +6,7 @@ use bytes::Bytes;
 use tokio::{io::{AsyncReadExt, AsyncWriteExt, duplex}, sync::{mpsc, Notify}};
 use crate::{
     app::{
+        outbound::route_state::RouteStateHub,
         dns::{
             config::{DNSNetMode, NameServer},
             query::{
@@ -125,7 +126,24 @@ fn pool(net: DNSNetMode, node: OutboundNode) -> Arc<UpstreamPool> {
     }, None).unwrap();
     UpstreamPool::new(HashMap::from([("dns".to_owned(), entry)]),
         Arc::new(ArcSwap::from_pointee(HashMap::from([("dns-group".to_owned(), node)]))),
-        Some(Arc::new(NoopResolver)), None, None, None)
+        None, None, None)
+}
+
+#[tokio::test]
+async fn only_standalone_pools_start_and_join_a_tracker() {
+    let standalone = pool(DNSNetMode::Udp, leaf("node", 1, None).0);
+    let hub = Arc::new(RouteStateHub::new());
+    let external = UpstreamPool::new_with_route_state(
+        HashMap::new(), standalone.outbounds.clone(), None, None, None, hub.clone(),
+    );
+    assert!(Arc::ptr_eq(external.route_state_hub(), &hub));
+    assert!(external.refreshes.is_empty());
+    standalone.route_state_hub();
+    standalone.route_state_hub();
+    assert_eq!(standalone.refreshes.len(), 1);
+    standalone.close().await;
+    assert!(standalone.refreshes.is_empty());
+    external.close().await;
 }
 
 #[tokio::test]
@@ -167,7 +185,7 @@ async fn query(pool: &UpstreamPool) -> u8 { query_outbound(pool, None).await }
 async fn query_outbound(pool: &UpstreamPool, outbound: Option<&str>) -> u8 {
     let wire = build_dns_query_wire(&DnsName::from_domain("routing.test").unwrap(), QType::A);
     let query = QueryContext::parse(Bytes::from(wire), IngressProfile::Internal).unwrap();
-    pool.query("dns", &query, outbound).await.unwrap()[3]
+    pool.query_entry(&pool.entries["dns"], &query, outbound, None).await.unwrap()[3]
 }
 
 #[tokio::test(start_paused = true)]
@@ -432,12 +450,12 @@ async fn external_upstream_entries_attach_to_notifications_and_reuse_connections
         let entry = Arc::get_mut(&mut pool).unwrap().entries.remove("dns").unwrap();
         let wire = build_dns_query_wire(&DnsName::from_domain("routing.test").unwrap(), QType::A);
         let query = QueryContext::parse(Bytes::from(wire), IngressProfile::Internal).unwrap();
-        for _ in 0..2 { assert_eq!(pool.query_entry(&entry, &query, None).await.unwrap()[3], 1); }
+        for _ in 0..2 { assert_eq!(pool.query_entry(&entry, &query, None, None).await.unwrap()[3], 1); }
         assert_eq!(a_calls.load(Ordering::Relaxed), 1);
         control.select("b").unwrap();
         selected(&pool, "b", None).await;
         assert_eq!(b_calls.load(Ordering::Relaxed), 0);
-        for _ in 0..2 { assert_eq!(pool.query_entry(&entry, &query, None).await.unwrap()[3], 2); }
+        for _ in 0..2 { assert_eq!(pool.query_entry(&entry, &query, None, None).await.unwrap()[3], 2); }
         assert_eq!(b_calls.load(Ordering::Relaxed), 1);
         pool.close().await;
     }

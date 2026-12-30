@@ -23,6 +23,7 @@ mod tls;
 mod udp_pool;
 
 pub use dial::DialContext;
+pub(super) use owned_task::TaskCounter;
 pub(super) use doh::DohClient;
 pub(super) use doh3::Doh3Client;
 pub(super) use doq::DoqClient;

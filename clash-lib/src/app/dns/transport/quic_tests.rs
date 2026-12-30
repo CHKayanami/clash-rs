@@ -1,5 +1,5 @@
 use super::*;
-use crate::app::dns::endpoint::{DnsProtocol, DnsStrategy};
+use crate::app::dns::endpoint::DnsProtocol;
 use crate::proxy::{OutboundNode, direct, reject};
 use std::sync::atomic::Ordering;
 
@@ -10,7 +10,6 @@ fn dial() -> super::super::dial::DialContext {
             DnsProtocol::Quic,
             None,
             None,
-            DnsStrategy::PreferIpv4,
         )
         .unwrap(),
         dial_timeout: Duration::from_secs(1),
@@ -18,7 +17,6 @@ fn dial() -> super::super::dial::DialContext {
         outbound: Some(OutboundNode::protocol(Arc::new(direct::Handler::new("test-outbound")))),
         iface: None,
         so_mark: None,
-        resolver: None,
     }
 }
 

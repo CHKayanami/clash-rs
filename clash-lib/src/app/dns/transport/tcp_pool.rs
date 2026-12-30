@@ -1,12 +1,14 @@
 //! Plain DNS-over-TCP (RFC 7766) with query pipelining multiplexing.
 
+use super::TaskCounter;
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use anyhow::Context;
 use crate::app::dns::query::QueryContext;
 use crate::app::dns::response::is_truncated_response;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
 
 use tokio::io::AsyncWriteExt;
 use tokio::time::timeout;
@@ -58,7 +60,7 @@ pub(in crate::app::dns) struct TcpPool {
 impl TcpPool {
     pub(in crate::app::dns) fn new_tracked(
         dial: DialContext,
-        active_tasks: Arc<AtomicUsize>,
+        active_tasks: TaskCounter,
     ) -> Arc<Self> {
         Arc::new(Self {
             dial,
@@ -84,7 +86,7 @@ impl TcpPool {
 mod tests {
     use super::*;
     use crate::app::dns::{
-        endpoint::{DnsEndpoint, DnsProtocol, DnsStrategy},
+        endpoint::{DnsEndpoint, DnsProtocol},
         query::{DnsName, IngressProfile, QType, build_dns_query_wire},
     };
     use std::sync::atomic::Ordering;
@@ -99,7 +101,6 @@ mod tests {
             DnsProtocol::Tcp,
             None,
             None,
-            DnsStrategy::PreferIpv4,
         )
         .unwrap();
         let dial = DialContext {
@@ -109,7 +110,6 @@ mod tests {
             outbound: None,
             iface: None,
             so_mark: None,
-            resolver: None,
         };
         let active = Arc::new(AtomicUsize::new(0));
         let pool = TcpPool::new_tracked(dial, active.clone());

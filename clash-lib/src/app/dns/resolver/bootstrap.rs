@@ -1,5 +1,6 @@
 use std::net;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use anyhow::anyhow;
 use async_trait::async_trait;
@@ -11,7 +12,8 @@ use crate::app::dns::{ClashResolver, ResolverKind, parse_ip_literal};
 use crate::app::router::Router;
 
 pub(crate) struct BootstrapResolver {
-    pub(crate) pool: Arc<UpstreamPool>,
+    pub(super) ipv6: Arc<AtomicBool>,
+    pub(super) pool: UpstreamPool,
     pub(crate) upstreams: Vec<String>,
 }
 
@@ -48,11 +50,7 @@ impl ClashResolver for BootstrapResolver {
         let name = DnsName::from_domain(host)
             .ok_or_else(|| anyhow!("invalid domain name: {host}"))?;
         let query = QueryContext::new(name, QType::A);
-        let queries = self
-            .upstreams
-            .iter()
-            .map(|ns| Box::pin(self.pool.query(ns, &query, None)));
-        let (resp, _) = futures::future::select_ok(queries).await?;
+        let resp = self.exchange(&query, None).await?;
         let ips = extract_ips_from_dns_response(&resp);
         for ip in ips {
             if let net::IpAddr::V4(v4) = ip {
@@ -73,14 +71,13 @@ impl ClashResolver for BootstrapResolver {
                 _ => return Ok(None),
             }
         }
+        if !self.ipv6() {
+            return Ok(None);
+        }
         let name = DnsName::from_domain(host)
             .ok_or_else(|| anyhow!("invalid domain name: {host}"))?;
         let query = QueryContext::new(name, QType::AAAA);
-        let queries = self
-            .upstreams
-            .iter()
-            .map(|ns| Box::pin(self.pool.query(ns, &query, None)));
-        let (resp, _) = futures::future::select_ok(queries).await?;
+        let resp = self.exchange(&query, None).await?;
         let ips = extract_ips_from_dns_response(&resp);
         for ip in ips {
             if let net::IpAddr::V6(v6) = ip {
@@ -122,10 +119,12 @@ impl ClashResolver for BootstrapResolver {
     async fn after_router_inited(&self, _r: Arc<Router>) {}
 
     fn ipv6(&self) -> bool {
-        true
+        self.ipv6.load(Relaxed)
     }
 
-    fn set_ipv6(&self, _enable: bool) {}
+    fn set_ipv6(&self, enable: bool) {
+        self.ipv6.store(enable, Relaxed);
+    }
 
     fn kind(&self) -> ResolverKind {
         ResolverKind::Clash

@@ -1,7 +1,11 @@
 //! Central `RouteStateTracker` state machine and background coordination loops.
 
+#[cfg(test)]
+use std::collections::HashMap;
+#[cfg(test)]
+use crate::proxy::utils::OutboundNodeRegistry;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     future::pending,
     sync::Arc,
     time::Duration,
@@ -35,7 +39,7 @@ use crate::{
         router::Router,
     },
     config::def::RunMode,
-    proxy::{OutboundNode, RouteChange, utils::OutboundNodeRegistry},
+    proxy::{OutboundNode, RouteChange},
 };
 
 const MODE_FALLBACK_POLL_INTERVAL: Duration = Duration::from_secs(60);
@@ -238,6 +242,7 @@ impl RouteStateTracker {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn rebuild_topology_from_registry(
         &mut self,
         registry: Arc<HashMap<String, OutboundNode>>,
@@ -366,6 +371,7 @@ impl RouteStateTracker {
         traversed
     }
 
+    #[cfg(any(test, all(target_os = "linux", feature = "ebpf")))]
     fn handle_publication_incremental(
         &mut self,
         fired_sources: &HashSet<usize>,
@@ -658,11 +664,13 @@ impl TrackerBackend for FullRuntimeBackend {
     }
 }
 
+#[cfg(test)]
 struct RegistryPublicationBackend {
     registry: OutboundNodeRegistry,
     mode_changes: RouteChange,
 }
 
+#[cfg(test)]
 impl TrackerBackend for RegistryPublicationBackend {
     fn rebuild(
         &self,
@@ -775,7 +783,8 @@ pub(crate) async fn run_route_state_tracker(
 }
 
 /// Lightweight publication-only tracker backed by an `OutboundNodeRegistry`
-/// for standalone DNS pools or tests that do not boot the full runtime tracker.
+/// for tests that do not boot the full runtime tracker.
+#[cfg(test)]
 pub(crate) async fn run_registry_publication_tracker(
     registry: OutboundNodeRegistry,
     hub: Arc<RouteStateHub>,

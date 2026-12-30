@@ -518,7 +518,7 @@ impl RuntimeComponents {
             pending_country_mmdb.clone(),
             outbound_registry.clone(),
             rule_dispatch.clone(),
-            Some(route_state.clone()),
+            route_state.clone(),
         )
         .await?;
 

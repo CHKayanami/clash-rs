@@ -5,13 +5,13 @@ use tokio::sync::Notify;
 enum PoolState {
     Open,
     Closing,
+    Interrupted,
     Closed,
 }
 
 struct AdmissionState {
     phase: PoolState,
     in_flight: usize,
-    close_owner: bool,
 }
 
 pub struct AdmissionGate {
@@ -40,7 +40,6 @@ impl AdmissionGate {
             state: Mutex::new(AdmissionState {
                 phase: PoolState::Open,
                 in_flight: 0,
-                close_owner: false,
             }),
             changed: Notify::new(),
         }
@@ -51,7 +50,7 @@ impl AdmissionGate {
         if state.phase != PoolState::Open {
             return None;
         }
-        state.in_flight = state.in_flight.checked_add(1)?;
+        state.in_flight += 1;
         Some(AdmissionPermit { gate: self })
     }
 
@@ -63,13 +62,8 @@ impl AdmissionGate {
             {
                 let mut state = self.state.lock();
                 match state.phase {
-                    PoolState::Open => {
+                    PoolState::Open | PoolState::Interrupted => {
                         state.phase = PoolState::Closing;
-                        state.close_owner = true;
-                        return Some(ClosePermit::new(self));
-                    }
-                    PoolState::Closing if !state.close_owner => {
-                        state.close_owner = true;
                         return Some(ClosePermit::new(self));
                     }
                     PoolState::Closing => {}
@@ -81,19 +75,11 @@ impl AdmissionGate {
     }
 
     pub async fn wait_for_idle(&self) {
-        self.wait_until(|state| state.in_flight == 0).await;
-    }
-
-    async fn wait_until(&self, condition: impl Fn(&AdmissionState) -> bool) {
         loop {
             let changed = self.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            let ready = {
-                let state = self.state.lock();
-                condition(&state)
-            };
-            if ready {
+            if self.state.lock().in_flight == 0 {
                 return;
             }
             changed.await;
@@ -110,7 +96,6 @@ impl<'a> ClosePermit<'a> {
         {
             let mut state = self.gate.state.lock();
             state.phase = PoolState::Closed;
-            state.close_owner = false;
         }
         self.armed = false;
         self.gate.changed.notify_waiters();
@@ -124,7 +109,7 @@ impl Drop for ClosePermit<'_> {
         }
         {
             let mut state = self.gate.state.lock();
-            state.close_owner = false;
+            state.phase = PoolState::Interrupted;
         }
         self.gate.changed.notify_waiters();
     }
@@ -134,14 +119,39 @@ impl Drop for AdmissionPermit<'_> {
     fn drop(&mut self) {
         let became_idle = {
             let mut state = self.gate.state.lock();
-            let Some(remaining) = state.in_flight.checked_sub(1) else {
-                return;
-            };
-            state.in_flight = remaining;
-            remaining == 0
+            debug_assert!(state.in_flight > 0);
+            state.in_flight -= 1;
+            state.in_flight == 0
         };
         if became_idle {
             self.gate.changed.notify_waiters();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::poll;
+
+    #[tokio::test]
+    async fn interrupted_close_remains_sealed_and_can_resume() {
+        let gate = AdmissionGate::new();
+        let request = gate.admit().unwrap();
+        let first = gate.acquire_close().await.unwrap();
+        let next = gate.acquire_close();
+        tokio::pin!(next);
+        assert!(poll!(&mut next).is_pending());
+        drop(first);
+        assert!(gate.admit().is_none());
+        let resumed = next.await.unwrap();
+        let idle = gate.wait_for_idle();
+        tokio::pin!(idle);
+        assert!(poll!(&mut idle).is_pending());
+        drop(request);
+        idle.await;
+        resumed.complete();
+        assert!(gate.acquire_close().await.is_none());
+        assert!(gate.admit().is_none());
     }
 }

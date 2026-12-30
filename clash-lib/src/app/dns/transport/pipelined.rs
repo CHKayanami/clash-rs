@@ -1,11 +1,11 @@
 //! RFC 7766 TCP/TLS DNS query pipelining session multiplexer.
 
+use super::TaskCounter;
 use bytes::Bytes;
 use crate::app::dns::query::QueryContext;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
@@ -84,7 +84,7 @@ impl<W: AsyncWrite + Send + Unpin + 'static> PipelinedSession<W> {
     pub(super) fn new<R>(
         mut reader: R,
         writer: W,
-        active_tasks: Arc<AtomicUsize>,
+        active_tasks: TaskCounter,
     ) -> Self
     where
         R: AsyncRead + Send + Unpin + 'static,

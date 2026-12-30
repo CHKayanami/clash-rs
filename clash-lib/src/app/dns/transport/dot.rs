@@ -1,9 +1,9 @@
 //! DNS over TLS (RFC 7858) with RFC 7766 query pipelining multiplexing.
 
+use super::TaskCounter;
 use crate::app::dns::query::QueryContext;
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
 
 use tokio::time::Instant;
 use tokio_rustls::{TlsConnector, client::TlsStream};
@@ -25,7 +25,7 @@ pub(in crate::app::dns) struct DotPool {
 impl DotPool {
     pub(in crate::app::dns) fn new_tracked(
         dial: DialContext,
-        active_tasks: Arc<AtomicUsize>,
+        active_tasks: TaskCounter,
     ) -> anyhow::Result<Arc<Self>> {
         Ok(Arc::new(Self {
             dial,

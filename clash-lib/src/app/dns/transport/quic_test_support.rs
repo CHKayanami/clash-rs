@@ -12,7 +12,7 @@ use tokio::task::JoinHandle;
 
 use super::dial::DialContext;
 use crate::common::tls::{client_config_builder, server_config_builder};
-use crate::app::dns::endpoint::{DnsEndpoint, DnsProtocol, DnsStrategy};
+use crate::app::dns::endpoint::{DnsEndpoint, DnsProtocol};
 use crate::proxy::OutboundNode;
 use crate::proxy::datagram::UdpPacket;
 use crate::proxy::socks::inbound::InboundUdp;
@@ -124,7 +124,6 @@ impl SocksProxy {
             protocol,
             Some("localhost"),
             None,
-            DnsStrategy::PreferIpv4,
         )
         .unwrap();
         let handler = Handler::new(
@@ -144,7 +143,6 @@ impl SocksProxy {
             outbound: Some(OutboundNode::protocol(Arc::new(handler))),
             iface: None,
             so_mark: None,
-            resolver: None,
         }
     }
 }

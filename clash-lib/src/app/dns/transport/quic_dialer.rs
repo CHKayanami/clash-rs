@@ -1,4 +1,4 @@
-use std::sync::{Arc, atomic::AtomicUsize};
+use super::TaskCounter;
 use std::time::Duration;
 
 use quinn::{ClientConfig, Connection};
@@ -22,7 +22,7 @@ pub(super) struct QuicDialer {
 impl QuicDialer {
     pub(super) fn new(
         dial: DialContext,
-        active_tasks: Arc<AtomicUsize>,
+        active_tasks: TaskCounter,
         alpn: &[u8],
     ) -> anyhow::Result<Self> {
         Ok(Self {

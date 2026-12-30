@@ -31,13 +31,13 @@ use crate::app::dns::DnsCacheReport;
 #[cfg(any(test, all(target_os = "linux", feature = "ebpf")))]
 use crate::app::dns::{DnsResolutionHook, DnsResolutionHookWrapper};
 use crate::app::dns::{
-    ClashResolver, DnsCacheItem, DnsCacheUpstreamStat,
+    ClashResolver, ThreadSafeDNSResolver, DnsCacheItem, DnsCacheUpstreamStat,
     DnsUpstreamInfo, ResolverKind, parse_ip_literal,
 };
 use crate::app::router::Router;
 
 #[cfg(test)]
-use self::builder::nameserver_with_proxy;
+use super::upstreams::nameserver_with_proxy;
 use self::config::UpstreamType;
 use self::exchange::ResponsePolicyState;
 use self::hosts::HostsSnapshot;
@@ -60,7 +60,8 @@ pub struct RouterResolver {
     router: Arc<DnsRouter>,
     reverse_lookup_cache: ReverseLookupCache,
     cache: DnsCache,
-    ipv6: AtomicBool,
+    ipv6: Arc<AtomicBool>,
+    bootstrap: Option<ThreadSafeDNSResolver>,
     proxy_server_dns: Option<ProxyServerDns>,
     notifier: DnsResolvedNotifier,
     real_fallback: Option<Transport>,
@@ -271,7 +272,7 @@ impl ClashResolver for RouterResolver {
 
     async fn close(&self) {
         self.pool.close().await;
-        if let Some(bs) = &self.pool.bootstrap_resolver {
+        if let Some(bs) = &self.bootstrap {
             bs.close().await;
         }
     }

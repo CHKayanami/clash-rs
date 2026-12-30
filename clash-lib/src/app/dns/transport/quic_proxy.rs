@@ -1,12 +1,14 @@
 //! Adapt an outbound proxy datagram association to Quinn's UDP socket interface.
 
+use super::TaskCounter;
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::fmt;
 use std::future::Future;
 use std::io::{self, IoSliceMut};
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -72,7 +74,7 @@ impl ProxyQuicSocket {
     pub(super) fn new(
         datagram: AnyOutboundDatagram,
         target: SocketAddr,
-        active_tasks: Arc<AtomicUsize>,
+        active_tasks: TaskCounter,
     ) -> Arc<Self> {
         let local_addr = if target.is_ipv6() {
             SocketAddr::from(([0; 16], 0))
@@ -101,7 +103,7 @@ impl ProxyQuicSocket {
                     }
                 }
             },
-            Arc::clone(&active_tasks),
+            active_tasks.clone(),
         );
         let receive_state = Arc::clone(&state);
         let receive_task = OwnedTask::spawn(

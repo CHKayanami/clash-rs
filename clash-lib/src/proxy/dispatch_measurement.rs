@@ -315,22 +315,20 @@ pub async fn measure_dispatch_futures(start: impl Fn(), finish: impl Fn(&str, us
 
 // Type-only measurements: no dispatcher or DNS query is constructed or polled.
 pub fn dispatch_future_sizes() -> [(&'static str, usize); 3] {
+    use tokio::time::Instant;
     use crate::app::{
         dispatcher::Dispatcher,
-        dns::{
-            query::QueryContext,
-            upstream_pool::{UpstreamEntry, UpstreamPool},
-        },
+        dns::{query::QueryContext, upstream_pool::UpstreamPool},
     };
     fn dispatch_size<A, B, F: Future>(_: impl FnOnce(&'static Dispatcher, A, B) -> F) -> usize {
         size_of::<F>()
     }
-    fn query_size<F: Future>(_: impl FnOnce(&'static UpstreamPool, &'static UpstreamEntry,
-        &'static QueryContext, Option<&'static str>) -> F,
+    fn query_size<F: Future>(_: impl FnOnce(&'static UpstreamPool, &'static str,
+        &'static QueryContext, Option<Instant>) -> F,
     ) -> usize { size_of::<F>() }
     [
         ("TCP dispatch_stream", dispatch_size(Dispatcher::dispatch_stream)),
         ("UDP dispatch_datagram", dispatch_size(Dispatcher::dispatch_datagram)),
-        ("DNS query_entry", query_size(UpstreamPool::query_entry)),
+        ("DNS query", query_size(UpstreamPool::query)),
     ]
 }

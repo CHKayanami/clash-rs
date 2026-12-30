@@ -25,7 +25,7 @@ pub fn build_doh_request(
     };
     let uri = format!(
         "https://{}{}",
-        authority(&endpoint.host, endpoint.port),
+        authority(endpoint.host(), endpoint.port),
         path
     );
     let mut builder = http::Request::builder()

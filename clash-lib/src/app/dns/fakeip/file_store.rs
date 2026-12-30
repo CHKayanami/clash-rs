@@ -10,7 +10,7 @@ use tokio::{pin, sync::mpsc, task::spawn_blocking, time::sleep};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
 
-use super::{InMemStore, Store};
+use super::{InMemStore, Store, compute_v4_range, compute_v6_range};
 use crate::app::profile::{FakeIpOperation, ThreadSafeCacheFile};
 
 const FLUSH_WINDOW: Duration = Duration::from_secs(2);
@@ -216,6 +216,7 @@ pub struct FileStore {
 }
 
 impl FileStore {
+    #[cfg(test)]
     pub fn new(
         store: ThreadSafeCacheFile,
         ipnet: ipnet::Ipv4Net,
@@ -239,6 +240,7 @@ impl FileStore {
 
     /// Synchronous store constructor (commits directly on each mutation without
     /// spawning background tasks).
+    #[cfg(test)]
     pub fn with_capacity(
         store: ThreadSafeCacheFile,
         capacity: usize,
@@ -293,10 +295,10 @@ impl FileStore {
         ipnet: ipnet::Ipv4Net,
         ipnet6: ipnet::Ipv6Net,
     ) -> anyhow::Result<(InMemStore, u32, u128)> {
-        let (min_v4, max_v4) =
-            super::compute_v4_range(&ipnet).unwrap_or((u32::MAX, 0));
+        // An invalid range must fail before reconciliation can delete mappings.
+        let (min_v4, max_v4) = compute_v4_range(&ipnet)?;
         let (prefix_v6, prefix_len_v6, min_host_v6, max_host_v6) =
-            super::compute_v6_range(&ipnet6).unwrap_or(([0; 16], 128, 1, 0));
+            compute_v6_range(&ipnet6)?;
         let mask_v6 = super::v6_prefix_mask(prefix_len_v6);
         let prefix_u128_v6 = u128::from_be_bytes(prefix_v6) & mask_v6;
 
@@ -321,12 +323,10 @@ impl FileStore {
         };
 
         let (host_to_ip, ip_to_host) = store.get_fake_ip_tables()?;
+        let pool_size_v4 = max_v4 - min_v4 + 1;
+        let pool_size_v6 = max_host_v6 - min_host_v6 + 1;
         let (v4_capacity, v6_capacity) = super::cache_capacities(
-            capacity,
-            max_v4.checked_sub(min_v4).map_or(0, |n| u128::from(n) + 1),
-            max_host_v6
-                .checked_sub(min_host_v6)
-                .map_or(0, |n| n.saturating_add(1)),
+            capacity, u128::from(pool_size_v4), pool_size_v6,
         );
         let cache = InMemStore::with_capacities(v4_capacity, v6_capacity);
 
@@ -428,20 +428,8 @@ impl FileStore {
         store.apply_fake_ip_batch(&initial_pending)?;
         info!("loaded {} fake-ip entries from cache file", valid_count);
 
-        let pool_size_v4 = (max_v4 - min_v4).saturating_add(1);
-        let initial_v4_offset = if pool_size_v4 > 0 {
-            max_v4_offset.map(|o| (o + 1) % pool_size_v4).unwrap_or(0)
-        } else {
-            0
-        };
-
-        let pool_size_v6 = (max_host_v6 - min_host_v6).saturating_add(1);
-        let initial_v6_offset = if pool_size_v6 > 0 {
-            max_v6_offset.map(|o| (o + 1) % pool_size_v6).unwrap_or(0)
-        } else {
-            0
-        };
-
+        let initial_v4_offset = max_v4_offset.map_or(0, |o| (o + 1) % pool_size_v4);
+        let initial_v6_offset = max_v6_offset.map_or(0, |o| (o + 1) % pool_size_v6);
         Ok((cache, initial_v4_offset, initial_v6_offset))
     }
 

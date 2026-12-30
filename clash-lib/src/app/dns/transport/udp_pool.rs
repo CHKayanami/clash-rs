@@ -1,5 +1,6 @@
 //! Bounded connected DNS-over-UDP exchange pool with lock-free fixed slot array routing.
 
+use super::TaskCounter;
 use bytes::Bytes;
 use crate::app::dns::query::QueryContext;
 
@@ -159,12 +160,12 @@ impl Drop for SlotGuard<'_> {
 }
 
 impl UdpPool {
-    pub async fn new_direct(
+    pub(in crate::app::dns) async fn new_direct(
         address: SocketAddr,
         so_mark: Option<u32>,
         iface: Option<&crate::app::net::OutboundInterface>,
         timeout: Duration,
-        active_tasks: Arc<AtomicUsize>,
+        active_tasks: TaskCounter,
     ) -> anyhow::Result<Arc<Self>> {
         let socket = Arc::new(UdpSocket::from_std(super::dial::direct_udp_socket(
             address, iface, so_mark,
@@ -202,10 +203,10 @@ impl UdpPool {
         Ok(pool)
     }
 
-    pub async fn new_proxied(
+    pub(in crate::app::dns) async fn new_proxied(
         dial: &DialContext,
         address: SocketAddr,
-        active_tasks: Arc<AtomicUsize>,
+        active_tasks: TaskCounter,
     ) -> anyhow::Result<Arc<Self>> {
         let dgram = dial.dial_udp(address).await?;
         Ok(Self::from_datagram(
@@ -220,7 +221,7 @@ impl UdpPool {
         dgram: AnyOutboundDatagram,
         address: SocketAddr,
         timeout: Duration,
-        active_tasks: Arc<AtomicUsize>,
+        active_tasks: TaskCounter,
     ) -> Arc<Self> {
         let read_error = dgram.read_error_handle();
         let (sink, stream) = dgram.split();
@@ -270,7 +271,7 @@ impl UdpPool {
                     }
                 }
             },
-            Arc::clone(&active_tasks),
+            active_tasks.clone(),
         );
 
         let recv_task = OwnedTask::spawn(

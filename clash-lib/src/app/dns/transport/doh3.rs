@@ -1,8 +1,11 @@
 //! DNS over HTTP/3 (DoH3).
 
+use super::TaskCounter;
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicBool, Ordering},
 };
 
 use anyhow::Context;
@@ -24,7 +27,7 @@ use super::dial::DialContext;
 use super::lifecycle::LifecycleSlot;
 use super::owned_task::OwnedTask;
 use super::quic_dialer::QuicDialer;
-use super::retry::exchange_with_budget;
+use super::retry::exchange_with_retry;
 use super::session::{CloseReason, ReusableSession};
 
 type H3Sender = SendRequest<OpenStreams, Bytes>;
@@ -70,13 +73,13 @@ impl ReusableSession for H3Session {
 pub(in crate::app::dns) struct Doh3Client {
     quic: QuicDialer,
     session: LifecycleSlot<H3Session>,
-    active_tasks: Arc<AtomicUsize>,
+    active_tasks: TaskCounter,
 }
 
 impl Doh3Client {
     pub(in crate::app::dns) fn new_tracked(
         dial: DialContext,
-        active_tasks: Arc<AtomicUsize>,
+        active_tasks: TaskCounter,
     ) -> anyhow::Result<Arc<Self>> {
         Ok(Arc::new(Self {
             quic: QuicDialer::new(dial, active_tasks.clone(), b"h3")?,
@@ -89,13 +92,7 @@ impl Doh3Client {
         self: &Arc<Self>,
         query: &QueryContext,
     ) -> anyhow::Result<Vec<u8>> {
-        exchange_with_budget(
-            "DoH3",
-            self.quic.query_timeout,
-            self.quic.dial_timeout,
-            || self.exchange_once(query),
-        )
-        .await
+        exchange_with_retry("DoH3", || self.exchange_once(query)).await
     }
 
     async fn exchange_once(&self, query: &QueryContext) -> anyhow::Result<Vec<u8>> {
@@ -176,7 +173,7 @@ impl Doh3Client {
                 close_h3(&driver_connection);
                 debug!("DoH3 driver closed: {err:?}");
             },
-            Arc::clone(&self.active_tasks),
+            self.active_tasks.clone(),
         );
 
         Ok(H3Session {

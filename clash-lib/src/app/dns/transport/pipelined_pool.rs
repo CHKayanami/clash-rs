@@ -1,12 +1,11 @@
-use std::sync::{Arc, atomic::AtomicUsize};
-
+use super::TaskCounter;
 use tokio::io::{AsyncRead, AsyncWrite, WriteHalf, split};
 
 use super::{
     dial::DialContext,
     lifecycle::LifecycleSlot,
     pipelined::PipelinedSession,
-    retry::exchange_with_budget,
+    retry::exchange_with_retry,
     session::{CloseReason, ReusableSession},
 };
 use crate::app::dns::query::QueryContext;
@@ -26,11 +25,11 @@ impl<W: AsyncWrite + Unpin + Send + 'static> ReusableSession for PipelinedSessio
 /// One reusable RFC 7766 session per TCP or TLS upstream.
 pub(super) struct PipelinedPool<S> {
     session: LifecycleSlot<Session<S>>,
-    active_tasks: Arc<AtomicUsize>,
+    active_tasks: TaskCounter,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> PipelinedPool<S> {
-    pub(super) fn new(active_tasks: Arc<AtomicUsize>) -> Self {
+    pub(super) fn new(active_tasks: TaskCounter) -> Self {
         Self {
             session: LifecycleSlot::new(),
             active_tasks,
@@ -51,7 +50,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> PipelinedPool<S> {
             let (reader, writer) = split(connect().await?);
             Ok(PipelinedSession::new(reader, writer, self.active_tasks.clone()))
         };
-        exchange_with_budget(label, dial.query_timeout, dial.dial_timeout, || async {
+        exchange_with_retry(label, || async {
             let session = self.session.acquire_live(build).await?;
             let result = session.exchange(query, dial.query_timeout).await;
             self.session.finish_exchange(&session, result).await

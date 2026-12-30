@@ -4,10 +4,10 @@ mod tests;
 
 pub use policy::NameServerPolicyContainer;
 use super::{
-    BootstrapResolver, CacheLookup, DnsCache, ReverseLookupCache, SERVE_STALE_WIRE_TTL,
+    upstreams::Upstreams, CacheLookup, DnsCache, ReverseLookupCache, SERVE_STALE_WIRE_TTL,
 };
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::net::{self, IpAddr};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
@@ -20,7 +20,7 @@ use async_trait::async_trait;
 use rand::seq::IteratorRandom;
 use tracing::{debug, instrument, trace};
 
-use crate::app::dns::config::{Config, NameServer};
+use crate::app::dns::config::Config;
 use crate::app::dns::domain::{DomainMatcher, proxy_server_domain_matcher};
 use crate::app::dns::fakeip::{self, FakeIpPersistWorker, ThreadSafeFakeDns};
 use crate::app::dns::filters::{BlackDomainFilter, DomainFilter, FallbackFilter, PendingMmdb};
@@ -29,7 +29,7 @@ use crate::app::dns::response::{
     ResponseTemplate, build_dns_ip_response, build_dns_nodata, build_dns_nxdomain,
 };
 use crate::app::dns::singleflight::{FlightRole, Singleflight};
-use crate::app::dns::upstream_pool::{UpstreamEntry, UpstreamPool};
+use crate::app::dns::upstream_pool::UpstreamPool;
 use crate::app::dns::wire::{
     extract_ips_from_dns_response, extract_min_ttl_from_dns_response, rewrite_dns_response_ttl,
 };
@@ -38,7 +38,7 @@ use crate::app::dns::DnsCacheReport;
 #[cfg(any(test, all(target_os = "linux", feature = "ebpf")))]
 use crate::app::dns::{DnsResolutionHook, DnsResolutionHookWrapper};
 use crate::app::dns::{
-    ClashResolver, DnsCacheItem, DnsCacheUpstreamStat,
+    ClashResolver, ThreadSafeDNSResolver, DnsCacheItem, DnsCacheUpstreamStat,
     DnsUpstreamInfo, ResolverKind, RuleDispatch,
     parse_ip_literal,
 };
@@ -63,7 +63,8 @@ impl std::ops::Deref for EnhancedResolver {
 }
 
 pub struct EnhancedResolverInner {
-    ipv6: AtomicBool,
+    ipv6: Arc<AtomicBool>,
+    bootstrap: Option<ThreadSafeDNSResolver>,
     hosts: Option<trie::StringTrie<net::IpAddr>>,
     pool: Arc<UpstreamPool>,
     main_upstreams: Vec<String>,
@@ -102,9 +103,11 @@ impl EnhancedResolver {
         outbounds: OutboundNodeRegistry,
         rule_dispatch: Option<Arc<RuleDispatch>>,
     ) -> Self {
-        Self::new_with_route_state(cfg, store, mmdb, outbounds, rule_dispatch, None, false)
-            .await
-            .expect("failed to create enhanced resolver").0
+        let (resolver, worker) = Self::new_with_route_state(
+            cfg, store, mmdb, outbounds, rule_dispatch, Arc::new(RouteStateHub::new()),
+        ).await.expect("failed to create enhanced resolver");
+        assert!(worker.is_none(), "use the factory for persistence tests");
+        resolver
     }
 
     pub async fn new_with_route_state(
@@ -113,102 +116,26 @@ impl EnhancedResolver {
         mmdb: Option<PendingMmdb>,
         outbounds: OutboundNodeRegistry,
         rule_dispatch: Option<Arc<RuleDispatch>>,
-        route_state: Option<Arc<RouteStateHub>>,
-        async_store: bool,
+        route_state: Arc<RouteStateHub>,
     ) -> Result<(Self, Option<FakeIpPersistWorker>), Error> {
         let referenced_outbounds = cfg.referenced_outbounds();
-        let mut entries = HashMap::new();
-
-        let register_upstream = |ns: &NameServer, entries: &mut HashMap<String, UpstreamEntry>| -> Option<String> {
-            let key = ns.to_string();
-            if !entries.contains_key(&key) {
-                if let Ok(mut entry) = UpstreamEntry::from_nameserver(ns, None) {
-                    entry.ecs = cfg.edns_client_subnet.clone();
-                    entries.insert(key.clone(), entry);
-                }
-            }
-            if entries.contains_key(&key) {
-                Some(key)
-            } else {
-                None
-            }
-        };
-
-        // 1. Default / Bootstrap resolver
-        let mut default_entries = HashMap::new();
-        let mut default_upstreams = Vec::new();
-        for ns in &cfg.default_nameserver {
-            if let Some(key) = register_upstream(ns, &mut default_entries) {
-                if !default_upstreams.contains(&key) {
-                    default_upstreams.push(key);
-                }
-            }
-        }
-        let bootstrap_resolver: Option<Arc<dyn ClashResolver>> = if !default_upstreams.is_empty() {
-            let default_pool = UpstreamPool::new_with_route_state(
-                default_entries,
-                outbounds.clone(),
-                None,
-                cfg.fw_mark,
-                None,
-                None,
-                route_state.clone(),
-            );
-            Some(Arc::new(BootstrapResolver {
-                pool: default_pool,
-                upstreams: default_upstreams,
-            }))
-        } else {
-            None
-        };
-
-        // 2. Main nameservers
-        let mut main_upstreams = Vec::new();
-        for ns in &cfg.nameserver {
-            if let Some(key) = register_upstream(ns, &mut entries) {
-                if !main_upstreams.contains(&key) {
-                    main_upstreams.push(key);
-                }
-            }
-        }
-
-        // 3. Fallback nameservers
-        let mut fallback_upstreams = Vec::new();
-        for ns in &cfg.fallback {
-            if let Some(key) = register_upstream(ns, &mut entries) {
-                if !fallback_upstreams.contains(&key) {
-                    fallback_upstreams.push(key);
-                }
-            }
-        }
-
-        // 4. Policy nameservers
+        let ipv6 = Arc::new(AtomicBool::new(cfg.ipv6));
+        let mut servers = Upstreams::new(
+            &cfg.default_nameserver, cfg.edns_client_subnet.clone(),
+            &outbounds, cfg.fw_mark, &route_state, ipv6.clone(),
+        )?;
+        let main_upstreams = servers.register(&cfg.nameserver, None, None)?;
+        let fallback_upstreams = servers.register(&cfg.fallback, None, None)?;
         let mut policy_container = NameServerPolicyContainer::new();
         for (domain, nss) in &cfg.nameserver_policy {
-            let mut policy_ups = Vec::new();
-            for ns in nss {
-                if let Some(key) = register_upstream(ns, &mut entries) {
-                    if !policy_ups.contains(&key) {
-                        policy_ups.push(key);
-                    }
-                }
-            }
-            if !policy_ups.is_empty() {
-                policy_container.insert(domain, policy_ups);
+            let keys = servers.register(nss, None, None)?;
+            if !keys.is_empty() {
+                policy_container.insert(domain, keys);
             }
         }
-
-        // 5. Proxy server nameservers
-        let mut proxy_upstreams = Vec::new();
-        if let Some(ref p_ns) = cfg.proxy_server_nameserver {
-            for ns in p_ns {
-                if let Some(key) = register_upstream(ns, &mut entries) {
-                    if !proxy_upstreams.contains(&key) {
-                        proxy_upstreams.push(key);
-                    }
-                }
-            }
-        }
+        let proxy_upstreams = servers.register(
+            cfg.proxy_server_nameserver.as_deref().unwrap_or_default(), None, None,
+        )?;
 
         let proxy_server_domains = if proxy_upstreams.is_empty() {
             None
@@ -216,15 +143,14 @@ impl EnhancedResolver {
             proxy_server_domain_matcher(&outbounds)
         };
 
-        let pool = UpstreamPool::new_with_route_state(
-            entries,
+        let pool = Arc::new(UpstreamPool::new_with_route_state(
+            servers.entries,
             outbounds.clone(),
-            bootstrap_resolver,
             cfg.fw_mark,
             None,
             rule_dispatch,
             route_state,
-        );
+        ));
 
         let (fake_dns, worker) = match cfg.enhance_mode {
             DNSMode::FakeIp => {
@@ -239,7 +165,7 @@ impl EnhancedResolver {
                     filter_mode: cfg.fake_ip_filter_mode,
                     cache_file: if cfg.store_fake_ip { Some(store) } else { None },
                     store: None,
-                }, async_store)?;
+                })?;
                 (Some(Arc::new(fake)), worker)
             }
             _ => (None, None),
@@ -283,7 +209,8 @@ impl EnhancedResolver {
         };
 
         let inner = Arc::new(EnhancedResolverInner {
-            ipv6: AtomicBool::new(cfg.ipv6),
+            ipv6,
+            bootstrap: servers.bootstrap,
             hosts: cfg.hosts,
             pool,
             main_upstreams,
@@ -804,7 +731,7 @@ impl ClashResolver for EnhancedResolver {
 
     async fn close(&self) {
         self.pool.close().await;
-        if let Some(bs) = &self.pool.bootstrap_resolver {
+        if let Some(bs) = &self.bootstrap {
             bs.close().await;
         }
     }

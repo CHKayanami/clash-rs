@@ -16,12 +16,12 @@ impl EnhancedResolver {
     pub async fn new_default() -> Self {
         Self {
             inner: Arc::new(EnhancedResolverInner {
-                ipv6: AtomicBool::new(false),
+                ipv6: Arc::new(AtomicBool::new(false)),
+                bootstrap: None,
                 hosts: None,
                 pool: UpstreamPool::new(
                     std::collections::HashMap::new(),
                     Arc::new(ArcSwap::from_pointee(std::collections::HashMap::new())),
-                    None,
                     None,
                     None,
                     None,
@@ -175,12 +175,12 @@ async fn test_dns_resolution_hook_end_to_end_on_exchange() {
         None,
         None,
         None,
-        None,
     );
 
     let resolver = EnhancedResolver {
         inner: Arc::new(EnhancedResolverInner {
-            ipv6: AtomicBool::new(false),
+            ipv6: Arc::new(AtomicBool::new(false)),
+            bootstrap: None,
             hosts: None,
             pool,
             main_upstreams: vec![ns_key],
@@ -241,12 +241,12 @@ async fn test_fake_ip_exchange() {
 
     let resolver = EnhancedResolver {
         inner: Arc::new(EnhancedResolverInner {
-            ipv6: AtomicBool::new(false),
+            ipv6: Arc::new(AtomicBool::new(false)),
+            bootstrap: None,
             hosts: None,
             pool: UpstreamPool::new(
                 std::collections::HashMap::new(),
                 Arc::new(ArcSwap::from_pointee(std::collections::HashMap::new())),
-                None,
                 None,
                 None,
                 None,
@@ -312,7 +312,6 @@ async fn test_udp_pool_outbound_resolution() {
         None,
         None,
         None,
-        None,
     );
 
     // An unknown explicit outbound must not silently bypass the configured route.
@@ -342,7 +341,6 @@ async fn test_respect_rules_upstream_routing() {
     let pool = UpstreamPool::new(
         std::collections::HashMap::new(),
         Arc::new(ArcSwap::from_pointee(std::collections::HashMap::new())),
-        None,
         None,
         None,
         Some(rd),
@@ -491,12 +489,12 @@ async fn test_qtype_filter_exchange() {
 
     let resolver = EnhancedResolver {
         inner: Arc::new(EnhancedResolverInner {
-            ipv6: AtomicBool::new(false),
+            ipv6: Arc::new(AtomicBool::new(false)),
+            bootstrap: None,
             hosts: None,
             pool: UpstreamPool::new(
                 std::collections::HashMap::new(),
                 Arc::new(ArcSwap::from_pointee(std::collections::HashMap::new())),
-                None,
                 None,
                 None,
                 None,
@@ -595,7 +593,7 @@ async fn real_resolution_bypasses_fake_ip_and_preserves_policy_and_cache() {
         inner.reverse_lookup_cache = Some(ReverseLookupCache::new(16, Duration::from_secs(3600)));
         inner.pool = UpstreamPool::new(
             HashMap::from([(key.clone(), UpstreamEntry::from_nameserver(&ns, None).unwrap())]),
-            Arc::new(ArcSwap::from_pointee(HashMap::new())), None, None, None, None,
+            Arc::new(ArcSwap::from_pointee(HashMap::new())), None, None, None,
         );
         if use_policy {
             let mut policy = NameServerPolicyContainer::new();

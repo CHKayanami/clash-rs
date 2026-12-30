@@ -1,9 +1,20 @@
-//! Parse DNS upstream address strings into host/port/path/SNI.
+//! Endpoint configuration and bootstrap resolution.
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
 
-use crate::app::dns::ClashResolver;
+use tokio::net::lookup_host;
+use tokio::time::timeout;
+#[cfg(test)]
+use std::net::Ipv6Addr;
+
+use url::Host;
+use crate::app::dns::{ClashResolver, config::NameServer};
+pub use crate::app::dns::config::DNSNetMode as DnsProtocol;
+
+// Preserve dual-stack candidates without holding a usable address until dial timeout.
+const FAMILY_GRACE: Duration = Duration::from_millis(100);
 
 mod addresses;
 use addresses::AddressCache;
@@ -11,209 +22,152 @@ use addresses::AddressCache;
 /// Default DoH / DoH3 request path (RFC 8484).
 pub const DEFAULT_DOH_PATH: &str = "/dns-query";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum DnsStrategy {
-    #[default]
-    PreferIpv4,
-    #[cfg(test)]
-    Ipv6Only,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DnsProtocol {
-    Udp,
-    Tcp,
-    Tls,
-    Https,
-    Quic,
-    H3,
-}
-
 /// Parsed upstream endpoint used by the DNS transports.
 #[derive(Clone)]
 pub struct DnsEndpoint {
-    pub host: String,
+    host: String,
     pub port: u16,
     /// HTTP path for DoH/DoH3 (always starts with `/`).
     pub path: String,
     /// TLS/QUIC server name (SNI). Falls back to `host` when host is not an IP.
     pub sni: String,
-    pub bootstrap_resolver: Option<Arc<dyn ClashResolver>>,
-    pub strategy: DnsStrategy,
+    bootstrap_resolver: Option<Arc<dyn ClashResolver>>,
     addresses: Arc<AddressCache>,
 }
 
 impl DnsEndpoint {
+    pub fn from_nameserver(
+        ns: &NameServer,
+        bootstrap_resolver: Option<Arc<dyn ClashResolver>>,
+    ) -> anyhow::Result<Self> {
+        let host = match &ns.host {
+            Host::Domain(name) if name.is_empty() => anyhow::bail!("empty DNS upstream host"),
+            Host::Domain(name) => name.clone(),
+            Host::Ipv4(ip) => ip.to_string(),
+            Host::Ipv6(ip) => ip.to_string(),
+        };
+        let port = if ns.port == 0 { ns.net.default_port() } else { ns.port };
+        let path = match ns.net {
+            DnsProtocol::Https | DnsProtocol::H3 => match ns.path.as_deref() {
+                None | Some("") => DEFAULT_DOH_PATH.to_owned(),
+                Some(path) if path.starts_with('/') => path.to_owned(),
+                Some(path) => format!("/{path}"),
+            },
+            _ => String::new(),
+        };
+        Ok(Self {
+            sni: host.clone(),
+            host,
+            port,
+            path,
+            bootstrap_resolver,
+            addresses: Arc::new(AddressCache::default()),
+        })
+    }
+
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    pub fn bootstrap_resolver(&self) -> Option<&Arc<dyn ClashResolver>> {
+        self.bootstrap_resolver.as_ref()
+    }
+
+    #[cfg(test)]
     pub fn parse(
         address: &str,
         protocol: DnsProtocol,
         tls_server_name: Option<&str>,
         bootstrap_resolver: Option<Arc<dyn ClashResolver>>,
-        strategy: DnsStrategy,
     ) -> anyhow::Result<Self> {
+        use super::Config;
         let address = address.trim();
-        if address.is_empty() {
-            anyhow::bail!("empty DNS upstream address");
-        }
-
-        let (hostport, path_raw) = split_hostport_path(address);
-        let (host, port_opt) = split_host_port(hostport)?;
-
-        let default_port = match protocol {
-            DnsProtocol::Udp | DnsProtocol::Tcp => 53,
-            DnsProtocol::Tls => 853,
-            DnsProtocol::Https | DnsProtocol::H3 => 443,
-            DnsProtocol::Quic => 853,
-        };
-        let port = port_opt.unwrap_or(default_port);
-
-        let path = match protocol {
-            DnsProtocol::Https | DnsProtocol::H3 => normalize_path(path_raw),
-            _ => String::new(),
-        };
-
-        let sni = if let Some(sni) =
-            tls_server_name.map(str::trim).filter(|s| !s.is_empty())
-        {
-            sni.to_string()
-        } else if host.parse::<IpAddr>().is_ok() {
-            host.clone()
+        let url = if address.parse::<Ipv6Addr>().is_ok() {
+            format!("{protocol}://[{address}]")
         } else {
-            host.clone()
+            format!("{protocol}://{address}")
         };
-
-        Ok(Self {
-            host,
-            port,
-            path,
-            sni,
-            bootstrap_resolver,
-            strategy,
-            addresses: Arc::new(AddressCache::default()),
-        })
+        let servers = Config::parse_nameserver(&[url])?;
+        let mut endpoint = Self::from_nameserver(&servers[0], bootstrap_resolver)?;
+        if let Some(sni) = tls_server_name.map(str::trim).filter(|s| !s.is_empty()) {
+            endpoint.sni = sni.to_owned();
+        }
+        Ok(endpoint)
     }
 
-    /// Resolve host to every allowed candidate, preferred family first.
     pub async fn resolve_addrs(&self) -> anyhow::Result<Vec<SocketAddr>> {
-        // IP literals bypass shared resolution state entirely.
         if let Ok(ip) = self.host.parse::<IpAddr>() {
-            return self.select_addrs(&[ip]);
+            return Ok(vec![SocketAddr::new(ip, self.port)]);
         }
         let ips = self.addresses.ips(self).await?;
-        self.select_addrs(&ips)
+        Ok(ips.iter().map(|&ip| SocketAddr::new(ip, self.port)).collect())
     }
 
     pub(crate) fn invalidate_addresses(&self) {
-        self.addresses.invalidate(self);
+        self.addresses.invalidate();
     }
 
-    async fn resolve_ips(&self) -> anyhow::Result<Vec<IpAddr>> {
-        let ips = if let Some(ref resolver) = self.bootstrap_resolver {
-            let mut resolved = Vec::new();
-            if let Ok(Some(v4)) = resolver.resolve_v4(&self.host, false).await {
-                resolved.push(IpAddr::V4(v4));
+    async fn resolve_ips(&self, ipv6: bool) -> anyhow::Result<Vec<IpAddr>> {
+        if let Some(resolver) = &self.bootstrap_resolver {
+            let mut a = resolver.resolve_v4(&self.host, false);
+            if !ipv6 {
+                let ip = a.await?.ok_or_else(|| {
+                    anyhow::anyhow!("bootstrap resolve '{}' returned no IPv4 address", self.host)
+                })?;
+                return Ok(vec![IpAddr::V4(ip)]);
             }
-            if let Ok(Some(v6)) = resolver.resolve_v6(&self.host, false).await {
-                resolved.push(IpAddr::V6(v6));
+            let mut aaaa = resolver.resolve_v6(&self.host, false);
+            let (v4, v6) = tokio::select! {
+                v4 = &mut a => {
+                    let v6 = finish_family(v4.as_ref().is_ok_and(Option::is_some), aaaa).await;
+                    (v4, v6)
+                }
+                v6 = &mut aaaa => {
+                    let v4 = finish_family(v6.as_ref().is_ok_and(Option::is_some), a).await;
+                    (v4, v6)
+                }
+            };
+            let mut ips = Vec::with_capacity(2);
+            if let Ok(Some(ip)) = v4 {
+                ips.push(IpAddr::V4(ip));
             }
-            if resolved.is_empty() {
+            if let Ok(Some(ip)) = v6 {
+                ips.push(IpAddr::V6(ip));
+            }
+            if ips.is_empty() {
                 anyhow::bail!(
-                    "bootstrap resolve '{}' returned no addresses",
+                    "bootstrap resolve '{}' returned no addresses (A: {v4:?}, AAAA: {v6:?})",
                     self.host
                 );
             }
-            resolved
-        } else {
-            // Fallback to std DNS lookup for IP literals or basic system resolution
-            let addrs =
-                tokio::net::lookup_host(format!("{}:{}", self.host, self.port))
-                    .await
-                    .map_err(|e| {
-                        anyhow::anyhow!("std resolve '{}': {}", self.host, e)
-                    })?;
-            addrs.map(|sa| sa.ip()).collect()
-        };
-
+            return Ok(ips);
+        }
+        let addresses = lookup_host((self.host.as_str(), self.port))
+            .await
+            .map_err(|e| anyhow::anyhow!("std resolve '{}': {}", self.host, e))?
+            .map(|sa| sa.ip());
+        let mut ips = Vec::new();
+        for ip in addresses {
+            if !ips.contains(&ip) {
+                ips.push(ip);
+            }
+        }
+        if ips.is_empty() {
+            anyhow::bail!("no addresses for DNS upstream '{}'", self.host);
+        }
+        ips.sort_by_key(IpAddr::is_ipv6);
         Ok(ips)
     }
-
-    fn select_addrs(&self, ips: &[IpAddr]) -> anyhow::Result<Vec<SocketAddr>> {
-        let (mut v4, v6): (Vec<_>, Vec<_>) = ips
-            .iter()
-            .copied()
-            .map(|ip| SocketAddr::new(ip, self.port))
-            .partition(SocketAddr::is_ipv4);
-        let addresses = match &self.strategy {
-            #[cfg(test)]
-            DnsStrategy::Ipv6Only => v6,
-            DnsStrategy::PreferIpv4 => {
-                v4.extend(v6);
-                v4
-            }
-        };
-        if addresses.is_empty() {
-            anyhow::bail!(
-                "bootstrap resolve '{}' had no addresses matching strategy {:?}",
-                self.host,
-                self.strategy
-            );
-        }
-        Ok(addresses)
-    }
 }
 
-fn split_hostport_path(address: &str) -> (&str, &str) {
-    if let Some(slash) = address.find('/') {
-        (&address[..slash], &address[slash..])
+async fn finish_family<T>(
+    have_address: bool,
+    pending: impl Future<Output = anyhow::Result<Option<T>>>,
+) -> anyhow::Result<Option<T>> {
+    if have_address {
+        timeout(FAMILY_GRACE, pending).await.unwrap_or(Ok(None))
     } else {
-        (address, "")
-    }
-}
-
-fn split_host_port(hostport: &str) -> anyhow::Result<(String, Option<u16>)> {
-    if hostport.starts_with('[') {
-        let close = hostport.find(']').ok_or_else(|| {
-            anyhow::anyhow!("unclosed bracket in IPv6 address '{hostport}'")
-        })?;
-        let host = &hostport[1..close];
-        let rest = &hostport[close + 1..];
-        let port = if let Some(colon) = rest.strip_prefix(':') {
-            Some(
-                colon
-                    .parse::<u16>()
-                    .map_err(|_| anyhow::anyhow!("invalid port in '{hostport}'"))?,
-            )
-        } else if rest.is_empty() {
-            None
-        } else {
-            anyhow::bail!("unexpected trailing text in '{hostport}'");
-        };
-        return Ok((host.to_string(), port));
-    }
-
-    if let Some(colon) = hostport.rfind(':') {
-        if hostport[..colon].contains(':') {
-            // Bare unbracketed IPv6 without port
-            return Ok((hostport.to_string(), None));
-        }
-        let host = &hostport[..colon];
-        let port = hostport[colon + 1..]
-            .parse::<u16>()
-            .map_err(|_| anyhow::anyhow!("invalid port in '{hostport}'"))?;
-        return Ok((host.to_string(), Some(port)));
-    }
-
-    Ok((hostport.to_string(), None))
-}
-
-fn normalize_path(path: &str) -> String {
-    let trimmed = path.trim();
-    if trimmed.is_empty() {
-        DEFAULT_DOH_PATH.to_string()
-    } else if trimmed.starts_with('/') {
-        trimmed.to_string()
-    } else {
-        format!("/{trimmed}")
+        pending.await
     }
 }
 
@@ -224,9 +178,20 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
+    #[test]
+    fn bare_ipv6_and_blank_sni_use_the_host() {
+        let endpoint = DnsEndpoint::parse(
+            "::1", DnsProtocol::Tls, Some("  "), None,
+        ).unwrap();
+        assert_eq!(endpoint.host(), "::1");
+        assert_eq!(endpoint.sni, "::1");
+        assert_eq!(endpoint.port, 853);
+    }
+
     #[tokio::test]
-    async fn cloned_endpoints_share_ips_but_apply_their_own_port_and_strategy() {
+    async fn cloned_endpoints_share_ips_but_apply_their_own_port() {
         let mut bootstrap = MockClashResolver::new();
+        bootstrap.expect_ipv6().return_const(true);
         bootstrap
             .expect_resolve_v4()
             .times(1)
@@ -240,7 +205,6 @@ mod tests {
             DnsProtocol::Tls,
             None,
             Some(Arc::new(bootstrap)),
-            DnsStrategy::PreferIpv4,
         )
         .unwrap();
         assert_eq!(
@@ -252,10 +216,10 @@ mod tests {
         );
         let mut doh = endpoint.clone();
         doh.port = 443;
-        doh.strategy = DnsStrategy::Ipv6Only;
         assert_eq!(
             doh.resolve_addrs().await.unwrap(),
-            vec!["[2001:db8::1]:443".parse::<SocketAddr>().unwrap()]
+            vec!["192.0.2.1:443".parse::<SocketAddr>().unwrap(),
+                 "[2001:db8::1]:443".parse().unwrap()]
         );
         let tcp = endpoint.clone();
         assert_eq!(
@@ -269,6 +233,7 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let count = Arc::clone(&calls);
         let mut bootstrap = MockClashResolver::new();
+        bootstrap.expect_ipv6().return_const(true);
         bootstrap
             .expect_resolve_v4()
             .times(3)
@@ -285,7 +250,6 @@ mod tests {
             DnsProtocol::Udp,
             None,
             Some(Arc::new(bootstrap)),
-            DnsStrategy::PreferIpv4,
         )
         .unwrap();
         let cloned = endpoint.clone();
@@ -315,6 +279,7 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let count = Arc::clone(&calls);
         let mut bootstrap = MockClashResolver::new();
+        bootstrap.expect_ipv6().return_const(true);
         bootstrap
             .expect_resolve_v4()
             .times(2)
@@ -334,7 +299,6 @@ mod tests {
             DnsProtocol::Udp,
             None,
             Some(Arc::new(bootstrap)),
-            DnsStrategy::PreferIpv4,
         )
         .unwrap();
         assert!(endpoint.resolve_addrs().await.is_err());

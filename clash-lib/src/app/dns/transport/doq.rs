@@ -1,6 +1,9 @@
 //! DNS over QUIC (RFC 9250).
 
-use std::sync::{Arc, atomic::AtomicUsize};
+use super::TaskCounter;
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
+use std::sync::Arc;
 
 use anyhow::Context;
 use quinn::Connection;
@@ -11,7 +14,7 @@ use super::pipelined::read_dns_frame;
 use super::dial::DialContext;
 use super::lifecycle::LifecycleSlot;
 use super::quic_dialer::QuicDialer;
-use super::retry::exchange_with_budget;
+use super::retry::exchange_with_retry;
 
 pub(in crate::app::dns) struct DoqClient {
     quic: QuicDialer,
@@ -21,7 +24,7 @@ pub(in crate::app::dns) struct DoqClient {
 impl DoqClient {
     pub(in crate::app::dns) fn new_tracked(
         dial: DialContext,
-        active_tasks: Arc<AtomicUsize>,
+        active_tasks: TaskCounter,
     ) -> anyhow::Result<Arc<Self>> {
         Ok(Arc::new(Self {
             quic: QuicDialer::new(dial, active_tasks, b"doq")?,
@@ -33,13 +36,7 @@ impl DoqClient {
         self: &Arc<Self>,
         query: &QueryContext,
     ) -> anyhow::Result<Vec<u8>> {
-        exchange_with_budget(
-            "DoQ",
-            self.quic.query_timeout,
-            self.quic.dial_timeout,
-            || self.exchange_once(query),
-        )
-        .await
+        exchange_with_retry("DoQ", || self.exchange_once(query)).await
     }
 
     async fn exchange_once(&self, query: &QueryContext) -> anyhow::Result<Vec<u8>> {

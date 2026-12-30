@@ -21,7 +21,5 @@ pub(crate) use publication::{
 };
 pub(crate) use selection::commit_urltest_chain;
 #[cfg(test)]
-pub(crate) use tracker::NOTIFY_COALESCE_WINDOW;
-pub(crate) use tracker::{
-    run_registry_publication_tracker, run_route_state_tracker_with_registration,
-};
+pub(crate) use tracker::{NOTIFY_COALESCE_WINDOW, run_registry_publication_tracker};
+pub(crate) use tracker::run_route_state_tracker_with_registration;

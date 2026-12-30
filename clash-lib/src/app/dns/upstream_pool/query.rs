@@ -39,70 +39,69 @@ impl UpstreamPool {
             .await
     }
 
-    async fn query_fixed_udp(
+    async fn query_udp(
         &self,
         entry: &UpstreamEntry,
         udp: &UdpUpstream,
-        address: SocketAddr,
         outbound: &ResolvedOutbound,
         query: &QueryContext,
     ) -> anyhow::Result<Vec<u8>> {
-        let mut last_error = None;
-        let domain = query.qdomain().unwrap_or("<unknown>");
-        let qtype = query.logged_qtype();
-        for attempt in 1..=2 {
-            let result = async {
-                let pool = udp
-                    .acquire_fixed(address, || {
-                        self.build_udp_pool(entry, address, outbound)
-                    })
-                    .await?;
-                pool.exchange(query).await
+        let (addresses, snapshot) = match udp.fixed_address(&entry.endpoint, &outbound.key) {
+            Some(address) => ([address; 2], None),
+            None => {
+                let addresses = entry.endpoint.resolve_addrs().await?;
+                let route = udp.snapshot(&addresses, &outbound.key, outbound.managed)?;
+                (route.addresses, Some(route))
             }
-            .await;
-            match result {
-                Ok(response) => {
-                    let result = self
-                        .complete_udp_query(entry, address, outbound, query, response)
-                        .await;
-                    match &result {
-                        Ok(_) => debug!(
-                            upstream = %entry.name,
-                            %address,
-                            outbound = ?outbound.name(),
-                            %domain,
-                            %qtype,
-                            attempt,
-                            "fixed UDP DNS query succeeded"
-                        ),
-                        Err(error) => warn!(
-                            upstream = %entry.name,
-                            %address,
-                            outbound = ?outbound.name(),
-                            %domain,
-                            %qtype,
-                            attempt,
-                            "fixed UDP DNS query failed during TCP fallback: {error:#}"
-                        ),
+        };
+        let exchange = async |address| {
+            let build = || self.build_udp_pool(entry, address, outbound);
+            let pool = match &snapshot {
+                Some(route) => route.acquire(address, build).await?,
+                None => udp.acquire_fixed(address, build).await?,
+            };
+            pool.exchange(query).await
+        };
+        let [first, retry] = addresses;
+        let result = match exchange(first).await {
+            Ok(response) => {
+                let completed = self.complete_udp_query(
+                    entry, first, outbound, query, response,
+                ).await;
+                // Fixed IPs retry UDP failures only, never a failed TCP fallback.
+                if snapshot.is_none() {
+                    return completed;
+                }
+                completed
+            }
+            Err(error) => Err(error),
+        };
+        let (address, response) = match result {
+            Ok(response) => (first, response),
+            Err(error) => {
+                warn!(
+                    upstream = %entry.name,
+                    address = %first,
+                    outbound = ?outbound.name(),
+                    domain = %query.qdomain().unwrap_or("<unknown>"),
+                    qtype = %query.logged_qtype(),
+                    "retrying UDP DNS query after failure: {error:#}"
+                );
+                let response = async {
+                    let wire = exchange(retry).await?;
+                    self.complete_udp_query(entry, retry, outbound, query, wire).await
+                }.await.inspect_err(|_| {
+                    if snapshot.is_some() {
+                        entry.endpoint.invalidate_addresses();
                     }
-                    return result;
-                }
-                Err(error) => {
-                    warn!(
-                        upstream = %entry.name,
-                        %address,
-                        outbound = ?outbound.name(),
-                        %domain,
-                        %qtype,
-                        attempt,
-                        "fixed UDP DNS query failed: {error}"
-                    );
-                    last_error = Some(error);
-                }
+                })?;
+                (retry, response)
             }
+        };
+        if let Some(route) = snapshot && route.current != Some(address) {
+            route.mark_current(address);
         }
-        Err(last_error
-            .unwrap_or_else(|| anyhow::anyhow!("fixed UDP DNS query failed")))
+        Ok(response)
     }
 
     async fn complete_udp_query(
@@ -137,7 +136,11 @@ impl UpstreamPool {
         outbound: &ResolvedOutbound,
     ) -> anyhow::Result<Arc<UdpPool>> {
         let effective_outbound = outbound.name();
-        let dial = self.dial_context(entry, outbound.handler().cloned());
+        let mut dial = self.dial_context(entry, outbound.handler().cloned());
+        if self.bootstrap {
+            // Split the bootstrap budget between the first packet and one retry.
+            dial.query_timeout = self.dns_query_timeout.min(self.query_budget() / 2);
+        }
         if dial.outbound.is_some() {
             debug!(
                 upstream = %entry.name,
@@ -150,7 +153,7 @@ impl UpstreamPool {
                 UdpPool::new_proxied(
                     &dial,
                     address,
-                    Arc::clone(&self.active_transport_tasks),
+                    self.active_transport_tasks.clone(),
                 ),
             )
             .await
@@ -166,37 +169,16 @@ impl UpstreamPool {
                 dial.so_mark,
                 dial.iface.as_deref(),
                 dial.query_timeout,
-                Arc::clone(&self.active_transport_tasks),
+                self.active_transport_tasks.clone(),
             )
             .await
         }
     }
 
-    pub async fn admit_query(&self) -> anyhow::Result<AdmissionPermit<'_>> {
+    pub(super) fn admit_query(&self) -> anyhow::Result<AdmissionPermit<'_>> {
         self.admission
             .admit()
             .ok_or_else(|| anyhow::anyhow!("DNS upstream pool is closed"))
-    }
-
-    pub async fn query_entry(
-        &self,
-        entry: &UpstreamEntry,
-        query: &QueryContext,
-        outbound_name: Option<&str>,
-    ) -> anyhow::Result<Vec<u8>> {
-        let _permit = self.admit_query().await?;
-        let timeout = self.dns_query_timeout + self.dns_dial_timeout;
-        tokio::time::timeout(
-            timeout,
-            self.query_entry_inner(entry, query, outbound_name),
-        )
-        .await
-        .map_err(|_| {
-            anyhow::anyhow!(
-                "DNS upstream '{}' query budget exhausted after {timeout:?}",
-                entry.name
-            )
-        })?
     }
 
     pub(super) async fn query_selected(
@@ -235,124 +217,34 @@ impl UpstreamPool {
             "querying DNS upstream"
         );
 
-        let udp = match entry.state.as_ref() {
-            UpstreamState::Udp(udp) => Some(udp),
-            UpstreamState::Transport(_) => None,
-        };
-        let fixed_address =
-            udp.and_then(|udp| udp.fixed_address(&entry.endpoint, &outbound.key));
-        let response = if let (Some(udp), Some(address)) = (udp, fixed_address) {
-            self.query_fixed_udp(
-                entry,
-                udp,
-                address,
-                outbound,
-                outgoing_query,
-            )
-            .await?
-        } else if let Some(udp) = udp {
-            let addresses = entry.endpoint.resolve_addrs().await?;
-            let snapshot = udp.snapshot(&addresses, &outbound.key, outbound.managed)?;
-
-            let mut last_error = None;
-            let mut successful_resp = None;
-            for (index, address) in snapshot.addresses.into_iter().enumerate() {
-                let pool = match snapshot
-                    .acquire(address, || self.build_udp_pool(entry, address, outbound))
-                    .await
-                {
-                    Ok(pool) => pool,
-                    Err(error) => {
-                        warn!(
-                            upstream = %entry.name,
-                            %address,
-                            outbound = ?effective_outbound,
-                            domain = %domain_str,
-                            qtype = %qtype,
-                            attempt = index + 1,
-                            "failed to initialize UDP pool: {error}"
-                        );
-                        last_error = Some(error);
-                        continue;
-                    }
-                };
-                let result = async {
-                    let response = pool.exchange(outgoing_query).await?;
-                    self.complete_udp_query(entry, address, outbound, outgoing_query, response)
-                        .await
-                }
-                .await;
-                match result {
-                    Ok(response) => {
-                        let elapsed = start.elapsed();
-                        debug!(
-                            upstream = %entry.name,
-                            %address,
-                            outbound = ?effective_outbound,
-                            domain = %domain_str,
-                            qtype = %qtype,
-                            attempt = index + 1,
-                            elapsed_ms = elapsed.as_millis(),
-                            "DNS upstream query succeeded"
-                        );
-                        if snapshot.current != Some(address) {
-                            snapshot.mark_current(address);
-                        }
-                        successful_resp = Some(response);
-                        break;
-                    }
-                    Err(error) => {
-                        warn!(
-                            upstream = %entry.name,
-                            %address,
-                            outbound = ?effective_outbound,
-                            domain = %domain_str,
-                            qtype = %qtype,
-                            attempt = index + 1,
-                            "UDP DNS query to upstream address failed: {error:#}"
-                        );
-                        last_error = Some(error);
-                    }
-                }
+        let result = match entry.state.as_ref() {
+            UpstreamState::Udp(udp) => {
+                self.query_udp(entry, udp, outbound, outgoing_query).await
             }
-            match successful_resp {
-                Some(resp) => resp,
-                None => {
-                    entry.endpoint.invalidate_addresses();
-                    return Err(last_error.unwrap_or_else(|| {
-                        anyhow::anyhow!("UDP DNS query failed")
-                    }));
-                }
-            }
-        } else {
-            let transport = self.get_pooled_transport(entry, outbound).await?;
-            match transport.exchange(outgoing_query).await {
-                Ok(response) => {
-                    let elapsed = start.elapsed();
-                    debug!(
-                        upstream = %entry.name,
-                        protocol = ?entry.protocol,
-                        outbound = ?effective_outbound,
-                        domain = %domain_str,
-                        qtype = %qtype,
-                        elapsed_ms = elapsed.as_millis(),
-                        "DNS upstream query succeeded"
-                    );
-                    response
-                }
-                Err(error) => {
-                    warn!(
-                        upstream = %entry.name,
-                        protocol = ?entry.protocol,
-                        outbound = ?effective_outbound,
-                        domain = %domain_str,
-                        qtype = %qtype,
-                        "DNS upstream query failed: {error}"
-                    );
-                    return Err(error);
-                }
+            UpstreamState::Transport(_) => {
+                let transport = self.get_pooled_transport(entry, outbound).await?;
+                transport.exchange(outgoing_query).await
             }
         };
+        let response = result.inspect_err(|error| {
+            warn!(
+                upstream = %entry.name,
+                protocol = ?entry.protocol,
+                outbound = ?effective_outbound,
+                domain = %domain_str,
+                qtype = %qtype,
+                "DNS upstream query failed: {error:#}"
+            );
+        })?;
+        debug!(
+            upstream = %entry.name,
+            protocol = ?entry.protocol,
+            outbound = ?effective_outbound,
+            domain = %domain_str,
+            qtype = %qtype,
+            elapsed_ms = start.elapsed().as_millis(),
+            "DNS upstream query succeeded"
+        );
 
         if let Some(eq) = ecs_query {
             match eq.restore_response(response) {
@@ -395,8 +287,73 @@ mod tests {
             None,
             None,
             None,
-            None,
         )
+    }
+
+    #[tokio::test]
+    async fn bootstrap_udp_retries_after_first_packet_is_lost() {
+        use crate::app::outbound::route_state::RouteStateHub;
+        use tokio::time::timeout;
+
+        let main = pool();
+        assert_eq!(main.dns_query_timeout, Duration::from_secs(3));
+        assert_eq!(main.dns_dial_timeout, Duration::from_secs(5));
+        assert_eq!(main.query_budget(), Duration::from_secs(8));
+
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let ns = NameServer {
+            net: DNSNetMode::Udp,
+            host: url::Host::Ipv4(Ipv4Addr::LOCALHOST),
+            port: socket.local_addr().unwrap().port(),
+            path: None,
+            proxy: None,
+            interface: None,
+        };
+        let entry = UpstreamEntry::from_nameserver(&ns, None).unwrap();
+        let bootstrap = UpstreamPool::new_bootstrap(
+            HashMap::from([("default".into(), entry)]),
+            main.outbounds.clone(), None, Arc::new(RouteStateHub::new()),
+        );
+        assert_eq!(bootstrap.query_budget(), Duration::from_millis(2500));
+        let query = QueryContext::new(DnsName::from_domain("retry.test").unwrap(), QType::A);
+        let server = async {
+            let mut buffer = [0; 512];
+            socket.recv_from(&mut buffer).await.unwrap();
+            let (len, peer) = socket.recv_from(&mut buffer).await.unwrap();
+            buffer[2] |= 0x80;
+            socket.send_to(&buffer[..len], peer).await.unwrap();
+        };
+        let (result, ()) = timeout(Duration::from_secs(3), async {
+            tokio::join!(bootstrap.query("default", &query, None), server)
+        }).await.unwrap();
+        assert_eq!(&result.unwrap()[..2], &query.wire()[..2]);
+        bootstrap.close().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn direct_entry_retries_share_the_query_budget() {
+        use tokio::time::Instant;
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let ns = NameServer {
+            net: DNSNetMode::Udp,
+            host: url::Host::Ipv4(Ipv4Addr::LOCALHOST),
+            port: socket.local_addr().unwrap().port(),
+            path: None,
+            proxy: None,
+            interface: None,
+        };
+        let entry = UpstreamEntry::from_nameserver(&ns, None).unwrap();
+        let mut pool = pool();
+        let inner = Arc::get_mut(&mut pool).unwrap();
+        inner.dns_query_timeout = Duration::from_secs(2);
+        inner.dns_dial_timeout = Duration::from_secs(1);
+        let query = QueryContext::new(DnsName::from_domain("silent.test").unwrap(), QType::A);
+        let start = Instant::now();
+        let error = pool.query_entry(&entry, &query, None, None).await.unwrap_err();
+        assert!(error.to_string().contains("query budget exhausted"), "{error:#}");
+        assert_eq!(start.elapsed(), Duration::from_secs(3));
+        entry.state.close().await;
+        pool.close().await;
     }
 
     #[tokio::test]
@@ -409,6 +366,7 @@ mod tests {
             let address = listener.local_addr().unwrap();
             let socket = UdpSocket::bind(address).await.unwrap();
             let mut bootstrap = MockClashResolver::new();
+            bootstrap.expect_ipv6().return_const(true);
             bootstrap.expect_resolve_v4()
                 .returning(|_, _| Ok(Some(Ipv4Addr::LOCALHOST)));
             bootstrap.expect_resolve_v6().returning(|_, _| Ok(None));
@@ -450,7 +408,7 @@ mod tests {
                 stream.write_all(&response).await.unwrap();
             };
             let (response, ()) = tokio::time::timeout(Duration::from_secs(2), async {
-                tokio::join!(pool.query_entry(&entry, &query, None), server)
+                tokio::join!(pool.query_entry(&entry, &query, None, None), server)
             })
             .await
             .unwrap();
@@ -501,7 +459,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), async {
             for _ in 0..2 {
                 assert_eq!(
-                    pool.query_entry(&entry, &QueryContext::parse(Bytes::copy_from_slice(&query), IngressProfile::Internal).unwrap(), None).await.unwrap()[..2],
+                    pool.query_entry(&entry, &QueryContext::parse(Bytes::copy_from_slice(&query), IngressProfile::Internal).unwrap(), None, None).await.unwrap()[..2],
                     query[..2]
                 );
             }
@@ -549,6 +507,7 @@ mod tests {
     async fn concurrent_queries_share_bootstrap_and_udp_pool() {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut bootstrap = MockClashResolver::new();
+        bootstrap.expect_ipv6().return_const(true);
         bootstrap
             .expect_resolve_v4()
             .times(1)
@@ -586,7 +545,7 @@ mod tests {
                     &DnsName::from_domain("query.test").unwrap(),
                     QType::A,
                 );
-                pool.query_entry(&entry, &QueryContext::parse(Bytes::copy_from_slice(&query), IngressProfile::Internal).unwrap(), None).await.unwrap()
+                pool.query_entry(&entry, &QueryContext::parse(Bytes::copy_from_slice(&query), IngressProfile::Internal).unwrap(), None, None).await.unwrap()
             });
         }
         tokio::time::timeout(Duration::from_secs(1), async {

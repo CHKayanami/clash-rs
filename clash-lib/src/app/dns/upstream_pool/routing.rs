@@ -55,7 +55,7 @@ impl UpstreamPool {
         Ok(Session {
             network,
             typ: Type::Ignore,
-            destination: SocksAddr::try_from((entry.endpoint.host.clone(), entry.endpoint.port))?,
+            destination: SocksAddr::try_from((entry.endpoint.host().to_owned(), entry.endpoint.port))?,
             iface: self.outbound_interface(entry),
             so_mark: self.fw_mark,
             ..Default::default()
@@ -89,9 +89,10 @@ impl UpstreamPool {
         ))
     }
 
-    pub(super) async fn query_entry_inner(
+    pub(super) async fn query_routed(
         &self, entry: &UpstreamEntry, query: &QueryContext, outbound_name: Option<&str>,
     ) -> anyhow::Result<Vec<u8>> {
+        let _permit = self.admit_query()?;
         let network = match entry.protocol {
             DnsProtocol::Udp | DnsProtocol::Quic | DnsProtocol::H3 => Network::Udp,
             _ => Network::Tcp,
@@ -128,7 +129,7 @@ impl UpstreamPool {
     pub async fn udp_pool(
         &self, entry: &UpstreamEntry, address: SocketAddr, outbound_name: Option<&str>,
     ) -> anyhow::Result<Arc<UdpPool>> {
-        let _permit = self.admit_query().await?;
+        let _permit = self.admit_query()?;
         let route = self.selected_outbound(entry, outbound_name, Network::Udp).await?;
         if let Some(node) = route.handler().filter(|node| node.as_group().is_some()) {
             return self.udp_pool_group(entry, address, node).await;

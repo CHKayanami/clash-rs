@@ -179,14 +179,20 @@ impl Opts {
 
 impl FakeDns {
     #[cfg(test)]
-    pub fn new(opt: Opts) -> Result<Self, Error> {
-        Self::build(opt, false).map(|(dns, _)| dns)
+    pub fn new(mut opt: Opts) -> Result<Self, Error> {
+        if opt.store.is_none() && let Some(file) = opt.cache_file.take() {
+            // Restore can prune persisted mappings. Validate both ranges first.
+            compute_v4_range(&opt.ipnet)?;
+            compute_v6_range(&opt.ipnet6)?;
+            let store = FileStore::new(file, opt.ipnet, opt.ipnet6)
+                .map_err(|e| Error::ProfileError(format!("restore fake-ip cache: {e:#}")))?;
+            opt.store = Some(FakeStore::File(store));
+        }
+        Self::build(opt).map(|(dns, _)| dns)
     }
 
-    // Without a runtime to own the worker, persist mutations synchronously.
     pub(super) fn build(
         opt: Opts,
-        async_store: bool,
     ) -> Result<(Self, Option<FakeIpPersistWorker>), Error> {
         let mut persistence = None;
         let (min, max) = compute_v4_range(&opt.ipnet)?;
@@ -200,15 +206,9 @@ impl FakeDns {
         let store = match (opt.store, opt.cache_file) {
             (Some(store), _) => store,
             (None, Some(file)) => {
-                let restore_error = |e| Error::ProfileError(format!("restore fake-ip cache: {e:#}"));
-                let store = if async_store {
-                    let (store, worker) = FileStore::new_async(file, opt.ipnet, opt.ipnet6)
-                        .map_err(restore_error)?;
-                    persistence = Some(worker);
-                    store
-                } else {
-                    FileStore::new(file, opt.ipnet, opt.ipnet6).map_err(restore_error)?
-                };
+                let (store, worker) = FileStore::new_async(file, opt.ipnet, opt.ipnet6)
+                    .map_err(|e| Error::ProfileError(format!("restore fake-ip cache: {e:#}")))?;
+                persistence = Some(worker);
                 FakeStore::File(store)
             }
             (None, None) => FakeStore::Memory(InMemStore::with_capacities(
@@ -975,6 +975,28 @@ mod tests {
             !pool.is_fake_ip(unallocated),
             "unallocated in-range IP must not be treated as a fake IP"
         );
+    }
+
+    #[test]
+    fn invalid_ranges_do_not_prune_persisted_mappings() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("cache.db");
+        let file = ThreadSafeCacheFile::new(path.to_str().unwrap(), true).unwrap();
+        let mut opts = Opts::new("198.18.0.0/24".parse().unwrap(), "fc00::/64".parse().unwrap());
+        opts.cache_file = Some(file.clone());
+        let pool = FakeDns::new(opts).unwrap();
+        pool.lookup("retained.test");
+        pool.lookupv6("retained.test");
+        drop(pool);
+        let before = file.get_fake_ip_tables().unwrap();
+        assert!(!before.0.is_empty());
+        for (v4, v6) in [("192.0.2.0/31", "fd00::/64"), ("192.0.2.0/24", "fd00::/127")] {
+            let mut opts = Opts::new(v4.parse().unwrap(), v6.parse().unwrap());
+            assert!(FileStore::new(file.clone(), opts.ipnet, opts.ipnet6).is_err());
+            opts.cache_file = Some(file.clone());
+            assert!(FakeDns::new(opts).is_err());
+            assert_eq!(file.get_fake_ip_tables().unwrap(), before);
+        }
     }
 
     #[tokio::test]

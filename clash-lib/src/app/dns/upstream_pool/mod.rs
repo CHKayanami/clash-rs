@@ -10,11 +10,10 @@ mod selection;
 mod transports;
 mod udp;
 
-use std::{
-    collections::HashMap,
-    sync::{Arc, OnceLock, atomic::AtomicUsize},
-    time::Duration,
-};
+use std::{collections::HashMap, sync::Arc, time::Duration};
+#[cfg(test)]
+use std::sync::Once;
+use tokio::time::{Instant, timeout_at};
 use routes::RouteCache;
 use selection::SelectionCache;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
@@ -28,24 +27,25 @@ use udp::UdpUpstream;
 
 use crate::{
     app::{
-        dns::{ClashResolver, query::QueryContext},
+        dns::{query::QueryContext, transport::TaskCounter},
         net::{OutboundInterface, get_default_outbound_interface},
-        outbound::route_state::{RouteStateHub, run_registry_publication_tracker},
+        outbound::route_state::RouteStateHub,
     },
     proxy::utils::OutboundNodeRegistry,
 };
 
 pub struct UpstreamPool {
     selections: RouteCache<SelectionCache>,
-    route_state: Option<Arc<RouteStateHub>>,
-    local_route_state: OnceLock<(Arc<RouteStateHub>, CancellationToken)>,
+    route_state: Arc<RouteStateHub>,
+    #[cfg(test)]
+    tracker: Option<Once>,
     pub entries: HashMap<String, UpstreamEntry>,
     pub admission: AdmissionGate,
     refreshes: TaskTracker,
     stop_refresh: CancellationToken,
     pub outbounds: OutboundNodeRegistry,
-    pub bootstrap_resolver: Option<Arc<dyn ClashResolver>>,
-    pub active_transport_tasks: Arc<AtomicUsize>,
+    active_transport_tasks: TaskCounter,
+    bootstrap: bool,
     pub dns_query_timeout: Duration,
     pub dns_dial_timeout: Duration,
     pub fw_mark: Option<u32>,
@@ -53,11 +53,10 @@ pub struct UpstreamPool {
     pub rule_dispatch: Option<Arc<crate::app::dns::RuleDispatch>>,
 }
 
+#[cfg(test)]
 impl Drop for UpstreamPool {
     fn drop(&mut self) {
-        if let Some((_, cancel)) = self.local_route_state.get() {
-            cancel.cancel();
-        }
+        self.stop_refresh.cancel();
     }
 }
 
@@ -68,83 +67,119 @@ impl UpstreamPool {
     }
 
     pub(super) fn route_state_hub(&self) -> &Arc<RouteStateHub> {
-        if let Some(hub) = &self.route_state {
-            return hub;
-        }
-        &self
-            .local_route_state
-            .get_or_init(|| {
-                let hub = Arc::new(RouteStateHub::new());
-                let cancel = CancellationToken::new();
-                tokio::spawn(run_registry_publication_tracker(
+        #[cfg(test)]
+        if let Some(tracker) = &self.tracker {
+            use crate::app::outbound::route_state::run_registry_publication_tracker;
+            tracker.call_once(|| {
+                self.refreshes.spawn(run_registry_publication_tracker(
                     self.outbounds.clone(),
-                    Arc::clone(&hub),
-                    cancel.clone(),
+                    self.route_state.clone(),
+                    self.stop_refresh.clone(),
                 ));
-                (hub, cancel)
-            })
-            .0
+            });
+        }
+        &self.route_state
     }
 
     #[cfg(test)]
     pub fn new(
         entries: HashMap<String, UpstreamEntry>,
         outbounds: OutboundNodeRegistry,
-        bootstrap_resolver: Option<Arc<dyn ClashResolver>>,
         fw_mark: Option<u32>,
         default_interface: Option<Arc<OutboundInterface>>,
         rule_dispatch: Option<Arc<crate::app::dns::RuleDispatch>>,
     ) -> Arc<Self> {
-        Self::new_with_route_state(
+        let mut pool = Self::new_with_route_state(
             entries,
             outbounds,
-            bootstrap_resolver,
             fw_mark,
             default_interface,
             rule_dispatch,
-            None,
-        )
+            Arc::new(RouteStateHub::new()),
+        );
+        pool.tracker = Some(Once::new());
+        Arc::new(pool)
+    }
+
+    pub(super) fn new_bootstrap(
+        entries: HashMap<String, UpstreamEntry>,
+        outbounds: OutboundNodeRegistry,
+        fw_mark: Option<u32>,
+        route_state: Arc<RouteStateHub>,
+    ) -> Self {
+        let mut pool = Self::new_with_route_state(
+            entries, outbounds, fw_mark, None, None, route_state,
+        );
+        pool.bootstrap = true;
+        pool
     }
 
     pub fn new_with_route_state(
         entries: HashMap<String, UpstreamEntry>,
         outbounds: OutboundNodeRegistry,
-        bootstrap_resolver: Option<Arc<dyn ClashResolver>>,
         fw_mark: Option<u32>,
         default_interface: Option<Arc<OutboundInterface>>,
         rule_dispatch: Option<Arc<crate::app::dns::RuleDispatch>>,
-        route_state: Option<Arc<RouteStateHub>>,
-    ) -> Arc<Self> {
-        Arc::new(Self {
+        route_state: Arc<RouteStateHub>,
+    ) -> Self {
+        Self {
             refreshes: TaskTracker::new(),
             stop_refresh: CancellationToken::new(),
             entries,
             selections: RouteCache::default(),
             route_state,
-            local_route_state: OnceLock::new(),
+            #[cfg(test)]
+            tracker: None,
             admission: AdmissionGate::new(),
             outbounds,
-            bootstrap_resolver,
-            active_transport_tasks: Arc::new(AtomicUsize::new(0)),
-            dns_query_timeout: Duration::from_secs(2),
-            dns_dial_timeout: Duration::from_secs(2),
+            active_transport_tasks: TaskCounter::default(),
+            bootstrap: false,
+            dns_query_timeout: Duration::from_secs(3),
+            dns_dial_timeout: Duration::from_secs(5),
             fw_mark,
             default_interface,
             rule_dispatch,
-        })
+        }
+    }
+
+    pub(super) fn query_budget(&self) -> Duration {
+        if self.bootstrap {
+            // Leave half the dial deadline for connecting to the resolved host.
+            self.dns_dial_timeout / 2
+        } else {
+            self.dns_query_timeout + self.dns_dial_timeout
+        }
     }
 
     pub async fn query(
         &self,
         upstream_name: &str,
         query: &QueryContext,
-        outbound: Option<&str>,
+        deadline: Option<Instant>,
     ) -> anyhow::Result<Vec<u8>> {
         let entry = self
             .entries
             .get(upstream_name)
             .ok_or_else(|| anyhow::anyhow!("unknown upstream '{upstream_name}'"))?;
-        self.query_entry(entry, query, outbound).await
+        self.query_entry(entry, query, None, deadline.map(|end| (upstream_name, end))).await
+    }
+
+    // One timer covers route selection, resolution, dialing and all retries.
+    async fn query_entry(
+        &self,
+        entry: &UpstreamEntry,
+        query: &QueryContext,
+        outbound: Option<&str>,
+        attempt: Option<(&str, Instant)>,
+    ) -> anyhow::Result<Vec<u8>> {
+        let limit = Instant::now() + self.query_budget();
+        let until = attempt.map_or(limit, |(_, end)| end.min(limit));
+        timeout_at(until, self.query_routed(entry, query, outbound))
+            .await
+            .map_err(|_| match attempt {
+                Some((name, _)) => anyhow::anyhow!("DNS server '{name}' attempt timed out"),
+                None => anyhow::anyhow!("DNS upstream '{}' query budget exhausted", entry.name),
+            })?
     }
 
     pub(super) fn spawn_refresh(&self, refresh: impl Future<Output = ()> + Send + 'static) {
@@ -163,9 +198,6 @@ impl UpstreamPool {
             self.refreshes.close();
             self.refreshes.wait().await;
             drop(self.selections.take());
-            if let Some((_, cancel)) = self.local_route_state.get() {
-                cancel.cancel();
-            }
             for entry in self.entries.values() {
                 entry.state.close().await;
             }

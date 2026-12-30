@@ -24,12 +24,11 @@ pub struct DialContext {
     pub outbound: Option<OutboundNode>,
     pub iface: Option<Arc<OutboundInterface>>,
     pub so_mark: Option<u32>,
-    pub resolver: Option<Arc<dyn ClashResolver>>,
 }
 
 impl DialContext {
     pub(super) fn connection_resolver(&self) -> anyhow::Result<Arc<dyn ClashResolver>> {
-        match &self.resolver {
+        match self.endpoint.bootstrap_resolver() {
             Some(resolver) => Ok(Arc::clone(resolver)),
             None => Ok(Arc::new(SystemResolver::new(false)?)),
         }
@@ -193,7 +192,7 @@ mod tests {
     use super::*;
     use crate::app::dns::{
         MockClashResolver,
-        endpoint::{DnsProtocol, DnsStrategy},
+        endpoint::DnsProtocol,
     };
 
     #[tokio::test]
@@ -202,6 +201,7 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         drop(listener);
         let mut bootstrap = MockClashResolver::new();
+        bootstrap.expect_ipv6().return_const(true);
         bootstrap
             .expect_resolve_v4()
             .times(2)
@@ -215,7 +215,6 @@ mod tests {
             DnsProtocol::Tcp,
             None,
             Some(Arc::new(bootstrap)),
-            DnsStrategy::PreferIpv4,
         )
         .unwrap();
         let cloned = endpoint.clone();
@@ -226,7 +225,6 @@ mod tests {
             outbound: None,
             iface: None,
             so_mark: None,
-            resolver: None,
         };
         assert!(dial.dial_tcp().await.is_err());
         assert_eq!(

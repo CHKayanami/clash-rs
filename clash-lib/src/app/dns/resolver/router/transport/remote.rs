@@ -5,7 +5,9 @@ use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
 use parking_lot::Mutex;
-use tokio::time::{Instant, timeout_at};
+use tokio::time::Instant;
+#[cfg(test)]
+use tokio::time::timeout_at;
 use tracing::debug;
 
 use crate::app::dns::query::{QType, QueryContext};
@@ -82,7 +84,7 @@ impl RemoteEndpoint {
             bail!("upstream '{tag}' has no servers configured");
         }
 
-        let budget = self.pool.dns_query_timeout + self.pool.dns_dial_timeout;
+        let budget = self.pool.query_budget();
         let start = Instant::now();
         let deadline = start + budget;
         let mut last_err = None;
@@ -100,11 +102,7 @@ impl RemoteEndpoint {
             } else {
                 now + remaining / servers_left
             };
-            let attempt = timeout_at(attempt_deadline, self.pool.query(key, query, None))
-                .await
-                .unwrap_or_else(|_| {
-                    Err(anyhow!("DNS server '{key}' failover attempt timed out"))
-                });
+            let attempt = self.pool.query(key, query, Some(attempt_deadline)).await;
             if self.servers.len() > 1 {
                 server.record(attempt.is_ok(), Instant::now());
             }
@@ -157,7 +155,7 @@ mod tests {
         }
         let mut pool = UpstreamPool::new(
             entries, Arc::new(ArcSwap::from_pointee(HashMap::new())),
-            None, None, None, None,
+            None, None, None,
         );
         let inner = Arc::get_mut(&mut pool).unwrap();
         inner.dns_query_timeout = Duration::from_millis(180);
@@ -169,7 +167,7 @@ mod tests {
             let query = QueryContext::new(DnsName::from_domain(name).unwrap(), QType::A);
             let error = endpoint.fetch("test", &query).await.unwrap_err();
             assert!(
-                error.to_string().contains("'b' failover attempt timed out"),
+                error.to_string().contains("'b' attempt timed out"),
                 "{error}",
             );
             for socket in [&a, &b] {
@@ -186,7 +184,7 @@ mod tests {
     async fn cooldown_preserves_fallback_and_recovers_in_order() {
         let pool = UpstreamPool::new(
             HashMap::new(), Arc::new(ArcSwap::from_pointee(HashMap::new())),
-            None, None, None, None,
+            None, None, None,
         );
         let endpoint = RemoteEndpoint::new(
             vec!["a".into(), "b".into()], pool.clone(),

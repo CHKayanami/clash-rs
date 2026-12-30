@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwapOption;
 
-use crate::app::dns::endpoint::{DnsEndpoint, DnsStrategy};
+use crate::app::dns::endpoint::DnsEndpoint;
 use crate::app::dns::transport::{
     UdpPool, NETWORK_RETRY_DELAY, SocketFailure, network_error,
 };
@@ -108,7 +108,6 @@ struct OutboundUdp {
 struct FixedUdp {
     host: String,
     address: SocketAddr,
-    strategy: DnsStrategy,
     slot: UdpSlot,
 }
 
@@ -153,10 +152,9 @@ impl UdpUpstream {
     pub(super) fn new(endpoint: &DnsEndpoint, outbound: Option<String>) -> Self {
         // Proxied routes always use the selected protocol node's cache entry.
         let fixed = if outbound.is_none() {
-            endpoint.host.parse().ok().map(|ip| FixedUdp {
-                host: endpoint.host.clone(),
+            endpoint.host().parse().ok().map(|ip| FixedUdp {
+                host: endpoint.host().to_owned(),
                 address: SocketAddr::new(ip, endpoint.port),
-                strategy: endpoint.strategy,
                 slot: UdpSlot::default(),
             })
         } else { None };
@@ -174,15 +172,9 @@ impl UdpUpstream {
         self.fixed
             .as_ref()
             .filter(|fixed| {
-                fixed.host == endpoint.host
+                fixed.host == endpoint.host()
                     && fixed.address.port() == endpoint.port
-                    && fixed.strategy == endpoint.strategy
                     && outbound.is_direct()
-                    && match endpoint.strategy {
-                        #[cfg(test)]
-                        DnsStrategy::Ipv6Only => fixed.address.is_ipv6(),
-                        _ => true,
-                    }
             })
             .map(|fixed| fixed.address)
     }
@@ -350,7 +342,6 @@ mod tests {
             crate::app::dns::endpoint::DnsProtocol::Udp,
             None,
             None,
-            DnsStrategy::PreferIpv4,
         )
         .unwrap();
         let outbound = TransportKey::default();
@@ -382,9 +373,6 @@ mod tests {
         let mut changed = endpoint.clone();
         changed.port = 5353;
         assert!(udp.fixed_address(&changed, &outbound).is_none());
-        changed.port = 53;
-        changed.strategy = DnsStrategy::Ipv6Only;
-        assert!(udp.fixed_address(&changed, &outbound).is_none());
         udp.close().await;
         assert!(replacement.is_closed());
     }
@@ -397,7 +385,6 @@ mod tests {
                 crate::app::dns::endpoint::DnsProtocol::Udp,
                 None,
                 None,
-                DnsStrategy::PreferIpv4,
             )
             .unwrap();
             for outbound in [None, Some("proxy-group".to_owned())] {

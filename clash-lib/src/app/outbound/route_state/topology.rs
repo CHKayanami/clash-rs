@@ -298,8 +298,8 @@ impl TopologyState {
     }
 
     /// Rebuilds the fixed-snapshot topology from a registry + subscribed group
-    /// nodes without an `OutboundManager` (used by lightweight standalone
-    /// trackers in DNS/tests).
+    /// nodes for tests without an `OutboundManager`.
+    #[cfg(test)]
     pub(crate) fn rebuild_from_registry(
         &mut self,
         registry: Arc<HashMap<String, OutboundNode>>,

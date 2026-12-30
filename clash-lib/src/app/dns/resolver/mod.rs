@@ -4,6 +4,7 @@ mod enhanced;
 mod reverse_cache;
 pub mod router;
 mod system;
+mod upstreams;
 
 use std::sync::Arc;
 
@@ -29,23 +30,14 @@ pub async fn new(
     mmdb: Option<PendingMmdb>,
     outbounds: OutboundNodeRegistry,
     rule_dispatch: Option<Arc<RuleDispatch>>,
-    route_state: Option<Arc<RouteStateHub>>,
+    route_state: Arc<RouteStateHub>,
 ) -> Result<(ThreadSafeDNSResolver, Option<FakeIpPersistWorker>), Error> {
-    if let Some(ref d2) = cfg.dns2 {
-        if d2.enable {
-            let dns2_cfg = cfg.dns2.take().unwrap();
-            let store = store.filter(|_| cfg.store_fake_ip);
-            let (resolver, worker) = RouterResolver::new_with_route_state(
-                dns2_cfg,
-                cfg.fw_mark,
-                store,
-                outbounds,
-                route_state,
-                true,
-            )
-            .await?;
-            return Ok((Arc::new(resolver), worker));
-        }
+    if let Some(dns2_cfg) = cfg.dns2.take().filter(|dns2| dns2.enable) {
+        let store = store.filter(|_| cfg.store_fake_ip);
+        let (resolver, worker) = RouterResolver::new_with_route_state(
+            dns2_cfg, cfg.fw_mark, store, outbounds, route_state,
+        ).await?;
+        return Ok((Arc::new(resolver), worker));
     }
 
     if cfg.enable {
@@ -59,7 +51,6 @@ pub async fn new(
             outbounds,
             rule_dispatch,
             route_state,
-            true,
         )
         .await?;
         Ok((Arc::new(resolver), worker))

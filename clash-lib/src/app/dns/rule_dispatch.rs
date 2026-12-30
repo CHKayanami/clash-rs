@@ -45,10 +45,10 @@ impl RuleDispatch {
         let router = self.router.get()?.upgrade()?;
         let outbound_manager = self.outbound_manager.get()?.upgrade()?;
 
-        let dst = if let Ok(ip) = endpoint.host.parse::<IpAddr>() {
+        let dst = if let Ok(ip) = endpoint.host().parse::<IpAddr>() {
             SocksAddr::from((ip, endpoint.port))
         } else {
-            SocksAddr::Domain(endpoint.host.clone().into(), endpoint.port)
+            SocksAddr::Domain(endpoint.host().to_owned().into(), endpoint.port)
         };
 
         let mut sess = Session {
