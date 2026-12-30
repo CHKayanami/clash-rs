@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use super::{
     DEFAULT_MAX_DOMAIN_OWNERS, DEFAULT_MAX_V4_IPS, DEFAULT_MAX_V6_IPS,
-    DnsObservation, MAX_ROUTE_IPS_PER_FAMILY, Observation, OffloadDesiredState,
+    Change, DnsObservation, MAX_ROUTE_IPS_PER_FAMILY, Observation, OffloadDesiredState,
     Policy, RouteDomainObservation, RouteIpObservation,
 };
 use crate::config::def::RunMode;
@@ -112,15 +112,15 @@ fn repeated_reordered_dns_answers_reuse_owner_state() {
     let a: IpAddr = "1.1.1.1".parse().unwrap();
     let b: IpAddr = "2.2.2.2".parse().unwrap();
     observe(&mut state, "a.com", &[b, a, a], RoutingAction::Direct);
-    assert_eq!(state.tracked_v4, 2);
-    assert_eq!(state.ip_action_counts.get(&a).unwrap().direct, 1);
+    assert_eq!(state.addresses.tracked[0], 2);
+    assert_eq!(state.addresses.counts.get(&a).unwrap().direct, 1);
     state.dirty_ips.clear();
     let last_seen = state.domain_owners.peek(&domain_key("a.com")).unwrap().last_seen;
 
     observe(&mut state, "a.com", &[a, b], RoutingAction::Direct);
     assert!(state.dirty_ips.is_empty());
-    assert_eq!(state.tracked_v4, 2);
-    assert_eq!(state.ip_action_counts.get(&a).unwrap().direct, 1);
+    assert_eq!(state.addresses.tracked[0], 2);
+    assert_eq!(state.addresses.counts.get(&a).unwrap().direct, 1);
     assert!(state.domain_owners.peek(&domain_key("a.com")).unwrap().last_seen > last_seen);
 }
 
@@ -193,7 +193,7 @@ fn shared_ip_capacity_skips_oldest_owner_when_it_cannot_release_ip() {
     assert!(!state.desired.contains(&old_unique));
     assert!(state.desired.contains(&new_unique));
     assert_eq!(state.dirty_ips, HashSet::from([old_unique, new_unique]));
-    assert_eq!(state.tracked_v4, 2);
+    assert_eq!(state.addresses.tracked[0], 2);
 }
 
 #[test]
@@ -211,26 +211,26 @@ fn shared_ip_capacity_rejects_new_owner_without_cascading() {
     assert!(!state.domain_owners.contains(&domain_key("c.com")));
     assert_eq!(state.desired, HashSet::from([shared]));
     assert!(state.dirty_ips.is_empty());
-    assert_eq!(state.tracked_v4, 1);
+    assert_eq!(state.addresses.tracked[0], 1);
 }
 
 #[test]
 fn missing_or_zero_action_count_does_not_underflow() {
     let mut state = OffloadDesiredState::new();
     let ip: IpAddr = "1.1.1.1".parse().unwrap();
-    state.change_count(ip, RoutingAction::Direct, false);
-    assert!(state.ip_action_counts.is_empty());
-    assert_eq!(state.tracked_v4, 0);
+    state.addresses.apply(ip, Change::Remove(RoutingAction::Direct));
+    assert!(state.addresses.counts.is_empty());
+    assert_eq!(state.addresses.tracked[0], 0);
 
-    state.change_count(ip, RoutingAction::Direct, true);
-    state.change_count(ip, RoutingAction::Proxy, false);
-    assert_eq!(state.ip_action_counts.get(&ip).unwrap().direct, 1);
-    assert_eq!(state.ip_action_counts.get(&ip).unwrap().proxy, 0);
-    assert_eq!(state.tracked_v4, 1);
+    state.addresses.apply(ip, Change::Add(RoutingAction::Direct));
+    state.addresses.apply(ip, Change::Remove(RoutingAction::Proxy));
+    assert_eq!(state.addresses.counts.get(&ip).unwrap().direct, 1);
+    assert_eq!(state.addresses.counts.get(&ip).unwrap().proxy, 0);
+    assert_eq!(state.addresses.tracked[0], 1);
 
-    state.change_count(ip, RoutingAction::Direct, false);
-    assert!(state.ip_action_counts.is_empty());
-    assert_eq!(state.tracked_v4, 0);
+    state.addresses.apply(ip, Change::Remove(RoutingAction::Direct));
+    assert!(state.addresses.counts.is_empty());
+    assert_eq!(state.addresses.tracked[0], 0);
 }
 
 #[test]
@@ -255,7 +255,7 @@ fn dns_update_only_touches_changed_addresses() {
     );
 
     assert_eq!(affected, HashSet::from([shared, added]));
-    assert_eq!(state.ip_action_counts[&shared].direct, 1);
+    assert_eq!(state.addresses.counts[&shared].direct, 1);
     let owner = state.domain_owners.peek(&domain_key("a.com")).unwrap();
     assert_eq!(owner.family_ips(0), [retained, added]);
     assert_eq!(owner.family_ips(1), [v6]);
@@ -279,9 +279,9 @@ fn rejected_update_restores_existing_domain() {
     assert!(state.domain_owners.contains(&domain_key("b.com")));
     assert!(!state.domain_owners.peek(&domain_key("b.com")).unwrap().family_ips(0).contains(&new_ip));
     assert_eq!(state.domain_owners.peek(&domain_key("b.com")).unwrap().family_ips(1), [v6]);
-    assert_eq!(state.ip_action_counts[&shared].direct, 2);
-    assert_eq!(state.ip_action_counts[&v6].direct, 1);
-    assert_eq!(state.tracked_v4, 1);
+    assert_eq!(state.addresses.counts[&shared].direct, 2);
+    assert_eq!(state.addresses.counts[&v6].direct, 1);
+    assert_eq!(state.addresses.tracked[0], 1);
     assert!(state.dirty_ips.is_empty());
 }
 
@@ -301,7 +301,7 @@ fn large_domain_can_replace_multiple_small_domains() {
     assert_eq!(state.total_owners(), 1);
     assert!(state.domain_owners.contains(&domain_key("large.com")));
     assert_eq!(state.desired, HashSet::from(new));
-    assert_eq!(state.tracked_v4, 3);
+    assert_eq!(state.addresses.tracked[0], 3);
     assert_eq!(state.dirty_ips.len(), 6);
 }
 
@@ -318,7 +318,7 @@ fn oversized_domain_is_rejected_without_evictions() {
     assert_eq!(state.total_owners(), 1);
     assert!(state.domain_owners.contains(&domain_key("old.com")));
     assert_eq!(state.desired, HashSet::from([old]));
-    assert_eq!(state.tracked_v4, 1);
+    assert_eq!(state.addresses.tracked[0], 1);
     assert!(state.dirty_ips.is_empty());
 }
 
@@ -352,7 +352,7 @@ fn shared_proxy_veto_survives_owner_pressure_and_queries() {
     observe(&mut state, "new.com", &[ip], RoutingAction::Direct);
     assert!(state.domain_owners.contains("proxy.com"));
     assert!(!state.desired.contains(&ip));
-    assert_eq!(state.tracked_v4, 1);
+    assert_eq!(state.addresses.tracked[0], 1);
 }
 
 #[test]
@@ -385,8 +385,8 @@ fn full_dual_stack_cache_evicts_only_one_cold_owner_per_insert() {
         ];
         observe(&mut state, &format!("d{i}.com"), &ips, RoutingAction::Direct);
         if i >= DEFAULT_MAX_DOMAIN_OWNERS {
-            assert_eq!(state.tracked_v4, DEFAULT_MAX_V4_IPS);
-            assert_eq!(state.tracked_v6, DEFAULT_MAX_V6_IPS);
+            assert_eq!(state.addresses.tracked[0], DEFAULT_MAX_V4_IPS);
+            assert_eq!(state.addresses.tracked[1], DEFAULT_MAX_V6_IPS);
             assert_eq!(state.total_owners(), DEFAULT_MAX_DOMAIN_OWNERS);
         }
     }
@@ -410,7 +410,7 @@ fn large_domain_replaces_shared_and_unique_small_domains() {
     assert_eq!(state.total_owners(), 1);
     assert!(state.domain_owners.contains(&domain_key("large.com")));
     assert_eq!(state.desired, HashSet::from(new));
-    assert_eq!(state.tracked_v4, 3);
+    assert_eq!(state.addresses.tracked[0], 3);
 }
 
 #[test]
@@ -563,7 +563,7 @@ fn shared_address_capacity_evicts_across_owner_types_by_last_seen() {
     assert!(state.domain_owners.contains(&domain_key("mid.example")));
     assert!(state.direct_ip_owners.contains(&ip_b));
     assert_eq!(state.total_owners(), 2);
-    assert_eq!(state.tracked_v4, 2);
+    assert_eq!(state.addresses.tracked[0], 2);
 }
 
 #[test]
@@ -628,7 +628,7 @@ fn direct_ip_quota_eviction_counts_toward_the_address_eviction_batch() {
 
     state.observe_batch([route_ip(new_ip, RoutingAction::Direct, "DIRECT", true)]);
 
-    assert_eq!(state.tracked_v4, 20);
+    assert_eq!(state.addresses.tracked[0], 20);
     assert!(!state.direct_ip_owners.contains(&old_ip));
     assert!(state.direct_ip_owners.contains(&new_ip));
     assert!(state.domain_owners.contains("d1.example"));
@@ -898,7 +898,7 @@ fn full_capacity_multi_ip_eviction_stress() {
     }
     observe(&mut state, "protected-direct.example", &[protected_ip], RoutingAction::Direct);
     assert_eq!(state.domain_owners.len(), DEFAULT_MAX_DOMAIN_OWNERS);
-    assert_eq!(state.tracked_v4, DEFAULT_MAX_V4_IPS);
+    assert_eq!(state.addresses.tracked[0], DEFAULT_MAX_V4_IPS);
 
     for round in 0..64u32 {
         let base = 0x6400_0000u32 + round * 16;
@@ -918,9 +918,11 @@ fn full_capacity_multi_ip_eviction_stress() {
         assert!(state.desired.contains(&single_ip));
 
         assert!(state.domain_owners.len() <= DEFAULT_MAX_DOMAIN_OWNERS);
-        assert!(state.tracked_v4 <= DEFAULT_MAX_V4_IPS);
+        assert!(state.addresses.tracked[0] <= DEFAULT_MAX_V4_IPS);
         assert!(!state.desired.contains(&protected_ip));
     }
     assert!(state.domain_owners.contains("protected-proxy-0.example"));
     assert!(state.domain_owners.contains("protected-direct.example"));
 }
+
+mod admission;

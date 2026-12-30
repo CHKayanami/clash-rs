@@ -1,6 +1,5 @@
-use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, hash_map::Entry};
-use std::mem::replace;
+use std::mem::take;
 use std::net::IpAddr;
 use std::sync::Arc;
 
@@ -15,6 +14,9 @@ use crate::app::api::handlers::ebpf::{
 use crate::config::def::RunMode;
 
 mod eviction;
+mod transition;
+use eviction::{EvictionScratch, Quota};
+use transition::{Change, Transition};
 #[cfg(test)]
 mod tests;
 
@@ -110,7 +112,8 @@ struct DirectIpOwner {
 
 #[derive(Clone, Copy, Default)]
 struct IpActionCounts {
-    // A count cannot exceed max_domain_owners + 1 (8193).
+    // During commit a new domain can briefly coexist with its victim and
+    // one direct IP owner. The fixed upper bound is 8192 + 2, well below u16::MAX.
     direct: u16,
     proxy: u16,
 }
@@ -118,12 +121,23 @@ struct IpActionCounts {
 impl IpActionCounts {
     fn unique(&self) -> bool { self.direct + self.proxy == 1 }
 
+    fn inc(&mut self, action: RoutingAction) {
+        match action {
+            RoutingAction::Direct => self.direct += 1,
+            RoutingAction::Proxy => self.proxy += 1,
+        }
+    }
+
     fn dec(&mut self, action: RoutingAction) {
         let count = match action {
             RoutingAction::Direct => &mut self.direct,
             RoutingAction::Proxy => &mut self.proxy,
         };
-        *count = count.saturating_sub(1);
+        if *count == 0 {
+            warn!("eBPF offloader owner count underflow for {action:?}");
+            return;
+        }
+        *count -= 1;
     }
 
     fn switch_to(&mut self, action: RoutingAction) {
@@ -133,6 +147,40 @@ impl IpActionCounts {
         };
         *inc += 1;
         *dec -= 1;
+    }
+}
+
+#[derive(Default)]
+struct AddressCounts {
+    counts: HashMap<IpAddr, IpActionCounts>,
+    tracked: [usize; 2],
+}
+
+impl AddressCounts {
+    fn apply(&mut self, ip: IpAddr, change: Change) {
+        let tracked = &mut self.tracked[usize::from(ip.is_ipv6())];
+        match change {
+            Change::Add(action) => {
+                let counts = self.counts.entry(ip).or_insert_with(|| {
+                    *tracked += 1;
+                    IpActionCounts::default()
+                });
+                counts.inc(action);
+            }
+            Change::Remove(action) => {
+                let Entry::Occupied(mut entry) = self.counts.entry(ip) else {
+                    warn!("eBPF offloader tried to remove an unknown owner for {ip}");
+                    return;
+                };
+                let counts = entry.get_mut();
+                counts.dec(action);
+                if counts.direct == 0 && counts.proxy == 0 {
+                    entry.remove();
+                    *tracked -= 1;
+                }
+            }
+            Change::Switch(action) => self.counts.get_mut(&ip).unwrap().switch_to(action),
+        }
     }
 }
 
@@ -151,11 +199,10 @@ pub(super) struct OffloadDesiredState {
     max_domain_owners: usize,
     max_direct_ip_owners: usize,
     sequence: u64,
+    eviction: EvictionScratch,
     domain_owners: LruCache<DomainKey, DomainOwner>,
     direct_ip_owners: LruCache<IpAddr, DirectIpOwner>,
-    ip_action_counts: HashMap<IpAddr, IpActionCounts>,
-    tracked_v4: usize,
-    tracked_v6: usize,
+    addresses: AddressCounts,
     // A rejected or evicted Proxy veto suppresses surviving shared addresses.
     vetoed: HashSet<IpAddr>,
     pub(super) dns_dropped: u64,
@@ -189,10 +236,10 @@ impl OffloadDesiredState {
         Self {
             max_v4_ips, max_v6_ips, max_domain_owners, max_direct_ip_owners,
             sequence: 0,
+            eviction: EvictionScratch::default(),
             domain_owners: LruCache::unbounded(),
             direct_ip_owners: LruCache::unbounded(),
-            ip_action_counts: HashMap::new(),
-            tracked_v4: 0, tracked_v6: 0,
+            addresses: AddressCounts::default(),
             vetoed: HashSet::new(), dns_dropped: 0,
             desired: HashSet::new(), applied: HashSet::new(), dirty_ips: HashSet::new(),
         }
@@ -229,7 +276,7 @@ impl OffloadDesiredState {
         obs.ips.dedup();
         let family = obs.family;
 
-        if let Some(owner) = self.domain_owners.get_mut(&obs.domain)
+        if let Some(owner) = self.domain_owners.peek_mut(&obs.domain)
             && let Some(existing) = &mut owner.families[family]
             && existing.ips == obs.ips
             && existing.policy.action == obs.policy.action
@@ -237,6 +284,7 @@ impl OffloadDesiredState {
             self.sequence = self.sequence.wrapping_add(1);
             owner.last_seen = self.sequence;
             existing.policy = obs.policy;
+            self.domain_owners.promote(&obs.domain);
             return;
         }
 
@@ -249,8 +297,8 @@ impl OffloadDesiredState {
         &mut self, obs: RouteDomainObservation, affected: &mut HashSet<IpAddr>,
     ) {
         let family = usize::from(obs.ip.is_ipv6());
-        let mut dropped_proxy_ip = None;
-        let ips = if let Some(owner) = self.domain_owners.get_mut(&obs.domain)
+        let mut dropped_ip = None;
+        let ips = if let Some(owner) = self.domain_owners.peek_mut(&obs.domain)
             && let Some(existing) = &mut owner.families[family]
         {
             match existing.ips.binary_search(&obs.ip) {
@@ -258,16 +306,14 @@ impl OffloadDesiredState {
                     self.sequence = self.sequence.wrapping_add(1);
                     owner.last_seen = self.sequence;
                     existing.policy = obs.policy;
+                    self.domain_owners.promote(&obs.domain);
                     return;
                 }
                 Ok(_) => existing.ips.clone(),
                 Err(mut pos) => {
                     let mut ips = existing.ips.clone();
                     if ips.len() >= MAX_ROUTE_IPS_PER_FAMILY {
-                        let removed = ips.remove(0);
-                        if obs.policy.action == RoutingAction::Proxy {
-                            dropped_proxy_ip = Some(removed);
-                        }
+                        dropped_ip = Some(ips.remove(0));
                         pos = pos.saturating_sub(1);
                     }
                     ips.insert(pos, obs.ip);
@@ -279,7 +325,7 @@ impl OffloadDesiredState {
         };
 
         self.update_domain_family(
-            obs.domain, family, FamilyState { ips, policy: obs.policy }, dropped_proxy_ip, affected,
+            obs.domain, family, FamilyState { ips, policy: obs.policy }, dropped_ip, affected,
         );
     }
 
@@ -288,218 +334,135 @@ impl OffloadDesiredState {
         domain: DomainKey,
         family: usize,
         incoming: FamilyState,
-        dropped_proxy_ip: Option<IpAddr>,
+        dropped_ip: Option<IpAddr>,
         affected: &mut HashSet<IpAddr>,
     ) {
-        let limit = if family == 0 { self.max_v4_ips } else { self.max_v6_ips };
+        let (tracked, limit) = self.family_capacity(family);
+        let old = self.domain_owners.peek(&domain);
+        let quota = if old.is_none() && self.domain_owners.len() == self.max_domain_owners {
+            Quota::Domain
+        } else {
+            Quota::None
+        };
+        let transition = Transition::domain(old, family, &incoming);
+        let action = transition.action;
         if incoming.ips.len() > limit {
-            if incoming.policy.action == RoutingAction::Proxy {
-                for ip in incoming.ips {
-                    if self.ip_action_counts.contains_key(&ip) {
-                        self.veto_ip(ip, affected);
-                    }
-                }
-                if let Some(old) = self.domain_owners.peek(&domain)
-                    && old.effective_action() != RoutingAction::Proxy
-                {
-                    for &ip in old.ips() {
-                        self.vetoed.insert(ip);
-                        affected.insert(ip);
-                    }
-                }
-            }
+            self.reject_domain(&domain, family, &incoming, action, affected);
             return;
+        }
+        if quota != Quota::None || transition.may_grow_past(limit - tracked) {
+            let mut scratch = take(&mut self.eviction);
+            let fits = scratch.plan(self, Some(&domain), family, quota, &transition);
+            self.eviction = scratch;
+            if !fits {
+                self.reject_domain(&domain, family, &incoming, action, affected);
+                return;
+            }
         }
 
         self.sequence = self.sequence.wrapping_add(1);
-        let Some(mut owner) = self.domain_owners.pop(&domain) else {
-            let mut families = [None, None];
-            families[family] = Some(incoming);
-            let owner = DomainOwner { families, last_seen: self.sequence };
-            self.change_domain_owner_counts(&owner, true, affected);
-            self.domain_owners.put(domain.clone(), owner);
-            if !self.make_room(affected)
-                && let Some(rejected) = self.remove_domain_owner(&domain, affected)
-                && rejected.effective_action() == RoutingAction::Proxy
-            {
-                self.vetoed.extend(rejected.ips().copied());
-            }
-            return;
-        };
-
-        let old_action = owner.effective_action();
-        let old_last_seen = owner.last_seen;
-        let old_family = replace(&mut owner.families[family], Some(incoming));
+        transition.visit(|ip, change| {
+            self.addresses.apply(ip, change);
+            affected.insert(ip);
+        });
+        let owner = self.domain_owners.get_or_insert_mut(domain, || DomainOwner {
+            families: [None, None], last_seen: 0,
+        });
+        owner.families[family] = Some(incoming);
         owner.last_seen = self.sequence;
-        let new_action = owner.effective_action();
-
-        self.apply_family_transition(
-            old_family.as_ref().map_or(&[], |f| f.ips.as_slice()),
-            owner.family_ips(family),
-            owner.family_ips(1 - family),
-            old_action, new_action, affected,
-        );
-        self.domain_owners.put(domain.clone(), owner);
-
-        if !self.make_room(affected) {
-            self.rollback_domain_family(
-                domain, family, old_family, old_last_seen, old_action, new_action, affected,
-            );
-        } else if let Some(ip) = dropped_proxy_ip && self.ip_action_counts.contains_key(&ip) {
+        self.commit_evictions(affected);
+        if action == RoutingAction::Proxy
+            && let Some(ip) = dropped_ip
+            && self.addresses.counts.contains_key(&ip)
+        {
             self.veto_ip(ip, affected);
         }
     }
 
-    fn rollback_domain_family(
-        &mut self,
-        domain: DomainKey,
-        family: usize,
-        old_family: Option<FamilyState>,
-        old_last_seen: u64,
-        old_action: RoutingAction,
-        new_action: RoutingAction,
-        affected: &mut HashSet<IpAddr>,
+    // Rejection never changes ownership. An unrecorded proxy decision must
+    // still revoke offload for shared addresses, including the other family.
+    fn reject_domain(
+        &mut self, domain: &DomainKey, family: usize, incoming: &FamilyState,
+        action: RoutingAction, affected: &mut HashSet<IpAddr>,
     ) {
-        let mut owner = self.domain_owners.pop(&domain).unwrap();
-        let rejected = replace(&mut owner.families[family], old_family).unwrap();
-        owner.last_seen = old_last_seen;
-        self.apply_family_transition(
-            &rejected.ips,
-            owner.family_ips(family),
-            owner.family_ips(1 - family),
-            new_action, old_action, affected,
-        );
-        if new_action == RoutingAction::Proxy {
-            for &ip in &rejected.ips {
-                let kept_as_proxy = old_action == RoutingAction::Proxy
-                    && owner.family_ips(family).binary_search(&ip).is_ok();
-                if !kept_as_proxy && self.ip_action_counts.contains_key(&ip) {
-                    self.veto_ip(ip, affected);
-                }
+        if action != RoutingAction::Proxy { return; }
+        let old = self.domain_owners.peek(domain);
+        let kept = old.filter(|o| o.effective_action() == RoutingAction::Proxy)
+            .map(|o| o.family_ips(family));
+        for &ip in &incoming.ips {
+            if !self.addresses.counts.contains_key(&ip) { continue; }
+            if kept.is_some_and(|ips| ips.binary_search(&ip).is_ok()) {
+                continue;
             }
-            if old_action != RoutingAction::Proxy {
-                for &ip in owner.ips() {
-                    self.vetoed.insert(ip);
-                    affected.insert(ip);
-                }
-            }
-        }
-        self.domain_owners.put(domain, owner);
-    }
-
-    /// Symmetric count update for replacing one family (`old_ips` -> `new_ips`)
-    /// while `other_ips` stays intact. Reversing the arguments rolls back.
-    fn apply_family_transition(
-        &mut self,
-        old_ips: &[IpAddr],
-        new_ips: &[IpAddr],
-        other_ips: &[IpAddr],
-        old_action: RoutingAction,
-        new_action: RoutingAction,
-        affected: &mut HashSet<IpAddr>,
-    ) {
-        if old_action == new_action {
-            self.change_ip_list(old_ips, new_ips, new_action, affected);
-            return;
-        }
-        for &ip in old_ips.iter().chain(other_ips) {
-            self.change_count(ip, old_action, false);
+            self.vetoed.insert(ip);
             affected.insert(ip);
         }
-        for &ip in new_ips.iter().chain(other_ips) {
-            self.change_count(ip, new_action, true);
-            affected.insert(ip);
+        if let Some(owner) = old && kept.is_none() {
+            for &ip in owner.ips() {
+                self.vetoed.insert(ip);
+                affected.insert(ip);
+            }
         }
     }
 
-    fn change_ip_list(
-        &mut self,
-        mut previous: &[IpAddr],
-        mut incoming: &[IpAddr],
-        action: RoutingAction,
-        affected: &mut HashSet<IpAddr>,
-    ) {
-        while let (Some((&old, old_tail)), Some((&new, new_tail))) =
-            (previous.split_first(), incoming.split_first())
-        {
-            match old.cmp(&new) {
-                Ordering::Less => {
-                    self.change_count(old, action, false);
-                    affected.insert(old);
-                    previous = old_tail;
-                }
-                Ordering::Greater => {
-                    self.change_count(new, action, true);
-                    affected.insert(new);
-                    incoming = new_tail;
-                }
-                Ordering::Equal => {
-                    previous = old_tail;
-                    incoming = new_tail;
-                }
-            }
-        }
-        for (&ip, add) in previous.iter().map(|ip| (ip, false))
-            .chain(incoming.iter().map(|ip| (ip, true)))
-        {
-            self.change_count(ip, action, add);
-            affected.insert(ip);
-        }
+    fn family_capacity(&self, family: usize) -> (usize, usize) {
+        if family == 0 { (self.addresses.tracked[0], self.max_v4_ips) }
+        else { (self.addresses.tracked[1], self.max_v6_ips) }
     }
 
     fn observe_route_ip_one(&mut self, obs: RouteIpObservation, affected: &mut HashSet<IpAddr>) {
-        if let Some(existing) = self.direct_ip_owners.get_mut(&obs.ip)
-            && existing.policy.action == obs.policy.action
-        {
+        let RouteIpObservation { ip, policy } = obs;
+        if let Some(owner) = self.direct_ip_owners.get_mut(&ip) {
+            if owner.policy.action != policy.action {
+                let counts = self.addresses.counts.get_mut(&ip).unwrap();
+                if policy.action == RoutingAction::Proxy && counts.unique() {
+                    self.remove_direct_ip_owner(ip, affected);
+                    return;
+                }
+                counts.switch_to(policy.action);
+                affected.insert(ip);
+            }
             self.sequence = self.sequence.wrapping_add(1);
-            existing.last_seen = self.sequence;
-            existing.policy = obs.policy;
+            owner.last_seen = self.sequence;
+            owner.policy = policy;
             return;
         }
 
-        let previous = self.remove_direct_ip_owner(obs.ip, affected);
-        // A proxy observation only vetoes an IP another owner still tracks.
-        if obs.policy.action == RoutingAction::Proxy
-            && !self.ip_action_counts.contains_key(&obs.ip)
-        {
-            return;
-        }
-        self.sequence = self.sequence.wrapping_add(1);
-        let veto = obs.policy.action == RoutingAction::Proxy;
-        let owner = DirectIpOwner { policy: obs.policy, last_seen: self.sequence };
-        self.insert_direct_ip_owner(obs.ip, owner, affected);
-        if !self.make_room(affected) {
-            if veto { self.vetoed.insert(obs.ip); }
-            let _ = self.remove_direct_ip_owner(obs.ip, affected);
-            if let Some(old) = previous {
-                self.insert_direct_ip_owner(obs.ip, old, affected);
+        let shared = self.addresses.counts.contains_key(&ip);
+        if policy.action == RoutingAction::Proxy && !shared { return; }
+        let family = usize::from(ip.is_ipv6());
+        let (tracked, limit) = self.family_capacity(family);
+        let quota = if self.direct_ip_owners.len() == self.max_direct_ip_owners {
+            Quota::DirectIp
+        } else {
+            Quota::None
+        };
+        if quota != Quota::None || (!shared && tracked == limit) {
+            let mut scratch = take(&mut self.eviction);
+            let change = Transition::single(&ip, policy.action);
+            let fits = scratch.plan(self, None, family, quota, &change);
+            self.eviction = scratch;
+            if !fits {
+                if policy.action == RoutingAction::Proxy { self.veto_ip(ip, affected); }
+                return;
             }
         }
-    }
-
-    fn insert_direct_ip_owner(
-        &mut self, ip: IpAddr, owner: DirectIpOwner, affected: &mut HashSet<IpAddr>,
-    ) {
-        self.change_count(ip, owner.policy.action, true);
+        self.sequence = self.sequence.wrapping_add(1);
+        self.addresses.apply(ip, Change::Add(policy.action));
         affected.insert(ip);
-        self.direct_ip_owners.put(ip, owner);
-    }
-
-    fn change_domain_owner_counts(
-        &mut self, owner: &DomainOwner, add: bool, affected: &mut HashSet<IpAddr>,
-    ) {
-        let action = owner.effective_action();
-        for &ip in owner.ips() {
-            self.change_count(ip, action, add);
-            affected.insert(ip);
-        }
+        self.direct_ip_owners.put(ip, DirectIpOwner { policy, last_seen: self.sequence });
+        self.commit_evictions(affected);
     }
 
     fn remove_domain_owner(
         &mut self, domain: &DomainKey, affected: &mut HashSet<IpAddr>,
     ) -> Option<DomainOwner> {
         let owner = self.domain_owners.pop(domain)?;
-        self.change_domain_owner_counts(&owner, false, affected);
+        let action = owner.effective_action();
+        for &ip in owner.ips() {
+            self.addresses.apply(ip, Change::Remove(action));
+            affected.insert(ip);
+        }
         Some(owner)
     }
 
@@ -507,7 +470,7 @@ impl OffloadDesiredState {
         let Some(owner) = self.remove_domain_owner(domain, affected) else { return; };
         if owner.effective_action() == RoutingAction::Proxy {
             for &ip in owner.ips() {
-                if self.ip_action_counts.contains_key(&ip) {
+                if self.addresses.counts.contains_key(&ip) {
                     self.veto_ip(ip, affected);
                 }
             }
@@ -518,14 +481,14 @@ impl OffloadDesiredState {
         &mut self, ip: IpAddr, affected: &mut HashSet<IpAddr>,
     ) -> Option<DirectIpOwner> {
         let owner = self.direct_ip_owners.pop(&ip)?;
-        self.change_count(ip, owner.policy.action, false);
+        self.addresses.apply(ip, Change::Remove(owner.policy.action));
         affected.insert(ip);
         Some(owner)
     }
 
     fn evict_direct_ip_owner(&mut self, ip: IpAddr, affected: &mut HashSet<IpAddr>) {
         let Some(owner) = self.remove_direct_ip_owner(ip, affected) else { return; };
-        if owner.policy.action == RoutingAction::Proxy && self.ip_action_counts.contains_key(&ip) {
+        if owner.policy.action == RoutingAction::Proxy && self.addresses.counts.contains_key(&ip) {
             self.veto_ip(ip, affected);
         }
     }
@@ -546,14 +509,14 @@ impl OffloadDesiredState {
             let new_action = owner.effective_action();
             if new_action == old_action { continue; }
             for &ip in owner.ips() {
-                self.ip_action_counts.get_mut(&ip).unwrap().switch_to(new_action);
+                self.addresses.counts.get_mut(&ip).unwrap().switch_to(new_action);
                 affected.insert(ip);
             }
         }
         for (&ip, owner) in self.direct_ip_owners.iter_mut() {
             if !owner.policy.apply_changes(outbound_actions) { continue; }
             let action = owner.policy.action;
-            let counts = self.ip_action_counts.get_mut(&ip).unwrap();
+            let counts = self.addresses.counts.get_mut(&ip).unwrap();
             if action == RoutingAction::Proxy && counts.unique() {
                 owner.policy.action = RoutingAction::Direct;
                 removed.push(ip);
@@ -566,61 +529,10 @@ impl OffloadDesiredState {
         self.recompute_ips(affected);
     }
 
-    fn change_count(&mut self, ip: IpAddr, action: RoutingAction, add: bool) {
-        let tracked = if ip.is_ipv4() { &mut self.tracked_v4 } else { &mut self.tracked_v6 };
-        match (add, self.ip_action_counts.entry(ip)) {
-            (true, Entry::Vacant(entry)) => {
-                let Some(next) = tracked.checked_add(1) else {
-                    warn!("eBPF offloader tracked IP count overflow for {ip}");
-                    return;
-                };
-                let counts = match action {
-                    RoutingAction::Direct => IpActionCounts { direct: 1, proxy: 0 },
-                    RoutingAction::Proxy => IpActionCounts { direct: 0, proxy: 1 },
-                };
-                entry.insert(counts);
-                *tracked = next;
-            }
-            (true, Entry::Occupied(mut entry)) => {
-                let counts = entry.get_mut();
-                let count = match action {
-                    RoutingAction::Direct => &mut counts.direct,
-                    RoutingAction::Proxy => &mut counts.proxy,
-                };
-                match count.checked_add(1) {
-                    Some(next) => *count = next,
-                    None => warn!("eBPF offloader owner count overflow for {ip}"),
-                }
-            }
-            (false, Entry::Vacant(_)) => {
-                warn!("eBPF offloader tried to remove an unknown owner for {ip}");
-            }
-            (false, Entry::Occupied(mut entry)) => {
-                let counts = entry.get_mut();
-                let count = match action {
-                    RoutingAction::Direct => &mut counts.direct,
-                    RoutingAction::Proxy => &mut counts.proxy,
-                };
-                let Some(next) = count.checked_sub(1) else {
-                    warn!("eBPF offloader owner count underflow for {ip}");
-                    return;
-                };
-                *count = next;
-                if counts.direct == 0 && counts.proxy == 0 {
-                    entry.remove();
-                    match tracked.checked_sub(1) {
-                        Some(next) => *tracked = next,
-                        None => warn!("eBPF offloader tracked IP count underflow for {ip}"),
-                    }
-                }
-            }
-        }
-    }
-
     pub(super) fn recompute_ips(&mut self, ips: impl IntoIterator<Item = IpAddr>) {
         for ip in ips {
-            if !self.ip_action_counts.contains_key(&ip) { self.vetoed.remove(&ip); }
-            let direct = !self.vetoed.contains(&ip) && self.ip_action_counts
+            if !self.addresses.counts.contains_key(&ip) { self.vetoed.remove(&ip); }
+            let direct = !self.vetoed.contains(&ip) && self.addresses.counts
                 .get(&ip)
                 .is_some_and(|c| c.direct > 0 && c.proxy == 0);
             let changed = if direct { self.desired.insert(ip) } else { self.desired.remove(&ip) };
@@ -634,8 +546,8 @@ impl OffloadDesiredState {
             direct_ip_owners: self.direct_ip_owners.len(),
             max_domain_owners: self.max_domain_owners,
             max_direct_ip_owners: self.max_direct_ip_owners,
-            tracked_v4: self.tracked_v4,
-            tracked_v6: self.tracked_v6,
+            tracked_v4: self.addresses.tracked[0],
+            tracked_v6: self.addresses.tracked[1],
             max_v4_ips: self.max_v4_ips,
             max_v6_ips: self.max_v6_ips,
             desired: self.desired.len(),
@@ -650,7 +562,7 @@ impl OffloadDesiredState {
         let mut ips = Vec::with_capacity(owner.ip_count());
         for &ip in owner.ips() {
             let (direct_count, proxy_count) =
-                self.ip_action_counts.get(&ip).map_or((0, 0), |c| (c.direct, c.proxy));
+                self.addresses.counts.get(&ip).map_or((0, 0), |c| (c.direct, c.proxy));
             let (desired, applied, dirty) =
                 (self.desired.contains(&ip), self.applied.contains(&ip), self.dirty_ips.contains(&ip));
             ips.push(DomainIpStatus {
@@ -673,7 +585,7 @@ impl OffloadDesiredState {
         &self, ip: IpAddr, active_mode: RunMode, static_match: &'static str,
     ) -> IpQueryResponse {
         let (direct, proxy) =
-            self.ip_action_counts.get(&ip).map_or((0, 0), |c| (c.direct, c.proxy));
+            self.addresses.counts.get(&ip).map_or((0, 0), |c| (c.direct, c.proxy));
         let (desired, applied, dirty) =
             (self.desired.contains(&ip), self.applied.contains(&ip), self.dirty_ips.contains(&ip));
         let direct_ip_owner = self.direct_ip_owners.peek(&ip).map(|owner| DirectIpOwnerDetail {
