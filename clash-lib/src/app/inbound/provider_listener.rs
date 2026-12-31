@@ -39,6 +39,8 @@ mod tests {
             .try_parse().unwrap();
         let components = RuntimeComponents::new(
             config, dir.path().display().to_string(), false, broadcast::channel(16).0,
+            #[cfg(feature = "tailscale")]
+            Default::default(),
         ).await.unwrap();
         let runtime = Arc::new(ListenerRuntime {
             dispatcher: components.dispatcher.clone(),

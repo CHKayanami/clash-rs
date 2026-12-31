@@ -125,6 +125,7 @@ impl OutboundManager {
         registry: OutboundNodeRegistry,
         ecmp_manager: Arc<EcmpManager>,
         route_state: Arc<RouteStateHub>,
+        #[cfg(feature = "tailscale")] devices: tailscale::Devices,
     ) -> Result<Self, Error> {
         // Build all handlers in a plain HashMap during initialization.
         // Once fully assembled it is written into the shared registry so that
@@ -150,6 +151,8 @@ impl OutboundManager {
             proxy_providers,
             dns_resolver,
             system_resolver,
+            #[cfg(feature = "tailscale")]
+            devices,
         )
         .await?;
 
@@ -1192,6 +1195,7 @@ impl OutboundManager {
         proxy_providers: HashMap<String, OutboundProxyProviderDef>,
         resolver: ThreadSafeDNSResolver,
         system_resolver: Option<ThreadSafeDNSResolver>,
+        #[cfg(feature = "tailscale")] devices: tailscale::Devices,
     ) -> Result<(), Error> {
         let proxy_manager = &self.proxy_manager;
         let provider_registry = &mut self.proxy_providers;
@@ -1261,6 +1265,8 @@ impl OutboundManager {
                 Some((self.registry.clone(), publication.clone())),
                 PathBuf::from(&cwd),
                 Some(self.ecmp_manager.clone()),
+                #[cfg(feature = "tailscale")]
+                devices.clone(),
             )
             .map(Arc::new)
             .map_err(|err| Error::InvalidConfig(format!("invalid provider config: {err}")))?;

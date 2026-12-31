@@ -1,5 +1,7 @@
 
 use super::{ProviderState, ProxyProvider};
+#[cfg(feature = "tailscale")]
+use crate::proxy::tailscale::Devices;
 use crate::{
     Error, Result as ClashResult,
     app::{
@@ -97,7 +99,11 @@ impl ProxySetProvider {
         context: Option<(OutboundNodeRegistry, Arc<Mutex<()>>)>,
         cwd: PathBuf,
     ) -> anyhow::Result<Self> {
-        Self::new_with_ecmp(name, interval, vehicle, hc, context, cwd, None)
+        Self::new_with_ecmp(
+            name, interval, vehicle, hc, context, cwd, None,
+            #[cfg(feature = "tailscale")]
+            Devices::default(),
+        )
     }
 
     pub fn new_with_ecmp(
@@ -108,6 +114,7 @@ impl ProxySetProvider {
         context: Option<(OutboundNodeRegistry, Arc<Mutex<()>>)>,
         cwd: PathBuf,
         ecmp_manager: Option<Arc<EcmpManager>>,
+        #[cfg(feature = "tailscale")] devices: Devices,
     ) -> anyhow::Result<Self> {
         let hc = Arc::new(hc);
 
@@ -196,6 +203,8 @@ impl ProxySetProvider {
                         );
                         match proxies {
                             Ok(mut proxies) => {
+                                #[cfg(feature = "tailscale")]
+                                devices.bind(&proxies);
                                 OutboundNode::attach_provider(&mut proxies, &n);
                                 Ok(proxies)
                             }
@@ -665,6 +674,8 @@ proxies:
                 Some((registry.clone(), Arc::default())),
                 ".".into(),
                 Some(ecmp_mgr.clone()),
+                #[cfg(feature = "tailscale")]
+                Default::default(),
             )
             .unwrap(),
         );

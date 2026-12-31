@@ -53,7 +53,7 @@ use super::shadowquic::UdpSessionWrapper;
 #[cfg(feature = "ssh")]
 use super::ssh::ChannelStreamWrapper;
 #[cfg(feature = "tailscale")]
-use super::tailscale::TailscaleDatagramOutbound;
+use super::tailscale::{TailscaleDatagramOutbound, TailscaleTcpStream};
 #[cfg(feature = "onion")]
 use super::tor::StreamWrapper;
 #[cfg(feature = "tuic")]
@@ -72,8 +72,6 @@ use shadowsocks::{
     net::UdpSocket as ShadowsocksUdpSocket,
     relay::tcprelay::ProxyServerStream,
 };
-#[cfg(feature = "tailscale")]
-use tailscale::netstack::TcpStream as TailscaleTcpStream;
 use tokio_tfo::TfoStream;
 #[cfg(feature = "tun")]
 use clash_netstack::TcpStream as TunTcpStream;

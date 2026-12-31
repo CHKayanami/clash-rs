@@ -1,12 +1,9 @@
 use std::{
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::Arc,
 };
 
-use tailscale::Device;
-
-use super::with_timeout;
+use super::{lifecycle::Lease, with_timeout};
 use crate::{
     app::dns::{ClashResolver, ThreadSafeDNSResolver},
     common::errors::map_io_error,
@@ -26,9 +23,9 @@ pub(super) enum Route {
     Missing,
 }
 
-impl Tailnet for Device {
+impl Tailnet for Lease {
     async fn peer(&self, name: &str) -> io::Result<Option<(Ipv4Addr, Ipv6Addr)>> {
-        let peer = self.peer_by_name(name).await.map_err(io::Error::other)?;
+        let peer = self.device.peer_by_name(name).await.map_err(io::Error::other)?;
         Ok(peer.map(|node| {
             let addr = node.tailnet_address;
             (addr.ipv4.addr(), addr.ipv6.addr())
@@ -36,7 +33,7 @@ impl Tailnet for Device {
     }
 
     async fn route(&self, ip: IpAddr) -> io::Result<Route> {
-        let peers = self.peers_with_route(ip).await.map_err(io::Error::other)?;
+        let peers = self.device.peers_with_route(ip).await.map_err(io::Error::other)?;
         let mut result = Route::Missing;
         for peer in peers {
             if peer.tailnet_address.contains(ip) {
@@ -53,19 +50,19 @@ impl Tailnet for Device {
     }
 }
 
-pub(super) struct DestinationResolver<T = Device> {
-    device: Arc<T>,
+pub(super) struct DestinationResolver<T = Lease> {
+    pub(super) tailnet: T,
     dns: ThreadSafeDNSResolver,
     accept_routes: bool,
 }
 
 impl<T: Tailnet> DestinationResolver<T> {
     pub(super) fn new(
-        device: Arc<T>,
+        tailnet: T,
         dns: ThreadSafeDNSResolver,
         accept_routes: bool,
     ) -> Self {
-        Self { device, dns, accept_routes }
+        Self { tailnet, dns, accept_routes }
     }
 
     pub(super) async fn resolve(
@@ -74,7 +71,7 @@ impl<T: Tailnet> DestinationResolver<T> {
         version: IpVersion,
     ) -> io::Result<SocketAddr> {
         let lookup = resolve(
-            self.device.as_ref(),
+            &self.tailnet,
             self.dns.as_ref(),
             dst,
             version,
@@ -214,7 +211,7 @@ mod tests {
 
     fn resolver(routes: bool) -> DestinationResolver<TestNet> {
         DestinationResolver::new(
-            Arc::new(TestNet), Arc::new(MockClashResolver::new()), routes,
+            TestNet, Arc::new(MockClashResolver::new()), routes,
         )
     }
 
@@ -242,7 +239,7 @@ mod tests {
             .returning(|_, _| Ok(Some("192.0.2.1".parse().unwrap())));
         dns.expect_resolve_v6().once()
             .returning(|_, _| Ok(Some("fd00::1".parse().unwrap())));
-        let r = DestinationResolver::new(Arc::new(TestNet), Arc::new(dns), false);
+        let r = DestinationResolver::new(TestNet, Arc::new(dns), false);
         let dst = SocksAddr::Domain("other.example".into(), 80);
         let result = r.resolve(&dst, IpVersion::Ipv4Prefer).await.unwrap();
         assert_eq!(result.to_string(), "[fd00::1]:80");

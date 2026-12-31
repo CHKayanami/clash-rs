@@ -1,10 +1,15 @@
 mod datagram;
 mod destination;
+mod lifecycle;
 mod state;
+mod stream;
 
 pub(crate) use datagram::TailscaleDatagramOutbound;
 use destination::DestinationResolver;
-use state::prepare_key_state_file;
+pub(crate) use lifecycle::Devices;
+use lifecycle::{Lease, Session as DeviceSession};
+use state::load_key_state;
+pub(crate) use stream::TailscaleTcpStream;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -12,13 +17,12 @@ use std::{
     io,
     net::IpAddr,
     path::PathBuf,
-    sync::{Arc, Mutex as StdMutex},
+    sync::{Arc, Mutex as StdMutex, OnceLock},
     time::Duration,
 };
 
 use erased_serde::Serialize as ErasedSerialize;
-use tailscale::config::{BadFormatBehavior, load_key_file};
-use tailscale::{AuthState, Config, Device as TailscaleDevice, Error as DeviceError};
+use tailscale::{AuthState, Config, Error as DeviceError};
 use tokio::{sync::OnceCell, time::timeout};
 
 use crate::{
@@ -32,8 +36,6 @@ use super::{
     DialWithConnector, OutboundHandler, OutboundType,
     PlainProxyAPIResponse,
 };
-
-impl crate::proxy::ProxyStream for tailscale::netstack::TcpStream {}
 
 const TAILSCALE_CLIENT_NAME: &str = "clash-rs";
 const TAILSCALE_STATE_FILE_NAME: &str = "tailscale_state.json";
@@ -112,9 +114,9 @@ pub struct HandlerOptions {
 
 pub struct Handler {
     opts: HandlerOptions,
-    device: OnceCell<Arc<TailscaleDevice>>,
+    devices: OnceLock<Devices>,
+    session: OnceCell<Arc<DeviceSession>>,
     auth_status: StdMutex<&'static str>,
-    udp_ports: Arc<StdMutex<HashSet<u16>>>,
 }
 
 impl Debug for Handler {
@@ -129,21 +131,24 @@ impl Handler {
     pub fn new(opts: HandlerOptions) -> Self {
         Self {
             opts,
-            device: OnceCell::new(),
+            devices: OnceLock::new(),
+            session: OnceCell::new(),
             auth_status: StdMutex::new("not-started"),
-            udp_ports: Arc::new(StdMutex::new(HashSet::new())),
         }
     }
 
-    async fn get_device(&self) -> io::Result<Arc<TailscaleDevice>> {
+    async fn get_device(&self) -> io::Result<Lease> {
+        let devices = self.devices.get_or_init(Devices::default);
+        devices.ensure_open()?;
         let result = with_timeout("device startup and authorization", async {
             // Keep interactive registration alive across connection attempts.
-            let device = self.device
-                .get_or_try_init(|| async {
-                    self.initialize_device().await.map(Arc::new)
-                })
-                .await?;
+            let session = self.session.get_or_try_init(|| async {
+                let config = self.device_config().await?;
+                devices.acquire(config, self.opts.auth_key.clone()).await
+            }).await?;
+            let device = session.device(devices).await?;
             let auth = device.is_authorized().await;
+            devices.ensure_open()?;
             *self.auth_status.lock().unwrap() = match &auth {
                 Ok(AuthState::Authorized) => "authorized",
                 Ok(AuthState::NotAuthorized(_)) => "interactive-required",
@@ -151,13 +156,13 @@ impl Handler {
                 Err(_) => "error",
             };
             check_authorization(auth)?;
-            Ok(device.clone())
+            Ok(Lease { device: device.clone(), session: session.clone() })
         })
         .await;
         if let Err(err) = &result {
             if err.kind() == io::ErrorKind::TimedOut {
                 *self.auth_status.lock().unwrap() = "timeout";
-            } else if self.device.get().is_none() {
+            } else if self.session.get().is_none_or(|s| !s.started()) {
                 *self.auth_status.lock().unwrap() = "error";
             }
         }
@@ -166,15 +171,7 @@ impl Handler {
 
     async fn device_config(&self) -> io::Result<Config> {
         let key_state = if let Some(dir) = &self.opts.state_dir {
-            let path = prepare_key_state_file(&dir.join(TAILSCALE_STATE_FILE_NAME))
-                .await?;
-            load_key_file(path, BadFormatBehavior::Error)
-                .await
-                .map_err(|e| {
-                    io::Error::other(format!(
-                        "failed to initialize tailscale key state: {e}"
-                    ))
-                })?
+            load_key_state(dir.join(TAILSCALE_STATE_FILE_NAME)).await?
         } else {
             Default::default()
         };
@@ -201,21 +198,6 @@ impl Handler {
 
         Ok(config)
     }
-
-    async fn initialize_device(&self) -> io::Result<TailscaleDevice> {
-        if std::env::var("TS_RS_EXPERIMENT").as_deref()
-            != Ok("this_is_unstable_software")
-        {
-            return Err(io::Error::other(
-                "set TS_RS_EXPERIMENT=this_is_unstable_software before starting the process",
-            ));
-        }
-
-        let config = self.device_config().await?;
-        TailscaleDevice::new(&config, self.opts.auth_key.clone())
-            .await
-            .map_err(io::Error::other)
-    }
 }
 
 impl DialWithConnector for Handler {}
@@ -238,12 +220,11 @@ impl OutboundHandler for Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
     ) -> std::io::Result<AnyStream> {
-        let device = self.get_device().await?;
-        let remote = DestinationResolver::new(
-            device.clone(), resolver, self.opts.accept_routes,
-        )
-        .resolve(&sess.destination, self.opts.ip_version)
-        .await?;
+        let resolver = DestinationResolver::new(
+            self.get_device().await?, resolver, self.opts.accept_routes,
+        );
+        let device = &resolver.tailnet.device;
+        let remote = resolver.resolve(&sess.destination, self.opts.ip_version).await?;
         let s = with_timeout("TCP connect", async {
             device.tcp_connect(remote).await.map_err(|e| {
                 io::Error::other(format!("tailscale TCP connect to {remote}: {e}"))
@@ -252,7 +233,7 @@ impl OutboundHandler for Handler {
         .await?;
 
         sess.push_chain(self.name());
-        Ok(AnyStream::new(s))
+        Ok(AnyStream::new(TailscaleTcpStream::new(s, resolver.tailnet)))
     }
 
     async fn connect_datagram(
@@ -265,12 +246,12 @@ impl OutboundHandler for Handler {
                 io::ErrorKind::Unsupported, "tailscale UDP disabled",
             ));
         }
-        let device = self.get_device().await?;
         let resolver = DestinationResolver::new(
-            device.clone(), resolver, self.opts.accept_routes,
+            self.get_device().await?, resolver, self.opts.accept_routes,
         );
+        let device = &resolver.tailnet.device;
         let remote = resolver.resolve(&sess.destination, self.opts.ip_version).await?;
-        let port_reservation = reserve_udp_port(&self.udp_ports)?;
+        let port_reservation = reserve_udp_port(&resolver.tailnet.session.ports)?;
         let udp = with_timeout("UDP bind", async {
             let local_ip = match remote.ip() {
                 IpAddr::V6(_) => device.ipv6_addr().await.map(IpAddr::V6),
@@ -355,7 +336,10 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     #[cfg(target_os = "linux")]
     use {
-        crate::{proxy::datagram::UdpPacket, session::SocksAddr},
+        crate::{
+            proxy::{datagram::UdpPacket, utils::test_utils::noop::NoopResolver},
+            session::{Session, SocksAddr},
+        },
         futures::{SinkExt, StreamExt},
     };
 
@@ -398,6 +382,9 @@ mod tests {
             ip_version: Default::default(),
         });
         assert!(handler.device_config().await.unwrap().ephemeral);
+        handler.devices.get_or_init(Default::default).shutdown().await;
+        assert!(matches!(handler.get_device().await, Err(e) if e.kind() == ErrorKind::NotConnected));
+        assert!(handler.session.get().is_none());
         assert!(!path.exists());
 
         handler.opts.state_dir = Some(dir.path().to_owned());
@@ -424,38 +411,6 @@ mod tests {
         assert_eq!(ports.lock().unwrap().len(), reservations.len());
         drop(reservations);
         assert!(ports.lock().unwrap().is_empty());
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn tailscale_state_file_is_private() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("state.json");
-        super::prepare_key_state_file(&path).await.unwrap();
-        let metadata = tokio::fs::metadata(&path).await.unwrap();
-        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
-        let _state = tailscale::config::load_key_file(
-            &path,
-            tailscale::config::BadFormatBehavior::Error,
-        )
-        .await
-        .unwrap();
-
-        tokio::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
-            .await
-            .unwrap();
-        super::prepare_key_state_file(&path).await.unwrap();
-        assert_eq!(
-            tokio::fs::metadata(&path)
-                .await
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o600
-        );
     }
 
     #[cfg(target_os = "linux")]
@@ -556,7 +511,7 @@ mod tests {
             ip_version: Default::default(),
         });
 
-        let device = h.get_device().await.expect("tailscale device init failed");
+        let device = h.get_device().await.expect("tailscale device init failed").device;
 
         let addr = tokio::time::timeout(
             std::time::Duration::from_secs(60),
@@ -579,9 +534,14 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_secs(3)).await;
 
         // TCP: connect to homelab server via tailnet subnet router.
+        let resolver = Arc::new(NoopResolver);
+        let tcp_session = Session {
+            destination: SocksAddr::Ip(tcp_addr),
+            ..Default::default()
+        };
         let mut tcp_stream = tokio::time::timeout(
             std::time::Duration::from_secs(30),
-            device.tcp_connect(tcp_addr),
+            h.connect_stream(&tcp_session, resolver.clone()),
         )
         .await
         .expect("timed out connecting tcp over tailscale")
@@ -596,7 +556,7 @@ mod tests {
         .expect("timed out writing tcp request over tailscale")
         .expect("tcp write over tailscale failed");
 
-        tcp_stream.flush().await.ok();
+        tcp_stream.flush().await.expect("flush tailscale request");
 
         let mut tcp_resp = [0u8; 256];
         let n = tokio::time::timeout(
@@ -611,9 +571,7 @@ mod tests {
 
         // UDP via TailscaleDatagramOutbound: exercise connect_datagram and the
         // Sink/Stream wrappers by sending a real DNS query to the homelab.
-        let resolver =
-            std::sync::Arc::new(crate::proxy::utils::test_utils::noop::NoopResolver);
-        let sess = crate::session::Session {
+        let sess = Session {
             destination: SocksAddr::Ip(udp_addr),
             ..Default::default()
         };
@@ -652,5 +610,9 @@ mod tests {
             resp_txid, DNS_TEST_TXID,
             "unexpected DNS transaction id in datagram response"
         );
+        drop(dgram);
+        drop(tcp_stream);
+        h.devices.get().unwrap().shutdown().await;
+        assert!(matches!(device.ipv4_addr().await, Err(DeviceError::DeviceShutdown)));
     }
 }

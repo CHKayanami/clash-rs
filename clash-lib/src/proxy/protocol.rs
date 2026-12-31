@@ -143,6 +143,14 @@ impl ProtocolOutbound {
         }
     }
 
+    #[cfg(feature = "tailscale")]
+    pub(crate) fn tailscale(&self) -> Option<&TailscaleHandler> {
+        match self.handler() {
+            ProtocolHandler::Tailscale(handler) => Some(handler),
+            _ => None,
+        }
+    }
+
     pub(super) fn is_reject(&self) -> bool {
         matches!(self.handler(), ProtocolHandler::Reject(_))
     }

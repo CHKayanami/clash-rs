@@ -3,6 +3,8 @@
 #![feature(duration_millis_float)]
 
 use arc_swap::ArcSwap;
+#[cfg(feature = "tailscale")]
+use crate::proxy::tailscale::Devices;
 use rustls::crypto::aws_lc_rs;
 
 #[cfg(feature = "tun")]
@@ -219,12 +221,25 @@ pub async fn start(
         );
     }
 
-    let components = tokio::select! {
-        biased;
-        _ = shutdown_token.cancelled() => return Ok(RunExit::Shutdown),
-        result = RuntimeComponents::new(config, cwd, enable_restart, log_tx) => result?,
-    };
-    components.run(shutdown_token).await
+    #[cfg(feature = "tailscale")]
+    let devices = Devices::default();
+    let result = async {
+        let components = tokio::select! {
+            biased;
+            _ = shutdown_token.cancelled() => return Ok(RunExit::Shutdown),
+            result = RuntimeComponents::new(
+                config, cwd, enable_restart, log_tx,
+                #[cfg(feature = "tailscale")]
+                devices.clone(),
+            ) => result?,
+        };
+        components.run(shutdown_token).await
+    }.await;
+    // Bootstrap can dial before RuntimeComponents exists, and provider
+    // replacements can outlive the last published outbound snapshot.
+    #[cfg(feature = "tailscale")]
+    devices.shutdown().await;
+    result
 }
 
 struct RuntimeComponents {
@@ -404,6 +419,7 @@ impl RuntimeComponents {
         cwd: String,
         enable_restart: bool,
         log_tx: broadcast::Sender<LogEvent>,
+        #[cfg(feature = "tailscale")] devices: Devices,
     ) -> Result<Self> {
         let (fatal_tx, fatal_rx) = mpsc::channel(16);
         let service_context = ServiceContext::with_fatal_tx(
@@ -476,6 +492,8 @@ impl RuntimeComponents {
             Some(&ecmp_manager),
         )?;
 
+        #[cfg(feature = "tailscale")]
+        devices.bind(&plain_outbounds);
         outbound_registry.store(Arc::new(
             plain_outbounds.iter().map(|x| (x.name().to_string(), x.clone())).collect(),
         ));
@@ -544,6 +562,8 @@ impl RuntimeComponents {
                 outbound_registry.clone(),
                 ecmp_manager.clone(),
                 route_state,
+                #[cfg(feature = "tailscale")]
+                devices,
             )
             .await?,
         );
@@ -836,6 +856,8 @@ proxy-groups:
 "#, server.local_addr().unwrap())).try_parse().unwrap();
         let core = RuntimeComponents::new(
             config, dir.path().display().to_string(), false, broadcast::channel(16).0,
+            #[cfg(feature = "tailscale")]
+            Default::default(),
         ).await.unwrap();
         let answer = Ipv4Addr::new(192, 0, 2, 1);
         let respond = async {
@@ -906,6 +928,8 @@ proxy-groups:
 "#.into()).try_parse().unwrap();
         let core = RuntimeComponents::new(
             config, dir.path().display().to_string(), false, broadcast::channel(16).0,
+            #[cfg(feature = "tailscale")]
+            Default::default(),
         ).await.unwrap();
         let ip = core.dns_resolver.resolve("persist.example", true)
             .await.unwrap().unwrap();
