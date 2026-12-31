@@ -1,5 +1,8 @@
 use crate::app::ecmp::pool::EcmpPortLease;
-use crate::proxy::utils::quic_cache::{CacheEntry, CachedConnection, ConnectionLease};
+use crate::proxy::utils::{
+    quic_cache::{CacheEntry, CachedConnection, ConnectionLease},
+    quic_datagram::receive_datagrams,
+};
 use crate::{
     app::dns::ThreadSafeDNSResolver,
     proxy::utils::quic_stream::{
@@ -7,7 +10,7 @@ use crate::{
         UdpSessionTable, close_after_grace,
     },
 };
-use anyhow::{Result, anyhow};
+use anyhow::{Error, Result, anyhow};
 use parking_lot::RwLock;
 #[cfg(test)]
 use std::sync::atomic::AtomicU64;
@@ -235,24 +238,17 @@ impl TuicConnection {
                         }
                     }
                 });
-                let err = loop {
-                    match self.accept_datagram().await {
-                        Ok(dg) => {
-                            self.handle_datagram(dg);
-                            consume_budget().await;
-                        }
-                        Err(err) => break err,
-                    }
-                };
-                (aux_task, err)
+                let err = receive_datagrams(&self.conn, self.datagram_handler()).await;
+                (aux_task, Error::from(err))
             }
             UdpRelayMode::Quic => {
                 let aux_task = tokio::spawn(async move {
+                    let mut handle = aux_conn.datagram_handler();
                     loop {
                         tokio::select! {
-                            res = aux_conn.accept_datagram() => match res {
+                            res = aux_conn.conn.read_datagram() => match res {
                                 Ok(dg) => {
-                                    aux_conn.handle_datagram(dg);
+                                    handle(dg);
                                     consume_budget().await;
                                 }
                                 Err(_) => break,

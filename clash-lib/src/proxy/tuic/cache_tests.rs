@@ -675,8 +675,9 @@ async fn native_dispatch_wakes_receiver_after_releasing_session_table() {
     assert!(Pin::new(&mut udp).poll_next(&mut cx).is_pending());
 
     let target = ClashSocksAddr::Domain("udp.example.internal".into(), 53);
+    let mut handle = conn.datagram_handler();
     let wire = encode_single_packet(assoc_id, 1, &target, b"reply").unwrap();
-    conn.handle_datagram(wire);
+    handle(wire);
 
     assert!(wake.woke.load(Ordering::Relaxed));
     let packet = udp.next().now_or_never().unwrap().unwrap();
@@ -976,6 +977,7 @@ async fn batch_recv_and_segments_respect_budgets_overflow_gc_and_eof() {
         Duration::from_millis(30),
         Duration::from_millis(60),
     );
+    let mut handle = conn.datagram_handler();
     let mut udp = TuicDatagramOutbound::new(88, conn.clone(), ClashSocksAddr::any_ipv4());
     let target = ClashSocksAddr::Ip(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 53));
 
@@ -984,7 +986,7 @@ async fn batch_recv_and_segments_respect_budgets_overflow_gc_and_eof() {
     for idx in 0..10u8 {
         let mut payload = vec![idx; 16 * 1024];
         payload[0] = idx;
-        conn.handle_datagram(
+        handle(
             encode_single_packet(88, idx as u16, &target, &payload).unwrap(),
         );
     }
@@ -1007,7 +1009,7 @@ async fn batch_recv_and_segments_respect_budgets_overflow_gc_and_eof() {
     // A smaller packet cannot overtake a packet deferred by the byte budget.
     for (id, kib) in [(1, 48), (2, 24), (3, 8)] {
         let payload = vec![id; kib * 1024];
-        conn.handle_datagram(
+        handle(
             encode_single_packet(88, 20 + u16::from(id), &target, &payload)
                 .unwrap(),
         );
@@ -1025,7 +1027,7 @@ async fn batch_recv_and_segments_respect_budgets_overflow_gc_and_eof() {
 
     // 2. Single-call `MAX_BATCH_PACKETS` (16) limit + Stream::poll_next overflow preservation.
     for idx in 0..20u8 {
-        conn.handle_datagram(
+        handle(
             encode_single_packet(88, 100 + idx as u16, &target, &[idx]).unwrap(),
         );
     }
@@ -1058,8 +1060,8 @@ async fn batch_recv_and_segments_respect_budgets_overflow_gc_and_eof() {
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap();
-    conn.handle_datagram(ready_frags[0].clone());
-    conn.handle_datagram(ready_frags[1].clone());
+    handle(ready_frags[0].clone());
+    handle(ready_frags[1].clone());
     assert_eq!(
         poll_fn(|cx| udp.poll_recv_batch(cx, &mut batch_pkts)).await,
         Some(())
@@ -1072,8 +1074,8 @@ async fn batch_recv_and_segments_respect_budgets_overflow_gc_and_eof() {
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap();
-    conn.handle_datagram(encode_single_packet(88, 202, &target, b"ok").unwrap());
-    conn.handle_datagram(stale_frags[0].clone());
+    handle(encode_single_packet(88, 202, &target, b"ok").unwrap());
+    handle(stale_frags[0].clone());
     assert_eq!(
         poll_fn(|cx| udp.poll_recv_batch(cx, &mut batch_pkts)).await,
         Some(())
@@ -1091,7 +1093,7 @@ async fn batch_recv_and_segments_respect_budgets_overflow_gc_and_eof() {
     assert!(!udp.has_gc_timer_for_test());
 
     // 4. Connection close delivers buffered tail batch first, then `None`.
-    conn.handle_datagram(
+    handle(
         encode_single_packet(88, 203, &target, b"tail-1").unwrap(),
     );
     let senders = conn.udp_sessions.write().close();
@@ -1108,6 +1110,7 @@ async fn batch_recv_and_segments_respect_budgets_overflow_gc_and_eof() {
     );
     assert!(!udp.has_gc_timer_for_test());
 
+    drop(handle);
     drop((udp, lease, conn));
     remote.close(0_u32.into(), b"done");
     server.close(0_u32.into(), b"done");

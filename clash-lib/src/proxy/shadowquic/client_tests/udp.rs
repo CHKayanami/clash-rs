@@ -1,3 +1,4 @@
+use futures::SinkExt;
 use super::*;
 
 #[tokio::test]
@@ -12,7 +13,7 @@ async fn udp_datagrams_share_connection_and_preserve_reply_addresses() {
             SocksAddr::Domain("example.test".into(), 443),
             SocksAddr::Ip("[::1]:5353".parse().unwrap()),
         ] {
-            let (sender, mut receiver) = client.associate(
+            let (mut sender, mut receiver) = client.associate(
                 "0.0.0.0:0".parse().unwrap(), false,
             ).await.unwrap();
             sender.send(packet(Bytes::from_static(b"outgoing"), target.clone())).await.unwrap();
@@ -52,7 +53,7 @@ async fn udp_stream_reuses_context_and_supports_empty_packets() {
         let (_endpoint, client, peer) = connect(&server).await;
         let client = ClientConnection::new(client);
         let target = SocksAddr::Domain("example.test".into(), 53);
-        let (sender, mut receiver) = client.associate(
+        let (mut sender, mut receiver) = client.associate(
             "[::]:0".parse().unwrap(), true,
         ).await.unwrap();
         sender.send(packet(Bytes::from_static(b"one"), target.clone())).await.unwrap();
@@ -136,7 +137,7 @@ async fn closing_one_udp_association_preserves_another() {
         let addr: SocksAddr = "127.0.0.1:53".parse().unwrap();
         let mut last_id = None;
         for reply_id in [500u16, 501] {
-            let (sender, receiver) = client.associate(
+            let (mut sender, receiver) = client.associate(
                 "0.0.0.0:0".parse().unwrap(), false,
             ).await.unwrap();
             sender.send(packet(Bytes::new(), addr.clone())).await.unwrap();
@@ -152,11 +153,11 @@ async fn closing_one_udp_association_preserves_another() {
             control.write_u16(reply_id).await.unwrap();
             sessions.push((sender, receiver, control, recv));
         }
-        let (sender, receiver, _control, mut recv) = sessions.remove(0);
+        let (mut sender, receiver, _control, mut recv) = sessions.remove(0);
         drop(receiver);
         sender.closed().await;
         assert!(recv.read_u8().await.is_err());
-        let (sender, mut receiver, _control, _recv) = sessions.remove(0);
+        let (mut sender, mut receiver, _control, _recv) = sessions.remove(0);
         sender.send(packet(Bytes::from_static(b"still alive"), addr.clone())).await.unwrap();
         assert_eq!(&peer.read_datagram().await.unwrap()[2..], b"still alive");
         peer.send_datagram(Bytes::from_static(b"\x01\xf5reply")).unwrap();
@@ -175,7 +176,7 @@ async fn large_udp_stream_frames_preserve_payload_in_both_directions() {
         let (_endpoint, conn, peer) = connect(&server).await;
         let client = ClientConnection::new(conn);
         let target: SocksAddr = "127.0.0.1:53".parse().unwrap();
-        let (sender, mut receiver) = client.associate(
+        let (mut sender, mut receiver) = client.associate(
             "0.0.0.0:0".parse().unwrap(), true,
         ).await.unwrap();
         let data = Bytes::from(vec![0x5a; 60000]);
@@ -198,5 +199,69 @@ async fn large_udp_stream_frames_preserve_payload_in_both_directions() {
         reply.write_u16(60000).await.unwrap();
         reply.write_all(&data).await.unwrap();
         assert_eq!(receiver.recv().await.unwrap(), (data, target));
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn receiver_close_preserves_upload_grace_with_sender_alive() {
+    use crate::proxy::utils::quic_cache::CachedConnection;
+    use tokio::task::yield_now;
+
+    timeout(DEADLINE, async {
+        let server = server(true);
+        let (_endpoint, conn, peer) = connect(&server).await;
+        let client = ClientConnection::new(conn);
+        let target: SocksAddr = "127.0.0.1:53".parse().unwrap();
+        let (mut sender, receiver) = client.associate(SocksAddr::any_ipv4(), false)
+            .await.unwrap();
+        sender.send(packet(Bytes::new(), target.clone())).await.unwrap();
+        let (_control, mut recv) = peer.accept_bi().await.unwrap();
+        peer.read_datagram().await.unwrap();
+        drop(receiver);
+        sender.closed().await;
+        let err = sender.send(packet(Bytes::new(), target)).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+        recv.read_to_end(128).await.unwrap();
+        while client.active_streams_for_test() != 0 { yield_now().await; }
+        assert!(client.entry().upload_grace.remaining().is_some());
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn oversized_first_datagram_skips_registration_and_id_allocation() {
+    timeout(DEADLINE, async {
+        let server = server(true);
+        let (_endpoint, conn, peer) = connect(&server).await;
+        let client = ClientConnection::new(conn);
+        let (mut sender, _receiver) = client.associate(SocksAddr::any_ipv4(), false)
+            .await.unwrap();
+        let large = packet(Bytes::from(vec![0; 4096]), "127.0.0.1:80".parse().unwrap());
+        assert_eq!(sender.send(large).await.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        let target: SocksAddr = "127.0.0.1:53".parse().unwrap();
+        sender.send(packet(Bytes::new(), target.clone())).await.unwrap();
+        let (_control, mut recv) = peer.accept_bi().await.unwrap();
+        assert_eq!(recv.read_u8().await.unwrap(), 0x03);
+        let _ = SocksAddr::read_from(&mut recv).await.unwrap();
+        assert_eq!(SocksAddr::read_from(&mut recv).await.unwrap(), target);
+        assert_eq!(recv.read_u16().await.unwrap(), 0);
+        assert_eq!(&peer.read_datagram().await.unwrap()[..], &[0, 0]);
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn disabled_datagrams_do_not_write_a_registration() {
+    timeout(DEADLINE, async {
+        let server = server_with_transport(true, |transport| {
+            transport.datagram_receive_buffer_size(None);
+        });
+        let (_endpoint, conn, peer) = connect(&server).await;
+        let client = ClientConnection::new(conn);
+        let (mut sender, _receiver) = client.associate(SocksAddr::any_ipv4(), false)
+            .await.unwrap();
+        assert!(sender.send(UdpPacket::default()).await.is_err());
+        let (_control, mut recv) = peer.accept_bi().await.unwrap();
+        assert_eq!(recv.read_u8().await.unwrap(), 0x03);
+        let _ = SocksAddr::read_from(&mut recv).await.unwrap();
+        assert!(recv.read_to_end(0).await.unwrap().is_empty());
     }).await.unwrap();
 }

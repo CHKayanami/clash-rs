@@ -18,6 +18,7 @@ use tokio_util::sync::CancellationToken;
 pub mod config;
 mod brutal;
 mod compat;
+mod direct;
 mod endpoint;
 mod ids;
 mod protocol;

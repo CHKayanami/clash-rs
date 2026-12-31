@@ -3,7 +3,8 @@ use bytes::Bytes;
 use std::{io, sync::Arc, time::Duration};
 use tracing::trace;
 
-use crate::session::SocksAddr;
+use crate::{proxy::utils::quic_datagram::RouteCache, session::SocksAddr};
+use tokio::sync::mpsc::Sender;
 
 use super::{
     proto::{
@@ -138,7 +139,9 @@ impl TuicConnection {
     /// Non-blocking datagram delivery used on `TuicConnection::init`'s single
     /// accept loop: never awaits a full session queue so one slow UDP consumer
     /// cannot stall other streams or datagrams on the same QUIC connection.
-    pub fn dispatch_datagram_packet(&self, parsed: ParsedPacket) {
+    pub(super) fn dispatch_datagram_packet(
+        &self, parsed: ParsedPacket, cache: &mut RouteCache<u16, Sender<ParsedPacket>>,
+    ) {
         let assoc_id = parsed.assoc_id;
         let pkt_id = parsed.pkt_id;
 
@@ -149,7 +152,7 @@ impl TuicConnection {
 
         // Sending can wake the receiver inline. Release the session table lock
         // before invoking its waker.
-        let session = self.udp_sessions.read().get(&assoc_id).cloned();
+        let session = cache.resolve(assoc_id, || self.udp_sessions.read().route(&assoc_id));
         let Some(session) = session else {
             tracing::debug!(
                 "[udp] [{assoc_id:#06x}] [from-native] [{pkt_id:#06x}] no active \

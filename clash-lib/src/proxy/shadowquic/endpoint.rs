@@ -188,7 +188,6 @@ pub(super) fn client_config(opts: &HandlerOptions) -> io::Result<ClientConfig> {
         .max_concurrent_bidi_streams(500u32.into())
         .max_concurrent_uni_streams(500u32.into())
         .stream_receive_window(5_000_000u32.into())
-        .datagram_receive_buffer_size(Some(10_000_000))
         .mtu_discovery_config(discovery)
         .min_mtu(opts.min_mtu)
         .initial_mtu(opts.initial_mtu)

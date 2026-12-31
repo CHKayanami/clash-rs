@@ -7,12 +7,11 @@ use std::{
 use bytes::Bytes;
 use futures::{SinkExt, StreamExt, future::poll_fn};
 use parking_lot::Mutex;
-use quinn::{Connection, Endpoint};
 use tokio::{runtime::Handle, time::{Instant, timeout}};
 
 use crate::proxy::datagram::{UdpPacket, batch::{DatagramBatch, PacketBatch, MAX_BATCH_PACKETS}};
 use crate::{
-    app::dns::transport::quic_test_support,
+    app::dns::transport::quic_test_support::{self, datagram_pair as pair},
     proxy::{
         hysteria2::{
             HysteriaConnection,
@@ -24,17 +23,6 @@ use crate::{
     },
     session::SocksAddr,
 };
-
-async fn pair() -> (Endpoint, Endpoint, Connection, Connection) {
-    let (server, config) = quic_test_support::server(b"udp-batch-test");
-    let mut client = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
-    client.set_default_client_config(config);
-    let connecting = client.connect(server.local_addr().unwrap(), "localhost").unwrap();
-    let (conn, peer) = timeout(Duration::from_secs(5), async {
-        tokio::join!(connecting, async { server.accept().await.unwrap().await.unwrap() })
-    }).await.unwrap();
-    (client, server, conn.unwrap(), peer)
-}
 
 #[tokio::test]
 async fn tcp_response_failure_keeps_healthy_connection() {
@@ -359,6 +347,7 @@ async fn hysteria_defragger_evicts_oldest_partial_packet_after_queue_drain() {
         udp_mtu: Some(1200),
     });
     let mut udp = HysteriaDatagramOutbound::new(25, conn.clone(), SocksAddr::any_ipv4());
+    let mut handle = conn.datagram_handler();
     let addr = SocksAddr::Domain("frag.test".into(), 443);
     let dest = UdpDestination::new(&addr).unwrap();
     let partial_payload = vec![0x11u8; 1500];
@@ -370,7 +359,7 @@ async fn hysteria_defragger_evicts_oldest_partial_packet_after_queue_drain() {
         let mut frags =
             Fragments::new(25, pkt_id, &dest, 1200, &partial_payload).unwrap();
         assert_eq!(frags.len(), 2);
-        conn.recv_packet(frags.next().unwrap());
+        handle(frags.next().unwrap());
     }
     assert!(udp.next().now_or_never().is_none());
 
@@ -384,7 +373,7 @@ async fn hysteria_defragger_evicts_oldest_partial_packet_after_queue_drain() {
             .collect();
     assert_eq!(fresh_frags.len(), 2);
     for frame in fresh_frags {
-        conn.recv_packet(frame);
+        handle(frame);
     }
 
     let packet = timeout(Duration::from_secs(1), udp.next())
@@ -411,6 +400,7 @@ async fn hysteria_recv_packet_detaches_payload_from_shared_slab() {
     });
 
     let (tx, mut rx) = mpsc::channel(1);
+    let mut handle = conn.datagram_handler();
     assert!(conn.udp_sessions.lock().insert(31, tx));
 
     let addr = SocksAddr::Ip("127.0.0.1:5353".parse().unwrap());
@@ -429,7 +419,7 @@ async fn hysteria_recv_packet_detaches_payload_from_shared_slab() {
     let wire = slab.slice(..encoded.len());
     assert!(!slab.is_unique());
 
-    conn.recv_packet(wire);
+    handle(wire);
     assert!(
         slab.is_unique(),
         "queued packet must not retain a reference to the shared receive slab"
@@ -449,7 +439,7 @@ async fn hysteria_recv_packet_detaches_payload_from_shared_slab() {
     let wire2 = slab2.slice(..encoded2.len());
     assert!(!slab2.is_unique());
 
-    conn.recv_packet(wire2);
+    handle(wire2);
     assert!(slab2.is_unique());
 
     let queued = rx.try_recv().unwrap();
@@ -499,6 +489,7 @@ async fn hysteria_recv_packet_drops_before_addr_parse_and_returns_permit_on_bad_
     });
 
     let (tx, mut rx) = mpsc::channel(256);
+    let mut handle = conn.datagram_handler();
     assert!(conn.udp_sessions.lock().insert(41, tx));
 
     // 1. Unknown session drops (both valid and invalid address bytes) without calling address parsing.
@@ -507,7 +498,7 @@ async fn hysteria_recv_packet_drops_before_addr_parse_and_returns_permit_on_bad_
         let unknown_wire = build_wire(999, 1, raw_addr, b"ignored");
         let (unknown_slab, unknown_slice) = slice_from_slab(&unknown_wire, 0x11);
         assert!(!unknown_slab.is_unique());
-        conn.recv_packet(unknown_slice);
+        handle(unknown_slice);
         assert!(unknown_slab.is_unique());
     }
     assert_eq!(
@@ -521,14 +512,14 @@ async fn hysteria_recv_packet_drops_before_addr_parse_and_returns_permit_on_bad_
     let bad_addr_wire = build_wire(41, 2, b"\xff\xfe:80", b"bad-addr");
     let (bad_slab, bad_slice) = slice_from_slab(&bad_addr_wire, 0x22);
     assert!(!bad_slab.is_unique());
-    conn.recv_packet(bad_slice);
+    handle(bad_slice);
     assert!(bad_slab.is_unique());
     assert_eq!(take_to_socksaddr_calls(), 1);
 
     // 3. Full 256 valid packets must still fit into the 256-slot queue.
     for pkt_id in 0u16..256 {
         let valid_wire = build_wire(41, pkt_id, b"127.0.0.1:5353", &pkt_id.to_be_bytes());
-        conn.recv_packet(valid_wire);
+        handle(valid_wire);
     }
     assert_eq!(take_to_socksaddr_calls(), 256);
 
@@ -537,7 +528,7 @@ async fn hysteria_recv_packet_drops_before_addr_parse_and_returns_permit_on_bad_
         let full_wire = build_wire(41, 999, raw_addr, b"queue-full");
         let (full_slab, full_slice) = slice_from_slab(&full_wire, 0x33);
         assert!(!full_slab.is_unique());
-        conn.recv_packet(full_slice);
+        handle(full_slice);
         assert!(full_slab.is_unique());
     }
     assert_eq!(
@@ -558,6 +549,7 @@ async fn hysteria_recv_packet_drops_before_addr_parse_and_returns_permit_on_bad_
 mod tuic {
     use super::*;
     use futures::FutureExt;
+    use quinn::Connection;
     use std::io::ErrorKind;
     use std::thread;
     use crate::proxy::tuic::{
@@ -602,6 +594,7 @@ mod tuic {
     async fn native_batch_fragments_and_dissociate() {
         let (_client, _server, raw, peer) = pair().await;
         let conn = connection(raw, UdpRelayMode::Native);
+        let mut handle = conn.datagram_handler();
         let mut udp = TuicDatagramOutbound::new(5, conn.clone(), SocksAddr::any_ipv4());
         let mut batch = batch();
         let result = poll_fn(|cx| udp.poll_send_batch(cx, &mut batch)).await;
@@ -618,7 +611,7 @@ mod tuic {
                 if let Some(complete) = fragments.accept(packet) {
                     received.insert(id, complete);
                 }
-                conn.handle_datagram(wire);
+                handle(wire);
             }
             for (i, expected) in batch.packets().enumerate() {
                 let (addr, data) = &received[&(i as u16)];
@@ -951,11 +944,11 @@ mod tuic {
         let conn = connection(raw, UdpRelayMode::Native);
         let mut udp =
             TuicDatagramOutbound::new(22, conn.clone(), SocksAddr::any_ipv4());
+        let mut handle = conn.datagram_handler();
 
         let addr = Address::IPv4(Ipv4Addr::LOCALHOST, 5353);
-        // Push more datagrams than the 256-slot session queue without reading;
-        // synchronous `handle_datagram` must never block and must preserve the
-        // first 256 queued packets.
+        // Fill the session queue without reading. The closure returned by
+        // `datagram_handler` must preserve the first 256 packets without blocking.
         for pkt_id in 0u16..300 {
             let wire = encode_single_packet(
                 22,
@@ -964,7 +957,7 @@ mod tuic {
                 &pkt_id.to_be_bytes(),
             )
             .unwrap();
-            conn.handle_datagram(wire);
+            handle(wire);
         }
 
         for pkt_id in 0u16..256 {
@@ -993,12 +986,13 @@ mod tuic {
         );
         let mut udp =
             TuicDatagramOutbound::new(23, conn.clone(), SocksAddr::any_ipv4());
+        let mut handle = conn.datagram_handler();
         assert!(!udp.has_gc_timer_for_test());
 
         // Single-fragment packets never start the GC timer.
         let addr = Address::IPv4(Ipv4Addr::LOCALHOST, 5353);
         let small = encode_single_packet(23, 1, &addr, b"small").unwrap();
-        conn.handle_datagram(small);
+        handle(small);
         let got = timeout(Duration::from_secs(2), udp.next())
             .await
             .unwrap()
@@ -1017,8 +1011,8 @@ mod tuic {
                 .collect::<Result<_, _>>()
                 .unwrap();
         assert_eq!(ready_frames.len(), 2);
-        conn.handle_datagram(ready_frames[0].clone());
-        conn.handle_datagram(ready_frames[1].clone());
+        handle(ready_frames[0].clone());
+        handle(ready_frames[1].clone());
         let reassembled = timeout(Duration::from_secs(2), udp.next())
             .await
             .unwrap()
@@ -1039,7 +1033,7 @@ mod tuic {
                 .collect::<Result<_, _>>()
                 .unwrap();
         assert_eq!(frames.len(), 2);
-        conn.handle_datagram(frames[0].clone());
+        handle(frames[0].clone());
         assert!(udp.next().now_or_never().is_none());
         assert!(udp.has_pending_fragments_for_test());
         assert!(udp.has_gc_timer_for_test());
@@ -1060,7 +1054,7 @@ mod tuic {
 
         // Sending fragment 1 afterwards must not complete with the expired
         // fragment 0.
-        conn.handle_datagram(frames[1].clone());
+        handle(frames[1].clone());
         assert!(udp.next().now_or_never().is_none());
 
         // Also verify expiry during continuous small-packet traffic (where the
@@ -1070,13 +1064,13 @@ mod tuic {
                 .unwrap()
                 .collect::<Result<_, _>>()
                 .unwrap();
-        conn.handle_datagram(frames2[0].clone());
+        handle(frames2[0].clone());
         assert!(udp.next().now_or_never().is_none());
         assert!(udp.has_pending_fragments_for_test());
 
         tokio::time::sleep(Duration::from_millis(100)).await;
         let small2 = encode_single_packet(23, 12, &addr, b"small-2").unwrap();
-        conn.handle_datagram(small2);
+        handle(small2);
         let got2 = timeout(Duration::from_secs(2), udp.next())
             .await
             .unwrap()

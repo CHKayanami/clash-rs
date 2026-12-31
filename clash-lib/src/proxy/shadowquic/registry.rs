@@ -1,6 +1,7 @@
 use std::{
     collections::{HashMap, hash_map::Entry},
-    io,
+    io, mem,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -9,7 +10,7 @@ use parking_lot::Mutex;
 use tokio::sync::{Notify, mpsc::Sender};
 use tokio_util::sync::CancellationToken;
 
-use crate::session::SocksAddr;
+use crate::{proxy::utils::quic_datagram::RouteCache, session::SocksAddr};
 
 use super::ids::ContextIds;
 
@@ -36,7 +37,7 @@ struct Pending {
 struct Tables {
     next_session: u64,
     send: ContextIds,
-    recv: HashMap<u16, Route>,
+    recv: HashMap<u16, Arc<Route>>,
     received: HashMap<u64, Vec<u16>>,
     pending: HashMap<u16, Pending>,
     pending_bytes: usize,
@@ -61,7 +62,7 @@ impl Registry {
     }
 
     pub fn route(&self, id: u16) -> Option<Route> {
-        self.tables.lock().recv.get(&id).cloned()
+        self.tables.lock().recv.get(&id).map(|route| (**route).clone())
     }
 
     pub fn register(
@@ -81,7 +82,7 @@ impl Registry {
                 }
                 return Ok(());
             }
-            Entry::Vacant(entry) => { entry.insert(route.clone()); }
+            Entry::Vacant(entry) => { entry.insert(Arc::new(route.clone())); }
         }
         tables.received.entry(session).or_default().push(id);
         let pending = tables.pending.remove(&id);
@@ -100,15 +101,26 @@ impl Registry {
         Ok(())
     }
 
-    // QUIC datagrams may overtake their reliable address registration.
-    // Bound both the number of unknown IDs and the aggregate buffered payload.
-    pub fn deliver(&self, id: u16, data: Bytes) {
-        let mut tables = self.tables.lock();
-        if let Some(route) = tables.recv.get(&id).cloned() {
-            drop(tables);
-            let _ = route.sender.try_send((data, route.addr));
-            return;
+    pub fn datagram_handler(&self) -> impl FnMut(u16, Bytes) + '_ {
+        let mut cache = RouteCache::default();
+        move |id, mut data| {
+            let route = cache.resolve(id, || {
+                // Lookup and enqueue must be atomic with respect to registration.
+                let mut tables = self.tables.lock();
+                let route = tables.recv.get(&id).cloned();
+                if route.is_none() {
+                    Self::queue_pending(&mut tables, id, mem::take(&mut data));
+                }
+                route
+            });
+            if let Some(route) = route {
+                let _ = route.sender.try_send((data, route.addr.clone()));
+            }
         }
+    }
+
+    // Datagram payloads can arrive ahead of their reliable context registration.
+    fn queue_pending(tables: &mut Tables, id: u16, data: Bytes) {
         if tables.pending_bytes + data.len() > MAX_PENDING_BYTES {
             return;
         }
@@ -172,9 +184,10 @@ mod tests {
     #[tokio::test]
     async fn datagrams_overtake_registration_and_conflicting_ids_are_rejected() {
         let registry = Registry::default();
+        let mut deliver = registry.datagram_handler();
         let (sender, mut receiver) = mpsc::channel(32);
         let addr: SocksAddr = "[::1]:53".parse().unwrap();
-        registry.deliver(1, Bytes::from_static(b"early"));
+        deliver(1, Bytes::from_static(b"early"));
         registry.register(10, 1, addr.clone(), sender.clone(), CancellationToken::new()).unwrap();
         assert_eq!(receiver.recv().await.unwrap(), (Bytes::from_static(b"early"), addr.clone()));
         assert!(registry.tables.lock().pending.is_empty());
@@ -187,14 +200,37 @@ mod tests {
     }
 
     #[test]
+    fn cached_context_expires_before_id_reuse() {
+        let registry = Registry::default();
+        let mut deliver = registry.datagram_handler();
+        let addr: SocksAddr = "[::1]:53".parse().unwrap();
+        let (old, mut first) = mpsc::channel(2);
+        registry.register(1, 9, addr.clone(), old.clone(), CancellationToken::new()).unwrap();
+        deliver(9, Bytes::from_static(b"first"));
+        assert_eq!(first.try_recv().unwrap().0, b"first"[..]);
+
+        registry.remove_session(1, &[]);
+        deliver(9, Bytes::from_static(b"early"));
+        let (new, mut second) = mpsc::channel(2);
+        registry.register(2, 9, addr, new, CancellationToken::new()).unwrap();
+        deliver(9, Bytes::from_static(b"second"));
+        assert_eq!(second.try_recv().unwrap().0, b"early"[..]);
+        assert_eq!(second.try_recv().unwrap().0, b"second"[..]);
+        assert!(first.try_recv().is_err());
+        drop(old);
+        assert!(first.is_closed());
+    }
+
+    #[test]
     fn unknown_datagram_buffers_have_packet_id_byte_and_time_limits() {
         let registry = Registry::default();
+        let mut deliver = registry.datagram_handler();
         for _ in 0..100 {
-            registry.deliver(0, Bytes::from_static(b"x"));
+            deliver(0, Bytes::from_static(b"x"));
         }
         assert_eq!(registry.tables.lock().pending[&0].packets.len(), MAX_PENDING_PACKETS);
         for id in 1..1000 {
-            registry.deliver(id, Bytes::from_static(b"x"));
+            deliver(id, Bytes::from_static(b"x"));
         }
         assert_eq!(registry.tables.lock().pending.len(), MAX_PENDING_IDS);
         for pending in registry.tables.lock().pending.values_mut() {
@@ -204,7 +240,7 @@ mod tests {
         assert!(registry.tables.lock().pending.is_empty());
         assert_eq!(registry.tables.lock().pending_bytes, 0);
         for id in 0..100 {
-            registry.deliver(id, Bytes::from(vec![0; 65535]));
+            deliver(id, Bytes::from(vec![0; 65535]));
         }
         assert!(registry.tables.lock().pending_bytes <= MAX_PENDING_BYTES);
         assert_eq!(registry.tables.lock().pending.len(), MAX_PENDING_BYTES / 65535);
@@ -213,14 +249,15 @@ mod tests {
     #[tokio::test]
     async fn full_association_does_not_block_another_destination() {
         let registry = Registry::default();
+        let mut deliver = registry.datagram_handler();
         let (full, _receiver) = mpsc::channel(1);
         let (ready, mut receiver) = mpsc::channel(1);
         let addr: SocksAddr = "127.0.0.1:53".parse().unwrap();
         registry.register(0, 0, addr.clone(), full, CancellationToken::new()).unwrap();
         registry.register(1, 1, addr, ready, CancellationToken::new()).unwrap();
-        registry.deliver(0, Bytes::new());
-        registry.deliver(0, Bytes::new());
-        registry.deliver(1, Bytes::from_static(b"ready"));
+        deliver(0, Bytes::new());
+        deliver(0, Bytes::new());
+        deliver(1, Bytes::from_static(b"ready"));
         assert_eq!(receiver.recv().await.unwrap().0, b"ready"[..]);
     }
 }

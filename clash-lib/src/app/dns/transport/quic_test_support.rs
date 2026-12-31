@@ -6,9 +6,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
+use quinn::{Connection, Endpoint};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::task::JoinHandle;
+use tokio::time::timeout;
 
 use super::dial::DialContext;
 use crate::common::tls::{client_config_builder, server_config_builder};
@@ -20,7 +22,7 @@ use bytes::Bytes;
 use crate::proxy::socks::outbound::{Handler, HandlerOptions};
 use crate::session::SocksAddr;
 
-pub(crate) fn server(alpn: &[u8]) -> (quinn::Endpoint, quinn::ClientConfig) {
+pub(crate) fn server(alpn: &[u8]) -> (Endpoint, quinn::ClientConfig) {
     let rcgen::CertifiedKey { cert, signing_key } =
         rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let cert = rustls::pki_types::CertificateDer::from(cert.der().to_vec());
@@ -36,7 +38,7 @@ pub(crate) fn server(alpn: &[u8]) -> (quinn::Endpoint, quinn::ClientConfig) {
         quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap(),
     ));
     let endpoint =
-        quinn::Endpoint::server(config, "127.0.0.1:0".parse().unwrap()).unwrap();
+        Endpoint::server(config, "127.0.0.1:0".parse().unwrap()).unwrap();
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert).unwrap();
     let mut tls = client_config_builder()
@@ -47,6 +49,17 @@ pub(crate) fn server(alpn: &[u8]) -> (quinn::Endpoint, quinn::ClientConfig) {
         quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap(),
     ));
     (endpoint, client)
+}
+
+pub(crate) async fn datagram_pair() -> (Endpoint, Endpoint, Connection, Connection) {
+    let (server, config) = server(b"udp-batch-test");
+    let mut client = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    client.set_default_client_config(config);
+    let connecting = client.connect(server.local_addr().unwrap(), "localhost").unwrap();
+    let (conn, peer) = timeout(Duration::from_secs(5), async {
+        tokio::join!(connecting, async { server.accept().await.unwrap().await.unwrap() })
+    }).await.unwrap();
+    (client, server, conn.unwrap(), peer)
 }
 
 pub(super) struct SocksProxy {

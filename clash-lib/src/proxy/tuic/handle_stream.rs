@@ -1,5 +1,5 @@
 use super::{proto::decode_relay_datagram, types::TuicConnection};
-use crate::proxy::tuic::types::UdpRelayMode;
+use crate::proxy::{tuic::types::UdpRelayMode, utils::quic_datagram::RouteCache};
 use bytes::Bytes;
 use std::sync::Arc;
 use tracing::trace;
@@ -14,10 +14,6 @@ impl TuicConnection {
         drop(self.conn.accept_bi().await?);
         tracing::warn!("[relay] unexpected bidirectional stream");
         Ok(())
-    }
-
-    pub async fn accept_datagram(&self) -> anyhow::Result<Bytes> {
-        Ok(self.conn.read_datagram().await?)
     }
 
     pub async fn handle_uni_stream(self: Arc<Self>, mut recv: quinn::RecvStream) {
@@ -45,24 +41,27 @@ impl TuicConnection {
         }
     }
 
-    pub fn handle_datagram(&self, dg: Bytes) {
-        trace!("[relay] incoming datagram");
+    pub(crate) fn datagram_handler(&self) -> impl FnMut(Bytes) + '_ {
+        let mut cache = RouteCache::default();
+        move |dg| {
+            trace!("[relay] incoming datagram");
 
-        match decode_relay_datagram(dg) {
-            Ok(None) => {
-                tracing::debug!("[relay] incoming heartbeat");
-            }
-            Ok(Some(parsed)) => {
-                if self.udp_relay_mode != UdpRelayMode::Native {
-                    tracing::warn!(
-                        "[relay] received packet datagram in non-native relay mode"
-                    );
-                    return;
+            match decode_relay_datagram(dg) {
+                Ok(None) => {
+                    tracing::debug!("[relay] incoming heartbeat");
                 }
-                self.dispatch_datagram_packet(parsed);
-            }
-            Err(err) => {
-                tracing::warn!("[relay] incoming datagram decode error: {err}");
+                Ok(Some(parsed)) => {
+                    if self.udp_relay_mode != UdpRelayMode::Native {
+                        tracing::warn!(
+                            "[relay] received packet datagram in non-native relay mode"
+                        );
+                        return;
+                    }
+                    self.dispatch_datagram_packet(parsed, &mut cache);
+                }
+                Err(err) => {
+                    tracing::warn!("[relay] incoming datagram decode error: {err}");
+                }
             }
         }
     }

@@ -9,8 +9,10 @@ async fn dropping_flow_closes_it_with_all_registration_capacity_reserved() {
     let flow = fixture.connect(&outbound, &session(30001)).await;
     let association = flow.association.clone();
     let state = Arc::downgrade(&flow.state);
-    let permits: Vec<_> = (0..QUEUE_CAPACITY)
+    let permits: Vec<_> = (0..CONTROL_QUEUE_CAPACITY)
         .map(|_| association.control.try_reserve().unwrap()).collect();
+    assert_eq!(association.control.capacity(), 0);
+    assert_eq!(association.outgoing.capacity(), DATA_QUEUE_CAPACITY);
     drop(flow);
     timeout(Duration::from_secs(2), async {
         while state.upgrade().is_some() { tokio::task::yield_now().await; }

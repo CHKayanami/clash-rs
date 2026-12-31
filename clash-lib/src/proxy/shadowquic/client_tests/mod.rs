@@ -27,6 +27,12 @@ fn server(jls: bool) -> Endpoint {
 }
 
 fn server_with_uni_limit(jls: bool, max_uni_streams: u32) -> Endpoint {
+    server_with_transport(jls, |transport| {
+        transport.max_concurrent_uni_streams(max_uni_streams.into());
+    })
+}
+
+fn server_with_transport(jls: bool, configure: impl FnOnce(&mut TransportConfig)) -> Endpoint {
     crate::setup_default_crypto_provider();
     let CertifiedKey { cert, signing_key } =
         generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
@@ -50,7 +56,7 @@ fn server_with_uni_limit(jls: bool, max_uni_streams: u32) -> Endpoint {
         QuicServerConfig::try_from(crypto).unwrap(),
     ));
     let mut transport = TransportConfig::default();
-    transport.max_concurrent_uni_streams(max_uni_streams.into());
+    configure(&mut transport);
     config.transport_config(Arc::new(transport));
     Endpoint::server(config, "127.0.0.1:0".parse().unwrap()).unwrap()
 }

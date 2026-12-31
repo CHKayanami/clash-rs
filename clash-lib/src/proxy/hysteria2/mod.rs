@@ -28,6 +28,7 @@ use super::{
     utils::{
         DialEndpointGuard, new_udp_socket,
         quic_cache::{CacheEntry, CachedConnection, ConnectionCache, ConnectionLease},
+        quic_datagram::{RouteCache, receive_datagrams},
         quic_stream::{QuicBidiStream, UdpSessionTable, close_after_grace},
     },
 };
@@ -738,21 +739,7 @@ impl HysteriaConnection {
 
     async fn spawn_tasks(self: Arc<Self>) {
         tracing::trace!("hysteria2 spawn_tasks: starting datagram receive loop");
-        let err = loop {
-            match self.conn.read_datagram().await {
-                Ok(pkt) => {
-                    tracing::trace!(
-                        "hysteria2 received datagram: {} bytes",
-                        pkt.len()
-                    );
-                    self.recv_packet(pkt);
-                }
-                Err(e) => {
-                    tracing::debug!("hysteria2 read datagram stopped: {}", e);
-                    break e;
-                }
-            }
-        };
+        let err = receive_datagrams(&self.conn, self.datagram_handler()).await;
         let senders = self.udp_sessions.lock().close();
         drop(senders);
         if !self.is_alive() {
@@ -850,7 +837,12 @@ impl HysteriaConnection {
         Ok(())
     }
 
-    pub fn recv_packet(&self, pkt: Bytes) {
+    fn datagram_handler(&self) -> impl FnMut(Bytes) + '_ {
+        let mut cache = RouteCache::default();
+        move |pkt| self.recv_packet(pkt, &mut cache)
+    }
+
+    fn recv_packet(&self, pkt: Bytes, cache: &mut RouteCache<u32, Sender<HysUdpPacket>>) {
         tracing::trace!("hysteria2 recv_packet: {} bytes", pkt.len());
         let raw = match RawHysUdpPacket::parse(pkt) {
             Ok(p) => p,
@@ -860,14 +852,16 @@ impl HysteriaConnection {
             }
         };
         let session_id = raw.session_id;
-        let incoming = self.udp_sessions.lock().get(&session_id).cloned();
+        let incoming = cache.resolve(session_id, || {
+            self.udp_sessions.lock().route(&session_id)
+        });
         let Some(incoming) = incoming else {
             tracing::warn!("hysteria2 udp session not found: {}", session_id);
             return;
         };
 
         // Every UDP session on this connection is served by the single
-        // `read_datagram` loop that calls us, so awaiting a full channel
+        // `receive_datagrams` loop that calls us, so awaiting a full channel
         // here stalled *all* of them behind one slow consumer. Dropping is
         // the right answer for UDP.
         let permit = match incoming.try_reserve() {

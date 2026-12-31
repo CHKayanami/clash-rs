@@ -56,7 +56,9 @@ use crate::common::io::datagram_relay::relay;
 use crate::proxy::{DatagramConnector, AnyOutboundDatagram, ProtocolOutbound, datagram::UdpPacket,
     dispatch_datagram};
 
-const QUEUE_CAPACITY: usize = 64;
+// Bursts can fill the nonblocking data queue. Flow registration waits for space.
+const DATA_QUEUE_CAPACITY: usize = 256;
+const CONTROL_QUEUE_CAPACITY: usize = 64;
 const POOL_SHARDS: usize = 16;
 
 #[derive(Clone)]
@@ -357,8 +359,8 @@ impl UdpAssociationPool {
         sess: &Session, unresolved_fake: bool, permit: OwnedSemaphorePermit) -> io::Result<Arc<Association>> {
         let (close_tx, close_rx) = oneshot::channel();
         let guard = self.config.manager.register_udp_association(id, close_tx);
-        let (outgoing, packets) = mpsc::channel(QUEUE_CAPACITY);
-        let (control, commands) = mpsc::channel(QUEUE_CAPACITY);
+        let (outgoing, packets) = mpsc::channel(DATA_QUEUE_CAPACITY);
+        let (control, commands) = mpsc::channel(CONTROL_QUEUE_CAPACITY);
         let force_source = (unresolved_fake || !datagram.reports_peer_source()).then(||
             sess.orig_destination.clone().unwrap_or_else(|| sess.destination.clone()));
         #[cfg(feature = "tun")]

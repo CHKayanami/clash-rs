@@ -191,7 +191,7 @@ pub(crate) fn close_after_grace<C: QuicConnectionOps>(
 /// is already closed), subsequent registrations fail and drop their sender
 /// immediately so receivers wake with `None` instead of waiting forever.
 pub(crate) struct UdpSessionTable<K, V> {
-    sessions: HashMap<K, Option<Sender<V>>>,
+    sessions: HashMap<K, Option<Arc<Sender<V>>>>,
     closed: bool,
 }
 
@@ -209,21 +209,26 @@ impl<K: Eq + Hash, V> UdpSessionTable<K, V> {
         if self.closed {
             return false;
         }
-        self.sessions.insert(id, Some(tx));
+        self.sessions.insert(id, Some(Arc::new(tx)));
         true
     }
 
+    #[cfg(any(test, feature = "tuic"))]
     pub(crate) fn get(&self, id: &K) -> Option<&Sender<V>> {
-        self.sessions.get(id)?.as_ref()
+        self.sessions.get(id)?.as_deref()
+    }
+
+    pub(crate) fn route(&self, id: &K) -> Option<Arc<Sender<V>>> {
+        self.sessions.get(id)?.clone()
     }
 
     pub(crate) fn remove(&mut self, id: &K) -> Option<Sender<V>> {
-        self.sessions.remove(id).flatten()
+        self.sessions.remove(id).flatten().map(Arc::unwrap_or_clone)
     }
 
     /// Drop the returned senders after unlocking. Receivers can wake inline.
     #[must_use]
-    pub(crate) fn close(&mut self) -> HashMap<K, Option<Sender<V>>> {
+    pub(crate) fn close(&mut self) -> HashMap<K, Option<Arc<Sender<V>>>> {
         self.closed = true;
         mem::take(&mut self.sessions)
     }
@@ -260,13 +265,13 @@ impl<V> UdpSessionTable<u16, V> {
         while self.sessions.contains_key(&id) {
             id = id.wrapping_add(1);
         }
-        self.sessions.insert(id, Some(tx));
+        self.sessions.insert(id, Some(Arc::new(tx)));
         Ok(id)
     }
 
     // Stop routing immediately, but reserve the ID until dissociation ends.
     pub(crate) fn detach(&mut self, id: u16) -> Option<Sender<V>> {
-        self.sessions.get_mut(&id)?.take()
+        self.sessions.get_mut(&id)?.take().map(Arc::unwrap_or_clone)
     }
 }
 
