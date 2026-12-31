@@ -8,7 +8,7 @@ mod auth;
 mod connector;
 use connector::Client;
 use russh::{
-    ChannelStream, Preferred,
+    ChannelStream,
     client::{self, Handle, Msg},
     kex::*,
     keys::Algorithm,
@@ -170,15 +170,10 @@ impl OutboundHandler for Handler {
             None => Default::default(),
         };
         // TODO: make inactivity_timeout configurable
-        let config = client::Config {
-            inactivity_timeout: Some(Duration::from_secs(5)),
-            preferred: Preferred {
-                kex,
-                key,
-                ..Default::default()
-            },
-            ..<_>::default()
-        };
+        let mut config = client::Config::default();
+        config.inactivity_timeout = Some(Duration::from_secs(5));
+        config.preferred.kex = kex;
+        config.preferred.key = key;
 
         let config = Arc::new(config);
 

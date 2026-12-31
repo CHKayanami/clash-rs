@@ -88,7 +88,7 @@ percent-encoding = "2"
 bytes = "1"
 ipnet = "2"
 regex = "1"
-fancy-regex = "0.21"
+fancy-regex = "0.22"
 byteorder = "1"
 moka = { version = "0.12", features = ["future", "sync"] }
 uuid = { version = "1", features = ["v4", "v5", "fast-rng", "macro-diagnostics", "serde"] }
@@ -161,7 +161,7 @@ rand = "0.10"
 tracing = "0.1"
 
 shadowsocks = { package = "clash-shadowsocks", path = "../clash-shadowsocks", optional = true, default-features = false, features = ["aead-cipher-2022", "stream-cipher", "aead-cipher-extra"] }
-maxminddb = "0.34"
+maxminddb = "0.35"
 public-suffix = "0.2"
 murmur3 = "0.6"
 
@@ -181,7 +181,7 @@ digest = "0.11.3"
 memory-stats = "1.0.0"
 
 # ssh
-russh = { version = "0.66.2", default-features = false, optional = true, features = [
+russh = { version = "0.67.1", default-features = false, optional = true, features = [
     "aws-lc-rs",
     "cipher-aes-cbc", "cipher-aes-ctr", "cipher-aes-gcm",
     "kex-dh", "kex-ecdh", "hash-sha1",
@@ -191,18 +191,18 @@ dirs = { version = "7.0", optional = true }
 totp-rs = { version = "6.0", features = ["serde"], optional = true }
 
 # shadowquic
-quinn-jls = { version = "0.4.0", optional = true, default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
-quinn-proto-jls = { version = "0.4.0", optional = true, default-features = false }
+quinn-jls = { version = "0.5.3", optional = true, default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+quinn-proto-jls = { version = "0.5.3", optional = true, default-features = false }
 brutal-core = { version = "0.1", optional = true }
 
 # experimental
-tailscale = { version = "0.7", optional = true }
+tailscale = { version = "0.8", optional = true }
 
 aws-lc-rs = { version = "1.18.2", default-features = false }
 
 # tproxy
 tempfile = "3.27"
-quick_cache = "0.8"
+quick_cache = "1"
 
 [dev-dependencies]
 mockall = "0.15"
