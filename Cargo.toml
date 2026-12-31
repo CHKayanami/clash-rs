@@ -79,6 +79,6 @@ needless_collect = "deny"
 
 [patch.crates-io]
 boring-sys = { git = "https://github.com/CHKayanami/boring-sys", rev = "d35cf29760a44f3c45a1199451aeca83bbae1d82" }
-quinn = { git = "https://github.com/quinn-rs/quinn", rev = "ae95a333f7e3c56406b357b013438a75abbdf94d" }
-quinn-proto = { git = "https://github.com/quinn-rs/quinn", rev = "ae95a333f7e3c56406b357b013438a75abbdf94d" }
-quinn-udp = { git = "https://github.com/quinn-rs/quinn", rev = "ae95a333f7e3c56406b357b013438a75abbdf94d" }
+quinn = { git = "https://github.com/CHKayanami/quinn", rev = "f207427771543394b07ad8c200c99554cf198881" }
+quinn-proto = { git = "https://github.com/CHKayanami/quinn", rev = "f207427771543394b07ad8c200c99554cf198881" }
+quinn-udp = { git = "https://github.com/CHKayanami/quinn", rev = "f207427771543394b07ad8c200c99554cf198881" }
