@@ -50,7 +50,7 @@ async fn find_group_by_name(
     mut req: Request<axum::body::Body>,
     next: Next,
 ) -> Response {
-    let outbound_manager = state.outbound_manager.clone();
+    let outbound_manager = state.outbound_manager;
     match outbound_manager.get_outbound(&name) {
         Some(proxy) => {
             req.extensions_mut().insert(proxy);
@@ -67,7 +67,7 @@ async fn get_group_delay(
     Extension(proxy): Extension<OutboundNode>,
     Query(q): Query<DelayRequest>,
 ) -> impl IntoResponse {
-    let outbound_manager = state.outbound_manager.clone();
+    let outbound_manager = state.outbound_manager;
     let timeout = Duration::from_millis(q.timeout.into());
     let name = proxy.name().to_owned();
 

@@ -245,8 +245,9 @@ impl From<&Session> for FlowKey {
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct ClosedFlowEntry {
-    pub conn_count: usize,
+pub struct FlowEntry {
+    active_count: usize,
+    conn_count: usize,
     pub upload_total: u64,
     pub download_total: u64,
     pub src_ips: Vec<IpAddr>,
@@ -256,6 +257,73 @@ pub struct ClosedFlowEntry {
     pub country: Option<String>,
     pub asn: Option<String>,
     pub last_seen: DateTime<Utc>,
+}
+
+impl FlowEntry {
+    fn new(info: &TrackerInfo) -> Self {
+        let mut entry = Self {
+            last_seen: info.start_time,
+            ..Self::default()
+        };
+        entry.add(info);
+        entry
+    }
+
+    pub(crate) fn new_active(info: &TrackerInfo) -> Self {
+        let mut entry = Self::new(info);
+        entry.active_count = 1;
+        entry
+    }
+
+    pub(crate) fn add_active(&mut self, info: &TrackerInfo) {
+        self.add(info);
+        self.active_count += 1;
+    }
+
+    fn add(&mut self, info: &TrackerInfo) {
+        const MAX_SRC_IPS: usize = 32;
+        let src_ip = info.session_holder.source.ip();
+        self.conn_count += 1;
+        self.upload_total += info.upload_total();
+        self.download_total += info.download_total();
+        if self.src_ips.len() < MAX_SRC_IPS && !self.src_ips.contains(&src_ip) {
+            self.src_ips.push(src_ip);
+        }
+        if info.start_time > self.last_seen {
+            self.last_seen = info.start_time;
+        }
+        if self.rule.is_empty() && !info.rule.is_empty() {
+            self.rule = info.rule.clone();
+        }
+        if self.rule_payload.is_empty() && !info.rule_payload.is_empty() {
+            self.rule_payload = info.rule_payload.clone();
+        }
+        if self.chains.is_empty() {
+            self.chains = info.session_holder.proxy_chain.snapshot();
+        }
+        if self.country.is_none() {
+            self.country = info.session_holder.country.clone();
+        }
+        if self.asn.is_none() {
+            self.asn = info.session_holder.asn.clone();
+        }
+    }
+
+    pub(crate) fn conn_count(&self) -> usize {
+        self.conn_count
+    }
+
+    pub(crate) fn active_count(&self) -> usize {
+        self.active_count
+    }
+
+    pub(crate) fn closed_count(&self) -> usize {
+        self.conn_count.saturating_sub(self.active_count)
+    }
+
+    pub(crate) fn bytes_total(&self) -> u64 {
+        self.upload_total + self.download_total
+    }
 }
 
 /// The close notifier is an `Option` so that [`Manager::close`] can *take* it
@@ -282,7 +350,7 @@ enum StatsCommand {
         since: Option<DateTime<Utc>>,
         reply: oneshot::Sender<Vec<ClosedConnection>>,
     },
-    GetClosedFlows(oneshot::Sender<HashMap<FlowKey, ClosedFlowEntry>>),
+    GetClosedFlows(oneshot::Sender<HashMap<FlowKey, FlowEntry>>),
 }
 
 pub struct Manager {
@@ -340,7 +408,7 @@ impl Manager {
         cancel: CancellationToken,
     ) {
         const MAX_CLOSED_FLOWS: usize = 500;
-        let mut closed_flows: LruCache<FlowKey, ClosedFlowEntry> =
+        let mut closed_flows: LruCache<FlowKey, FlowEntry> =
             LruCache::new(NonZeroUsize::new(MAX_CLOSED_FLOWS).unwrap());
 
         let mut history = VecDeque::new();
@@ -384,63 +452,14 @@ impl Manager {
     }
 
     fn record_closed_flow(
-        closed_flows: &mut LruCache<FlowKey, ClosedFlowEntry>,
+        closed_flows: &mut LruCache<FlowKey, FlowEntry>,
         info: &TrackerInfo,
     ) {
-        let conn_upload = info.upload_total();
-        let conn_download = info.download_total();
-        let src_ip = info.session_holder.source.ip();
-
         let key = FlowKey::from(&info.session_holder);
-
-        const MAX_SRC_IPS: usize = 32;
-
         if let Some(entry) = closed_flows.get_mut(&key) {
-            entry.conn_count += 1;
-            entry.upload_total += conn_upload;
-            entry.download_total += conn_download;
-            if entry.src_ips.len() < MAX_SRC_IPS && !entry.src_ips.contains(&src_ip)
-            {
-                entry.src_ips.push(src_ip);
-            }
-            if info.start_time > entry.last_seen {
-                entry.last_seen = info.start_time;
-            }
-            if entry.rule.is_empty() && !info.rule.is_empty() {
-                entry.rule = info.rule.clone();
-            }
-            if entry.rule_payload.is_empty() && !info.rule_payload.is_empty() {
-                entry.rule_payload = info.rule_payload.clone();
-            }
-            if entry.chains.is_empty() {
-                let c = info.session_holder.proxy_chain.snapshot();
-                if !c.is_empty() {
-                    entry.chains = c;
-                }
-            }
-            if entry.country.is_none() {
-                entry.country = info.session_holder.country.clone();
-            }
-            if entry.asn.is_none() {
-                entry.asn = info.session_holder.asn.clone();
-            }
+            entry.add(info);
         } else {
-            let chains = info.session_holder.proxy_chain.snapshot();
-            closed_flows.push(
-                key,
-                ClosedFlowEntry {
-                    conn_count: 1,
-                    upload_total: conn_upload,
-                    download_total: conn_download,
-                    src_ips: vec![src_ip],
-                    rule: info.rule.clone(),
-                    rule_payload: info.rule_payload.clone(),
-                    chains,
-                    country: info.session_holder.country.clone(),
-                    asn: info.session_holder.asn.clone(),
-                    last_seen: info.start_time,
-                },
-            );
+            closed_flows.push(key, FlowEntry::new(info));
         }
     }
 
@@ -509,7 +528,7 @@ impl Manager {
     /// Return a snapshot of pre-aggregated recently closed flows.
     pub async fn closed_flows_snapshot(
         &self,
-    ) -> HashMap<FlowKey, ClosedFlowEntry> {
+    ) -> HashMap<FlowKey, FlowEntry> {
         let (reply_tx, reply_rx) = oneshot::channel();
         if self.tx.send(StatsCommand::GetClosedFlows(reply_tx)).await.is_ok() {
             reply_rx.await.unwrap_or_default()
@@ -949,7 +968,9 @@ mod tests {
         };
 
         let entry = closed.get(&key).expect("flow key should exist");
-        assert_eq!(entry.conn_count, 2);
+        assert_eq!(entry.conn_count(), 2);
+        assert_eq!(entry.active_count(), 0);
+        assert_eq!(entry.closed_count(), 2);
         assert_eq!(entry.upload_total, 400);
         assert_eq!(entry.download_total, 600);
         assert_eq!(entry.src_ips.len(), 2);

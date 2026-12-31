@@ -63,18 +63,19 @@ pub fn routes(outbound_manager: ThreadSafeOutboundManager) -> Router<Arc<AppStat
 }
 
 async fn get_providers(State(state): State<ProviderState>) -> impl IntoResponse {
-    let outbound_manager = state.outbound_manager.clone();
+    let outbound_manager = state.outbound_manager;
     let mut res = HashMap::new();
 
     let mut providers = HashMap::new();
 
     for (name, p) in outbound_manager.get_proxy_providers() {
-        let proxies = p.proxies();
-        let proxies = futures::future::join_all(
-            proxies.iter().map(|x| outbound_manager.get_proxy(x)),
-        );
+        let nodes = p.proxies();
+        let mut proxies = Vec::with_capacity(nodes.len());
+        for node in nodes.iter() {
+            proxies.push(outbound_manager.get_proxy(node).await);
+        }
         let mut m = p.as_map().await;
-        m.insert("proxies".to_owned(), Box::new(proxies.await));
+        m.insert("proxies".to_owned(), Box::new(proxies));
         providers.insert(name, m);
     }
 
@@ -92,7 +93,7 @@ async fn find_proxy_provider_by_name(
     mut req: Request<axum::body::Body>,
     next: Next,
 ) -> Response {
-    let outbound_manager = state.outbound_manager.clone();
+    let outbound_manager = state.outbound_manager;
     match outbound_manager.get_proxy_provider(&provider_name) {
         Some(provider) => {
             req.extensions_mut().insert(provider);
@@ -179,7 +180,7 @@ async fn get_proxy(
     Extension(proxy): Extension<OutboundNode>,
     State(state): State<ProviderState>,
 ) -> impl IntoResponse {
-    let outbound_manager = state.outbound_manager.clone();
+    let outbound_manager = state.outbound_manager;
     axum::response::Json(outbound_manager.get_proxy(&proxy).await)
 }
 
@@ -198,7 +199,7 @@ async fn get_proxy_delay(
     Extension(proxy): Extension<OutboundNode>,
     Query(q): Query<ProviderProxyDelayRequest>,
 ) -> impl IntoResponse {
-    let outbound_manager = state.outbound_manager.clone();
+    let outbound_manager = state.outbound_manager;
     let timeout = Duration::from_millis(q.timeout.into());
     let n = proxy.name().to_owned();
     let url = if !q.url.is_empty() {

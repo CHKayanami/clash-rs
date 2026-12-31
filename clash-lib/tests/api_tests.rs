@@ -1001,6 +1001,39 @@ async fn test_rules_endpoint() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn test_websocket_routes_with_query_token() {
+    use futures::StreamExt;
+    use serde_json::{Value, from_str};
+    use tokio::time::timeout;
+    use tokio_tungstenite::{connect_async, tungstenite::Error};
+
+    let (_clash, port) = start_unique_client();
+    for path in ["connections", "traffic", "logs", "ws/flows"] {
+        let url = format!("ws://127.0.0.1:{port}/{path}?token=clash-rs");
+        let (mut socket, _) = connect_async(url).await.unwrap();
+        // Logs are event-driven and may have no messages.
+        if path != "logs" {
+            let frame = timeout(Duration::from_secs(3), socket.next())
+                .await.expect("missing initial snapshot")
+                .unwrap().unwrap();
+            let data: Value = from_str(frame.to_text().unwrap()).unwrap();
+            match path {
+                "connections" => assert!(data["connections"].is_array()),
+                "traffic" => assert!(data["connCount"].is_number()),
+                _ => assert!(data.is_array()),
+            }
+        }
+        socket.close(None).await.unwrap();
+    }
+
+    let url = format!("ws://127.0.0.1:{port}/connections?token=clash-rs&interval=bad");
+    assert!(matches!(
+        connect_async(url).await,
+        Err(Error::Http(response)) if response.status() == http::StatusCode::BAD_REQUEST
+    ));
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn test_auth_required() {
     let (_clash, api_port) = start_unique_client();
 
@@ -1171,6 +1204,13 @@ async fn test_get_connections_rest() {
         json.get("uploadTotal").is_some(),
         "response should have 'uploadTotal' field"
     );
+
+    let url = format!("{url}?interval=bad");
+    let response = send_http_request(url.parse().unwrap(), auth_get(&url))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), http::StatusCode::OK);
+    assert!(parse_json(response).await["connections"].is_array());
 }
 
 // ---------------------------------------------------------------------------

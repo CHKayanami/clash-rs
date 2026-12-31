@@ -20,9 +20,8 @@ pub struct GetMemoryResponse {
 }
 
 pub async fn handle(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let mgr = state.statistics_manager.clone();
     let snapshot = GetMemoryResponse {
-        inuse: mgr.memory_usage(),
+        inuse: state.statistics_manager.memory_usage(),
         oslimit: 0,
     };
     Json(snapshot).into_response()

@@ -2,38 +2,21 @@ use std::sync::Arc;
 
 use axum::{
     Json, Router,
-    body::Body,
-    extract::{FromRequest, Path, Query, Request, State, WebSocketUpgrade},
+    extract::{Path, Query, State},
     response::IntoResponse,
     routing::{delete, get},
 };
 use chrono::{TimeDelta, Utc};
-use http::{HeaderMap, StatusCode};
+use http::StatusCode;
 use serde::Deserialize;
 
-use crate::app::{
-    api::{AppState, StreamSamplers, handlers::utils::is_request_websocket, websocket::serve_frames},
-    dispatcher::StatisticsManager,
-};
+use crate::app::api::AppState;
 
-#[derive(Clone)]
-struct ConnectionState {
-    statistics_manager: Arc<StatisticsManager>,
-    samplers: Arc<StreamSamplers>,
-}
-
-pub fn routes(
-    statistics_manager: Arc<StatisticsManager>,
-    samplers: Arc<StreamSamplers>,
-) -> Router<Arc<AppState>> {
+pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/", get(get_connections).delete(close_all_connection))
         .route("/closed", get(get_closed_connections))
         .route("/{id}", delete(close_connection))
-        .with_state(ConnectionState {
-            statistics_manager,
-            samplers,
-        })
 }
 
 #[derive(Deserialize)]
@@ -48,29 +31,12 @@ pub struct ClosedConnectionsQuery {
     pub minutes: Option<u64>,
 }
 
-async fn get_connections(
-    headers: HeaderMap,
-    State(state): State<ConnectionState>,
-    q: Query<GetConnectionsQuery>,
-    req: Request<Body>,
-) -> impl IntoResponse {
-    if is_request_websocket(&headers) {
-        if let Ok(ws) = WebSocketUpgrade::from_request(req, &state).await {
-            let interval = std::time::Duration::from_secs(q.interval.unwrap_or(2).max(1));
-            let frames = state
-                .samplers
-                .subscribe_connections(state.statistics_manager.clone(), interval);
-            return serve_frames(ws, frames, &state.samplers);
-        }
-    }
-
-    let mgr = state.statistics_manager;
-    let snapshot = mgr.snapshot();
-    Json(snapshot).into_response()
+async fn get_connections(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(state.statistics_manager.snapshot())
 }
 
 async fn get_closed_connections(
-    State(state): State<ConnectionState>,
+    State(state): State<Arc<AppState>>,
     Query(query): Query<ClosedConnectionsQuery>,
 ) -> impl IntoResponse {
     let since = match query.minutes {
@@ -90,10 +56,9 @@ async fn get_closed_connections(
 }
 
 async fn close_connection(
-    State(state): State<ConnectionState>,
+    State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    let mgr = state.statistics_manager;
     let Ok(num_id) = id.parse::<u64>() else {
         return (
             StatusCode::BAD_REQUEST,
@@ -101,28 +66,30 @@ async fn close_connection(
         )
             .into_response();
     };
-    mgr.close(num_id);
+    state.statistics_manager.close(num_id);
     (StatusCode::OK, format!("connection {id} closed")).into_response()
 }
 
 async fn close_all_connection(
-    State(state): State<ConnectionState>,
+    State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
-    let mgr = state.statistics_manager;
-    mgr.close_all();
+    state.statistics_manager.close_all();
     (StatusCode::OK, "all connections closed").into_response()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::body::to_bytes;
+    use axum::{body::{Body, to_bytes}, extract::Request};
     use http::header::CONTENT_TYPE;
     use serde_json::{Value, from_slice};
     use tokio::sync::{broadcast, oneshot};
     use tower::ServiceExt;
 
-    use crate::app::dispatcher::TrackerInfo;
+    use crate::app::{
+        api::StreamSamplers,
+        dispatcher::{StatisticsManager, TrackerInfo},
+    };
 
     #[tokio::test]
     async fn closed_history_and_close_by_id_share_connections_route() {
@@ -130,7 +97,7 @@ mod tests {
         let stats_cancel = manager.start_for_test();
         let samplers = Arc::new(StreamSamplers::default());
         let app: Router = Router::new()
-            .nest("/connections", routes(manager.clone(), samplers.clone()))
+            .nest("/connections", routes())
             .with_state(Arc::new(AppState {
                 instance_id: String::new(),
                 log_source_tx: broadcast::channel(1).0,

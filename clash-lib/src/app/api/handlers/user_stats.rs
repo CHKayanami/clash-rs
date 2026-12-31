@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
-use axum::{Json, extract::State};
+use axum::{Json, extract::State, response::IntoResponse};
 
-use crate::app::{api::AppState, dispatcher::StatisticsManager};
+use crate::app::api::AppState;
 
 /// `GET /user-stats`
 ///
@@ -10,11 +10,6 @@ use crate::app::{api::AppState, dispatcher::StatisticsManager};
 /// resets all counters.  Intended for FAC to poll periodically (≤ every 60 s).
 ///
 /// Response: `{ "<user_id>": { "upload": <bytes>, "download": <bytes> }, … }`
-pub async fn handle(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
-    let mgr: Arc<StatisticsManager> = state.statistics_manager.clone();
-    let stats = mgr.drain_user_stats();
-    Json(
-        serde_json::to_value(stats)
-            .unwrap_or(serde_json::Value::Object(serde_json::Map::new())),
-    )
+pub async fn handle(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(state.statistics_manager.drain_user_stats())
 }

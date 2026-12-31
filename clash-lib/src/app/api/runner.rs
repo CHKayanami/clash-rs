@@ -11,7 +11,6 @@ use futures::future::try_join_all;
 use http::{Method, StatusCode, header};
 use tokio_util::sync::CancellationToken;
 use tokio::sync::broadcast::Sender;
-use tower::ServiceBuilder;
 use tower_http::{
     cors::{AllowOrigin, Any, CorsLayer},
     services::ServeDir,
@@ -116,12 +115,11 @@ impl AsyncService for ApiRunner {
 
         let cors = self.build_cors_layer();
         let instance_id = Uuid::new_v4().to_string();
-        let samplers = Arc::new(StreamSamplers::new(ctx.clone()));
         let app_state = Arc::new(AppState {
             instance_id: instance_id.clone(),
             log_source_tx: self.log_source.clone(),
             statistics_manager: current_ctx.statistics_manager.clone(),
-            samplers: samplers.clone(),
+            samplers: Arc::new(StreamSamplers::new(ctx.clone())),
         });
 
         let mut router = Router::new()
@@ -169,17 +167,8 @@ impl AsyncService for ApiRunner {
                 "/providers/rules",
                 handlers::provider::rule_routes(current_ctx.router.clone()),
             )
-            .nest(
-                "/connections",
-                handlers::connection::routes(
-                    current_ctx.statistics_manager.clone(),
-                    samplers.clone(),
-                ),
-            )
-            .nest(
-                "/flows",
-                handlers::flows::routes(current_ctx.statistics_manager.clone()),
-            )
+            .nest("/connections", handlers::connection::routes())
+            .nest("/flows", handlers::flows::routes())
             .nest(
                 "/dns",
                 handlers::dns::routes(current_ctx.dns_resolver.clone()),
@@ -197,7 +186,14 @@ impl AsyncService for ApiRunner {
             ))
             .route_layer(cors)
             .with_state(app_state)
-            .layer(ServiceBuilder::new().layer(TraceLayer::new_for_http()));
+            .layer(TraceLayer::new_for_http().make_span_with(|req: &Request| {
+                tracing::debug_span!(
+                    "request",
+                    method = %req.method(),
+                    path = %req.uri().path(),
+                    version = ?req.version(),
+                )
+            }));
 
         async fn ui_redirect(uri: http::Uri) -> Redirect {
             if let Some(query) = uri.query() {

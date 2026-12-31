@@ -184,7 +184,7 @@ async fn failed_or_retried_registration_does_not_record_spurious_closed_flows() 
         dst_port: 30001,
         is_tcp: false,
     };
-    assert_eq!(closed.get(&fake_key).map(|entry| entry.conn_count), Some(1));
+    assert_eq!(closed.get(&fake_key).map(|entry| entry.conn_count()), Some(1));
 
     let flow = inert_flow();
     flow.association.outgoing.try_send(Outgoing {

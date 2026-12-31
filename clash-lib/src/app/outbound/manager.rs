@@ -21,10 +21,13 @@ use crate::{
     Error,
     app::{
         dns::ThreadSafeDNSResolver,
-        ecmp::{EcmpConnector, EcmpManager, GlobalEcmpConfig, quic::attach_quic_handler},
+        ecmp::{
+            EcmpConnector, EcmpManager, EcmpProxySummary, GlobalEcmpConfig,
+            quic::attach_quic_handler,
+        },
         profile::ThreadSafeCacheFile,
         remote_content_manager::{
-            ProxyManager,
+            DelayHistory, ProxyManager,
             healthcheck::HealthCheck,
             providers::{
                 ProviderVehicleType, ThreadSafeProviderVehicle, file_vehicle,
@@ -55,7 +58,8 @@ use crate::{
     runner::ServiceContext,
 };
 use anyhow::Result;
-use erased_serde::Serialize;
+use erased_serde::Serialize as ErasedSerialize;
+use serde::Serialize;
 use fancy_regex::Regex;
 use hyper::Uri;
 use std::{
@@ -68,6 +72,32 @@ use tokio::{task::spawn_blocking, time::{Instant, MissedTickBehavior, interval_a
 use tracing::{debug, error, info, warn};
 
 static RESERVED_PROVIDER_NAME: &str = "default";
+
+#[derive(Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct ProxyResponse {
+    id: String,
+    history: Vec<DelayHistory>,
+    alive: bool,
+    name: String,
+    #[serde(rename = "type")]
+    kind: String,
+    udp: bool,
+    uot: bool,
+    xudp: bool,
+    tfo: bool,
+    mptcp: bool,
+    smux: bool,
+    interface: &'static str,
+    dialer_proxy: &'static str,
+    routing_mark: u32,
+    provider_name: String,
+    extra: HashMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ecmp: Option<EcmpProxySummary>,
+    #[serde(flatten)]
+    fields: HashMap<String, Box<dyn ErasedSerialize + Send>>,
+}
 
 pub struct OutboundManager {
     /// Shared registry used by both OutboundManager lookups and the DNS /
@@ -281,63 +311,41 @@ impl OutboundManager {
     }
 
     /// Get all proxies in the manager, excluding those in providers.
-    pub async fn get_proxies(&self) -> HashMap<String, Box<dyn Serialize + Send>> {
-        let mut r = HashMap::new();
-
+    pub async fn get_proxies(&self) -> HashMap<String, ProxyResponse> {
         let handlers = self.registry.load_full();
-
-        for (k, v) in handlers.iter() {
-            let mut m = v.as_map().await;
-
-            self.apply_common_proxy_fields(&mut m, v, k).await;
-
-            r.insert(k.clone(), Box::new(m) as _);
+        let mut proxies = HashMap::with_capacity(handlers.len());
+        for (name, node) in handlers.iter() {
+            proxies.insert(name.clone(), self.proxy_response(node, name).await);
         }
-
-        r
+        proxies
     }
 
-    pub async fn get_proxy(
-        &self,
-        proxy: &OutboundNode,
-    ) -> HashMap<String, Box<dyn Serialize + Send>> {
-        let mut r = proxy.as_map().await;
-        self.apply_common_proxy_fields(&mut r, proxy, proxy.name())
-            .await;
-
-        r
+    pub async fn get_proxy(&self, proxy: &OutboundNode) -> ProxyResponse {
+        self.proxy_response(proxy, proxy.name()).await
     }
 
-    async fn apply_common_proxy_fields(
-        &self,
-        m: &mut HashMap<String, Box<dyn Serialize + Send>>,
-        proxy: &OutboundNode,
-        name: &str,
-    ) {
+    async fn proxy_response(&self, proxy: &OutboundNode, name: &str) -> ProxyResponse {
+        let fields = proxy.as_map().await;
         let (alive, history) = self.proxy_manager.health_snapshot(proxy);
-        let support_udp = proxy.support_udp().await;
-
-        m.insert("id".to_string(), Box::new(proxy.api_id()));
-        m.insert("history".to_string(), Box::new(history));
-        m.insert("alive".to_string(), Box::new(alive));
-        m.insert("name".to_string(), Box::new(name.to_owned()));
-        m.insert("type".to_string(), Box::new(proxy.proto().to_string()));
-        m.insert("udp".to_string(), Box::new(support_udp));
-        m.insert("uot".to_string(), Box::new(false));
-        m.insert("xudp".to_string(), Box::new(false));
-        m.insert("tfo".to_string(), Box::new(false));
-        m.insert("mptcp".to_string(), Box::new(false));
-        m.insert("smux".to_string(), Box::new(false));
-        m.insert("interface".to_string(), Box::new(""));
-        m.insert("dialer-proxy".to_string(), Box::new(""));
-        m.insert("routing-mark".to_string(), Box::new(0));
-        m.insert("provider-name".to_string(), Box::new(proxy.provider_name().to_owned()));
-        m.insert(
-            "extra".to_string(),
-            Box::new(HashMap::<String, String>::new()),
-        );
-        if let Some(ecmp) = proxy.ecmp_summary() {
-            m.insert("ecmp".to_string(), Box::new(ecmp));
+        ProxyResponse {
+            id: proxy.api_id(),
+            history,
+            alive,
+            name: name.to_owned(),
+            kind: proxy.proto().to_string(),
+            udp: proxy.support_udp().await,
+            uot: false,
+            xudp: false,
+            tfo: false,
+            mptcp: false,
+            smux: false,
+            interface: "",
+            dialer_proxy: "",
+            routing_mark: 0,
+            provider_name: proxy.provider_name().to_owned(),
+            extra: HashMap::new(),
+            ecmp: proxy.ecmp_summary(),
+            fields,
         }
     }
 
@@ -1319,6 +1327,13 @@ mod tests {
         let second = to_value(manager.get_proxy(&b[0]).await).unwrap();
         let fresh = to_value(manager.get_proxy(&replacement[0]).await).unwrap();
         assert_eq!(local["id"], local_id);
+        assert_eq!(local["dialer-proxy"], "");
+        assert_eq!(local["routing-mark"], 0);
+        assert!(local["extra"].as_object().unwrap().is_empty());
+        assert!(local.get("ecmp").is_none());
+        for key in ["uot", "xudp", "tfo", "mptcp", "smux"] {
+            assert_eq!(local[key], false);
+        }
         assert_eq!(local["provider-name"], "");
         assert_eq!(first["provider-name"], "A");
         assert_eq!(second["provider-name"], "B");

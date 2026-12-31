@@ -44,16 +44,16 @@ pub async fn group_url_test(
     }
 }
 
-pub fn is_request_websocket(header: &HeaderMap) -> bool {
-    header
-        .get(header::CONNECTION)
-        .and_then(|x| x.to_str().ok().map(|x| x.to_ascii_lowercase()))
-        // Firefox sends "Connection: keep-alive, Upgrade"
-        .is_some_and(|x| x.contains(&"upgrade".to_ascii_lowercase()))
-        && header
-            .get(header::UPGRADE)
-            .and_then(|x| x.to_str().ok().map(|x| x.to_ascii_lowercase()))
-            == Some("websocket".to_ascii_lowercase())
+pub fn is_request_websocket(headers: &HeaderMap) -> bool {
+    headers.get(header::UPGRADE)
+        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket"))
+        && headers.get_all(header::CONNECTION).iter().any(|v| {
+            v.to_str().is_ok_and(|value| {
+                value.split(',').any(|token| {
+                    token.trim().eq_ignore_ascii_case("upgrade")
+                })
+            })
+        })
 }
 
 #[cfg(test)]

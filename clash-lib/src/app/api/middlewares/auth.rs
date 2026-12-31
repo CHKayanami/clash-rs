@@ -1,7 +1,10 @@
 use axum::{body::Body, extract::Query, http::Request, response::Response};
 use futures::future::BoxFuture;
+use http::{StatusCode, header::AUTHORIZATION};
 use serde::Deserialize;
 use tower::{Layer, Service};
+
+use crate::app::api::handlers::utils::is_request_websocket;
 
 #[derive(Debug, Clone, Deserialize)]
 struct AuthQuery {
@@ -47,13 +50,6 @@ impl<S> AuthMiddleware<S> {
             bearer_token,
         }
     }
-
-    fn is_websocket(&self, req: &Request<Body>) -> bool {
-        req.headers()
-            .get("upgrade")
-            .map(|upgrade| upgrade == "websocket")
-            .unwrap_or(false)
-    }
 }
 
 impl<S> Service<Request<Body>> for AuthMiddleware<S>
@@ -87,30 +83,54 @@ where
             return Box::pin(self.inner.call(req));
         }
 
-        let unauthorised = Response::builder()
-            .status(http::StatusCode::UNAUTHORIZED)
-            .body("unauthorized".to_string().into())
-            .unwrap();
-
-        if self.is_websocket(&req) {
-            let q = Query::<AuthQuery>::try_from_uri(req.uri()).ok();
-            if let Some(q) = q
-                && q.token == self.token
-            {
-                return Box::pin(self.inner.call(req));
-            }
-        }
-
-        let header = req
-            .headers()
-            .get("authorization")
-            .map(|x| x.to_str().unwrap_or_default())
-            .unwrap_or_default();
-
-        if header == self.bearer_token {
+        if is_request_websocket(req.headers())
+            && let Ok(q) = Query::<AuthQuery>::try_from_uri(req.uri())
+            && q.token == self.token
+        {
             return Box::pin(self.inner.call(req));
         }
 
+        if req.headers().get(AUTHORIZATION)
+            .is_some_and(|value| value == self.bearer_token.as_str())
+        {
+            return Box::pin(self.inner.call(req));
+        }
+
+        let unauthorised = Response::builder()
+            .status(StatusCode::UNAUTHORIZED)
+            .body("unauthorized".to_string().into())
+            .unwrap();
+
         Box::pin(async move { Ok(unauthorised) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{Router, routing::get};
+    use tower::{ServiceExt, util::MapRequestLayer};
+
+    use crate::app::api::middlewares::websocket_uri_rewrite::rewrite_websocket_uri;
+
+    #[tokio::test]
+    async fn query_token_requires_websocket_upgrade() {
+        let router = Router::new()
+            .route("/traffic", get(|| async {}))
+            .route("/ws/traffic", get(|| async {}))
+            .route_layer(AuthMiddlewareLayer::new("test".into()));
+        let app = MapRequestLayer::new(rewrite_websocket_uri).layer(router);
+
+        for (connection, expected) in [
+            ("keep-alive, UpGrade", StatusCode::OK),
+            ("not-upgrade", StatusCode::UNAUTHORIZED),
+        ] {
+            let req = Request::get("/traffic?token=test")
+                .header("upgrade", "WebSocket")
+                .header("connection", connection)
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(app.clone().oneshot(req).await.unwrap().status(), expected);
+        }
     }
 }

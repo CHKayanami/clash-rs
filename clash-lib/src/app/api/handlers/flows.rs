@@ -1,4 +1,4 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{cmp::Reverse, collections::HashMap, net::IpAddr, sync::Arc};
 
 use axum::{
     Json, Router,
@@ -8,28 +8,14 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use crate::app::api::websocket::serve_frames;
 
-use crate::{
-    app::{
-        api::AppState,
-        dispatcher::{FlowKey, StatisticsManager},
-    },
+use crate::app::{
+    api::{AppState, websocket::serve_frames},
+    dispatcher::{FlowEntry, FlowKey, StatisticsManager},
 };
 
-// ---------------------------------------------------------------------------
-// State
-// ---------------------------------------------------------------------------
-
-#[derive(Clone)]
-pub(crate) struct FlowState {
-    pub statistics_manager: Arc<StatisticsManager>,
-}
-
-pub fn routes(statistics_manager: Arc<StatisticsManager>) -> Router<Arc<AppState>> {
-    Router::new()
-        .route("/", get(handle))
-        .with_state(FlowState { statistics_manager })
+pub fn routes() -> Router<Arc<AppState>> {
+    Router::new().route("/", get(handle))
 }
 
 // ---------------------------------------------------------------------------
@@ -60,8 +46,8 @@ pub struct FlowQuery {
 pub struct FlowRecord {
     pub dst_host: String,
     pub dst_port: u16,
-    pub protocol: String,
-    pub src_ips: Vec<String>,
+    pub protocol: &'static str,
+    pub src_ips: Vec<IpAddr>,
     pub conn_count: usize,
     pub active_count: usize,
     pub closed_count: usize,
@@ -78,172 +64,51 @@ pub struct FlowRecord {
     pub last_seen: DateTime<Utc>,
 }
 
-use std::net::IpAddr;
-
-// ---------------------------------------------------------------------------
-// Per-key accumulator
-// ---------------------------------------------------------------------------
-
-struct Acc {
-    src_ips: Vec<IpAddr>,
-    conn_count: usize,
-    active_count: usize,
-    closed_count: usize,
-    upload_total: u64,
-    download_total: u64,
-    bytes_total: u64,
-    rule: String,
-    rule_payload: String,
-    chains: Vec<String>,
-    country: Option<String>,
-    asn: Option<String>,
-    last_seen: DateTime<Utc>,
-}
-
-// ---------------------------------------------------------------------------
-// Core aggregation logic
-// ---------------------------------------------------------------------------
-
 pub(crate) async fn build_flow_records(
     mgr: &StatisticsManager,
     top: usize,
     include_closed: bool,
 ) -> Vec<FlowRecord> {
-
-    let active = mgr.active_connections_snapshot();
-    let closed = if include_closed {
-        mgr.closed_flows_snapshot().await
-    } else {
-        HashMap::new()
-    };
-
-    let mut map: HashMap<FlowKey, Acc> =
-        HashMap::with_capacity(active.len() + closed.len());
-
-    // 1. Initialize map from pre-aggregated closed flows
-    for (key, closed_entry) in closed.into_iter() {
-        let bytes_total = closed_entry.upload_total + closed_entry.download_total;
-        map.insert(
-            key,
-            Acc {
-                src_ips: closed_entry.src_ips,
-                conn_count: closed_entry.conn_count,
-                active_count: 0,
-                closed_count: closed_entry.conn_count,
-                upload_total: closed_entry.upload_total,
-                download_total: closed_entry.download_total,
-                bytes_total,
-                rule: closed_entry.rule,
-                rule_payload: closed_entry.rule_payload,
-                chains: closed_entry.chains,
-                country: closed_entry.country,
-                asn: closed_entry.asn,
-                last_seen: closed_entry.last_seen,
-            },
-        );
-    }
-
-    const MAX_SRC_IPS: usize = 32;
-
-    // 2. Aggregate active connections
-    for info in active.iter() {
-        let upload = info.upload_total();
-        let download = info.download_total();
-        let src_ip = info.session_holder.source.ip();
-
-        let key = FlowKey::from(&info.session_holder);
-
-        if let Some(acc) = map.get_mut(&key) {
-            acc.conn_count += 1;
-            acc.active_count += 1;
-            acc.upload_total += upload;
-            acc.download_total += download;
-            acc.bytes_total += upload + download;
-            if acc.src_ips.len() < MAX_SRC_IPS && !acc.src_ips.contains(&src_ip) {
-                acc.src_ips.push(src_ip);
-            }
-            if info.start_time > acc.last_seen {
-                acc.last_seen = info.start_time;
-            }
-            if acc.rule.is_empty() && !info.rule.is_empty() {
-                acc.rule = info.rule.clone();
-            }
-            if acc.rule_payload.is_empty() && !info.rule_payload.is_empty() {
-                acc.rule_payload = info.rule_payload.clone();
-            }
-            if acc.chains.is_empty() {
-                let c = info.session_holder.proxy_chain.snapshot();
-                if !c.is_empty() {
-                    acc.chains = c;
-                }
-            }
-            if acc.country.is_none() {
-                acc.country = info.session_holder.country.clone();
-            }
-            if acc.asn.is_none() {
-                acc.asn = info.session_holder.asn.clone();
-            }
-        } else {
-            let chains = info.session_holder.proxy_chain.snapshot();
-            let bytes_total = upload + download;
-            map.insert(
-                key,
-                Acc {
-                    src_ips: vec![src_ip],
-                    conn_count: 1,
-                    active_count: 1,
-                    closed_count: 0,
-                    upload_total: upload,
-                    download_total: download,
-                    bytes_total,
-                    rule: info.rule.clone(),
-                    rule_payload: info.rule_payload.clone(),
-                    chains,
-                    country: info.session_holder.country.clone(),
-                    asn: info.session_holder.asn.clone(),
-                    last_seen: info.start_time,
-                },
-            );
-        }
-    }
-
     if top == 0 {
         return Vec::new();
     }
 
-    // Convert accumulator map → sorted (FlowKey, Acc) list.
-    let mut entries: Vec<(FlowKey, Acc)> = map.into_iter().collect();
+    let active = mgr.active_connections_snapshot();
+    let mut map = if include_closed {
+        mgr.closed_flows_snapshot().await
+    } else {
+        HashMap::with_capacity(active.len())
+    };
+    for info in active {
+        let key = FlowKey::from(&info.session_holder);
+        map.entry(key)
+            .and_modify(|entry| entry.add_active(&info))
+            .or_insert_with(|| FlowEntry::new_active(&info));
+    }
 
-    // Sort and truncate at (FlowKey, Acc) level to avoid formatting records that will be discarded.
+    let mut entries: Vec<_> = map.into_iter().collect();
     if entries.len() > top {
         entries.select_nth_unstable_by_key(top, |(_, acc)| {
-            std::cmp::Reverse(acc.bytes_total)
+            Reverse(acc.bytes_total())
         });
         entries.truncate(top);
     }
-    entries.sort_by_key(|(_, acc)| {
-        std::cmp::Reverse(acc.bytes_total)
-    });
+    entries.sort_by_key(|(_, acc)| Reverse(acc.bytes_total()));
 
-    // Only format and allocate Strings for the final top records.
     entries
         .into_iter()
         .map(|(key, acc)| {
             FlowRecord {
                 dst_host: key.dst_host,
                 dst_port: key.dst_port,
-                protocol: if key.is_tcp {
-                    "tcp".to_string()
-                } else {
-                    "udp".to_string()
-                },
-                src_ips: acc.src_ips.into_iter().map(|ip| ip.to_string()).collect(),
-                conn_count: acc.conn_count,
-                active_count: acc.active_count,
-                closed_count: acc.closed_count,
+                protocol: if key.is_tcp { "tcp" } else { "udp" },
+                bytes_total: acc.bytes_total(),
+                conn_count: acc.conn_count(),
+                active_count: acc.active_count(),
+                closed_count: acc.closed_count(),
+                src_ips: acc.src_ips,
                 upload_total: acc.upload_total,
                 download_total: acc.download_total,
-                bytes_total: acc.bytes_total,
                 rule: acc.rule,
                 rule_payload: acc.rule_payload,
                 chains: acc.chains,
@@ -260,7 +125,7 @@ pub(crate) async fn build_flow_records(
 // ---------------------------------------------------------------------------
 
 pub async fn handle(
-    State(state): State<FlowState>,
+    State(state): State<Arc<AppState>>,
     Query(q): Query<FlowQuery>,
 ) -> impl IntoResponse {
     let top = q.top.unwrap_or(20).clamp(1, 500);
@@ -305,6 +170,7 @@ pub async fn ws_handle(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::to_value;
     use crate::app::api::StreamSamplers;
     use crate::app::dispatcher::{Manager, TrackerInfo};
     use crate::session::{Network, Session};
@@ -349,6 +215,7 @@ mod tests {
                 .find(|flow| flow.dst_host == "sniffed.example").unwrap();
             assert_eq!(sniffed.conn_count, 2);
             assert_eq!(sniffed.active_count, 2);
+            assert_eq!(sniffed.closed_count, 0);
             assert_eq!(sniffed.bytes_total, 60);
             for (_, _, host) in cases {
                 assert!(active.iter().any(|flow| flow.dst_host == host));
@@ -365,6 +232,15 @@ mod tests {
             assert_eq!(sniffed.closed_count, 1);
             assert_eq!(sniffed.upload_total, 20);
             assert_eq!(sniffed.download_total, 40);
+
+            let top = build_flow_records(&mgr, 1, true).await;
+            assert_eq!(top.len(), 1);
+            let record = to_value(&top[0]).unwrap();
+            assert_eq!(record["dstHost"], "sniffed.example");
+            assert_eq!(record["srcIps"][0], "192.0.2.2");
+            assert_eq!(record["bytesTotal"], 60);
+            let protocol = if network == Network::Tcp { "tcp" } else { "udp" };
+            assert_eq!(record["protocol"], protocol);
 
             mgr.untrack(2);
             let closed = build_flow_records(&mgr, 20, true).await;
