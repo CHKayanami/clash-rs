@@ -83,6 +83,22 @@ where
     PreparedDnsListener::new(listen)?.bind(exchanger).await
 }
 
+async fn handle_udp_query<X: DnsMessageExchanger>(
+    exchanger: &X,
+    socket: &UdpSocket,
+    req: Bytes,
+    src: SocketAddr,
+    _permit: OwnedSemaphorePermit,
+) {
+    let peer = src.ip().to_canonical();
+    match exchanger.exchange(req, Some(peer), DnsIngress::Udp).await {
+        Ok(resp) => {
+            let _ = socket.send_to(&resp, src).await;
+        }
+        Err(e) => debug!("DNS UDP query from {} failed: {}", src, e),
+    }
+}
+
 pub(crate) async fn start_listener<X>(
     prepared: PreparedDnsListener,
     exchanger: X,
@@ -133,19 +149,9 @@ where
                         msg = rx.recv() => {
                             match msg {
                                 Some((req, src, permit)) => {
-                                    let ex = ex.clone();
-                                    let socket = Arc::clone(&socket);
-                                    inflight.push(async move {
-                                        let _permit = permit;
-                                        match ex.exchange(req, Some(src.ip().to_canonical()), DnsIngress::Udp).await {
-                                            Ok(resp) => {
-                                                let _ = socket.send_to(&resp, src).await;
-                                            }
-                                            Err(e) => {
-                                                debug!("DNS UDP query from {} failed: {}", src, e);
-                                            }
-                                        }
-                                    });
+                                    inflight.push(handle_udp_query(
+                                        &ex, &socket, req, src, permit,
+                                    ));
                                 }
                                 None => {
                                     while inflight.next().await.is_some() {}
@@ -170,12 +176,13 @@ where
                             debug!("DNS UDP query dropped due to concurrency saturation");
                             continue;
                         };
-                        let req = Bytes::copy_from_slice(&buf[..len]);
                         let idx = round_robin % num_workers;
                         round_robin = round_robin.wrapping_add(1);
-                        if senders[idx].try_send((req, src, permit)).is_err() {
+                        let Ok(slot) = senders[idx].try_reserve() else {
                             debug!("DNS UDP query dropped due to concurrency saturation");
-                        }
+                            continue;
+                        };
+                        slot.send((Bytes::copy_from_slice(&buf[..len]), src, permit));
                     }
                     Err(e) => {
                         error!("DNS UDP socket recv error: {}", e);

@@ -22,7 +22,7 @@ async fn respond(stream: &mut Stream, response: Response<Bytes>) {
 async fn request<X: DnsMessageExchanger>(
     request: Request<()>, mut stream: Stream, service: Arc<Service<X>>, peer: SocketAddr,
 ) {
-    let Ok(_permit) = service.permits.clone().try_acquire_owned() else {
+    let Ok(_permit) = service.permits.try_acquire() else {
         stream.stop_sending(Code::H3_REQUEST_CANCELLED);
         let _ = timeout(TCP_REQUEST_TIMEOUT, respond(&mut stream, failure(StatusCode::SERVICE_UNAVAILABLE))).await;
         return;
