@@ -28,11 +28,25 @@ pub static malloc_conf: MallocConfPtr =
     MallocConfPtr(c"background_thread:true,max_background_threads:1,dirty_decay_ms:2000,muzzy_decay_ms:0,narenas:4,lg_tcache_max:16,thp:never,metadata_thp:disabled".as_ptr());
 
 #[cfg(all(feature = "mimalloc", not(feature = "dhat-heap")))]
-use mimalloc::MiMalloc;
+use mimalloc::{
+    MiMalloc,
+    sys::{mi_option_arena_purge_mult, mi_option_purge_delay, mi_option_set_default},
+};
 
 #[cfg(all(feature = "mimalloc", not(feature = "dhat-heap")))]
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
+
+#[cfg(all(feature = "mimalloc", not(feature = "dhat-heap")))]
+fn configure_mimalloc() {
+    // Arena delay is purge_delay (ms) times arena_purge_mult. Keep env overrides.
+    // SAFETY: Both options and values are valid scalar arguments. No pointers
+    // cross the FFI boundary, and we set defaults before starting workers.
+    unsafe {
+        mi_option_set_default(mi_option_purge_delay, 250);
+        mi_option_set_default(mi_option_arena_purge_mult, 1);
+    }
+}
 
 extern crate clash_lib as clash;
 
@@ -139,6 +153,9 @@ fn env_truthy(name: &str) -> bool {
 }
 
 fn main() -> anyhow::Result<()> {
+    #[cfg(all(feature = "mimalloc", not(feature = "dhat-heap")))]
+    configure_mimalloc();
+
     #[cfg(all(feature = "jemallocator-prof", not(feature = "dhat-heap"), not(feature = "mimalloc")))]
     jemalloc_stats::register()?;
 
