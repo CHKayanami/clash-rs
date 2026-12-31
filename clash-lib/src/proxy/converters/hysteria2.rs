@@ -1,6 +1,6 @@
 use crate::{
     config::internal::proxy::{Hysteria2Obfs, OutboundHysteria2},
-    proxy::hysteria2::{self, Handler, HystOption, SalamanderObfs},
+    proxy::hysteria2::{self, GeckoObfs, Handler, HystOption, SalamanderObfs},
     session::SocksAddr,
 };
 use std::{
@@ -120,8 +120,23 @@ impl TryFrom<OutboundHysteria2> for Handler {
     fn try_from(value: OutboundHysteria2) -> Result<Self, Self::Error> {
         let addr = SocksAddr::try_from((value.server, value.port))?;
 
+        if !matches!(value.obfs, Some(Hysteria2Obfs::Gecko))
+            && (value.obfs_min_packet_size.unwrap_or_default() != 0
+                || value.obfs_max_packet_size.unwrap_or_default() != 0)
+        {
+            return Err(crate::Error::InvalidConfig(
+                "hysteria2 obfs packet sizes require Gecko".into(),
+            ));
+        }
         let obfs = match (value.obfs, value.obfs_password.as_ref()) {
             (Some(obfs), Some(passwd)) => match obfs {
+                Hysteria2Obfs::Gecko => Some(hysteria2::Obfs::Gecko(
+                    GeckoObfs::new(
+                        passwd.as_bytes().to_vec(),
+                        value.obfs_min_packet_size,
+                        value.obfs_max_packet_size,
+                    )?,
+                )),
                 Hysteria2Obfs::Salamander => {
                     Some(hysteria2::Obfs::Salamander(SalamanderObfs {
                         key: passwd.to_owned().into(),
@@ -247,6 +262,23 @@ impl std::str::FromStr for OutboundHysteria2 {
                 "obfs" => {
                     if v.eq_ignore_ascii_case("salamander") {
                         outbound.obfs = Some(Hysteria2Obfs::Salamander);
+                    } else if v.eq_ignore_ascii_case("gecko") {
+                        outbound.obfs = Some(Hysteria2Obfs::Gecko);
+                    } else if !v.is_empty() {
+                        return Err(crate::Error::InvalidConfig(
+                            "unsupported hysteria2 obfs type".into(),
+                        ));
+                    }
+                }
+                "obfs-min-packet-size" | "obfs-max-packet-size"
+                | "obfs_min_packet_size" | "obfs_max_packet_size" => {
+                    let size = v.parse().map_err(|_| {
+                        crate::Error::InvalidConfig(format!("invalid hysteria2 {k}"))
+                    })?;
+                    if matches!(k.as_ref(), "obfs-min-packet-size" | "obfs_min_packet_size") {
+                        outbound.obfs_min_packet_size = Some(size);
+                    } else {
+                        outbound.obfs_max_packet_size = Some(size);
                     }
                 }
                 "obfs-password" | "obfs_password" => {

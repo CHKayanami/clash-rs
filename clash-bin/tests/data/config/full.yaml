@@ -1087,7 +1087,9 @@ proxies:
       - h3
     # Port hopping — improves reliability over port-blocking networks:
     # ports: "10000-10010"
-    # Obfuscation (currently only salamander is supported):
+    # Obfuscation: salamander or gecko. Optional Gecko wire sizes in bytes:
+    # obfs-min-packet-size: 512
+    # obfs-max-packet-size: 1200
     obfs: salamander
     obfs-password: "obfs-secret"
     # Bandwidth hints for Brutal congestion control (Mbps):

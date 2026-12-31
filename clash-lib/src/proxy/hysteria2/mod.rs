@@ -2,6 +2,8 @@ pub(crate) use datagram::HysteriaDatagramOutbound;
 mod codec;
 mod congestion;
 mod datagram;
+mod gecko;
+pub use gecko::GeckoObfs;
 mod h3;
 mod salamander;
 mod udp_hop;
@@ -78,6 +80,7 @@ pub struct SalamanderObfs {
 #[derive(Clone)]
 pub enum Obfs {
     Salamander(SalamanderObfs),
+    Gecko(GeckoObfs),
 }
 
 #[derive(Clone)]
@@ -186,12 +189,12 @@ impl Handler {
         let mut transport = TransportConfig::default();
         const DEFAULT_QUIC_MAX_UDP_PAYLOAD_SIZE: u16 = 1472;
         const DEFAULT_MTU_DISCOVERY_UPPER_BOUND: u16 = 1452;
-        let has_salamander = matches!(opts.obfs, Some(Obfs::Salamander(_)));
+        let has_obfs = opts.obfs.is_some();
 
         if opts.disable_mtu_discovery {
             tracing::debug!("disable mtu discovery");
             transport.mtu_discovery_config(None);
-        } else if has_salamander {
+        } else if has_obfs {
             let mut mtud = MtuDiscoveryConfig::default();
             mtud.upper_bound(
                 DEFAULT_MTU_DISCOVERY_UPPER_BOUND - SALAMANDER_SALT_LEN as u16,
@@ -245,7 +248,7 @@ impl Handler {
         .build(transport)
         .map_err(|e| IoError::new(e.kind(), format!("hysteria2 TLS: {e}")))?;
         let mut ep_config = quinn::EndpointConfig::default();
-        if has_salamander {
+        if has_obfs {
             ep_config
                 .max_udp_payload_size(
                     DEFAULT_QUIC_MAX_UDP_PAYLOAD_SIZE - SALAMANDER_SALT_LEN as u16,
@@ -296,13 +299,17 @@ impl Handler {
             }
 
             if let Some(obfs) = self.opts.obfs.as_ref() {
-                match obfs {
-                    Obfs::Salamander(salamander_obfs) => {
-                        current = Arc::new(salamander::Salamander::new_with_inner(
-                            current,
-                            salamander_obfs.key.to_vec(),
-                        ));
-                    }
+                let key = match obfs {
+                    Obfs::Salamander(config) => &config.key,
+                    Obfs::Gecko(config) => &config.key,
+                };
+                current = Arc::new(salamander::Salamander::new_with_inner(
+                    current, key.clone(),
+                ));
+                if let Obfs::Gecko(config) = obfs {
+                    current = Arc::new(gecko::Gecko::new(
+                        current, server_socket_addr, config,
+                    )?);
                 }
             }
 
@@ -654,6 +661,7 @@ impl PlainProxyAPIResponse for Handler {
                 Box::new(
                     match obfs {
                         Obfs::Salamander(_) => "salamander",
+                        Obfs::Gecko(_) => "gecko",
                     }
                     .to_owned(),
                 ) as _,

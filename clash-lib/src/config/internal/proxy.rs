@@ -835,6 +835,8 @@ pub struct OutboundHysteria2 {
     pub password: String,
     pub obfs: Option<Hysteria2Obfs>,
     pub obfs_password: Option<String>,
+    pub obfs_min_packet_size: Option<u16>,
+    pub obfs_max_packet_size: Option<u16>,
     pub alpn: Option<Vec<String>>,
     /// set brutal congestion control, need compare with tx which is received by
     /// auth request
@@ -867,6 +869,7 @@ pub struct OutboundHysteria2 {
 #[serde(rename_all = "lowercase")]
 pub enum Hysteria2Obfs {
     Salamander,
+    Gecko,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
