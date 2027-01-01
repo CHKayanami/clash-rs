@@ -1,35 +1,36 @@
 use std::{
-    fmt::Debug,
+    collections::VecDeque,
+    io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    task::{Context, Poll, ready},
     time::Duration,
 };
 
-use async_recursion::async_recursion;
 use boringtun::{
     noise::{Tunn, TunnResult, errors::WireGuardError},
     x25519::{PublicKey, StaticSecret},
 };
 
-use bytes::Bytes;
-use parking_lot::Mutex;
-use futures::{
-    SinkExt, StreamExt,
-    stream::{SplitSink, SplitStream},
-};
+use bytes::{Bytes, BytesMut};
 use ipnet::IpNet;
 use smoltcp::wire::{IpProtocol, IpVersion, Ipv4Packet, Ipv6Packet};
-use tokio::sync::{
-    Mutex as AsyncMutex,
-    mpsc::{Receiver, Sender},
+use tokio::{
+    sync::mpsc::{Receiver, Sender, error::TrySendError},
+    time::{Instant, Interval, MissedTickBehavior, interval_at},
 };
-use tracing::{Instrument, enabled, error, trace, trace_span, warn};
+use tokio_util::sync::PollSender;
+use tracing::{enabled, error, trace, trace_span, warn};
 
 use crate::{
     Error,
     app::dns::ThreadSafeDNSResolver,
+    common::io::datagram_relay::{RelayContext, relay},
     proxy::{
         AnyOutboundDatagram,
-        datagram::UdpPacket,
+        datagram::{
+            UdpPacket,
+            batch::MAX_DIRECT_BATCH_PACKETS,
+        },
         utils::RemoteConnector,
     },
     session::{Session, SocksAddr},
@@ -37,41 +38,27 @@ use crate::{
 
 use super::events::PortProtocol;
 
-struct TunnelReceivers {
-    rx: SplitStream<AnyOutboundDatagram>,
-    packet_reader: Receiver<Bytes>,
-}
-
-enum TunnelOutput {
-    Network(Vec<u8>),
-    Tunnel(Bytes, IpAddr),
-    Error(WireGuardError),
-}
+type DevicePacket = (PortProtocol, Bytes);
 
 pub struct WireguardTunnel {
-    pub(crate) source_peer_ip: Ipv4Addr,
-    pub(crate) source_peer_ipv6: Option<Ipv6Addr>,
-    peer: Mutex<Tunn>,
-    pub(crate) endpoint: SocketAddr,
-    allowed_ips: Vec<IpNet>,
-    reserved_bits: [u8; 3],
-
-    // UDP socket to the remote WireGuard endpoint
-    tx: AsyncMutex<SplitSink<AnyOutboundDatagram, UdpPacket>>,
-
-    // send side packet going out of the tunnel
-    packet_writer: Sender<(PortProtocol, Bytes)>,
-    // receive side packet coming into the tunnel
-    receivers: Mutex<Option<TunnelReceivers>>,
+    udp: AnyOutboundDatagram,
+    state: TunnelState,
 }
 
-impl Debug for WireguardTunnel {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("WireguardTunnel")
-            .field("source_peer_ip", &self.source_peer_ip)
-            .field("endpoint", &self.endpoint)
-            .finish()
-    }
+struct TunnelState {
+    source_peer_ip: Ipv4Addr,
+    source_peer_ipv6: Option<Ipv6Addr>,
+    peer: Tunn,
+    allowed_ips: Vec<IpNet>,
+    endpoint: SocketAddr,
+    reserved_bits: [u8; 3],
+    packet_writer: PollSender<DevicePacket>,
+    packet_reader: Receiver<Bytes>,
+    pending: VecDeque<DevicePacket>,
+    responses: VecDeque<Bytes>,
+    drain_peer: bool,
+    heartbeat: Interval,
+    buffer: Vec<u8>,
 }
 
 pub struct Config {
@@ -89,21 +76,12 @@ pub struct Config {
 impl WireguardTunnel {
     pub async fn new(
         config: Config,
-        packet_writer: Sender<(PortProtocol, Bytes)>,
+        packet_writer: Sender<DevicePacket>,
         packet_reader: Receiver<Bytes>,
         resolver: ThreadSafeDNSResolver,
         connector: &RemoteConnector,
         sess: &Session,
     ) -> Result<Self, Error> {
-        let peer = Tunn::new(
-            config.private_key,
-            config.endpoint_public_key,
-            config.pre_shared_key.map(|x| x.to_bytes()),
-            config.keepalive_seconds,
-            0,
-            None,
-        );
-
         let remote_endpoint = config.remote_endpoint;
 
         let udp = connector
@@ -117,245 +95,108 @@ impl WireguardTunnel {
             )
             .await?;
 
-        let (tx, rx) = udp.split();
-
         Ok(Self {
-            source_peer_ip: config.source_peer_ip,
-            source_peer_ipv6: config.source_peer_ipv6,
-            peer: Mutex::new(peer),
-            endpoint: remote_endpoint,
-            allowed_ips: config.allowed_ips,
-            reserved_bits: config.reserved_bits,
-
-            tx: AsyncMutex::new(tx),
-            packet_writer,
-            receivers: Mutex::new(Some(TunnelReceivers { rx, packet_reader })),
+            udp,
+            state: TunnelState::new(config, packet_writer, packet_reader),
         })
     }
 
-    async fn udp_send(&self, packet: &mut [u8]) -> Result<(), std::io::Error> {
-        if packet.len() > 3 {
-            packet[1] = self.reserved_bits[0];
-            packet[2] = self.reserved_bits[1];
-            packet[3] = self.reserved_bits[2];
-        }
-        self.tx
-            .lock()
-            .await
-            .send(UdpPacket {
-                data: bytes::Bytes::copy_from_slice(packet),
-                src_addr: SocksAddr::any_ipv4(),
-                dst_addr: self.endpoint.into(),
-                inbound_user: None,
-            })
-            .await
+    pub async fn start_polling(self) {
+        relay(self.udp, self.state).await;
     }
+}
 
-    async fn send_ip_packet(
-        &self,
-        packet: &[u8],
-        send_buf: &mut [u8],
-    ) -> Result<(), Error> {
-        trace_ip_packet("Sending IP packet", packet);
+impl TunnelState {
+    fn new(config: Config, packet_writer: Sender<DevicePacket>, packet_reader: Receiver<Bytes>) -> Self {
+        let peer = Tunn::new(
+            config.private_key,
+            config.endpoint_public_key,
+            config.pre_shared_key.map(|x| x.to_bytes()),
+            config.keepalive_seconds,
+            0,
+            None,
+        );
 
-        let result = self.peer.lock().encapsulate(packet, send_buf);
-        match result {
-            boringtun::noise::TunnResult::Done => {}
-            boringtun::noise::TunnResult::Err(e) => {
-                error!("failed to encapsulate packet: {e:?}");
-            }
-            boringtun::noise::TunnResult::WriteToNetwork(packet) => {
-                self.udp_send(packet).await?;
-            }
-            _ => {
-                error!("unexpected result from encapsulate");
-            }
-        }
-        Ok(())
-    }
-
-    pub async fn start_polling(&self) {
-        let Some(TunnelReceivers { rx, packet_reader }) =
-            self.receivers.lock().take()
-        else {
-            error!("wireguard tunnel polling already started");
-            return;
-        };
-        tokio::select! {
-            _ = self.start_forwarding(packet_reader) => {
-                trace!("forwarding stopped")
-            }
-            _ = self.start_heartbeat() => {
-                trace!("heartbeat stopped")
-            }
-            _ = self.start_receiving(rx) => {
-                trace!("receiving stopped")
-            }
+        let period = Duration::from_millis(100);
+        let mut heartbeat = interval_at(Instant::now() + period, period);
+        heartbeat.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        Self {
+            source_peer_ip: config.source_peer_ip,
+            source_peer_ipv6: config.source_peer_ipv6,
+            peer,
+            allowed_ips: config.allowed_ips,
+            endpoint: config.remote_endpoint,
+            reserved_bits: config.reserved_bits,
+            packet_writer: PollSender::new(packet_writer),
+            packet_reader,
+            pending: VecDeque::new(),
+            responses: VecDeque::new(),
+            drain_peer: false,
+            heartbeat,
+            // Encapsulation requires 32 bytes beyond the IP packet.
+            buffer: vec![0; u16::MAX as usize + 32],
         }
     }
 
-    async fn start_forwarding(&self, mut packet_reader: Receiver<Bytes>) {
-        // Owned by this loop; protocol output is copied before the next packet.
-        let mut send_buf = vec![0u8; 65535];
-        loop {
-            match packet_reader.recv().await {
-                Some(packet) => {
-                    if let Err(e) = self.send_ip_packet(&packet, &mut send_buf).await {
-                        error!("failed to send packet: {}", e);
-                    }
-                }
-                None => {
-                    trace!("no active connection, stopping");
-                    break;
-                }
-            }
-        }
+    fn network_packet(&self, data: Bytes) -> UdpPacket {
+        UdpPacket::new(data, SocksAddr::any_ipv4(), self.endpoint.into())
     }
 
-    pub async fn start_heartbeat(&self) {
-        let mut send_buf = vec![0u8; 65535];
-
-        loop {
-            let tun_result = self.peer.lock().update_timers(&mut send_buf);
-
-            self.handle_routine_result(tun_result).await;
+    fn encode(packet: &mut [u8], reserved_bits: [u8; 3]) -> Bytes {
+        if packet.len() >= 4 {
+            packet[1..4].copy_from_slice(&reserved_bits);
         }
+        Bytes::copy_from_slice(packet)
     }
 
-    #[tracing::instrument(skip(rx))]
-    async fn start_receiving(&self, mut rx: SplitStream<AnyOutboundDatagram>) {
-        let mut send_buf = vec![0u8; 65535];
-        let mut output = Vec::new();
-        while let Some(item) = rx.next().instrument(trace_span!(
-            "wg_receive", endpoint = %self.endpoint,
-        )).await {
-            let mut data = item.data;
-            if data.len() > 3 {
-                let mut data_mut = bytes::BytesMut::from(data);
-                data_mut[1..4].fill(0);
-                data = data_mut.freeze();
-            }
-            // Drain pending protocol output under the state lock, then release
-            // it before waiting on UDP or virtual-device backpressure.
-            self.decapsulate(&data, &mut send_buf, &mut output);
-            for packet in output.drain(..) {
-                match packet {
-                    TunnelOutput::Network(mut packet) => {
-                        let size = packet.len();
-                        if let Err(e) = self.udp_send(&mut packet)
-                            .instrument(trace_span!(
-                                "wg_send", endpoint = %self.endpoint, size,
-                            ))
-                            .await
-                        {
-                            error!("failed to send WireGuard packet: {e}");
-                        }
-                    }
-                    TunnelOutput::Tunnel(packet, addr) => {
-                        if !self.is_ip_allowed(addr) {
-                            trace!(
-                                "received packet from {} which is not in allowed_ips",
-                                addr
-                            );
-                            continue;
-                        }
-                        trace_ip_packet("Received IP packet", &packet);
-                        if let Some(proto) = self.route_protocol(&packet) {
-                            if let Err(e) =
-                                self.packet_writer.send((proto, packet)).await
-                            {
-                                error!("failed to send packet to virtual device: {e}");
-                            }
-                        } else {
-                            warn!("wg stack received unknown data");
-                        }
-                    }
-                    TunnelOutput::Error(e) => {
-                        error!("failed to decapsulate packet: {e:?}");
-                    }
-                }
-            }
-        }
-    }
-
-    fn decapsulate(
-        &self,
-        data: &[u8],
-        buffer: &mut [u8],
-        output: &mut Vec<TunnelOutput>,
-    ) {
+    fn decapsulate(&mut self, mut data: Bytes) -> Option<DevicePacket> {
         let _span = trace_span!(
             "wg_decapsulate", endpoint = %self.endpoint, size = data.len(),
         ).entered();
-        let mut peer = self.peer.lock();
-        let mut input = data;
-        loop {
-            match peer.decapsulate(None, input, buffer) {
-                TunnResult::Done => break,
-                TunnResult::Err(e) => {
-                    output.push(TunnelOutput::Error(e));
-                    break;
-                }
-                TunnResult::WriteToNetwork(packet) => {
-                    output.push(TunnelOutput::Network(packet.to_vec()));
-                    input = &[];
-                }
-                TunnResult::WriteToTunnelV4(packet, addr) => {
-                    output.push(TunnelOutput::Tunnel(
-                        Bytes::copy_from_slice(packet), addr.into(),
-                    ));
-                    break;
-                }
-                TunnResult::WriteToTunnelV6(packet, addr) => {
-                    output.push(TunnelOutput::Tunnel(
-                        Bytes::copy_from_slice(packet), addr.into(),
-                    ));
-                    break;
-                }
-            }
+        if data.len() >= 4 && data[1..4] != [0; 3] {
+            let mut packet = BytesMut::from(data);
+            packet[1..4].fill(0);
+            data = packet.freeze();
         }
-    }
-
-    #[async_recursion]
-    async fn handle_routine_result<'a: 'async_recursion>(
-        &self,
-        result: TunnResult<'a>,
-    ) {
-        match result {
-            TunnResult::Done => {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-            TunnResult::Err(WireGuardError::ConnectionExpired) => {
-                warn!("wireguard connection expired");
-                let mut buf = vec![0u8; 65535];
-                let tun_result = self.peer.lock()
-                    .format_handshake_initiation(&mut buf[..], false);
-
-                self.handle_routine_result(tun_result).await;
-            }
+        if data.is_empty() { return None; }
+        let (packet, addr) = match self.peer.decapsulate(None, &data, &mut self.buffer) {
+            TunnResult::Done => return None,
             TunnResult::Err(e) => {
-                error!("wireguard error: {e:?}");
+                error!("failed to decapsulate packet: {e:?}");
+                return None;
             }
             TunnResult::WriteToNetwork(packet) => {
-                match self.udp_send(packet).await {
-                    Ok(_) => {}
-                    Err(e) => {
-                        error!("failed to send packet: {}", e);
-                    }
+                // Keep reading even if a multiplexed transport needs inbound
+                // progress to flush. Bound control replies to one receive batch.
+                if self.responses.len() < MAX_DIRECT_BATCH_PACKETS {
+                    self.responses.push_back(Self::encode(packet, self.reserved_bits));
+                } else {
+                    warn!("dropping WireGuard control reply under sustained backpressure");
                 }
+                self.drain_peer = true;
+                return None;
             }
-            _ => {
-                error!("unexpected result from wireguard");
-            }
+            TunnResult::WriteToTunnelV4(packet, addr) => (packet, IpAddr::V4(addr)),
+            TunnResult::WriteToTunnelV6(packet, addr) => (packet, IpAddr::V6(addr)),
+        };
+        if !self.allowed_ips.is_empty() && !self.allowed_ips.iter().any(|ip| ip.contains(&addr)) {
+            trace!("received packet from {addr} which is not in allowed_ips");
+            return None;
         }
+        trace_ip_packet("Received IP packet", packet);
+        let Some(proto) = Self::route_protocol(packet, self.source_peer_ip, self.source_peer_ipv6) else {
+            warn!("wg stack received unknown data");
+            return None;
+        };
+        Some((proto, Bytes::copy_from_slice(packet)))
     }
 
     /// Determine the inner protocol of the incoming IP packet (TCP/UDP).
-    fn route_protocol(&self, packet: &[u8]) -> Option<PortProtocol> {
+    fn route_protocol(packet: &[u8], ipv4: Ipv4Addr, ipv6: Option<Ipv6Addr>) -> Option<PortProtocol> {
         match IpVersion::of_packet(packet) {
             Ok(IpVersion::Ipv4) => Ipv4Packet::new_checked(&packet)
                 .ok()
-                .filter(|packet| packet.dst_addr() == self.source_peer_ip)
+                .filter(|packet| packet.dst_addr() == ipv4)
                 .and_then(|packet| {
                     match packet.next_header() {
                         IpProtocol::Tcp => Some(PortProtocol::Tcp),
@@ -367,7 +208,7 @@ impl WireguardTunnel {
                 }),
             Ok(IpVersion::Ipv6) => Ipv6Packet::new_checked(&packet)
                 .ok()
-                .filter(|packet| Some(packet.dst_addr()) == self.source_peer_ipv6)
+                .filter(|packet| Some(packet.dst_addr()) == ipv6)
                 .and_then(|packet| {
                     match packet.next_header() {
                         IpProtocol::Tcp => Some(PortProtocol::Tcp),
@@ -380,11 +221,93 @@ impl WireguardTunnel {
             _ => None,
         }
     }
+}
 
-    fn is_ip_allowed(&self, ip: IpAddr) -> bool {
-        trace!("checking if {} is allowed in {:?}", ip, self.allowed_ips);
-        self.allowed_ips.is_empty()
-            || self.allowed_ips.iter().any(|x| x.contains(&ip))
+impl RelayContext for TunnelState {
+    // The relay calls this only when it can fill a new batch. A blocked
+    // write cannot accumulate timer output or stall reads behind keepalives.
+    fn poll_outgoing(&mut self, cx: &mut Context<'_>) -> Poll<Option<UdpPacket>> {
+        if let Some(data) = self.responses.pop_front() {
+            return Poll::Ready(Some(self.network_packet(data)));
+        }
+        loop {
+            let result = if self.drain_peer {
+                // Leave queued IP packets in the peer until the relay has room.
+                self.peer.decapsulate(None, &[], &mut self.buffer)
+            } else if self.heartbeat.poll_tick(cx).is_ready() {
+                match self.peer.update_timers(&mut self.buffer) {
+                    TunnResult::Err(WireGuardError::ConnectionExpired) => {
+                        warn!("wireguard connection expired");
+                        self.peer.format_handshake_initiation(&mut self.buffer, false)
+                    }
+                    result => result,
+                }
+            } else {
+                let Some(packet) = ready!(self.packet_reader.poll_recv(cx)) else {
+                    return Poll::Ready(None);
+                };
+                trace_ip_packet("Sending IP packet", &packet);
+                self.peer.encapsulate(&packet, &mut self.buffer)
+            };
+            match result {
+                TunnResult::WriteToNetwork(packet) => {
+                    let data = Self::encode(packet, self.reserved_bits);
+                    return Poll::Ready(Some(self.network_packet(data)));
+                }
+                TunnResult::Done => {}
+                TunnResult::Err(e) => error!("wireguard error: {e:?}"),
+                _ => error!("unexpected output from wireguard"),
+            }
+            self.drain_peer = false;
+        }
+    }
+
+    fn sent_batch(&mut self, lengths: impl Iterator<Item = usize>) {
+        for size in lengths {
+            trace!(endpoint = %self.endpoint, size, "wg_send");
+        }
+    }
+
+    fn failed(&mut self, error: io::Error) -> bool {
+        error!("failed to send WireGuard packet: {error}");
+        // The relay stops on fatal transport errors even when we can
+        // tolerate a failed individual datagram.
+        true
+    }
+
+    fn received_batch(&mut self, packets: &mut Vec<UdpPacket>) -> bool {
+        for item in packets.drain(..) {
+            let Some(packet) = self.decapsulate(item.data) else { continue };
+            if self.pending.is_empty() {
+                let Some(writer) = self.packet_writer.get_ref() else { return false };
+                match writer.try_send(packet) {
+                    Ok(()) => {}
+                    Err(TrySendError::Full(packet)) => self.pending.push_back(packet),
+                    Err(TrySendError::Closed(_)) => return false,
+                }
+            } else {
+                self.pending.push_back(packet);
+            }
+        }
+        true
+    }
+
+    fn poll_control(&mut self, cx: &mut Context<'_>) -> bool {
+        while !self.pending.is_empty() {
+            match self.packet_writer.poll_reserve(cx) {
+                Poll::Pending => break,
+                Poll::Ready(Err(_)) => return false,
+                Poll::Ready(Ok(())) => {
+                    let packet = self.pending.pop_front().expect("pending device packet");
+                    if self.packet_writer.send_item(packet).is_err() { return false; }
+                }
+            }
+        }
+        true
+    }
+
+    fn poll_replies(&mut self, _cx: &mut Context<'_>) -> Poll<()> {
+        if self.pending.is_empty() { Poll::Ready(()) } else { Poll::Pending }
     }
 }
 

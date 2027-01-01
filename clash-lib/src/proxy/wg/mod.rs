@@ -32,6 +32,9 @@ use tokio::{
     task::JoinHandle,
 };
 
+#[cfg(test)]
+use tokio::task::AbortHandle;
+
 mod device;
 mod events;
 mod keys;
@@ -61,9 +64,7 @@ pub struct HandlerOptions {
 pub(super) struct Inner {
     route: PooledRoute,
     device_manager: Arc<device::DeviceManager>,
-    #[allow(unused)]
     wg_handle: JoinHandle<()>,
-    #[allow(unused)]
     device_manager_handle: JoinHandle<()>,
     leases: LeaseState,
     keep_idle: Arc<AtomicBool>,
@@ -73,6 +74,17 @@ pub(super) struct Inner {
 impl Inner {
     fn try_acquire_lease(self: &Arc<Self>) -> Option<StreamLease> {
         self.leases.try_acquire().then(|| StreamLease(self.clone()))
+    }
+
+    fn prune_if_stale(self: &Arc<Self>) -> bool {
+        if self.wg_handle.is_finished() || self.device_manager_handle.is_finished() {
+            self.evict_from_cache();
+        } else if !self.route.current() {
+            self.close_if_idle();
+        } else {
+            return false;
+        }
+        true
     }
 
     fn evict_from_cache(self: &Arc<Self>) {
@@ -189,10 +201,7 @@ impl Handler {
 
     fn cached_tunnel(&self) -> Option<(Arc<Inner>, StreamLease)> {
         let inner = self.inner.load_full()?;
-        if !inner.route.current() {
-            inner.close_if_idle();
-            return None;
-        }
+        if inner.prune_if_stale() { return None; }
         let lease = inner.try_acquire_lease()?;
         Some((inner, lease))
     }
@@ -282,9 +291,7 @@ impl Handler {
         .await
         .map_err(map_io_error)?;
 
-        let wg_handle = tokio::spawn(async move {
-            wg.start_polling().await;
-        });
+        let wg_handle = tokio::spawn(wg.start_polling());
 
         // use to notify the device manager to poll sockets
         let packet_notifier = tokio::sync::mpsc::channel(1024);
@@ -452,10 +459,8 @@ impl OutboundHandler for Handler {
     }
 
     fn prune_stale_idle_connections(&self) {
-        if let Some(inner) = self.inner.load_full()
-            && !inner.route.current()
-        {
-            inner.close_if_idle();
+        if let Some(inner) = self.inner.load_full() {
+            inner.prune_if_stale();
         }
     }
 
@@ -487,33 +492,86 @@ async fn dialer_idle_tunnel_is_evicted_on_first_lookup_after_switch() {
 }
 
 #[cfg(test)]
-async fn check_cached_tunnel(idle_before_switch: bool) {
-    use crate::proxy::{
-        RouteChange, utils::{dial_trace, test_utils::noop::NoopResolver},
-    };
-    use futures::poll;
-    use std::future::pending;
-
-    let handler = Handler::new(HandlerOptions {
+fn test_handler() -> Handler {
+    Handler::new(HandlerOptions {
         name: "wg".into(), common_opts: Default::default(),
         server: "127.0.0.1".into(), port: 1, ip: Ipv4Addr::LOCALHOST,
         ipv6: None, private_key: String::new(), public_key: String::new(),
         pre_shared_key: None, remote_dns_resolve: false, dns: None,
         mtu: None, udp: true, allowed_ips: None, reserved_bits: None,
-    }, None);
+    }, None)
+}
+
+#[cfg(test)]
+fn test_inner(handler: &Handler) -> Arc<Inner> {
+    use crate::proxy::utils::test_utils::noop::NoopResolver;
+    use std::future::pending;
+
+    let manager = device::DeviceManager::new(
+        Ipv4Addr::LOCALHOST, None, Arc::new(NoopResolver), Vec::new(), mpsc::channel(1).1,
+    );
+    Inner::new_for_test(
+        Arc::new(manager), tokio::spawn(pending()), tokio::spawn(pending()),
+        handler.keep_idle.clone(), Arc::downgrade(&handler.inner),
+    )
+}
+
+#[cfg(test)]
+async fn wait_for_exit(task: AbortHandle) {
+    use tokio::{task::yield_now, time::{Duration, timeout}};
+
+    timeout(Duration::from_secs(1), async {
+        while !task.is_finished() { yield_now().await; }
+    }).await.expect("tunnel task did not exit");
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn prune_reclaims_finished_idle_tunnel_on_current_route() {
+    let handler = test_handler();
+    let inner = test_inner(&handler);
+    let wg = inner.wg_handle.abort_handle();
+    let device = inner.device_manager_handle.abort_handle();
+    assert!(inner.route.current());
+    handler.inner.store(Some(inner));
+    handler.prune_stale_idle_connections();
+    assert!(handler.inner.load().is_some());
+
+    wg.abort();
+    wait_for_exit(wg).await;
+    handler.prune_stale_idle_connections();
+    assert!(handler.inner.load().is_none());
+    wait_for_exit(device).await;
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn finished_tunnel_is_evicted_even_with_an_active_lease() {
+    let handler = test_handler();
+    let inner = test_inner(&handler);
+    handler.inner.store(Some(inner.clone()));
+    let (_, _lease) = handler.cached_tunnel().unwrap();
+    inner.wg_handle.abort();
+    wait_for_exit(inner.wg_handle.abort_handle()).await;
+    assert!(handler.cached_tunnel().is_none());
+    assert!(handler.inner.load().is_none());
+}
+
+#[cfg(test)]
+async fn check_cached_tunnel(idle_before_switch: bool) {
+    use crate::proxy::{
+        RouteChange, utils::{dial_trace, test_utils::noop::NoopResolver},
+    };
+    use futures::poll;
+
+    let handler = test_handler();
     let change = RouteChange::default();
     let (_, route) = PooledRoute::record(true, async {
         dial_trace::watch_change(&change);
         dial_trace::chain().push("entry".into());
         Ok::<_, io::Error>(())
     }).await.unwrap();
-    let manager = device::DeviceManager::new(
-        Ipv4Addr::LOCALHOST, None, Arc::new(NoopResolver), Vec::new(), mpsc::channel(1).1,
-    );
-    let mut inner = Inner::new_for_test(
-        Arc::new(manager), tokio::spawn(pending()), tokio::spawn(pending()),
-        handler.keep_idle.clone(), Arc::downgrade(&handler.inner),
-    );
+    let mut inner = test_inner(&handler);
     Arc::get_mut(&mut inner).unwrap().route = route;
 
     let acquire = || async {
