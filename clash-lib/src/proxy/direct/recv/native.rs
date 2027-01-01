@@ -52,8 +52,15 @@ pub(super) fn receive<const N: usize>(socket: &UdpSocket, limit: usize, gro: boo
 pub(super) unsafe fn receive_slots<const N: usize>(socket: &UdpSocket, limit: usize, gro: bool,
     slots: &[*mut MaybeUninit<u8>; N], packets: &mut [Option<ReceivedPacket>; N]) -> io::Result<usize> {
     RECV_WORKSPACE.with_borrow_mut(|workspace| {
-        // SAFETY: caller upholds the slot pointer contract; the workspace is exclusively borrowed.
-        unsafe { receive_slots_with(socket, limit, gro, slots, workspace, packets) }
+        assert!(limit > 0 && limit <= N && limit <= MAX_GRO_PACKETS);
+        // SAFETY: caller upholds slot pointer contract across the syscall.
+        let count = unsafe { recvmmsg_raw(socket, limit, gro, &slots[..limit], workspace) }?;
+        for i in 0..count {
+            if let Some((len, address, segment)) = decode_message(workspace, i, gro) {
+                packets[i] = Some((i * MAX_DATAGRAM_SIZE, len, address, segment));
+            }
+        }
+        Ok(count)
     })
 }
 
@@ -213,26 +220,6 @@ pub(super) fn decode_message(
         None
     };
     Some((len, address, segment))
-}
-
-/// Variant of `receive_slots` reusing a caller-owned `RecvWorkspace` across calls.
-pub(super) unsafe fn receive_slots_with<const N: usize>(
-    socket: &UdpSocket,
-    limit: usize,
-    gro: bool,
-    slots: &[*mut MaybeUninit<u8>; N],
-    workspace: &mut RecvWorkspace,
-    packets: &mut [Option<ReceivedPacket>; N],
-) -> io::Result<usize> {
-    assert!(limit > 0 && limit <= N && limit <= MAX_GRO_PACKETS);
-    // SAFETY: caller upholds slot pointer contract across the syscall.
-    let count = unsafe { recvmmsg_raw(socket, limit, gro, &slots[..limit], workspace) }?;
-    for i in 0..count {
-        if let Some((len, address, segment)) = decode_message(workspace, i, gro) {
-            packets[i] = Some((i * MAX_DATAGRAM_SIZE, len, address, segment));
-        }
-    }
-    Ok(count)
 }
 
 #[cfg(test)]

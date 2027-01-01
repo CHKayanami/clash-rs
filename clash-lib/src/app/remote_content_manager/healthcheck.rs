@@ -5,7 +5,7 @@ use std::{
     time::Duration,
 };
 
-use parking_lot::{Mutex, RwLock};
+use parking_lot::Mutex;
 use tokio::{
     sync::{Mutex as AsyncMutex, watch},
     time::{Instant, MissedTickBehavior, interval_at},
@@ -44,7 +44,7 @@ pub struct HealthCheck {
     proxy_manager: ProxyManager,
     /// Only lazy periodic checks need to know about traffic since the last tick.
     activity: Option<Arc<AtomicBool>>,
-    inner: RwLock<HealthCheckInner>,
+    inner: Mutex<HealthCheckInner>,
     schedule: Mutex<ScheduleState>,
     wake: watch::Sender<()>,
     completed_tx: watch::Sender<u64>,
@@ -84,7 +84,7 @@ impl HealthCheck {
             interval,
             proxy_manager,
             activity: (lazy && interval != 0).then(|| Arc::new(AtomicBool::new(false))),
-            inner: RwLock::new(HealthCheckInner {
+            inner: Mutex::new(HealthCheckInner {
                 proxies,
                 last_probe_started: HashMap::new(),
             }),
@@ -119,7 +119,7 @@ impl HealthCheck {
     async fn execute_pass(&self, periodic_interval: Option<u64>) {
         let now = Instant::now();
         let targets: Vec<OutboundNode> = {
-            let mut inner_guard = self.inner.write();
+            let mut inner_guard = self.inner.lock();
             let selected: Vec<OutboundNode> =
                 if let Some(interval_secs) = periodic_interval
                     && interval_secs > 0
@@ -261,7 +261,7 @@ impl HealthCheck {
     }
 
     pub fn update(&self, proxies: Vec<OutboundNode>) {
-        let mut inner = self.inner.write();
+        let mut inner = self.inner.lock();
         let live_ids: HashSet<usize> =
             proxies.iter().map(OutboundNode::identity).collect();
         inner.last_probe_started.retain(|id, _| live_ids.contains(id));

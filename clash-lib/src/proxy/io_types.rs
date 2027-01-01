@@ -55,7 +55,7 @@ use super::ssh::ChannelStreamWrapper;
 #[cfg(feature = "tailscale")]
 use super::tailscale::{TailscaleDatagramOutbound, TailscaleTcpStream};
 #[cfg(feature = "onion")]
-use super::tor::StreamWrapper;
+use arti_client::DataStream;
 #[cfg(feature = "tuic")]
 use super::tuic::{TuicDatagramOutbound, stream::TuicStream};
 #[cfg(feature = "wireguard")]
@@ -138,7 +138,7 @@ define_transport!($, AnyStream, DynamicStream, [ProxyStream + Sync], dispatch_st
     #[cfg(feature = "ssh")]
     Ssh(ChannelStreamWrapper),
     #[cfg(feature = "onion")]
-    Tor(StreamWrapper),
+    Tor(DataStream),
     #[cfg(feature = "tailscale")]
     Tailscale(TailscaleTcpStream),
     #[cfg(feature = "tun")]

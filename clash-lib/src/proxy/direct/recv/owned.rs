@@ -3,7 +3,7 @@ use std::{io, mem::MaybeUninit, net::SocketAddr, num::NonZeroU16, sync::LazyLock
 use parking_lot::Mutex;
 use bytes::Bytes;
 use tokio::net::UdpSocket;
-use super::{native, slots::Loan, MAX_DATAGRAM_SIZE, MAX_GRO_PACKETS, ReceivedPacket};
+use super::{native, MAX_DATAGRAM_SIZE, MAX_GRO_PACKETS, ReceivedPacket};
 
 const CACHE_BYTES: usize = 4 * 1024 * 1024;
 type Slot = Box<[MaybeUninit<u8>]>;
@@ -50,32 +50,4 @@ pub(in crate::proxy::direct) fn recv_groups(socket: &UdpSocket, limit: usize,
         on_packet(Bytes::from_owner(storage), *address, *size);
     }
     Ok(count)
-}
-
-/// The integrated owner reuses slots without the process-wide recycle lock.
-pub(in crate::proxy::direct) fn recv_groups_in(socket: &UdpSocket, limit: usize, gro: bool,
-    pool: &mut super::ReceiveSlots,
-    mut on_packet: impl FnMut(Bytes, SocketAddr, Option<NonZeroU16>)) -> io::Result<usize> {
-    assert!(limit > 0 && limit <= MAX_GRO_PACKETS);
-    let mut slots = pool.acquire::<MAX_GRO_PACKETS>(limit);
-    let pointers = std::array::from_fn(|index| slots[index].as_mut()
-        .map_or(std::ptr::null_mut(), Loan::pointer));
-    let mut packets: [Option<ReceivedPacket>; MAX_GRO_PACKETS] = [None; MAX_GRO_PACKETS];
-    // SAFETY: loans are exclusive and disjoint throughout this synchronous call.
-    let result = unsafe {
-        native::receive_slots_with(socket, limit, gro, &pointers, pool.workspace_mut(), &mut packets)
-    };
-    if let Ok(count) = result {
-        for (index, packet) in packets[..count].iter().enumerate() {
-            if let Some((_, length, address, size)) = packet {
-                // SAFETY: receive_slots_with reported exactly this initialized prefix.
-                let data = unsafe { slots[index].as_ref().unwrap().freeze(*length) };
-                on_packet(data, *address, *size);
-            }
-        }
-    }
-    for slot in slots.into_iter().flatten() {
-        pool.keep(slot);
-    }
-    result
 }

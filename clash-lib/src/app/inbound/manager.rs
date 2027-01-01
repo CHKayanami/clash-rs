@@ -2,7 +2,7 @@ use super::provider_listener::{Handles, ListenerRuntime, stop};
 use futures::future::BoxFuture;
 use hyper::Uri;
 use serde::{Deserialize, Serialize};
-use tokio::{sync::Mutex, task::JoinHandle};
+use tokio::{sync::Mutex as AsyncMutex, task::JoinHandle};
 
 use crate::{
     Error, Result as ClashResult,
@@ -24,7 +24,7 @@ use crate::{
     },
     runner::ServiceContext,
 };
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use std::{
     collections::HashMap,
     mem::take,
@@ -60,10 +60,10 @@ pub struct InboundEndpoint {
 
 pub struct InboundManager {
     runtime: Arc<ListenerRuntime>,
-    basic: Mutex<Handles>,
+    basic: AsyncMutex<Handles>,
     custom: RwLock<Handles>,
     provider_handles: Arc<RwLock<HashMap<String, Handles>>>,
-    polls: RwLock<Vec<JoinHandle<()>>>,
+    polls: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl InboundManager {
@@ -93,7 +93,7 @@ impl InboundManager {
     pub async fn stop(&self) -> ClashResult<()> {
         // The service token has already stopped polling. Let any in-flight
         // publication finish before taking ownership of its listeners.
-        let polls = take(&mut *self.polls.write());
+        let polls = take(&mut *self.polls.lock());
         let mut result = Ok(());
         for task in polls {
             result = result.and(task.await.map_err(|e| Error::Operation(e.to_string())));
@@ -182,7 +182,7 @@ impl InboundManager {
                 let ctx = &self.runtime.context;
                 let cancel = ctx.cancellation_token().clone();
                 let task = ctx.spawn(async move { provider.run(cancel).await });
-                self.polls.write().push(task);
+                self.polls.lock().push(task);
             }
         }
         Ok(())

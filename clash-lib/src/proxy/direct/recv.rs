@@ -8,9 +8,9 @@ mod native;
 mod owned;
 #[cfg(all(any(target_os = "linux", target_os = "android"), feature = "tun"))]
 mod borrowed;
-#[cfg(any(target_os = "linux", all(target_os = "android", feature = "tun"), test))]
+#[cfg(any(all(any(target_os = "linux", target_os = "android"), feature = "tun"), test))]
 mod slots;
-#[cfg(any(target_os = "linux", all(target_os = "android", feature = "tun")))]
+#[cfg(all(any(target_os = "linux", target_os = "android"), feature = "tun"))]
 pub(crate) use slots::ReceiveSlots;
 #[cfg(any(target_os = "linux", all(target_os = "android", feature = "tun"), test))]
 mod budget;
@@ -62,7 +62,7 @@ pub(crate) fn recv_batch_map<M>(
 }
 
 #[cfg(target_os = "linux")]
-pub(super) use owned::{recv_groups, recv_groups_in};
+pub(super) use owned::recv_groups;
 #[cfg(all(any(target_os = "linux", target_os = "android"), feature = "tun"))]
 pub(super) use borrowed::recv_borrowed_in;
 #[cfg(all(any(target_os = "linux", target_os = "android"), feature = "tun"))]

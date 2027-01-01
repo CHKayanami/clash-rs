@@ -8,7 +8,7 @@ use std::future::Future;
 use std::io::{self, IoSliceMut};
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -29,7 +29,7 @@ const QUEUE_CAPACITY: usize = 256;
 
 #[derive(Default)]
 struct BridgeState {
-    error: Mutex<Option<(io::ErrorKind, String)>>,
+    error: OnceLock<(io::ErrorKind, String)>,
     writable: Arc<Notify>,
     reader: AtomicWaker,
     cancelled: tokio_util::sync::CancellationToken,
@@ -38,15 +38,14 @@ struct BridgeState {
 impl BridgeState {
     fn fail(&self, error: io::Error) {
         self.error
-            .lock()
-            .get_or_insert((error.kind(), error.to_string()));
+            .get_or_init(|| (error.kind(), error.to_string()));
         self.cancelled.cancel();
         self.writable.notify_waiters();
         self.reader.wake();
     }
 
     fn check(&self) -> io::Result<()> {
-        match &*self.error.lock() {
+        match self.error.get() {
             Some((kind, message)) => Err(io::Error::new(*kind, message.clone())),
             None => Ok(()),
         }
@@ -144,7 +143,7 @@ impl ProxyQuicSocket {
     }
 
     pub(super) fn is_closed(&self) -> bool {
-        self.state.check().is_err()
+        self.state.error.get().is_some()
     }
 
     pub(super) fn abort(&self) {
@@ -313,6 +312,17 @@ mod tests {
     use super::*;
     use crate::proxy::datagram::ChannelDatagram;
     use std::sync::atomic::Ordering;
+
+    #[test]
+    fn bridge_preserves_first_failure() {
+        let state = BridgeState::default();
+        state.check().unwrap();
+        state.fail(io::Error::new(io::ErrorKind::BrokenPipe, "send failed"));
+        state.fail(io::Error::new(io::ErrorKind::ConnectionAborted, "closed"));
+        let error = state.check().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(error.to_string(), "send failed");
+    }
 
     fn fixture() -> (
         Arc<ProxyQuicSocket>,

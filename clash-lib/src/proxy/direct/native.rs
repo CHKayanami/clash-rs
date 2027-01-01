@@ -319,10 +319,6 @@ impl DatagramBatch for NativeDatagram {
         #[cfg(target_os = "linux")]
         { self.gro = super::offload::enable_receive(&self.inner); self.gso = true; }
     }
-    #[cfg(any(test, feature = "tun", target_os = "linux"))]
-    fn poll_recv_segments(&mut self, cx: &mut Context<'_>, packets: &mut Vec<DatagramSegments>) -> Poll<Option<()>> {
-        self.poll_segments(cx, packets, #[cfg(target_os = "linux")] None)
-    }
 
     fn poll_send_batch(&mut self, cx: &mut Context<'_>, batch: &mut PacketBatch) -> Poll<BatchResult> {
         let mut slices = std::array::from_fn::<_, MAX_DIRECT_BATCH_PACKETS, _>(|_| DatagramSlice {
@@ -382,22 +378,17 @@ impl DatagramBatch for NativeDatagram {
         cx.waker().wake_by_ref();
         Poll::Pending
     }
-}
 
-#[cfg(test)]
-mod batch_tests;
-
-impl NativeDatagram {
     #[cfg(any(test, feature = "tun", target_os = "linux"))]
-    pub(crate) fn poll_segments(&mut self, cx: &mut Context<'_>, packets: &mut Vec<DatagramSegments>,
-        #[cfg(target_os = "linux")] mut slots: Option<&mut super::recv::ReceiveSlots>) -> Poll<Option<()>> {
+    fn poll_recv_segments(&mut self, cx: &mut Context<'_>,
+        packets: &mut Vec<DatagramSegments>) -> Poll<Option<()>> {
         if !self.recv_queue.is_empty() {
             let count = self.recv_queue.len().min(MAX_BATCH_PACKETS);
             packets.extend(self.recv_queue.drain(..count).map(|received| DatagramSegments::from(received.packet)));
             return Poll::Ready(Some(()));
         }
         #[cfg(target_os = "linux")]
-        if self.gro || slots.is_some() {
+        if self.gro {
             if self.consecutive_recv_errors >= MAX_CONSECUTIVE_RECV_ERRORS { return Poll::Ready(None); }
             let start = packets.len();
             for _ in 0..MAX_CONSECUTIVE_RECV_ERRORS {
@@ -405,17 +396,13 @@ impl NativeDatagram {
                 // whether this socket returns small datagrams or GRO groups.
                 let limit = self.receive_budget.limit();
                 let result = ready!(self.inner.poll_recv_ready(cx)).and_then(|()| {
-                    let mut received = |data: bytes::Bytes, mut peer: SocketAddr, size| {
+                    super::recv::recv_groups(&self.inner, limit, |data, mut peer, size| {
                         peer.set_ip(peer.ip().to_canonical());
                         match DatagramSegments::new(UdpPacket { data, src_addr: peer.into(), ..Default::default() }, size) {
                             Ok(group) => packets.push(group),
                             Err(error) => trace!("dropping invalid UDP GRO message: {error}"),
                         }
-                    };
-                    match slots.as_deref_mut() {
-                        Some(slots) => super::recv::recv_groups_in(&self.inner, limit, self.gro, slots, &mut received),
-                        None => super::recv::recv_groups(&self.inner, limit, &mut received),
-                    }
+                    })
                 });
                 match result {
                     Ok(count) => {
@@ -449,7 +436,12 @@ impl NativeDatagram {
         }
         if packets.is_empty() { Poll::Pending } else { Poll::Ready(Some(())) }
     }
+}
 
+#[cfg(test)]
+mod batch_tests;
+
+impl NativeDatagram {
     #[cfg(all(any(target_os = "linux", target_os = "android"), feature = "tun"))]
     pub(crate) fn poll_recv_borrowed_in(
         &mut self,

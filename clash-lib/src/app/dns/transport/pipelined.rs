@@ -34,7 +34,7 @@ struct State {
 pub(super) struct PipelinedSession<W> {
     writer: tokio::sync::Mutex<W>,
     state: Arc<Mutex<State>>,
-    driver: Mutex<Option<OwnedTask>>,
+    driver: OwnedTask,
 }
 
 struct WriteGuard<'a, W> {
@@ -97,7 +97,7 @@ impl<W: AsyncWrite + Send + Unpin + 'static> PipelinedSession<W> {
         }));
 
         let state_clone = Arc::clone(&state);
-        let task = OwnedTask::spawn(
+        let driver = OwnedTask::spawn(
             async move {
                 Self::read_loop(state_clone, &mut reader).await;
             },
@@ -107,7 +107,7 @@ impl<W: AsyncWrite + Send + Unpin + 'static> PipelinedSession<W> {
         Self {
             writer: tokio::sync::Mutex::new(writer),
             state,
-            driver: Mutex::new(Some(task)),
+            driver,
         }
     }
 
@@ -195,10 +195,7 @@ impl<W: AsyncWrite + Send + Unpin + 'static> PipelinedSession<W> {
 
     pub(super) async fn shutdown(&self, timeout: Duration) {
         self.mark_closed();
-        let task = self.driver.lock().take();
-        if let Some(task) = task {
-            task.shutdown(timeout).await;
-        }
+        self.driver.shutdown(timeout).await;
     }
 
     async fn read_loop<R: AsyncRead + Send + Unpin>(
@@ -319,10 +316,11 @@ mod tests {
     use bytes::Bytes;
     use crate::app::dns::query::{IngressProfile, QueryContext};
     use std::sync::Arc;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
-    use tokio::io::{AsyncReadExt, AsyncWriteExt, BufWriter};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, BufWriter, duplex, split};
+    use tokio::join;
 
     use super::PipelinedSession;
 
@@ -343,6 +341,21 @@ mod tests {
         msg.extend_from_slice(&[0x00, 0x01]); // Type A
         msg.extend_from_slice(&[0x00, 0x01]); // Class IN
         msg
+    }
+
+    #[tokio::test]
+    async fn concurrent_shutdown_releases_the_reader() {
+        let (client, _server) = duplex(1);
+        let (reader, writer) = split(client);
+        let active = Arc::new(AtomicUsize::new(0));
+        let session = PipelinedSession::new(reader, writer, active.clone());
+        assert_eq!(active.load(Ordering::SeqCst), 1);
+        join!(
+            session.shutdown(Duration::ZERO),
+            session.shutdown(Duration::ZERO),
+        );
+        assert!(session.is_closed());
+        assert_eq!(active.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

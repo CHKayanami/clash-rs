@@ -18,7 +18,6 @@ use crate::{
     session::{Network, Session, SocksAddr, Type},
 };
 use async_trait::async_trait;
-use parking_lot::Mutex;
 use shadowsocks::{
     ProxySocket,
     config::ServerConfig,
@@ -60,8 +59,6 @@ pub struct ShadowsocksInbound {
     /// here without restarting the listener; TCP picks them up between accepts
     /// and UDP restarts its socket gracefully.
     users_rx: tokio::sync::watch::Receiver<Vec<InboundUser>>,
-
-    udp_closer: Arc<Mutex<Option<tokio::sync::oneshot::Sender<u8>>>>,
 }
 
 impl Drop for ShadowsocksInbound {
@@ -94,7 +91,6 @@ impl ShadowsocksInbound {
             dispatcher: opts.dispatcher,
             fw_mark: opts.fw_mark,
             users_rx: opts.users_rx,
-            udp_closer: Default::default(),
         }
     }
 
@@ -291,10 +287,6 @@ impl InboundHandlerTrait for ShadowsocksInbound {
             };
 
             let closer = dispatcher.dispatch_datagram(sess, wrapped_socket).await;
-            {
-                let mut g = self.udp_closer.lock();
-                *g = Some(closer);
-            }
 
             // Block until the user list changes; then close the UDP socket and
             // loop to rebind with the new users.
@@ -313,9 +305,7 @@ impl InboundHandlerTrait for ShadowsocksInbound {
                              socket",
                             self.addr
                         );
-                        if let Some(c) = self.udp_closer.lock().take() {
-                            let _ = c.send(0);
-                        }
+                        let _ = closer.send(0);
                         // Brief yield so the dispatcher can drop the old socket;
                         // the bind retry above covers the case where it needs
                         // longer than this.

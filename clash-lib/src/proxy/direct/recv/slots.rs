@@ -2,16 +2,14 @@
 //! has gone away; retained datagrams never borrow the next receive operation.
 use std::{mem::MaybeUninit, sync::Arc};
 use bytes::Bytes;
-use super::MAX_DATAGRAM_SIZE;
-#[cfg(any(all(any(target_os = "linux", target_os = "android"), feature = "tun"), test))]
-use super::MAX_GRO_PACKETS;
-#[cfg(any(target_os = "linux", all(target_os = "android", feature = "tun")))]
+use super::{MAX_DATAGRAM_SIZE, MAX_GRO_PACKETS};
+#[cfg(all(any(target_os = "linux", target_os = "android"), feature = "tun"))]
 use super::native::RecvWorkspace;
 
 const MAX_CACHED_SLOTS: usize = 128;
 
 struct Slot(Box<[MaybeUninit<u8>]>);
-pub(crate) struct Loan(Arc<Slot>);
+pub(super) struct Loan(Arc<Slot>);
 struct View { slot: Arc<Slot>, length: usize }
 impl AsRef<[u8]> for View {
     fn as_ref(&self) -> &[u8] {
@@ -21,21 +19,20 @@ impl AsRef<[u8]> for View {
     }
 }
 impl Loan {
-    pub fn pointer(&mut self) -> *mut MaybeUninit<u8> {
+    fn pointer(&mut self) -> *mut MaybeUninit<u8> {
         Arc::get_mut(&mut self.0).expect("exclusive UDP receive slot").0.as_mut_ptr()
     }
     /// Returns a borrowed slice over the initialized prefix without cloning Arc.
     ///
     /// # Safety
     /// The caller must have initialized `..length` through `pointer()`.
-    #[cfg(any(all(any(target_os = "linux", target_os = "android"), feature = "tun"), test))]
-    pub unsafe fn as_bytes(&self, length: usize) -> &[u8] {
+    pub(super) unsafe fn as_bytes(&self, length: usize) -> &[u8] {
         assert!(length <= MAX_DATAGRAM_SIZE);
         // SAFETY: caller guarantees `..length` was initialized by the receive syscall.
         unsafe { std::slice::from_raw_parts(self.0.0.as_ptr().cast(), length) }
     }
     /// The caller must have initialized this entire prefix through pointer().
-    pub unsafe fn freeze(&self, length: usize) -> Bytes {
+    pub(super) unsafe fn freeze(&self, length: usize) -> Bytes {
         assert!(length <= MAX_DATAGRAM_SIZE);
         Bytes::from_owner(View { slot: self.0.clone(), length })
     }
@@ -43,13 +40,12 @@ impl Loan {
 #[derive(Default)]
 pub(crate) struct ReceiveSlots {
     pool: Vec<Loan>,
-    #[cfg(any(all(any(target_os = "linux", target_os = "android"), feature = "tun"), test))]
     active: Vec<Loan>,
-    #[cfg(any(target_os = "linux", all(target_os = "android", feature = "tun")))]
+    #[cfg(all(any(target_os = "linux", target_os = "android"), feature = "tun"))]
     workspace: Box<RecvWorkspace>,
 }
 impl ReceiveSlots {
-    #[cfg(any(target_os = "linux", all(target_os = "android", feature = "tun")))]
+    #[cfg(all(any(target_os = "linux", target_os = "android"), feature = "tun"))]
     pub(super) fn workspace_mut(&mut self) -> &mut RecvWorkspace {
         &mut self.workspace
     }
@@ -72,7 +68,6 @@ impl ReceiveSlots {
         Loan(Arc::new(Slot(Box::new_uninit_slice(MAX_DATAGRAM_SIZE))))
     }
 
-    #[cfg(any(all(any(target_os = "linux", target_os = "android"), feature = "tun"), test))]
     pub(super) fn prepare_active_ptrs(
         &mut self,
         limit: usize,
@@ -93,22 +88,11 @@ impl ReceiveSlots {
         }
     }
 
-    #[cfg(any(all(any(target_os = "linux", target_os = "android"), feature = "tun"), test))]
     pub(super) fn active_slot(&self, index: usize) -> &Loan {
         &self.active[index]
     }
 
-    #[cfg(any(target_os = "linux", test))]
-    pub fn acquire<const N: usize>(&mut self, limit: usize) -> [Option<Loan>; N] {
-        assert!(limit <= N);
-        let mut slots = std::array::from_fn(|_| None);
-        for slot in &mut slots[..limit] {
-            *slot = Some(self.take_free_slot());
-        }
-        slots
-    }
-
-    pub fn keep(&mut self, slot: Loan) {
+    fn keep(&mut self, slot: Loan) {
         if self.pool.len() < MAX_CACHED_SLOTS {
             self.pool.push(slot);
             return;
@@ -123,10 +107,11 @@ impl ReceiveSlots {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::array::from_fn;
     #[test]
     fn released_slots_are_reused_and_retained_views_survive_replacement() {
         let mut pool = ReceiveSlots::default();
-        let mut first = pool.acquire::<1>(1)[0].take().unwrap();
+        let mut first = pool.take_free_slot();
         let pointer = first.pointer();
         // SAFETY: the exclusive loan initializes its first byte before exposing it.
         unsafe { pointer.write(MaybeUninit::new(7)); }
@@ -134,12 +119,12 @@ mod tests {
         let view = unsafe { first.freeze(1) };
         pool.keep(first);
         drop(view);
-        let mut reused = pool.acquire::<1>(1)[0].take().unwrap();
+        let mut reused = pool.take_free_slot();
         assert_eq!(reused.pointer(), pointer);
         // SAFETY: the initialized prefix remains intact across reuse.
         let retained = unsafe { reused.freeze(1) };
         pool.keep(reused);
-        let mut replacement = pool.acquire::<1>(1)[0].take().unwrap();
+        let mut replacement = pool.take_free_slot();
         assert_ne!(replacement.pointer(), pointer);
         pool.keep(replacement);
         drop(pool);
@@ -150,8 +135,7 @@ mod tests {
         let mut pool = ReceiveSlots::default();
         let mut views = Vec::new();
         for _ in 0..20 {
-            for slot in pool.acquire::<8>(8) {
-                let mut slot = slot.unwrap();
+            for mut slot in from_fn::<_, 8, _>(|_| pool.take_free_slot()) {
                 // SAFETY: initialize the complete prefix before retaining it.
                 unsafe { slot.pointer().write(MaybeUninit::new(9)); }
                 views.push(unsafe { slot.freeze(1) });
@@ -160,8 +144,8 @@ mod tests {
             assert!(pool.pool.len() <= MAX_CACHED_SLOTS);
         }
         // Returning idle slots evicts retained owners rather than growing unboundedly.
-        for slot in pool.acquire::<8>(8) {
-            pool.keep(slot.unwrap());
+        for slot in from_fn::<_, 8, _>(|_| pool.take_free_slot()) {
+            pool.keep(slot);
         }
         assert_eq!(pool.pool.len(), MAX_CACHED_SLOTS);
         assert_eq!(
@@ -175,16 +159,14 @@ mod tests {
     fn concurrent_flows_reuse_freed_slots_without_thrashing() {
         let mut pool = ReceiveSlots::default();
         let mut flow_a_views = Vec::new();
-        for slot in pool.acquire::<4>(4) {
-            let mut slot = slot.unwrap();
+        for mut slot in from_fn::<_, 4, _>(|_| pool.take_free_slot()) {
             unsafe { slot.pointer().write(MaybeUninit::new(1)); }
             flow_a_views.push(unsafe { slot.freeze(1) });
             pool.keep(slot);
         }
         // Flow B allocates 4 fresh slots while flow A still holds views.
         let mut flow_b_ptrs = Vec::new();
-        for slot in pool.acquire::<4>(4) {
-            let mut slot = slot.unwrap();
+        for mut slot in from_fn::<_, 4, _>(|_| pool.take_free_slot()) {
             flow_b_ptrs.push(slot.pointer());
             pool.keep(slot);
         }
@@ -192,8 +174,7 @@ mod tests {
         // Drop flow A's views; next acquire should reuse existing slots (no new allocations).
         flow_a_views.clear();
         let mut reused_ptrs = Vec::new();
-        for slot in pool.acquire::<8>(8) {
-            let mut slot = slot.unwrap();
+        for mut slot in from_fn::<_, 8, _>(|_| pool.take_free_slot()) {
             reused_ptrs.push(slot.pointer());
             pool.keep(slot);
         }

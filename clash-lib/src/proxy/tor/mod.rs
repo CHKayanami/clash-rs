@@ -1,15 +1,11 @@
-mod stream;
-
-use arti_client::{StreamPrefs, TorClientConfig};
+use arti_client::{DataStream, StreamPrefs, TorClientConfig};
 
 use crate::{
     app::dns::ThreadSafeDNSResolver,
     common::errors::new_io_error,
-    proxy::{AnyOutboundDatagram, AnyStream},
+    proxy::{AnyOutboundDatagram, AnyStream, ProxyStream},
     session::Session,
 };
-
-pub(crate) use self::stream::StreamWrapper;
 
 use super::{
     DialWithConnector, OutboundHandler, OutboundType,
@@ -17,6 +13,8 @@ use super::{
 };
 use erased_serde::Serialize as ErasedSerialize;
 use std::collections::HashMap;
+
+impl ProxyStream for DataStream {}
 
 pub struct HandlerOptions {
     pub name: String,
@@ -83,7 +81,7 @@ impl OutboundHandler for Handler {
             .await
             .map_err(|x| new_io_error(x.to_string()))?;
         sess.push_chain(self.name());
-        Ok(AnyStream::new(StreamWrapper::new(s)))
+        Ok(AnyStream::new(s))
     }
 
     async fn connect_datagram(
