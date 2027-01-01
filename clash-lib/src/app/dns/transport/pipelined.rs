@@ -4,7 +4,8 @@ use super::TaskCounter;
 use bytes::Bytes;
 use crate::app::dns::query::QueryContext;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque, hash_map::Entry};
+use std::mem::take;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -37,6 +38,16 @@ pub(super) struct PipelinedSession<W> {
     driver: OwnedTask,
 }
 
+fn mark_closed(state: &Mutex<State>) {
+    // Dropping reply senders can wake every pending query.
+    let pending = {
+        let mut state = state.lock();
+        state.closed = true;
+        take(&mut state.pending)
+    };
+    drop(pending);
+}
+
 struct WriteGuard<'a, W> {
     session: &'a PipelinedSession<W>,
     complete: bool,
@@ -45,9 +56,7 @@ struct WriteGuard<'a, W> {
 impl<W> Drop for WriteGuard<'_, W> {
     fn drop(&mut self) {
         if !self.complete {
-            let mut state = self.session.state.lock();
-            state.closed = true;
-            state.pending.clear();
+            mark_closed(&self.session.state);
         }
     }
 }
@@ -153,7 +162,7 @@ impl<W: AsyncWrite + Send + Unpin + 'static> PipelinedSession<W> {
         wire[2..4].copy_from_slice(&id.to_be_bytes());
 
         tokio::time::timeout(timeout, async {
-            let write_res = {
+            {
                 let mut writer = self.writer.lock().await;
                 if self.is_closed() {
                     anyhow::bail!("Pipelined DNS session is closed");
@@ -162,17 +171,11 @@ impl<W: AsyncWrite + Send + Unpin + 'static> PipelinedSession<W> {
                     session: self,
                     complete: false,
                 };
-                let result = async {
+                async {
                     writer.write_all(&wire).await?;
                     writer.flush().await
-                }.await;
-                write_guard.complete = result.is_ok();
-                result
-            };
-
-            if let Err(e) = write_res {
-                self.mark_closed();
-                return Err(anyhow::anyhow!("DNS pipe write error: {e}"));
+                }.await.map_err(|e| anyhow::anyhow!("DNS pipe write error: {e}"))?;
+                write_guard.complete = true;
             }
 
             match receiver.await {
@@ -194,7 +197,7 @@ impl<W: AsyncWrite + Send + Unpin + 'static> PipelinedSession<W> {
     }
 
     pub(super) async fn shutdown(&self, timeout: Duration) {
-        self.mark_closed();
+        mark_closed(&self.state);
         self.driver.shutdown(timeout).await;
     }
 
@@ -206,34 +209,25 @@ impl<W: AsyncWrite + Send + Unpin + 'static> PipelinedSession<W> {
             Self::handle_response(&state, &msg_buf);
         }
 
-        Self::mark_closed_state(&state);
+        mark_closed(&state);
     }
 
     fn handle_response(state: &Arc<Mutex<State>>, buffer: &[u8]) {
+        let Ok(end) = question_end(buffer) else { return; };
         let id = u16::from_be_bytes([buffer[0], buffer[1]]);
         let pending = {
             let mut state = state.lock();
-            let matches = question_end(buffer).is_ok_and(|end| {
-                state
-                    .pending
-                    .get(&id)
-                    .is_some_and(|p| p.question == buffer[12..end])
-            });
-            if matches {
-                let pending = state.pending.remove(&id);
-                if pending.is_some() {
-                    Self::retire_id(&mut state, id);
-                }
-                pending
-            } else {
-                None
-            }
+            let Entry::Occupied(entry) = state.pending.entry(id) else {
+                return;
+            };
+            if entry.get().question != buffer[12..end] { return; }
+            let pending = entry.remove();
+            Self::retire_id(&mut state, id);
+            pending
         };
-        if let Some(pending) = pending {
-            let mut response = buffer.to_vec();
-            response[..2].copy_from_slice(&pending.original_id);
-            let _ = pending.reply.send(response);
-        }
+        let mut response = buffer.to_vec();
+        response[..2].copy_from_slice(&pending.original_id);
+        let _ = pending.reply.send(response);
     }
 
     fn unregister(&self, id: u16) {
@@ -241,16 +235,6 @@ impl<W: AsyncWrite + Send + Unpin + 'static> PipelinedSession<W> {
         if state.pending.remove(&id).is_some() {
             Self::retire_id(&mut state, id);
         }
-    }
-
-    fn mark_closed(&self) {
-        Self::mark_closed_state(&self.state);
-    }
-
-    fn mark_closed_state(state: &Arc<Mutex<State>>) {
-        let mut state = state.lock();
-        state.closed = true;
-        state.pending.clear();
     }
 
     fn purge_retired(state: &mut State) {
@@ -315,14 +299,19 @@ pub(super) fn question_end(query: &[u8]) -> anyhow::Result<usize> {
 mod tests {
     use bytes::Bytes;
     use crate::app::dns::query::{IngressProfile, QueryContext};
+    use futures::task::{ArcWake, waker};
+    use parking_lot::Mutex;
+    use std::pin::Pin;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::task::Context;
     use std::time::Duration;
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt, BufWriter, duplex, split};
     use tokio::join;
+    use tokio::sync::oneshot;
 
-    use super::PipelinedSession;
+    use super::{Pending, PipelinedSession, State};
 
     fn build_test_query(id: u16, name: &str) -> Vec<u8> {
         let mut msg = Vec::new();
@@ -341,6 +330,41 @@ mod tests {
         msg.extend_from_slice(&[0x00, 0x01]); // Type A
         msg.extend_from_slice(&[0x00, 0x01]); // Class IN
         msg
+    }
+
+    #[tokio::test]
+    async fn shutdown_wakes_pending_queries_outside_the_state_lock() {
+        struct CheckLock {
+            state: Arc<Mutex<State>>,
+            woken: AtomicBool,
+        }
+        impl ArcWake for CheckLock {
+            fn wake_by_ref(this: &Arc<Self>) {
+                let state = this.state.try_lock().expect("woken under the state lock");
+                assert!(state.closed && state.pending.is_empty());
+                this.woken.store(true, Ordering::Release);
+            }
+        }
+
+        let (client, _server) = duplex(1);
+        let (reader, writer) = split(client);
+        let session = PipelinedSession::new(reader, writer, Arc::default());
+        let (reply, mut receiver) = oneshot::channel();
+        session.state.lock().pending.insert(1, Pending {
+            question: Bytes::new(),
+            original_id: [0, 1],
+            reply,
+        });
+        let check = Arc::new(CheckLock {
+            state: session.state.clone(),
+            woken: AtomicBool::new(false),
+        });
+        let wake = waker(check.clone());
+        let mut cx = Context::from_waker(&wake);
+        assert!(Pin::new(&mut receiver).poll(&mut cx).is_pending());
+        session.shutdown(Duration::ZERO).await;
+        assert!(check.woken.load(Ordering::Acquire));
+        assert!(receiver.await.is_err());
     }
 
     #[tokio::test]
@@ -384,7 +408,14 @@ mod tests {
             for query in queries.into_iter().rev() {
                 let mut resp = query;
                 resp[2] |= 0x80; // QR = 1 (response)
+                // Neither a truncated question nor a mismatched name may claim the ID.
+                server_stream.write_all(&13u16.to_be_bytes()).await.unwrap();
+                server_stream.write_all(&resp[..13]).await.unwrap();
                 let len = resp.len() as u16;
+                let mut wrong = resp.clone();
+                wrong[13] = b'x';
+                server_stream.write_all(&len.to_be_bytes()).await.unwrap();
+                server_stream.write_all(&wrong).await.unwrap();
                 server_stream.write_all(&len.to_be_bytes()).await.unwrap();
                 server_stream.write_all(&resp).await.unwrap();
             }
@@ -399,6 +430,7 @@ mod tests {
                 let resp =
                     session.exchange(&QueryContext::parse(Bytes::copy_from_slice(&q), IngressProfile::Internal).unwrap(), Duration::from_secs(2)).await.unwrap();
                 assert_eq!(u16::from_be_bytes([resp[0], resp[1]]), orig_id);
+                assert_eq!(resp[12..], q[12..]);
             }));
         }
 

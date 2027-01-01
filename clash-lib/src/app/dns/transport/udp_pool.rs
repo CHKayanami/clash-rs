@@ -24,6 +24,7 @@ use tracing::warn;
 
 use super::dial::DialContext;
 use super::owned_task::OwnedTask;
+use super::pipelined::question_end;
 use crate::proxy::AnyOutboundDatagram;
 use crate::proxy::datagram::{DatagramReadError, UdpPacket};
 
@@ -547,14 +548,13 @@ impl UdpPool {
             return;
         }
 
+        let Ok(end) = question_end(buffer) else { return; };
         let pending_reply = {
             let mut data = slot.data.lock();
             if (slot.salt.load(Ordering::Relaxed) & 0x3F) != expected_salt {
                 return;
             }
-            let matches = Self::question_end(buffer)
-                .is_ok_and(|end| data.question.as_ref() == &buffer[12..end]);
-            if matches {
+            if data.question == buffer[12..end] {
                 let reply = data.reply.take();
                 data.question = Bytes::new();
                 let original_id = data.original_id;
@@ -588,16 +588,6 @@ impl UdpPool {
             slot.in_use.store(false, Ordering::Release);
         }
     }
-
-    fn question_end(query: &[u8]) -> anyhow::Result<usize> {
-        let mut pos = 12;
-        if !crate::app::dns::wire::skip_dns_name(query, &mut pos)
-            || pos + 4 > query.len()
-        {
-            anyhow::bail!("malformed DNS question");
-        }
-        Ok(pos + 4)
-    }
 }
 
 #[cfg(test)]
@@ -625,7 +615,7 @@ mod tests {
     const EBADF: i32 = WSAENOTSOCK.0;
     #[cfg(windows)]
     const ENETUNREACH: i32 = WSAENETUNREACH.0;
-    use super::{SocketFailure, UdpPool};
+    use super::{SocketFailure, UdpPool, question_end};
 
     #[tokio::test]
     async fn uot_read_failure_reaches_dns_query() {
@@ -896,7 +886,7 @@ mod tests {
         .unwrap();
 
         let query = build_test_query(1, "example.com");
-        let question = Bytes::copy_from_slice(&query[12..UdpPool::question_end(&query).unwrap()]);
+        let question = Bytes::copy_from_slice(&query[12..question_end(&query).unwrap()]);
 
         // Repeatedly allocate the SAME slot (slot 0) over 130 times (more than 64 salt cycles)
         // by locking the slot data and clearing retired_until.
@@ -925,13 +915,18 @@ mod tests {
             resp[..2].copy_from_slice(&wire_id.to_be_bytes());
             resp[2] |= 0x80; // QR = 1
 
-            // Handle response should successfully match salt and deliver reply
+            // A matching salt alone must not consume the slot.
+            pool.handle_response(&resp[..13]);
+            resp[13] = b'x';
+            pool.handle_response(&resp);
+            resp[13] = query[13];
             pool.handle_response(&resp);
 
             let received = rx.await.expect(
                 "reply must be delivered even after 64+ reuses of the same slot",
             );
             assert_eq!(received[..2], [0x12, 0x34]);
+            assert_eq!(received[12..], query[12..]);
         }
 
         pool.close().await;
@@ -996,7 +991,7 @@ mod tests {
         .await
         .unwrap();
         let query = build_test_query(7, "reuse.test");
-        let question = Bytes::copy_from_slice(&query[12..UdpPool::question_end(&query).unwrap()]);
+        let question = Bytes::copy_from_slice(&query[12..question_end(&query).unwrap()]);
         let mut old: Option<u16> = None;
         // More completed queries than slots, without waiting for quarantine expiry.
         for _ in 0..(super::SLOT_COUNT * 2) {
