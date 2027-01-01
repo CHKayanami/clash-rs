@@ -195,16 +195,9 @@ impl Handler {
         };
         debug!("{} selecting proxy for site: {}", self.name(), site);
 
-        let traffic_stats = self.smart_state.lock().get_traffic_stats(sess);
-        if traffic_stats.is_some() {
-            debug!(
-                "{} using traffic pattern analysis for session {}",
-                self.name(), SmartState::generate_session_id(sess)
-            );
-        }
-        let site_tuning = get_site_tuning(sess, traffic_stats.as_ref());
+        let session_id = SmartState::generate_session_id(sess);
         let mut histories = Vec::with_capacity(proxies.len());
-        {
+        let traffic_stats = {
             let mut state = self.smart_state.lock();
             let now = current_timestamp_secs();
             for (index, proxy) in proxies.iter().enumerate() {
@@ -223,7 +216,15 @@ impl Handler {
                 let penalty = state.penalty_score(key, now);
                 histories.push((index, site_stats, ip_stats, penalty));
             }
+            state.traffic_collector.get_stats(&session_id)
+        };
+        if traffic_stats.is_some() {
+            debug!(
+                "{} using traffic pattern analysis for session {}",
+                self.name(), session_id
+            );
         }
+        let site_tuning = get_site_tuning(sess, traffic_stats.as_ref());
 
         let mut best: Option<(f64, usize)> = None;
         let fallback_url = self.opts.common_opts.url.as_deref();
@@ -378,11 +379,7 @@ impl Handler {
     }
 
     /// Calculate optimal retry count based on site history
-    fn calculate_max_retries(&self, state: &SmartState, site: &str) -> u32 {
-        if let Some(max) = self.opts.max_retries.filter(|max| *max > 0) {
-            return max;
-        }
-
+    fn adaptive_retries(state: &SmartState, site: &str) -> u32 {
         let now = current_timestamp_secs();
         let (total, count) = state.site_stats.values()
             .filter_map(|stats| stats.get(site))
@@ -422,10 +419,13 @@ impl GroupHandler for Handler {
     }
 
     fn attempts(&self, sess: &Session) -> u32 {
+        let session_id = SmartState::generate_session_id(sess);
+        let max = self.opts.max_retries.unwrap_or_default();
+        let site = (max == 0).then(|| sess.destination.host_cow());
         let mut state = self.smart_state.lock();
-        state.start_traffic_tracking(sess);
-        state.record_request(sess);
-        self.calculate_max_retries(&state, sess.destination.host_cow().as_ref())
+        state.traffic_collector.start_session(&session_id);
+        state.traffic_collector.record_request(&session_id);
+        site.as_deref().map_or(max, |site| Self::adaptive_retries(&state, site))
     }
 
     fn retry_delay(&self, attempt: u32) -> Duration {
@@ -440,15 +440,16 @@ impl GroupHandler for Handler {
         elapsed: Duration,
         success: bool,
     ) {
-        let mut state = self.smart_state.lock();
         let site = sess.destination.host_cow();
         let ip = sess.destination.ip().map(|ip| ip.to_string());
+        let session_id = SmartState::generate_session_id(sess);
         let delay = if success { elapsed.as_secs_f64() * 1000.0 } else { 9999.0 };
+        let mut state = self.smart_state.lock();
         state.record_connection_result(proxy, &site, ip.as_deref(), delay, success);
         if success {
-            state.record_traffic(sess, 500, 500);
+            state.traffic_collector.record_transfer(&session_id, 500, 500);
         } else {
-            state.record_request(sess);
+            state.traffic_collector.record_request(&session_id);
         }
     }
 }
@@ -540,7 +541,7 @@ mod unit_tests {
 
     #[tokio::test]
     async fn result_history_controls_adaptive_retry_budget() {
-        let handler = Handler {
+        let mut handler = Handler {
             opts: HandlerOptions::default(),
             providers: Providers::new(Vec::new()),
             health: ProxyHealth::new(),
@@ -549,6 +550,10 @@ mod unit_tests {
         let sess = Session::default();
         assert_eq!(handler.attempts(&sess), 5);
         handler.record_result(&sess, "healthy", Duration::from_millis(10), true);
+        assert_eq!(handler.attempts(&sess), 3);
+        handler.opts.max_retries = Some(2);
+        assert_eq!(handler.attempts(&sess), 2);
+        handler.opts.max_retries = Some(0);
         assert_eq!(handler.attempts(&sess), 3);
         handler.record_result(&sess, "broken", Duration::ZERO, false);
         assert_eq!(handler.attempts(&sess), 5);

@@ -10,7 +10,6 @@ use crate::{
     common::utils::current_timestamp_secs,
     session::Session,
 };
-use super::tuning::TrafficStats;
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -38,7 +37,7 @@ pub struct SmartState {
     /// Site-specific statistics per proxy
     pub site_stats: HashMap<String, HashMap<String, SiteStats>>, /* Proxy name -> Site -> Stats */
     /// Real-time traffic statistics collector
-    traffic_collector: TrafficStatsCollector,
+    pub(super) traffic_collector: TrafficStatsCollector,
 }
 
 impl SmartState {
@@ -166,53 +165,6 @@ impl SmartState {
     /// Unique session identifier string
     pub fn generate_session_id(sess: &Session) -> String {
         format!("{}:{}->{}", sess.network, sess.source, sess.destination)
-    }
-
-    /// Start tracking traffic for a session
-    ///
-    /// # Arguments
-    /// * `sess` - Session to start tracking
-    pub fn start_traffic_tracking(&mut self, sess: &Session) {
-        let session_id = Self::generate_session_id(sess);
-        self.traffic_collector.start_session(&session_id);
-    }
-
-    /// Record traffic data for a session
-    ///
-    /// # Arguments
-    /// * `sess` - Session information
-    /// * `uploaded` - Bytes uploaded
-    /// * `downloaded` - Bytes downloaded
-    pub fn record_traffic(
-        &mut self,
-        sess: &Session,
-        uploaded: u64,
-        downloaded: u64,
-    ) {
-        let session_id = Self::generate_session_id(sess);
-        self.traffic_collector
-            .record_transfer(&session_id, uploaded, downloaded);
-    }
-
-    /// Record a request event for a session
-    ///
-    /// # Arguments
-    /// * `sess` - Session information
-    pub fn record_request(&mut self, sess: &Session) {
-        let session_id = Self::generate_session_id(sess);
-        self.traffic_collector.record_request(&session_id);
-    }
-
-    /// Get traffic statistics for a session
-    ///
-    /// # Arguments
-    /// * `sess` - Session information
-    ///
-    /// # Returns
-    /// Traffic statistics if available
-    pub fn get_traffic_stats(&self, sess: &Session) -> Option<TrafficStats> {
-        let session_id = Self::generate_session_id(sess);
-        self.traffic_collector.get_stats(&session_id)
     }
 
     /// Clean up stale data to prevent memory leaks
