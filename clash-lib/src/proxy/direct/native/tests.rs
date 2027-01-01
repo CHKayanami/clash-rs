@@ -6,7 +6,7 @@ use tokio::time::{timeout, Duration};
 
 impl NativeDatagram {
     pub(crate) fn queue_received_for_test(&mut self, packet: UdpPacket) {
-        self.recv_queue.push_back(Received::mapped(packet));
+        self.recv_queue.push_back(packet);
     }
 }
 
@@ -48,34 +48,34 @@ async fn native_udp_preserves_ipv6_peers_and_empty_packets() {
 }
 
 #[tokio::test]
-async fn raw_batch_surplus_is_mapped_once_when_stream_or_segment_api_reads_it() {
-    use futures::{future::poll_fn, task::noop_waker};
-    let mut native = NativeDatagram::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()).unwrap();
+async fn cached_packets_keep_their_receive_time_source() {
+    use futures::future::poll_fn;
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut native = NativeDatagram::new(socket).unwrap();
     let peer: SocketAddr = "127.0.0.1:1234".parse().unwrap();
     let logical = SocksAddr::Domain("cached.test".into(), 1234);
-    // A raw batch's GRO surplus has not passed through a source callback.
-    native.recv_queue.push_back(Received::raw(UdpPacket { src_addr: peer.into(), ..Default::default() }));
-    let packet = poll_fn(|cx| native.poll_recv_with(cx, |_| logical.clone())).await.unwrap();
-    assert_eq!(packet.src_addr, logical);
-    // An already mapped IP must also retain its receive-time identity. Merely
-    // checking is_domain would map this packet for a second time.
-    native.recv_queue.push_back(Received::mapped(UdpPacket { src_addr: peer.into(), ..Default::default() }));
-    native.recv_queue.push_back(Received::raw(UdpPacket { src_addr: peer.into(), ..Default::default() }));
-    let wake = noop_waker();
-    let mut packets = Vec::new();
-    assert!(native.poll_recv_segments_with(&mut Context::from_waker(&wake), |_| logical.clone(), &mut packets).is_ready());
-    assert_eq!(packets[0].packet.src_addr, SocksAddr::Ip(peer));
-    assert_eq!(packets[1].packet.src_addr, logical);
+    for src_addr in [SocksAddr::Ip(peer), logical] {
+        native.queue_received_for_test(UdpPacket {
+            src_addr: src_addr.clone(), ..Default::default()
+        });
+        let packet = poll_fn(|cx| native.poll_recv_with(cx, |_| {
+            panic!("cached packet was mapped twice")
+        })).await.unwrap();
+        assert_eq!(packet.src_addr, src_addr);
+    }
 }
 
+#[cfg(all(any(target_os = "linux", target_os = "android"), feature = "tun"))]
 #[tokio::test]
 async fn invalid_receive_budget_survives_pending_and_resets_only_on_usable_data() {
     use futures::task::noop_waker;
     let mut native = NativeDatagram::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()).unwrap();
     for _ in 0..16 { assert!(native.observe_receive(false)); }
     let wake = noop_waker();
-    let mut packets = Vec::new();
-    assert!(native.poll_recv_segments(&mut Context::from_waker(&wake), &mut packets).is_pending());
+    let mut slots = ReceiveSlots::default();
+    assert!(native.poll_recv_borrowed_in(
+        &mut Context::from_waker(&wake), &mut slots, 8, |_, _| unreachable!(),
+    ).is_pending());
     assert_eq!(native.consecutive_recv_errors, 16);
     assert!(native.observe_receive(true));
     assert_eq!(native.consecutive_recv_errors, 0);

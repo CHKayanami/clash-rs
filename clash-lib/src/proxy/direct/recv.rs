@@ -1,23 +1,21 @@
-use std::{cell::RefCell, io, net::SocketAddr, num::NonZeroU16, ops::Range};
+use std::{cell::RefCell, io, net::SocketAddr, ops::Range};
 
 use bytes::{Bytes, BytesMut};
 use tokio::net::UdpSocket;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod native;
-#[cfg(target_os = "linux")]
-mod owned;
 #[cfg(all(any(target_os = "linux", target_os = "android"), feature = "tun"))]
 mod borrowed;
 #[cfg(any(all(any(target_os = "linux", target_os = "android"), feature = "tun"), test))]
 mod slots;
 #[cfg(all(any(target_os = "linux", target_os = "android"), feature = "tun"))]
 pub(crate) use slots::ReceiveSlots;
-#[cfg(any(target_os = "linux", all(target_os = "android", feature = "tun"), test))]
+#[cfg(any(all(any(target_os = "linux", target_os = "android"), feature = "tun"), test))]
 mod budget;
-#[cfg(any(target_os = "linux", all(target_os = "android", feature = "tun")))]
+#[cfg(all(any(target_os = "linux", target_os = "android"), feature = "tun"))]
 pub(super) use budget::ReceiveBudget;
 
-type ReceivedPacket = (usize, usize, SocketAddr, Option<NonZeroU16>);
+type ReceivedPacket = (usize, usize, SocketAddr);
 
 pub(super) const MAX_RECV_BATCH: usize = 16;
 const MAX_DATAGRAM_SIZE: usize = 65535;
@@ -61,8 +59,6 @@ pub(crate) fn recv_batch_map<M>(
     recv_batch_map_impl(socket, limit, transform, on_packet)
 }
 
-#[cfg(target_os = "linux")]
-pub(super) use owned::recv_groups;
 #[cfg(all(any(target_os = "linux", target_os = "android"), feature = "tun"))]
 pub(super) use borrowed::recv_borrowed_in;
 #[cfg(all(any(target_os = "linux", target_os = "android"), feature = "tun"))]
@@ -83,7 +79,7 @@ fn recv_batch_map_impl<M>(socket: &UdpSocket, limit: usize,
         let mut packets: [Option<ReceivedPacket>; MAX_RECV_BATCH] = [None; MAX_RECV_BATCH];
         let count;
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        { count = native::receive(socket, limit, false, buffer.as_mut(), &mut packets)?; }
+        { count = native::receive(socket, limit, buffer.as_mut(), &mut packets)?; }
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         {
             let mut received = 0;
@@ -94,7 +90,7 @@ fn recv_batch_map_impl<M>(socket: &UdpSocket, limit: usize,
                 ) {
                     Ok((len, address)) => {
                         packets[received] =
-                            Some((received * MAX_DATAGRAM_SIZE, len, address, None));
+                            Some((received * MAX_DATAGRAM_SIZE, len, address));
                         received += 1;
                     }
                     Err(err) if received > 0 => {
@@ -114,7 +110,7 @@ fn recv_batch_map_impl<M>(socket: &UdpSocket, limit: usize,
         let mut metadata = std::array::from_fn::<_, MAX_RECV_BATCH, _>(|_| None);
         let mut small_bytes = 0;
         for i in 0..count {
-            let Some((offset, len, address, segment)) = packets[i] else { continue; };
+            let Some((offset, len, address)) = packets[i] else { continue; };
             #[cfg(any(target_os = "linux", target_os = "android"))]
             // SAFETY: only initialized, non-truncated ranges are exposed. The
             // exclusive scratch borrow remains held until all copies finish.
@@ -127,7 +123,7 @@ fn recv_batch_map_impl<M>(socket: &UdpSocket, limit: usize,
                 assert!(range.start <= range.end && range.end <= len,
                     "packet transform exceeded its initialized range");
                 let output_len = range.len();
-                packets[i] = Some((offset + range.start, output_len, address, segment));
+                packets[i] = Some((offset + range.start, output_len, address));
                 metadata[i] = Some(value);
                 if output_len <= INDEPENDENT_PACKET_THRESHOLD {
                     small_bytes += output_len;
@@ -166,7 +162,7 @@ fn pack_payloads<'a>(
         if size > PACK_SLAB_MAX_BYTES {
             size = 0;
             for (i, packet) in packets.iter().enumerate().skip(start) {
-                let Some((_, len, _, _)) = *packet else { continue };
+                let Some((_, len, _)) = *packet else { continue };
                 if len > INDEPENDENT_PACKET_THRESHOLD { continue; }
                 if size + len > PACK_SLAB_MAX_BYTES {
                     end = i;
@@ -177,7 +173,7 @@ fn pack_payloads<'a>(
         }
         let group = &packets[start..end];
         let mut slab = BytesMut::with_capacity(size);
-        for &(offset, len, _, _) in group.iter().flatten() {
+        for &(offset, len, _) in group.iter().flatten() {
             if len > 0 && len <= INDEPENDENT_PACKET_THRESHOLD {
                 slab.extend_from_slice(data(offset, len));
             }
@@ -185,7 +181,7 @@ fn pack_payloads<'a>(
         let slab = slab.freeze();
         let mut pos = 0;
         for (i, packet) in group.iter().enumerate() {
-            let Some((offset, len, address, _)) = *packet else { continue };
+            let Some((offset, len, address)) = *packet else { continue };
             let payload = if len == 0 {
                 Bytes::new()
             } else if len > INDEPENDENT_PACKET_THRESHOLD {

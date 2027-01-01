@@ -4,7 +4,7 @@ use futures::{Sink, Stream};
 #[cfg(any(test, feature = "shadowquic", feature = "tuic"))]
 use tokio_util::sync::PollSender;
 use super::UdpPacket;
-#[cfg(any(test, feature = "tun", target_os = "linux"))]
+#[cfg(any(test, feature = "tun"))]
 use super::segments::DatagramSegments;
 
 pub const MAX_BATCH_PACKETS: usize = 16;
@@ -88,10 +88,7 @@ impl BatchResult {
 /// Physical transports override these operations. Protocols without batch I/O
 /// use the same relay and retain their existing Sink completion semantics.
 pub trait DatagramBatch: Stream<Item = UdpPacket> + Sink<UdpPacket, Error = io::Error> + Unpin {
-    #[cfg(any(feature = "tun", all(test, target_os = "linux")))]
-    fn enable_udp_offload(&mut self) {}
-
-    #[cfg(any(test, feature = "tun", target_os = "linux"))]
+    #[cfg(any(test, feature = "tun"))]
     fn poll_recv_segments(&mut self, cx: &mut Context<'_>, packets: &mut Vec<DatagramSegments>) -> Poll<Option<()>> {
         let mut bytes = 0;
         while packets.len() < MAX_BATCH_PACKETS && bytes < MAX_BATCH_BYTES {
@@ -210,9 +207,7 @@ pub fn poll_recv_packets<D: Stream<Item = UdpPacket> + Unpin + ?Sized>(
 }
 
 impl<T: DatagramBatch + ?Sized> DatagramBatch for Box<T> {
-    #[cfg(any(feature = "tun", all(test, target_os = "linux")))]
-    fn enable_udp_offload(&mut self) { (**self).enable_udp_offload(); }
-    #[cfg(any(test, feature = "tun", target_os = "linux"))]
+    #[cfg(any(test, feature = "tun"))]
     fn poll_recv_segments(&mut self, cx: &mut Context<'_>, packets: &mut Vec<DatagramSegments>) -> Poll<Option<()>> {
         (**self).poll_recv_segments(cx, packets)
     }

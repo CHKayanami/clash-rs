@@ -35,29 +35,18 @@ thread_local! {
     static RECV_WORKSPACE: RefCell<Box<RecvWorkspace>> = RefCell::default();
 }
 
-pub(super) fn receive<const N: usize>(socket: &UdpSocket, limit: usize, gro: bool,
+pub(super) fn receive<const N: usize>(socket: &UdpSocket, limit: usize,
     buffer: &mut [MaybeUninit<u8>], packets: &mut [Option<ReceivedPacket>; N]) -> io::Result<usize> {
     assert!(limit > 0 && limit <= N && buffer.len() >= limit * MAX_DATAGRAM_SIZE);
-    #[cfg(not(target_os = "linux"))]
-    let _ = gro;
-
     let slots = std::array::from_fn::<_, N, _>(|i|
         if i < limit { unsafe { buffer.as_mut_ptr().add(i * MAX_DATAGRAM_SIZE) } } else { std::ptr::null_mut() });
-    // SAFETY: the checked contiguous buffer contains disjoint full-size slots.
-    unsafe { receive_slots(socket, limit, gro, &slots, packets) }
-}
-
-/// Each submitted pointer must address a disjoint writable MAX_DATAGRAM_SIZE
-/// range, live for the synchronous syscall. Only returned lengths are initialized.
-pub(super) unsafe fn receive_slots<const N: usize>(socket: &UdpSocket, limit: usize, gro: bool,
-    slots: &[*mut MaybeUninit<u8>; N], packets: &mut [Option<ReceivedPacket>; N]) -> io::Result<usize> {
     RECV_WORKSPACE.with_borrow_mut(|workspace| {
-        assert!(limit > 0 && limit <= N && limit <= MAX_GRO_PACKETS);
-        // SAFETY: caller upholds slot pointer contract across the syscall.
-        let count = unsafe { recvmmsg_raw(socket, limit, gro, &slots[..limit], workspace) }?;
+        // SAFETY: the checked contiguous buffer contains disjoint full-size slots
+        // and stays exclusively borrowed throughout the synchronous syscall.
+        let count = unsafe { recvmmsg_raw(socket, limit, false, &slots[..limit], workspace) }?;
         for i in 0..count {
-            if let Some((len, address, segment)) = decode_message(workspace, i, gro) {
-                packets[i] = Some((i * MAX_DATAGRAM_SIZE, len, address, segment));
+            if let Some((len, address, _)) = decode_message(workspace, i, false) {
+                packets[i] = Some((i * MAX_DATAGRAM_SIZE, len, address));
             }
         }
         Ok(count)

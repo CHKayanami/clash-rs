@@ -9,7 +9,7 @@ use std::{
 use futures::{Sink, SinkExt, Stream};
 use tokio::time::{Instant, sleep};
 
-#[cfg(any(test, feature = "tun", target_os = "linux"))]
+#[cfg(any(test, feature = "tun"))]
 use crate::proxy::datagram::segments::DatagramSegments;
 use crate::{
     common::errors::new_io_error,
@@ -289,7 +289,7 @@ impl DatagramBatch for TuicDatagramOutbound {
         self.poll_recv_into(cx, packets)
     }
 
-    #[cfg(any(test, feature = "tun", target_os = "linux"))]
+    #[cfg(any(test, feature = "tun"))]
     fn poll_recv_segments(
         &mut self,
         cx: &mut Context<'_>,

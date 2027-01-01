@@ -11,7 +11,7 @@ use std::{
 use futures::{Sink, Stream};
 use tokio::sync::mpsc;
 
-#[cfg(any(test, feature = "tun", target_os = "linux"))]
+#[cfg(any(test, feature = "tun"))]
 use crate::proxy::datagram::segments::DatagramSegments;
 use crate::{
     proxy::datagram::{
@@ -158,7 +158,7 @@ impl DatagramBatch for HysteriaDatagramOutbound {
         self.poll_recv_into(cx, packets)
     }
 
-    #[cfg(any(test, feature = "tun", target_os = "linux"))]
+    #[cfg(any(test, feature = "tun"))]
     fn poll_recv_segments(
         &mut self, cx: &mut Context<'_>, packets: &mut Vec<DatagramSegments>,
     ) -> Poll<Option<()>> {

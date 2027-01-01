@@ -2,7 +2,7 @@
 //! one connection API; dispatch belongs here, not in every outbound handler.
 #[cfg(feature = "tun")]
 use crate::proxy::datagram::segments::SegmentSendResult;
-#[cfg(any(test, feature = "tun", target_os = "linux"))]
+#[cfg(any(test, feature = "tun"))]
 use super::datagram::segments::DatagramSegments;
 use super::datagram::batch::{DatagramBatch, PacketBatch, BatchResult};
 
@@ -420,9 +420,7 @@ impl Sink<UdpPacket> for AnyOutboundDatagram {
 }
 
 impl DatagramBatch for AnyOutboundDatagram {
-    #[cfg(any(feature = "tun", all(test, target_os = "linux")))]
-    fn enable_udp_offload(&mut self) { dispatch_datagram!(self, |inner| inner.enable_udp_offload()) }
-    #[cfg(any(test, feature = "tun", target_os = "linux"))]
+    #[cfg(any(test, feature = "tun"))]
     fn poll_recv_segments(&mut self, cx: &mut Context<'_>, packets: &mut Vec<DatagramSegments>) -> Poll<Option<()>> {
         dispatch_datagram!(self, |inner| inner.poll_recv_segments(cx, packets))
     }

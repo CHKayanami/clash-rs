@@ -3,7 +3,7 @@ use std::{collections::VecDeque, io, net::{SocketAddr, SocketAddrV6}, pin::Pin,
 use futures::{Sink, Stream, ready};
 use tokio::net::UdpSocket;
 use tracing::{trace, warn};
-#[cfg(any(test, feature = "tun", target_os = "linux"))]
+#[cfg(feature = "tun")]
 use crate::proxy::datagram::segments::DatagramSegments;
 use crate::{proxy::{datagram::{UdpPacket, batch::{DatagramBatch, PacketBatch, BatchResult, MAX_BATCH_PACKETS, MAX_DIRECT_BATCH_PACKETS}},
     utils::{poll_send_to_vectored, udp_batch::{self, DatagramSlice}}}, session::SocksAddr};
@@ -34,45 +34,27 @@ fn poll_plain(
 const MAX_CONSECUTIVE_RECV_ERRORS: usize = 32;
 const MAX_BATCH_RECV_PACKETS: usize = 16;
 
-/// A callback may return either an IP or a domain. An explicit tag preserves
-/// receive-time mapping even when callers mix batch, segment and Stream APIs.
-struct Received {
-    packet: UdpPacket,
-    mapped: bool,
-}
-impl Received {
-    #[cfg(any(target_os = "linux", test))]
-    fn raw(packet: UdpPacket) -> Self { Self { packet, mapped: false } }
-    fn mapped(packet: UdpPacket) -> Self { Self { packet, mapped: true } }
-    fn project(mut self, source: &mut impl FnMut(SocketAddr) -> SocksAddr) -> UdpPacket {
-        if !self.mapped && let SocksAddr::Ip(peer) = self.packet.src_addr {
-            self.packet.src_addr = source(peer);
-        }
-        self.packet
-    }
-}
-
 /// Physical UDP I/O. No resolver or logical-address state is retained here.
 pub struct NativeDatagram {
     inner: UdpSocket,
     local_is_ipv6: bool,
-    #[cfg(any(target_os = "linux", all(target_os = "android", feature = "tun")))]
+    #[cfg(all(any(target_os = "linux", target_os = "android"), feature = "tun"))]
     gro: bool,
-    #[cfg(any(target_os = "linux", all(target_os = "android", feature = "tun")))]
+    #[cfg(all(any(target_os = "linux", target_os = "android"), feature = "tun"))]
     receive_budget: super::recv::ReceiveBudget,
     #[cfg(target_os = "linux")]
     gso: bool,
     packet: Option<UdpPacket>,
     consecutive_recv_errors: usize,
-    recv_queue: VecDeque<Received>,
+    recv_queue: VecDeque<UdpPacket>,
 }
 
 impl NativeDatagram {
     pub fn new(inner: UdpSocket) -> io::Result<Self> {
         let local_is_ipv6 = inner.local_addr()?.is_ipv6();
         Ok(Self { inner, local_is_ipv6,
-            #[cfg(any(target_os = "linux", all(target_os = "android", feature = "tun")))] gro: false,
-            #[cfg(any(target_os = "linux", all(target_os = "android", feature = "tun")))] receive_budget: Default::default(),
+            #[cfg(all(any(target_os = "linux", target_os = "android"), feature = "tun"))] gro: false,
+            #[cfg(all(any(target_os = "linux", target_os = "android"), feature = "tun"))] receive_budget: Default::default(),
             #[cfg(target_os = "linux")] gso: false,
             packet: None, consecutive_recv_errors: 0,
             recv_queue: VecDeque::with_capacity(MAX_BATCH_RECV_PACKETS) })
@@ -82,34 +64,19 @@ impl NativeDatagram {
 
     #[cfg(feature = "tun")]
     pub(crate) fn rebind_to_current_runtime(self) -> io::Result<Self> {
-        let Self {
-            inner,
-            local_is_ipv6,
-            #[cfg(any(target_os = "linux", all(target_os = "android", feature = "tun")))]
-            gro,
-            #[cfg(any(target_os = "linux", all(target_os = "android", feature = "tun")))]
-            receive_budget,
-            #[cfg(target_os = "linux")]
-            gso,
-            packet,
-            consecutive_recv_errors,
-            recv_queue,
-        } = self;
-        let std_socket = inner.into_std()?;
-        let inner = UdpSocket::from_std(std_socket)?;
-        Ok(Self {
-            inner,
-            local_is_ipv6,
-            #[cfg(any(target_os = "linux", all(target_os = "android", feature = "tun")))]
-            gro,
-            #[cfg(any(target_os = "linux", all(target_os = "android", feature = "tun")))]
-            receive_budget,
-            #[cfg(target_os = "linux")]
-            gso,
-            packet,
-            consecutive_recv_errors,
-            recv_queue,
-        })
+        let inner = UdpSocket::from_std(self.inner.into_std()?)?;
+        Ok(Self { inner, ..self })
+    }
+
+    // Only the Direct engine enables GRO. It consumes every reply through
+    // poll_recv_borrowed_in, which reads the segment metadata.
+    #[cfg(feature = "tun")]
+    pub(crate) fn enable_udp_offload(&mut self) {
+        #[cfg(target_os = "linux")]
+        {
+            self.gro = super::offload::enable_receive(&self.inner);
+            self.gso = true;
+        }
     }
 
     #[cfg(test)]
@@ -171,7 +138,7 @@ impl NativeDatagram {
     // A raw receive must not bypass packets cached by Stream::poll_next.
     #[cfg(feature = "shadowsocks")]
     pub(crate) fn physical_recv_socket(&self) -> Option<&UdpSocket> {
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", feature = "tun"))]
         if self.gro { return None; }
         self.recv_queue.is_empty().then_some(&self.inner)
     }
@@ -198,60 +165,38 @@ impl NativeDatagram {
         }
         if packets.len() > start { Poll::Ready(Some(())) } else { Poll::Pending }
     }
-    #[cfg(any(test, feature = "tun", target_os = "linux"))]
-    pub(super) fn poll_recv_segments_with(&mut self, cx: &mut Context<'_>,
-        mut source: impl FnMut(SocketAddr) -> SocksAddr, packets: &mut Vec<DatagramSegments>) -> Poll<Option<()>> {
-        if !self.recv_queue.is_empty() {
-            let count = self.recv_queue.len().min(MAX_BATCH_PACKETS);
-            packets.extend(self.recv_queue.drain(..count).map(|packet| DatagramSegments::from(packet.project(&mut source))));
-            return Poll::Ready(Some(()));
-        }
-        let start = packets.len();
-        let result = self.poll_recv_segments(cx, packets);
-        if matches!(result, Poll::Ready(Some(()))) {
-            for group in &mut packets[start..] {
-                if let SocksAddr::Ip(peer) = group.packet.src_addr { group.packet.src_addr = source(peer); }
-            }
-        }
-        result
-    }
-    #[cfg(any(target_os = "linux", all(target_os = "android", feature = "tun"), test))]
+    #[cfg(all(any(target_os = "linux", target_os = "android"), feature = "tun"))]
     fn observe_receive(&mut self, usable: bool) -> bool {
         if usable { self.consecutive_recv_errors = 0; }
         else { self.consecutive_recv_errors = self.consecutive_recv_errors.saturating_add(1); }
         self.consecutive_recv_errors < MAX_CONSECUTIVE_RECV_ERRORS
     }
+
+    fn assert_plain_receive(&self) {
+        #[cfg(all(any(target_os = "linux", target_os = "android"), feature = "tun"))]
+        debug_assert!(!self.gro, "GRO-enabled NativeDatagram must use poll_recv_borrowed_in");
+    }
+
     // The domain wrapper applies its mapping when the batch is received,
     // preserving the source of already-buffered packets across later sends.
     pub(super) fn poll_recv_with(&mut self, cx: &mut Context<'_>,
         mut source: impl FnMut(SocketAddr) -> SocksAddr,
     ) -> Poll<Option<UdpPacket>> {
-        if let Some(packet) = self.recv_queue.pop_front() { return Poll::Ready(Some(packet.project(&mut source))); }
-        #[cfg(target_os = "linux")]
-        if self.gro {
-            let mut groups = Vec::new();
-            if ready!(self.poll_recv_segments(cx, &mut groups)).is_none() { return Poll::Ready(None); }
-            for group in groups {
-                for mut packet in group.into_packets() {
-                    if let SocksAddr::Ip(peer) = packet.src_addr { packet.src_addr = source(peer); }
-                    self.recv_queue.push_back(Received::mapped(packet));
-                }
-            }
-            return Poll::Ready(self.recv_queue.pop_front().map(|packet| packet.project(&mut source)));
-        }
+        self.assert_plain_receive();
+        if let Some(packet) = self.recv_queue.pop_front() { return Poll::Ready(Some(packet)); }
         loop {
             let result = ready!(self.inner.poll_recv_ready(cx)).and_then(|()| {
                 super::recv::recv_batch(&self.inner, MAX_BATCH_RECV_PACKETS, |data, peer| {
                     let mut peer = peer;
                     peer.set_ip(peer.ip().to_canonical());
-                    self.recv_queue.push_back(Received::mapped(UdpPacket { data, src_addr: source(peer),
-                        dst_addr: SocksAddr::any_ipv4(), ..Default::default() }));
+                    self.recv_queue.push_back(UdpPacket { data, src_addr: source(peer),
+                        dst_addr: SocksAddr::any_ipv4(), ..Default::default() });
                 })
             });
             match result {
                 Ok(_) => {
                     self.consecutive_recv_errors = 0;
-                    if let Some(packet) = self.recv_queue.pop_front() { return Poll::Ready(Some(packet.project(&mut source))); }
+                    if let Some(packet) = self.recv_queue.pop_front() { return Poll::Ready(Some(packet)); }
                 }
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
                 Err(err) => {
@@ -314,12 +259,6 @@ impl Stream for NativeDatagram {
 mod tests;
 
 impl DatagramBatch for NativeDatagram {
-    #[cfg(any(feature = "tun", all(test, target_os = "linux")))]
-    fn enable_udp_offload(&mut self) {
-        #[cfg(target_os = "linux")]
-        { self.gro = super::offload::enable_receive(&self.inner); self.gso = true; }
-    }
-
     fn poll_send_batch(&mut self, cx: &mut Context<'_>, batch: &mut PacketBatch) -> Poll<BatchResult> {
         let mut slices = std::array::from_fn::<_, MAX_DIRECT_BATCH_PACKETS, _>(|_| DatagramSlice {
             header: &[], payload: &[], destination: SocketAddr::from(([0, 0, 0, 0], 0)),
@@ -339,18 +278,10 @@ impl DatagramBatch for NativeDatagram {
     }
 
     fn poll_recv_batch(&mut self, cx: &mut Context<'_>, packets: &mut Vec<UdpPacket>) -> Poll<Option<()>> {
+        self.assert_plain_receive();
         if !self.recv_queue.is_empty() {
             let count = self.recv_queue.len().min(MAX_DIRECT_BATCH_PACKETS);
-            packets.extend(self.recv_queue.drain(..count).map(|received| received.packet));
-            return Poll::Ready(Some(()));
-        }
-        #[cfg(target_os = "linux")]
-        if self.gro {
-            let mut groups = Vec::new();
-            if ready!(self.poll_recv_segments(cx, &mut groups)).is_none() { return Poll::Ready(None); }
-            self.recv_queue.extend(groups.into_iter().flat_map(DatagramSegments::into_packets).map(Received::raw));
-            let count = self.recv_queue.len().min(MAX_DIRECT_BATCH_PACKETS);
-            packets.extend(self.recv_queue.drain(..count).map(|received| received.packet));
+            packets.extend(self.recv_queue.drain(..count));
             return Poll::Ready(Some(()));
         }
         for _ in 0..MAX_CONSECUTIVE_RECV_ERRORS {
@@ -378,64 +309,6 @@ impl DatagramBatch for NativeDatagram {
         cx.waker().wake_by_ref();
         Poll::Pending
     }
-
-    #[cfg(any(test, feature = "tun", target_os = "linux"))]
-    fn poll_recv_segments(&mut self, cx: &mut Context<'_>,
-        packets: &mut Vec<DatagramSegments>) -> Poll<Option<()>> {
-        if !self.recv_queue.is_empty() {
-            let count = self.recv_queue.len().min(MAX_BATCH_PACKETS);
-            packets.extend(self.recv_queue.drain(..count).map(|received| DatagramSegments::from(received.packet)));
-            return Poll::Ready(Some(()));
-        }
-        #[cfg(target_os = "linux")]
-        if self.gro {
-            if self.consecutive_recv_errors >= MAX_CONSECUTIVE_RECV_ERRORS { return Poll::Ready(None); }
-            let start = packets.len();
-            for _ in 0..MAX_CONSECUTIVE_RECV_ERRORS {
-                // Bound work by the native message batch, regardless of
-                // whether this socket returns small datagrams or GRO groups.
-                let limit = self.receive_budget.limit();
-                let result = ready!(self.inner.poll_recv_ready(cx)).and_then(|()| {
-                    super::recv::recv_groups(&self.inner, limit, |data, mut peer, size| {
-                        peer.set_ip(peer.ip().to_canonical());
-                        match DatagramSegments::new(UdpPacket { data, src_addr: peer.into(), ..Default::default() }, size) {
-                            Ok(group) => packets.push(group),
-                            Err(error) => trace!("dropping invalid UDP GRO message: {error}"),
-                        }
-                    })
-                });
-                match result {
-                    Ok(count) => {
-                        self.receive_budget.observe(limit, count);
-                        let usable = packets.len() > start;
-                        if !self.observe_receive(usable) {
-                            warn!(gro = self.gro, "Direct UDP socket reached unusable receive batch limit");
-                            return Poll::Ready(None);
-                        }
-                        if usable { return Poll::Ready(Some(())); }
-                    },
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {},
-                    Err(error) => {
-                        self.consecutive_recv_errors += 1;
-                        if self.consecutive_recv_errors >= MAX_CONSECUTIVE_RECV_ERRORS {
-                            warn!("Direct UDP socket reached receive error limit: {error}");
-                            return Poll::Ready(None);
-                        }
-                    }
-                }
-            }
-            cx.waker().wake_by_ref();
-            return Poll::Pending;
-        }
-        while packets.len() < MAX_BATCH_PACKETS {
-            match self.poll_recv_with(cx, SocksAddr::Ip) {
-                Poll::Ready(Some(packet)) => packets.push(packet.into()),
-                Poll::Ready(None) if packets.is_empty() => return Poll::Ready(None),
-                _ => break,
-            }
-        }
-        if packets.is_empty() { Poll::Pending } else { Poll::Ready(Some(())) }
-    }
 }
 
 #[cfg(test)]
@@ -456,10 +329,10 @@ impl NativeDatagram {
             let mut original = [0; MAX_BATCH_PACKETS];
             let mut valid = 0usize;
             for (index, item) in self.recv_queue.iter().take(count).enumerate() {
-                if let SocksAddr::Ip(mut peer) = item.packet.src_addr {
+                if let SocksAddr::Ip(mut peer) = item.src_addr {
                     peer.set_ip(peer.ip().to_canonical());
                     borrowed[valid].write(BorrowedPacket {
-                        data: &item.packet.data,
+                        data: &item.data,
                         peer,
                         size: None,
                     });
@@ -472,7 +345,7 @@ impl NativeDatagram {
                 let borrowed = unsafe {
                     std::slice::from_raw_parts(borrowed.as_ptr().cast::<BorrowedPacket<'_>>(), valid)
                 };
-                let mut freeze = |idx: usize| self.recv_queue[original[idx]].packet.data.clone();
+                let mut freeze = |idx: usize| self.recv_queue[original[idx]].data.clone();
                 consume(borrowed, &mut freeze);
             }
             drop(self.recv_queue.drain(..count));

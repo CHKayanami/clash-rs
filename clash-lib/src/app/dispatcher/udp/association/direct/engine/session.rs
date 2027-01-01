@@ -87,7 +87,9 @@ impl Session {
     pub fn new(id: u64, mut datagram: AnyOutboundDatagram, state: AssociationState,
         cold: mpsc::Receiver<Outgoing>, closed: BoxFuture<'static, ()>, lifetime: DirectLifetime, offload: bool,
     ) -> Self {
-        if offload { datagram.enable_udp_offload(); }
+        if offload && let Some(native) = datagram.native_udp() {
+            native.enable_udp_offload();
+        }
         let direct = lifetime.direct_state();
         Self { id, direct, datagram, state, cold, sending: PacketBatch::with_limit(MAX_DIRECT_BATCH_PACKETS), aggregate: None, deferred: None,
             replies: VecDeque::new(), received: Vec::new(), closed, _lifetime: lifetime }

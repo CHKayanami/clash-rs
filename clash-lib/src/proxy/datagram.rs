@@ -1,6 +1,6 @@
 pub mod batch;
 pub(crate) mod receiver;
-#[cfg(any(test, feature = "tun", target_os = "linux"))]
+#[cfg(any(test, feature = "tun"))]
 pub(crate) mod segments;
 pub(crate) mod framed;
 pub(crate) mod stream;

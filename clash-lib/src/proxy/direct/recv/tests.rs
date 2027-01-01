@@ -84,7 +84,7 @@ fn pack_mixed_packets_preserves_order_and_bounds_retained_storage() {
     let lengths = [small, small + 1, 0, small, small, small, small, small, small, small, 1];
     let input: Vec<_> = lengths.iter().enumerate().map(|(i, &n)| vec![i as u8; n]).collect();
     let packets: Vec<_> = lengths.iter().enumerate()
-        .map(|(i, &n)| Some((i, n, addr, None))).collect();
+        .map(|(i, &n)| Some((i, n, addr))).collect();
     let mut received = Vec::new();
     pack_payloads(&packets, small * 8 + 1, |i, len| &input[i][..len], |i, data, src| {
         assert_eq!(i, received.len());

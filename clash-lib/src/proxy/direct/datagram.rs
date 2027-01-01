@@ -1,4 +1,4 @@
-#[cfg(any(test, feature = "tun", target_os = "linux"))]
+#[cfg(feature = "tun")]
 use crate::proxy::datagram::segments::DatagramSegments;
 use crate::proxy::datagram::batch::{DatagramBatch, PacketBatch, BatchResult, poll_send_single};
 use crate::{
@@ -38,8 +38,6 @@ struct InterfaceRoute {
     mark: Option<u32>,
     bound: bool,
     active_used: bool,
-    #[cfg(any(feature = "tun", all(test, target_os = "linux")))]
-    offload: bool,
     // Only a socket that has sent a datagram can have delayed replies.
     other: Option<NativeDatagram>,
     other_first: bool,
@@ -61,8 +59,6 @@ impl InterfaceRoute {
             (NativeDatagram::new(socket)?, false)
         };
         let previous = replace(active, next);
-        #[cfg(any(feature = "tun", all(test, target_os = "linux")))]
-        if self.offload && !reused { active.enable_udp_offload(); }
         self.other = self.active_used.then_some(previous);
         self.active_used = reused;
         // A split reader must subscribe to the replacement even if the first
@@ -109,8 +105,6 @@ impl OutboundDatagramImpl {
             #[cfg(target_os = "linux")]
             mark: sess.so_mark,
             bound, active_used: false,
-            #[cfg(any(feature = "tun", all(test, target_os = "linux")))]
-            offload: false,
             other: None, other_first: false, reader: None,
         }));
         Ok(datagram)
@@ -391,7 +385,7 @@ mod tests {
 
     #[cfg(feature = "tun")]
     #[tokio::test]
-    async fn segmented_send_retains_used_socket_across_offloaded_switch() {
+    async fn segmented_send_retains_used_socket_across_interface_switch() {
         use futures::future::poll_fn;
         use std::num::NonZeroU16;
         let mut d = scoped_datagram();
@@ -401,11 +395,10 @@ mod tests {
         let group = DatagramSegments::new(packet, NonZeroU16::new(2)).unwrap();
         let result = poll_fn(|cx| d.poll_send_segments(cx, &group, 0)).await;
         assert!(result.bytes > 0);
-        d.enable_udp_offload();
         let route = d.route.as_mut().unwrap();
         route.bound = true;
         route.select(&mut d.native, peer.local_addr().unwrap()).unwrap();
-        assert!(route.offload && route.other.is_some());
+        assert!(route.other.is_some());
         assert!(!route.active_used);
     }
 
@@ -776,20 +769,6 @@ mod tests {
 }
 
 impl DatagramBatch for OutboundDatagramImpl {
-    #[cfg(any(feature = "tun", all(test, target_os = "linux")))]
-    fn enable_udp_offload(&mut self) {
-        self.native.enable_udp_offload();
-        if let Some(route) = &mut self.route {
-            route.offload = true;
-            if let Some(other) = &mut route.other { other.enable_udp_offload(); }
-        }
-    }
-    #[cfg(any(test, feature = "tun", target_os = "linux"))]
-    fn poll_recv_segments(&mut self, cx: &mut Context<'_>, packets: &mut Vec<DatagramSegments>) -> Poll<Option<()>> {
-        self.poll_receive(cx, |native, cx, peers| {
-            native.poll_recv_segments_with(cx, logical_source(peers), packets)
-        })
-    }
     fn poll_send_batch(&mut self, cx: &mut Context<'_>, batch: &mut PacketBatch) -> Poll<BatchResult> {
         // A batch that crosses the interface boundary must select per packet.
         if !self.flushed || batch.packets().next().is_some_and(|packet| packet.dst_addr.is_domain())

@@ -1,7 +1,29 @@
 use super::*;
 use bytes::Bytes;
 use futures::future::poll_fn;
+#[cfg(all(debug_assertions, feature = "tun", any(target_os = "linux", target_os = "android")))]
+use std::task::Waker;
 use tokio::time::{timeout, Duration};
+
+#[cfg(all(debug_assertions, feature = "tun", any(target_os = "linux", target_os = "android")))]
+#[tokio::test]
+#[should_panic(expected = "must use poll_recv_borrowed_in")]
+async fn gro_rejects_plain_stream_receive() {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut native = NativeDatagram::new(socket).unwrap();
+    native.gro = true;
+    let _ = Pin::new(&mut native).poll_next(&mut Context::from_waker(Waker::noop()));
+}
+
+#[cfg(all(debug_assertions, feature = "tun", any(target_os = "linux", target_os = "android")))]
+#[tokio::test]
+#[should_panic(expected = "must use poll_recv_borrowed_in")]
+async fn gro_rejects_plain_batch_receive() {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut native = NativeDatagram::new(socket).unwrap();
+    native.gro = true;
+    let _ = native.poll_recv_batch(&mut Context::from_waker(Waker::noop()), &mut Vec::new());
+}
 
 #[tokio::test]
 async fn batch_send_commits_prefix_and_recovers_after_bad_packet() {
@@ -70,10 +92,30 @@ async fn batch_send_and_receive_preserve_empty_packets_and_multiple_peers() {
     }).await.unwrap();
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "tun"))]
 #[tokio::test]
 async fn udp_offload_preserves_datagram_counts_empty_packets_and_peer_boundaries() {
-    use futures::StreamExt;
+    async fn receive(socket: &mut NativeDatagram, slots: &mut ReceiveSlots,
+        count: usize) -> Vec<UdpPacket> {
+        let mut received = Vec::new();
+        while received.len() < count {
+            poll_fn(|cx| socket.poll_recv_borrowed_in(cx, slots, MAX_BATCH_PACKETS,
+                |packets, freeze| {
+                    for (index, packet) in packets.iter().enumerate() {
+                        let data = freeze(index);
+                        assert_eq!(data.as_ref(), packet.data);
+                        let group = DatagramSegments::new(UdpPacket {
+                            data, src_addr: packet.peer.into(), ..Default::default()
+                        }, packet.size).unwrap();
+                        received.extend(group.into_packets());
+                    }
+                }
+            )).await.unwrap();
+        }
+        assert_eq!(received.len(), count);
+        received
+    }
+
     let mut sender = NativeDatagram::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()).unwrap();
     let mut first = NativeDatagram::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()).unwrap();
     let mut second = NativeDatagram::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()).unwrap();
@@ -93,19 +135,16 @@ async fn udp_offload_preserves_datagram_counts_empty_packets_and_peer_boundaries
             assert!(result.error.is_none()); assert!(result.sent > 0);
             for _ in 0..result.sent { batch.complete(); }
         }
-        let mut received = Vec::new();
-        while received.len() < 5 {
-            let mut groups = Vec::new();
-            assert!(poll_fn(|cx| first.poll_recv_segments(cx, &mut groups)).await.is_some());
-            received.extend(groups.into_iter().flat_map(DatagramSegments::into_packets));
-        }
-        assert_eq!(received.len(), 5);
+        let mut slots = ReceiveSlots::default();
+        let received = receive(&mut first, &mut slots, 5).await;
+        // Reuse the slots before checking the retained first batch.
+        let other = receive(&mut second, &mut slots, 1).await;
         for (index, packet) in received.iter().enumerate() {
             assert_eq!(packet.src_addr, SocksAddr::Ip(source));
             if index == 4 { assert!(packet.data.is_empty()); }
             else { assert_eq!(&packet.data[..], &vec![index as u8; 1200]); }
         }
-        let packet = second.next().await.unwrap();
+        let packet = &other[0];
         assert_eq!(&packet.data[..], b"other-peer");
         assert_eq!(packet.src_addr, SocksAddr::Ip(source));
     }).await.unwrap();
@@ -118,7 +157,7 @@ async fn shared_send_workspace_rebuilds_gso_plain_empty_and_peer_descriptors() {
         let first = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let second = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut sender = NativeDatagram::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()).unwrap();
-        sender.enable_udp_offload();
+        sender.gso = true;
         let mut workspace = SendWorkspace::default();
         let payloads = [vec![1; 1200], vec![2; 1200], vec![3; 1200]];
         let slices = payloads.each_ref().map(|payload| DatagramSlice {
