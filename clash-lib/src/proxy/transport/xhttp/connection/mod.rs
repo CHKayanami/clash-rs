@@ -2,7 +2,7 @@ mod capacity;
 mod http2;
 mod response_body;
 
-use std::{future::poll_fn, io, sync::Arc, time::Duration};
+use std::{io, sync::Arc, time::Duration};
 use bytes::Bytes;
 use futures::future::BoxFuture;
 use http::{Request, Response, Version};
@@ -11,7 +11,7 @@ use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use parking_lot::Mutex;
 use tracing::debug;
-use tokio::{sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore}, task::JoinHandle, time::timeout};
+use tokio::{sync::{Mutex as AsyncMutex, MutexGuard, OwnedSemaphorePermit, Semaphore}, task::JoinHandle, time::timeout};
 
 use crate::proxy::{
     AnyStream,
@@ -42,19 +42,36 @@ impl Drop for Tasks {
 }
 
 enum Sender {
-    Http1(http1::SendRequest<RequestBody>),
+    Http1(AsyncMutex<http1::SendRequest<RequestBody>>),
     Http2(SendRequest<Bytes>),
 }
+
+enum ReadySender<'a> {
+    Http1(MutexGuard<'a, http1::SendRequest<RequestBody>>),
+    Http2(SendRequest<Bytes>),
+}
+
 impl Sender {
-    async fn ready(&mut self) -> io::Result<()> {
-        match self {
-            Self::Http1(sender) => sender.ready().await.map_err(io::Error::other),
-            Self::Http2(sender) => poll_fn(|cx| sender.poll_ready(cx)).await.map_err(io::Error::other),
-        }
-    }
-    fn send(&mut self, request: Request<RequestBody>) -> io::Result<(ResponseFuture, Option<UploadTask>)> {
+    async fn ready(&self) -> io::Result<ReadySender<'_>> {
         match self {
             Self::Http1(sender) => {
+                let mut sender = sender.lock().await;
+                sender.ready().await.map_err(io::Error::other)?;
+                Ok(ReadySender::Http1(sender))
+            }
+            // A fresh handle checks connection health without waiting on
+            // another request's pending open or holding a lock across await.
+            // Connection leases limit concurrent requests to the peer's capacity.
+            Self::Http2(sender) => sender.clone().ready().await
+                .map(ReadySender::Http2).map_err(io::Error::other),
+        }
+    }
+}
+
+impl ReadySender<'_> {
+    fn send(self, request: Request<RequestBody>) -> io::Result<(ResponseFuture, Option<UploadTask>)> {
+        match self {
+            Self::Http1(mut sender) => {
                 let reply = sender.send_request(request);
                 Ok((Box::pin(async move {
                     let response = reply.await.map_err(io::Error::other)?;
@@ -62,7 +79,7 @@ impl Sender {
                     Ok(Response::from_parts(parts, IncomingBody::Http1(body)))
                 }), None))
             }
-            Self::Http2(sender) => send_h2(sender, request),
+            Self::Http2(mut sender) => send_h2(&mut sender, request),
         }
     }
 }
@@ -71,7 +88,7 @@ enum Driver { Http1 { _tasks: Tasks }, Http2 { _driver: ConnectionDriver } }
 
 struct Connection {
     route: PooledRoute,
-    sender: AsyncMutex<Sender>,
+    sender: Sender,
     capacity: Arc<Capacity>,
     version: Version,
     _driver: Driver,
@@ -221,10 +238,10 @@ impl HttpTransport {
                 driver_capacity.close();
             }));
             capacity.update(1);
-            (Sender::Http1(sender), capacity, Driver::Http1 { _tasks: driver })
+            (Sender::Http1(AsyncMutex::new(sender)), capacity, Driver::Http1 { _tasks: driver })
         };
         if !self.reserve(&capacity, version, download) { return Err(io::ErrorKind::BrokenPipe.into()); }
-        let connection = Arc::new(Connection { route, sender: AsyncMutex::new(sender), capacity,
+        let connection = Arc::new(Connection { route, sender, capacity,
             version, _driver: driver });
         self.connections.lock().push(connection.clone());
         Ok(ConnectionLease { connection, _permit: permit })
@@ -247,17 +264,17 @@ impl HttpTransport {
     {
         // Only retry readiness failures: after dispatch, replaying an upload
         // could duplicate bytes which the server has already accepted.
-        let mut request = Some(request);
         for attempt in 0..2 {
             let lease = self.acquire(download).await?;
-            let mut sender = lease.connection.sender.lock().await;
-            if let Err(error) = sender.ready().await {
-                lease.connection.capacity.close();
-                if attempt == 1 { return Err(error); }
-                continue;
-            }
-            let (future, upload) = sender.send(request.take().expect("undispatched XHTTP request")(lease.connection.version)?)?;
-            drop(sender);
+            let sender = match lease.connection.sender.ready().await {
+                Ok(sender) => sender,
+                Err(error) => {
+                    lease.connection.capacity.close();
+                    if attempt == 1 { return Err(error); }
+                    continue;
+                }
+            };
+            let (future, upload) = sender.send(request(lease.connection.version)?)?;
             if download { lease.connection.route.replay(); }
             return Ok(Reply { future, upload, lease });
         }

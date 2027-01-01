@@ -1,5 +1,5 @@
 use std::{sync::{Arc, atomic::Ordering}, time::Duration};
-use tokio::{io::{AsyncReadExt, AsyncWriteExt}, time::{sleep, timeout}};
+use tokio::{io::{AsyncReadExt, AsyncWriteExt}, sync::Barrier, task::JoinSet, time::{sleep, timeout}};
 use crate::config::internal::proxy::XHttpReuseSettings;
 use crate::proxy::AnyStream;
 use super::{Client, options, server::Server};
@@ -49,6 +49,35 @@ async fn xhttp_h2_peer_stream_limits_leave_room_for_uploads() {
                 assert!(server.connections.load(Ordering::Acquire) > 1);
             }
         }
+    }).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn xhttp_concurrent_packet_uploads_share_one_h2_connection() {
+    const STREAMS: usize = 16;
+    timeout(Duration::from_secs(10), async {
+        let server = Arc::new(Server::new(1));
+        let client = configured(XHttpReuseSettings {
+            max_connections: Some("1".into()), ..Default::default()
+        });
+        let start = Arc::new(Barrier::new(STREAMS));
+        let mut tasks = JoinSet::new();
+        for id in 0..STREAMS {
+            let mut stream = client.connect_with_factories(server.factory(true), None).await.unwrap();
+            let start = start.clone();
+            tasks.spawn(async move {
+                start.wait().await;
+                stream.write_all(&[id as u8]).await.unwrap();
+                stream.shutdown().await.unwrap();
+                let mut received = Vec::new();
+                stream.read_to_end(&mut received).await.unwrap();
+                assert_eq!(received, [id as u8]);
+            });
+        }
+        while let Some(result) = tasks.join_next().await { result.unwrap(); }
+        assert_eq!(server.connections.load(Ordering::Acquire), 1);
+        let captures = server.captures.lock();
+        assert_eq!(captures.iter().filter(|c| c.sequence.is_some()).count(), STREAMS);
     }).await.unwrap();
 }
 
