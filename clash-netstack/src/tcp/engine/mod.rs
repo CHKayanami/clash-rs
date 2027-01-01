@@ -33,7 +33,8 @@ use std::{
 use tokio::{sync::mpsc, time::Instant};
 
 const PACKET_BUDGET: usize = 32;
-const SOCKET_BUDGET: usize = 128;
+const SOCKET_BUDGET: usize = 64;
+const BUFFER_TIMER_BUDGET: usize = 128;
 const MAX_CONNECTIONS: usize = 10_000;
 
 struct Entry {
@@ -175,7 +176,7 @@ impl Engine {
     }
 
     fn expire_buffers(&mut self, now: Instant) {
-        for _ in 0..SOCKET_BUDGET {
+        for _ in 0..BUFFER_TIMER_BUDGET {
             let Some(handle) = self.buffer_timers.pop_due(now) else {
                 break;
             };
@@ -850,6 +851,23 @@ mod tests {
             },
         );
         (engine, stream, shared, ready, handle)
+    }
+
+    #[test]
+    fn shared_backlog_keeps_engine_runnable_across_socket_budget() {
+        let mut engine = Engine::new(32, 1500);
+        let mut batch = Vec::with_capacity(SOCKET_BUDGET);
+        let now = Instant::now();
+        // Stale handles consume a visit without adding protocol work.
+        for id in 0..=SOCKET_BUDGET {
+            Ready::new(SocketHandle::for_test(id as u32), engine.ready.clone()).schedule();
+        }
+        let (work, _) = engine.step_with_output(&mut batch, now, &mut |_, _, _, _| false);
+        assert!(work);
+        assert!(!engine.ready.is_empty());
+        assert!(batch.is_empty());
+        engine.step_with_output(&mut batch, now, &mut |_, _, _, _| false);
+        assert!(engine.ready.is_empty());
     }
 
     #[test]

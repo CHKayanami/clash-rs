@@ -33,14 +33,13 @@ impl Ready {
         fence(Ordering::SeqCst);
         if !self.queued.swap(true, Ordering::AcqRel)
             && let Some(queue) = self.queue.upgrade() {
-            {
-                let mut pending = queue.queue.lock().unwrap();
-                let was_empty = pending.is_empty();
-                pending.push_back(self.clone());
-                if was_empty {
-                    queue.nonempty.store(true, Ordering::Release);
-                }
-            }
+            let mut pending = queue.queue.lock().unwrap();
+            pending.push_back(self.clone());
+            if pending.len() != 1 { return; }
+            // The owner registers before checking for work. A partial batch
+            // leaves nonempty set, so the owner keeps polling.
+            queue.nonempty.store(true, Ordering::Release);
+            drop(pending);
             queue.wake();
         }
     }
@@ -105,22 +104,22 @@ mod tests {
         let second = Ready::new(SocketHandle::for_test(2), queue.clone());
         first.schedule();
         second.schedule();
-        let mut batch = Vec::new();
+        let mut batch = Vec::with_capacity(1);
         queue.take_batch(&mut batch, 1);
-        assert_eq!(batch.len(), 1);
-        assert_eq!(batch[0].handle, SocketHandle::for_test(1));
-        // The first connection is already waiting for service in the batch.
+        assert!(!queue.is_empty());
         first.schedule();
-        assert_eq!(queue.pop().unwrap().handle, SocketHandle::for_test(2));
-        assert!(queue.is_empty());
-        batch[0].begin_service();
+        assert!(Arc::ptr_eq(&batch[0], &first));
+        batch.pop().unwrap().begin_service();
         first.schedule();
-        assert_eq!(queue.pop().unwrap().handle, SocketHandle::for_test(1));
+        queue.take_batch(&mut batch, 1);
+        assert!(Arc::ptr_eq(&batch.pop().unwrap(), &second));
+        queue.take_batch(&mut batch, 1);
+        assert!(Arc::ptr_eq(&batch.pop().unwrap(), &first));
         assert!(queue.is_empty());
     }
 
     #[test]
-    fn waker_notifies_only_once_while_queued_and_ignores_dropped_queue() {
+    fn partial_batch_keeps_wakes_coalesced_until_queue_empties() {
         use std::{sync::atomic::AtomicUsize, task::{Context, Wake}};
         struct Counter(AtomicUsize);
         impl Wake for Counter {
@@ -133,14 +132,45 @@ mod tests {
         let ready = Ready::new(SocketHandle::for_test(1), queue.clone());
         queue.register_waker(cx.waker());
         ready.schedule();
+        queue.register_waker(cx.waker());
+        Ready::new(SocketHandle::for_test(2), queue.clone()).schedule();
+        assert_eq!(hits.0.load(Ordering::Relaxed), 1);
+        let mut batch = Vec::with_capacity(1);
+        queue.take_batch(&mut batch, 1);
+        batch.pop().unwrap().begin_service();
         ready.schedule();
         assert_eq!(hits.0.load(Ordering::Relaxed), 1);
+        assert_eq!(queue.pop().unwrap().handle, SocketHandle::for_test(2));
         assert_eq!(queue.pop().unwrap().handle, SocketHandle::for_test(1));
-        queue.register_waker(cx.waker());
         ready.schedule();
         assert_eq!(hits.0.load(Ordering::Relaxed), 2);
+        queue.pop().unwrap();
         drop(queue);
         ready.schedule();
+    }
+
+    #[test]
+    fn concurrent_producers_keep_one_entry_per_connection() {
+        use std::thread::scope;
+        let queue = Arc::new(ReadyQueue::default());
+        let entries: Vec<_> = (0..256)
+            .map(|id| Ready::new(SocketHandle::for_test(id), queue.clone()))
+            .collect();
+        scope(|threads| {
+            for _ in 0..4 {
+                threads.spawn(|| {
+                    for ready in &entries { ready.schedule(); }
+                });
+            }
+        });
+        let mut batch = Vec::with_capacity(64);
+        for _ in 0..4 {
+            queue.take_batch(&mut batch, 64);
+            assert_eq!(batch.len(), 64);
+            for ready in batch.drain(..) { ready.begin_service(); }
+        }
+        assert!(queue.is_empty());
+        assert!(entries.iter().all(|ready| !ready.queued.load(Ordering::Acquire)));
     }
 
     #[test]

@@ -148,7 +148,7 @@ impl Engine {
                 }
             }
         }
-        self.ready.drain_into(&mut self.external);
+        self.ready.refill(&mut self.external);
         // Requeued sessions belong to the next pass, even when this pass
         // started with only external readiness events.
         let mut local_left = self.local.len();
@@ -217,12 +217,7 @@ impl Engine {
             entry.schedule_compact(&mut self.compact, shared_reply);
             if work.again { entry.schedule_local(&mut self.local); }
         }
-        if !inline
-            && (!self.local.is_empty()
-                || !self.external.is_empty()
-                || !self.ready.is_empty()
-                || (self.receive_available() && !self.blocked.is_empty()))
-        {
+        if !inline && self.needs_poll() {
             cx.waker().wake_by_ref();
         }
         progress

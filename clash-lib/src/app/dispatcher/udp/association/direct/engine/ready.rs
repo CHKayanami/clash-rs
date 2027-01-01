@@ -1,5 +1,5 @@
 //! Readiness is coalesced per association; only the owner drains the queue.
-use std::{collections::VecDeque, sync::{Arc, Weak, atomic::{AtomicBool, AtomicU64, Ordering}}};
+use std::{collections::VecDeque, mem::swap, sync::{Arc, Weak, atomic::{AtomicBool, AtomicU64, Ordering}}};
 use super::EntryKey;
 use parking_lot::Mutex;
 use futures::task::{ArcWake, AtomicWaker};
@@ -29,16 +29,16 @@ impl Ready {
     }
     pub fn schedule(self: &Arc<Self>) {
         self.generation.fetch_add(1, Ordering::AcqRel);
-        if self.live.load(Ordering::Acquire) && let Some(queue) = self.queue.upgrade()
-            && !self.queued.swap(true, Ordering::AcqRel) {
-            {
-                let mut ids = queue.ids.lock();
-                let was_empty = ids.is_empty();
-                ids.push_back(self.clone());
-                // Publish under the queue lock so a concurrent drain cannot
-                // clear the flag after this insertion has been published.
-                if was_empty { queue.nonempty.store(true, Ordering::Release); }
+        if self.live.load(Ordering::Acquire)
+            && !self.queued.swap(true, Ordering::AcqRel)
+            && let Some(queue) = self.queue.upgrade()
+        {
+            let mut ids = queue.ids.lock();
+            ids.push_back(self.clone());
+            if ids.len() == 1 {
+                queue.nonempty.store(true, Ordering::Release);
             }
+            drop(ids);
             queue.waker.wake();
         }
     }
@@ -48,13 +48,14 @@ impl ArcWake for Ready {
     fn wake_by_ref(this: &Arc<Self>) { this.schedule(); }
 }
 impl Queue {
-    pub fn drain_into(&self, dst: &mut VecDeque<Arc<Ready>>) -> usize {
-        if self.is_empty() { return 0; }
+    #[cfg(test)]
+    pub fn len(&self) -> usize { self.ids.lock().len() }
+
+    pub fn refill(&self, external: &mut VecDeque<Arc<Ready>>) {
+        if !external.is_empty() || self.is_empty() { return; }
         let mut ids = self.ids.lock();
-        let count = ids.len();
-        dst.append(&mut ids);
+        swap(external, &mut *ids);
         self.nonempty.store(false, Ordering::Release);
-        count
     }
     pub fn is_empty(&self) -> bool { !self.nonempty.load(Ordering::Acquire) }
 }

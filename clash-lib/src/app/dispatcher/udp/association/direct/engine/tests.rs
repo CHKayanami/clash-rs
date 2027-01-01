@@ -66,12 +66,11 @@ impl Fixture {
                 peer.send_to(&[flow as u8; 1472], address).await.unwrap();
             }
         }
+        // Generation advances before enqueue. Wait for all N distinct entries
+        // and leave the first refill to poll_with_output.
         timeout(Duration::from_secs(2), poll_fn(|cx| {
             self.engine.ready.waker.register(cx.waker());
-            if (1..=N as u64).all(|id| {
-                let entry = &self.engine.entries[&id];
-                entry.ready.generation() != entry.serviced
-            }) {
+            if self.engine.ready.len() == N {
                 Poll::Ready(())
             } else {
                 Poll::Pending
@@ -248,6 +247,71 @@ async fn replies_keep_one_native_batch_contiguous_then_rotate_to_the_next_flow()
         assert_ne!(fixture.engine.take_reply().unwrap().group.packet.data[0], first);
     }
     assert!(fixture.engine.take_reply().is_none());
+}
+
+#[test]
+fn external_wakes_notify_on_each_distinct_enqueue() {
+    use std::task::{Wake, Waker};
+
+    struct Counter(AtomicUsize);
+    impl Wake for Counter {
+        fn wake(self: Arc<Self>) { self.0.fetch_add(1, Ordering::Relaxed); }
+    }
+
+    let queue = Arc::new(Queue::default());
+    let hits = Arc::new(Counter(AtomicUsize::new(0)));
+    let waker = Waker::from(hits.clone());
+    let first = Ready::new(EntryKey { slot: 0, id: 1 }, &queue);
+    let second = Ready::new(EntryKey { slot: 1, id: 2 }, &queue);
+    queue.waker.register(&waker);
+    first.schedule();
+    assert_eq!(hits.0.load(Ordering::Relaxed), 1);
+    queue.waker.register(&waker);
+    second.schedule();
+    assert_eq!(hits.0.load(Ordering::Relaxed), 2);
+    assert_eq!(queue.len(), 2);
+
+    let mut external = VecDeque::new();
+    queue.refill(&mut external);
+    assert_eq!(external.len(), 2);
+    external.pop_front().unwrap().mark_dequeued();
+    queue.waker.register(&waker);
+    first.schedule();
+    assert_eq!(hits.0.load(Ordering::Relaxed), 3);
+    queue.waker.register(&waker);
+    second.schedule();
+    assert_eq!(hits.0.load(Ordering::Relaxed), 3);
+    assert_eq!(second.generation(), 2);
+    assert_eq!(external.front().unwrap().key, second.key);
+}
+
+#[tokio::test]
+async fn external_backlog_precedes_new_wakes_across_passes() {
+    let (_sender, mut engine) = channel(None);
+    let wake = noop_waker();
+    let mut cx = Context::from_waker(&wake);
+    // Stale entries consume visits without generating any new socket events.
+    for slot in 0..ASSOCIATIONS {
+        Ready::new(EntryKey { slot, id: slot as u64 }, &engine.ready).schedule();
+    }
+    let tail = Ready::new(EntryKey { slot: ASSOCIATIONS, id: 100 }, &engine.ready);
+    tail.schedule();
+    engine.poll(&mut cx, Instant::now());
+    assert_eq!(engine.external.len(), 1);
+    assert!(engine.ready.is_empty());
+    assert!(engine.needs_poll());
+
+    tail.schedule();
+    assert_eq!(tail.generation(), 2);
+    assert!(engine.ready.is_empty());
+    let next = Ready::new(EntryKey { slot: 0, id: 101 }, &engine.ready);
+    next.schedule();
+    engine.poll(&mut cx, Instant::now());
+    assert!(engine.external.is_empty());
+    assert!(!engine.ready.is_empty());
+    assert!(engine.needs_poll());
+    engine.poll(&mut cx, Instant::now());
+    assert!(!engine.needs_poll());
 }
 
 #[tokio::test]
